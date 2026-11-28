@@ -1117,6 +1117,172 @@ _fc_rt_fscope_spawn:
     popq    %rbx
     ret
 
+# _fc_rt_fscope_foreach_mut(%rdi = fscope, %rsi = &desc)
+# Disjoint parallel in-place map over slice dst[0..len):
+#   desc layout (48 bytes on caller stack):
+#     +0:  base_ptr   (u64)
+#     +8:  len        (u64)
+#     +16: elem_size  (u64)
+#     +24: fn_ptr     (u64)  — FinCore stack ABI: func(usize, *T)
+#     +32: fn_env_ptr (u64)  — passed in %r12
+#     +40: remaining  (u32)  — atomic countdown + futex wait word
+.global _fc_rt_fscope_foreach_mut
+_fc_rt_fscope_foreach_mut:
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $32, %rsp           # 0(%rsp)=desc, 8(%rsp)=lo, 16(%rsp)=hi (24-byte chunk env) + 8 pad
+    movq    %rdi, %rbx          # fscope
+    movq    %rsi, %r12          # desc
+    movq    8(%r12), %r13       # len
+    testq   %r13, %r13
+    jz      .L_fem_done
+
+    # chunks = min(len, max(1, num_workers), max(1, max_fibers))
+    movl    32(%rbx), %eax      # num_workers
+    testq   %rax, %rax
+    jnz     .L_fem_w_ok
+    movq    $1, %rax
+.L_fem_w_ok:
+    movq    0(%rbx), %rcx       # max_fibers
+    testq   %rcx, %rcx
+    jnz     .L_fem_m_ok
+    movq    $1, %rcx
+.L_fem_m_ok:
+    cmpq    %rcx, %rax
+    jbe     .L_fem_c1
+    movq    %rcx, %rax
+.L_fem_c1:
+    cmpq    %r13, %rax
+    jbe     .L_fem_c2
+    movq    %r13, %rax
+.L_fem_c2:
+    movq    %rax, %r14          # r14 = chunks (>= 1)
+
+    # remaining = chunks - 1 (chunks 1..chunks-1 run on worker fibers; chunk 0 runs inline!)
+    leal    -1(%r14d), %ecx
+    movl    %ecx, 40(%r12)
+    testl   %ecx, %ecx
+    jz      .L_fem_run_chunk0
+
+    movq    $1, %r15            # c = 1
+.L_fem_spawn_loop:
+    cmpq    %r14, %r15
+    jae     .L_fem_run_chunk0
+    # lo = (c * len) / chunks
+    movq    %r15, %rax
+    mulq    %r13
+    divq    %r14
+    movq    %rax, 8(%rsp)
+    # hi = ((c + 1) * len) / chunks
+    leaq    1(%r15), %rax
+    mulq    %r13
+    divq    %r14
+    movq    %rax, 16(%rsp)
+    movq    %r12, 0(%rsp)       # desc_ptr
+    # Spawn chunk fiber: _fc_rt_fscope_spawn(fscope, 0, 0, .L_fem_worker, %rsp, 24)
+    movq    %rbx, %rdi
+    xorq    %rsi, %rsi
+    xorq    %rdx, %rdx
+    leaq    .L_fem_worker(%rip), %rcx
+    movq    %rsp, %r8
+    movq    $24, %r9
+    call    _fc_rt_fscope_spawn
+    incq    %r15
+    jmp     .L_fem_spawn_loop
+
+.L_fem_run_chunk0:
+    # Chunk 0: [0, len / chunks) inline on caller thread
+    movq    %r13, %rax
+    xorq    %rdx, %rdx
+    divq    %r14
+    movq    %r12, %rdi
+    xorq    %rsi, %rsi
+    movq    %rax, %rdx
+    call    .L_fem_exec_range
+
+    # Wait until all spawned chunk fibers finish (remaining == 0)
+.L_fem_wait:
+    movl    40(%r12), %edx
+    testl   %edx, %edx
+    jz      .L_fem_done
+    movq    $SYS_futex, %rax
+    leaq    40(%r12), %rdi
+    movq    $FUTEX_WAIT_PRIVATE, %rsi
+    xorq    %r10, %r10
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    syscall
+    jmp     .L_fem_wait
+
+.L_fem_done:
+    addq    $32, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+
+# .L_fem_worker: fiber entry with %r12 = &chunk_env {desc, lo, hi}
+.L_fem_worker:
+    pushq   %rbx
+    movq    0(%r12), %rbx       # desc
+    movq    8(%r12), %rsi       # lo
+    movq    16(%r12), %rdx      # hi
+    movq    %rbx, %rdi
+    call    .L_fem_exec_range
+    lock decl 40(%rbx)
+    jnz     .L_fem_w_done
+    movq    $SYS_futex, %rax
+    leaq    40(%rbx), %rdi
+    movq    $FUTEX_WAKE_PRIVATE, %rsi
+    movq    $0x7fffffff, %rdx
+    syscall
+.L_fem_w_done:
+    popq    %rbx
+    ret
+
+# .L_fem_exec_range(%rdi = desc, %rsi = lo, %rdx = hi)
+.L_fem_exec_range:
+    pushq   %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $24, %rsp           # 16-byte FinCore arg frame + 8 pad (16-byte aligned)
+    movq    %rdi, %rbx          # desc
+    movq    %rsi, %r13          # i = lo
+    movq    %rdx, %r14          # hi
+    movq    16(%rbx), %r15      # elem_size
+    movq    %r13, %rax
+    imulq   %r15, %rax
+    addq    0(%rbx), %rax
+    movq    %rax, %rbp          # elem_ptr = base_ptr + lo * elem_size
+.L_fem_er_loop:
+    cmpq    %r14, %r13
+    jae     .L_fem_er_done
+    movq    %r13, 0(%rsp)       # arg0: i (usize)
+    movq    %rbp, 8(%rsp)       # arg1: &dst[i] (*T)
+    movq    32(%rbx), %r12      # fn_env_ptr
+    movq    24(%rbx), %rax      # fn_ptr
+    call    *%rax
+    incq    %r13
+    addq    %r15, %rbp
+    jmp     .L_fem_er_loop
+.L_fem_er_done:
+    addq    $24, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
 # _fc_rt_fscope_cancel(%rdi = fscope) — cancels this FiberScope and wakes all fibers
 .global _fc_rt_fscope_cancel
 _fc_rt_fscope_cancel:

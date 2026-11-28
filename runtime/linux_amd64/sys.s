@@ -752,6 +752,11 @@ _fc_rt_getenv:
 # _fc_rt_clock_now() -> %rax (monotonic ns)
 .global _fc_rt_clock_now
 _fc_rt_clock_now:
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_real_clock_now
+    movq    _fc_sim_mono_ns(%rip), %rax
+    ret
+.L_real_clock_now:
     subq    $24, %rsp
     movq    $SYS_clock_gettime, %rax
     movq    $CLOCK_MONOTONIC, %rdi
@@ -766,6 +771,11 @@ _fc_rt_clock_now:
 # _fc_rt_clock_unix_ns() -> %rax (wall-clock CLOCK_REALTIME ns since 1970-01-01T00:00:00Z)
 .global _fc_rt_clock_unix_ns
 _fc_rt_clock_unix_ns:
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_real_clock_unix
+    movq    _fc_sim_unix_ns(%rip), %rax
+    ret
+.L_real_clock_unix:
     subq    $24, %rsp
     movq    $SYS_clock_gettime, %rax
     movq    $CLOCK_REALTIME, %rdi
@@ -775,6 +785,30 @@ _fc_rt_clock_unix_ns:
     imulq   $1000000000, %rax, %rax
     addq    8(%rsp), %rax     # tv_nsec
     addq    $24, %rsp
+    ret
+
+# Deterministic Simulation Virtual Clock Controls (used by std/sim)
+.global _fc_rt_sim_enter
+_fc_rt_sim_enter:
+    movq    %rdi, _fc_sim_mono_ns(%rip)
+    movq    %rsi, _fc_sim_unix_ns(%rip)
+    movq    $1, _fc_sim_active(%rip)
+    ret
+
+.global _fc_rt_sim_exit
+_fc_rt_sim_exit:
+    movq    $0, _fc_sim_active(%rip)
+    ret
+
+.global _fc_rt_sim_advance
+_fc_rt_sim_advance:
+    addq    %rdi, _fc_sim_mono_ns(%rip)
+    addq    %rdi, _fc_sim_unix_ns(%rip)
+    ret
+
+.global _fc_rt_sim_now
+_fc_rt_sim_now:
+    movq    _fc_sim_mono_ns(%rip), %rax
     ret
 
 # ---------------------------------------------------------------------------
@@ -885,6 +919,41 @@ _fc_rt_ambient_pop:
 .weak _fc_rt_fiber_sleep
 .global _fc_rt_clock_sleep
 _fc_rt_clock_sleep:
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_cs_real
+    # Deterministic virtual-time sleep: advances virtual clock instantaneously!
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    movq    %rdi, %rbx        # ctx_state
+    movq    %rsi, %r12        # ctx_deadline
+    movq    %rdx, %r13        # dur_ns
+    call    _fc_rt_ctx_err
+    testq   %rax, %rax
+    jnz     .L_cs_sim_ret
+    movq    _fc_sim_mono_ns(%rip), %rax
+    addq    %r13, %rax        # target = now + dur_ns
+    testq   %r12, %r12
+    jz      .L_cs_sim_full
+    cmpq    %r12, %rax
+    jbe     .L_cs_sim_full
+    # Bounded by timeout deadline: warp right to ctx_deadline and return ERR_TIMEOUT!
+    movq    %r12, %rcx
+    subq    _fc_sim_mono_ns(%rip), %rcx
+    addq    %rcx, _fc_sim_mono_ns(%rip)
+    addq    %rcx, _fc_sim_unix_ns(%rip)
+    movq    $ERR_TIMEOUT, %rax
+    jmp     .L_cs_sim_ret
+.L_cs_sim_full:
+    addq    %r13, _fc_sim_mono_ns(%rip)
+    addq    %r13, _fc_sim_unix_ns(%rip)
+    xorq    %rax, %rax
+.L_cs_sim_ret:
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+.L_cs_real:
     cmpq    $0, _fc_fiber_runtime_active(%rip)
     je      .L_cs_os_thread
     movq    %fs:0, %rax
@@ -1697,6 +1766,9 @@ _fc_fiber_runtime_active: .skip 8
 _fc_ambient_state:        .skip 8
 .global _fc_ambient_deadline
 _fc_ambient_deadline:     .skip 8
+_fc_sim_active:    .skip 8
+_fc_sim_mono_ns:   .skip 8
+_fc_sim_unix_ns:   .skip 8
 _fc_term_saved:    .skip 8
 _fc_term_orig:     .skip 64
 _fc_str_arena_pos: .skip 8

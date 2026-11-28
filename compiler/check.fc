@@ -50,6 +50,7 @@ type Checker struct {
 	nFacts         u32
 	inUnsafe       bool
 	inParTask      bool
+	fnPolyEffSym   u32
 }
 
 // Call graph edges for totality recursion check (callerSym -> calleeSym).
@@ -321,6 +322,10 @@ func checkFuncDecl(pkgID u32, dn u32) with Div {
 	c.fnSym = sym
 	c.fnDecl = dn
 	c.fnEff = d.op
+	if sig.op == EffPoly {
+		c.fnEff = EffTotal
+		c.fnPolyEffSym = sig.origin
+	}
 	c.inUnsafe = (syms[sym].flags & 32) != 0
 	c.retStart = sig.c
 	c.retCount = sig.d
@@ -1712,6 +1717,7 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 		hu = under(hint)
 	}
 	eff := n.op
+	var effOrig u32 = 0
 	litUnsafe := false
 	ecLit := sigEffCount[n.a]
 	if ecLit > 0 {
@@ -1722,11 +1728,15 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 				nodes[en].op = EffDriver
 			} else if et == TYEffUnsafe {
 				litUnsafe = true
+			} else if et != 0 && types[et].kind == TKindTypeParam && (types[et].flags&TPFlagEffect) != 0 {
+				eff = EffPoly
+				effOrig = types[et].a
 			}
 		}
 	}
 	if (n.flags&1) != 0 && eff == EffTotal && hu != 0 {
 		eff = types[hu].op
+		effOrig = types[hu].origin
 		nodes[en].op = eff
 	}
 
@@ -1766,6 +1776,7 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 	savedLitNode := c.litNode
 	savedOuterBase := c.outerBase
 	savedEff := c.fnEff
+	savedPolyEff := c.fnPolyEffSym
 	savedUnsafe := c.inUnsafe
 	savedRetStart := c.retStart
 	savedRetCount := c.retCount
@@ -1779,7 +1790,13 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 	c.inLit = true
 	c.litNode = en
 	c.outerBase = savedLocals
-	c.fnEff = eff
+	if eff == EffPoly {
+		c.fnEff = EffTotal
+		c.fnPolyEffSym = effOrig
+	} else {
+		c.fnEff = eff
+		c.fnPolyEffSym = 0
+	}
 	if litUnsafe {
 		c.inUnsafe = true
 	}
@@ -1821,7 +1838,7 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 	} else {
 		c.checkBlock(n.b)
 	}
-	sigTy := newType(Type{kind: TKindSig, op: eff, a: ps, b: pc, c: rs, d: rc})
+	sigTy := newType(Type{kind: TKindSig, op: eff, a: ps, b: pc, c: rs, d: rc, origin: effOrig})
 
 	// Persist captured symbols for codegen, and mark captured linear outer locals as moved!
 	capStart := capPoolUsed
@@ -1845,6 +1862,7 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 	c.retCount = savedRetCount
 	c.retStart = savedRetStart
 	c.fnEff = savedEff
+	c.fnPolyEffSym = savedPolyEff
 	c.inUnsafe = savedUnsafe
 	c.outerBase = savedOuterBase
 	c.litNode = savedLitNode
@@ -2055,6 +2073,128 @@ func checkSpawnGlobalRaces(n u32) with Div {
 		checkSpawnGlobalRaces(nd.a)
 		for i := u32(0); i < nd.c; i++ {
 			checkSpawnGlobalRaces(nodes[listPool[nd.b+i]].d)
+		}
+		return
+	}
+}
+
+func extractExprRootSym(en u32) u32 with Div {
+	if en == 0 {
+		return 0
+	}
+	n := nodes[en]
+	if n.kind == NKIdent {
+		return nodeSym[en]
+	}
+	if n.kind == NKSlice || n.kind == NKIndex || n.kind == NKSelector || n.kind == NKUnary {
+		return extractExprRootSym(n.a)
+	}
+	return 0
+}
+
+func isCapturedNonSync(sym u32, fnNode u32) bool with Div {
+	if sym == 0 || fnNode == 0 || nodes[fnNode].kind != NKFuncLit {
+		return false
+	}
+	cs := litCapStart[fnNode]
+	cc := litCapCount[fnNode]
+	for i := u32(0); i < cc; i++ {
+		if capPool[cs+i] == sym {
+			return !isSyncType(syms[sym].typeID)
+		}
+	}
+	return false
+}
+
+func checkForEachMutCapturedWrites(n u32, fnNode u32) with Div {
+	if n == 0 {
+		return
+	}
+	nd := nodes[n]
+	if nd.kind == NKBlock {
+		for i := u32(0); i < nd.b; i++ {
+			checkForEachMutCapturedWrites(listPool[nd.a+i], fnNode)
+		}
+		return
+	}
+	if nd.kind == NKAssign {
+		for i := u32(0); i < nd.b; i++ {
+			lhs := listPool[nd.a+i]
+			rsym := extractExprRootSym(lhs)
+			if isCapturedNonSync(rsym, fnNode) {
+				addDiagStr(E3010, nodes[lhs].fileID, nodes[lhs].off, "data race: ParScope.ForEachMut closure cannot mutate captured outer variable")
+			}
+			checkForEachMutCapturedWrites(lhs, fnNode)
+		}
+		for i := u32(0); i < nd.d; i++ {
+			checkForEachMutCapturedWrites(listPool[nd.c+i], fnNode)
+		}
+		return
+	}
+	if nd.kind == NKIncDec {
+		rsym := extractExprRootSym(nd.a)
+		if isCapturedNonSync(rsym, fnNode) {
+			addDiagStr(E3010, nd.fileID, nd.off, "data race: ParScope.ForEachMut closure cannot mutate captured outer variable")
+		}
+		checkForEachMutCapturedWrites(nd.a, fnNode)
+		return
+	}
+	if nd.kind == NKUnary {
+		if nd.op == TKAnd {
+			rsym := extractExprRootSym(nd.a)
+			if isCapturedNonSync(rsym, fnNode) {
+				addDiagStr(E3010, nd.fileID, nd.off, "data race: ParScope.ForEachMut closure cannot take mutable address of captured outer variable")
+			}
+		}
+		checkForEachMutCapturedWrites(nd.a, fnNode)
+		return
+	}
+	if nd.kind == NKExprStmt || nd.kind == NKDefer || nd.kind == NKTry {
+		checkForEachMutCapturedWrites(nd.a, fnNode)
+		return
+	}
+	if nd.kind == NKBinary || nd.kind == NKCancelScope {
+		checkForEachMutCapturedWrites(nd.a, fnNode)
+		checkForEachMutCapturedWrites(nd.b, fnNode)
+		return
+	}
+	if nd.kind == NKIf || nd.kind == NKFor {
+		checkForEachMutCapturedWrites(nd.a, fnNode)
+		checkForEachMutCapturedWrites(nd.b, fnNode)
+		checkForEachMutCapturedWrites(nd.c, fnNode)
+		checkForEachMutCapturedWrites(nd.d, fnNode)
+		return
+	}
+	if nd.kind == NKShortDecl {
+		for i := u32(0); i < nd.d; i++ {
+			checkForEachMutCapturedWrites(listPool[nd.c+i], fnNode)
+		}
+		return
+	}
+	if nd.kind == NKDeclStmt {
+		d := nodes[nd.a]
+		if d.kind == NKVarDecl {
+			checkForEachMutCapturedWrites(d.c, fnNode)
+		}
+		return
+	}
+	if nd.kind == NKReturn {
+		for i := u32(0); i < nd.b; i++ {
+			checkForEachMutCapturedWrites(listPool[nd.a+i], fnNode)
+		}
+		return
+	}
+	if nd.kind == NKCall || nd.kind == NKIndex {
+		checkForEachMutCapturedWrites(nd.a, fnNode)
+		for i := u32(0); i < nd.c; i++ {
+			checkForEachMutCapturedWrites(listPool[nd.b+i], fnNode)
+		}
+		return
+	}
+	if nd.kind == NKMatchStmt || nd.kind == NKMatchExpr {
+		checkForEachMutCapturedWrites(nd.a, fnNode)
+		for i := u32(0); i < nd.c; i++ {
+			checkForEachMutCapturedWrites(nodes[listPool[nd.b+i]].b, fnNode)
 		}
 		return
 	}
@@ -2471,6 +2611,8 @@ func (c *Checker) checkCall(en u32, hint u32) u32 with Div {
 	sig := types[fu]
 	if sig.op == EffDriver && c.fnEff != EffDriver {
 		addDiagStr(E5001, n.fileID, n.off, "cannot call driver function from total function")
+	} else if sig.op == EffPoly && c.fnEff != EffDriver && sig.origin != c.fnPolyEffSym {
+		addDiagStr(E5001, n.fileID, n.off, "cannot call effect-polymorphic function from total function without matching effect")
 	}
 	c.checkCallArgs(en, sig)
 	nodeCall[en] = newCallInfo(CallInfo{kind: CKValue, sigType: fu})
@@ -2530,22 +2672,99 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 	if sigTy == 0 {
 		return TYInvalid
 	}
-	// Substitute generic type arguments if present
-	if targCount > 0 && nodeInstCount[dn] > 0 {
+	// Substitute generic type arguments (and auto-infer omitted trailing `E effect` parameters!)
+	argsAlreadyChecked := false
+	if nodeInstCount[dn] > 0 {
 		var tpsyms [16]u32
 		var targs [16]u32
 		ntp := usize(nodeInstCount[dn])
 		for i := usize(0); i < ntp; i++ {
 			tpsyms[i] = typeList[usize(nodeInstStart[dn])+i]
 		}
-		for i := u32(0); i < targCount; i++ {
+		for i := u32(0); i < targCount && usize(i) < 16; i++ {
 			targs[i] = typeList[targStart+i]
 		}
-		sigTy = substType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		needEffInfer := usize(targCount) < ntp
+		if needEffInfer {
+			for k := usize(targCount); k < ntp; k++ {
+				if (syms[tpsyms[k]].flags & u8(TPFlagEffect)) == 0 {
+					needEffInfer = false
+					break
+				}
+			}
+		}
+		if targCount > 0 {
+			sigTy = substType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		}
+		if needEffInfer {
+			sigPre := types[sigTy]
+			if n.c == sigPre.b {
+				var gotTys [32]u32
+				for i := u32(0); i < n.c && i < 32; i++ {
+					arg := listPool[n.b+i]
+					want := typeList[sigPre.a+i]
+					hint := want
+					wu := under(want)
+					if types[wu].kind == TKindSig && types[wu].op == EffPoly {
+						hop := c.fnEff
+						var horig u32 = 0
+						if c.fnEff == EffTotal && c.fnPolyEffSym != 0 {
+							hop = EffPoly
+							horig = c.fnPolyEffSym
+						}
+						ws := types[wu]
+						hint = newType(Type{kind: TKindSig, op: hop, flags: ws.flags, a: ws.a, b: ws.b, c: ws.c, d: ws.d, origin: horig})
+					}
+					got := c.checkExpr(arg, hint)
+					gotTys[i] = got
+					if types[wu].kind == TKindSig && types[wu].op == EffPoly {
+						esym := types[wu].origin
+						gu := under(got)
+						if types[gu].kind == TKindSig {
+							for k := usize(targCount); k < ntp; k++ {
+								if tpsyms[k] == esym {
+									if types[gu].op == EffDriver {
+										targs[k] = TYEffDiv
+									} else if types[gu].op == EffPoly {
+										if targs[k] != TYEffDiv {
+											targs[k] = syms[types[gu].origin].typeID
+										}
+									} else if targs[k] == 0 {
+										targs[k] = TYEffPure
+									}
+									break
+								}
+							}
+						}
+					}
+				}
+				for k := usize(targCount); k < ntp; k++ {
+					if targs[k] == 0 {
+						targs[k] = TYEffPure
+					}
+				}
+				targStart, targCount = pushTypeList(targs[:ntp])
+				sigTy = substType(syms[sym].typeID, tpsyms[:ntp], targs[:ntp])
+				sigPost := types[sigTy]
+				for i := u32(0); i < n.c && i < 32; i++ {
+					arg := listPool[n.b+i]
+					want := typeList[sigPost.a+i]
+					if !c.checkAssignable(arg, gotTys[i], want) {
+						addDiagStr(E2002, nodes[arg].fileID, nodes[arg].off, "argument type mismatch")
+					}
+					if sigPost.op == EffDriver && classOf(want) == ClsLinear {
+						c.consumeLinear(arg)
+					}
+				}
+				argsAlreadyChecked = true
+			}
+		}
 	}
 	sig := types[sigTy]
 	if sig.op == EffDriver && c.fnEff != EffDriver {
 		addDiagStr(E5001, n.fileID, n.off, "cannot call driver function from total function")
+	} else if sig.op == EffPoly && c.fnEff != EffDriver && sig.origin != c.fnPolyEffSym {
+		addDiagStr(E5001, n.fileID, n.off, "cannot call effect-polymorphic function from total function without matching effect")
 	}
 	if dn != 0 && (nodes[dn].flags&1) != 0 && !c.inUnsafe {
 		addDiagStr(E3011, n.fileID, n.off, "calling extern C function requires unsafe { ... } block")
@@ -2566,7 +2785,9 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 		parCallOff[parCallCount] = n.off
 		parCallCount++
 	}
-	c.checkCallArgs(en, sig)
+	if !argsAlreadyChecked {
+		c.checkCallArgs(en, sig)
+	}
 	// Verify parameter `where` refinement constraints statically at call site (E2013)!
 	if dn != 0 && nodes[dn].c != 0 {
 		var wTPSyms [16]u32
@@ -3401,6 +3622,62 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 					pcty := under(syms[capPool[pcs+pi]].typeID)
 					if isCapabilityType(pcty) || pcty == TYConn || pcty == TYListener || pcty == TYScope {
 						addDiagStr(E5001, nodes[a0].fileID, nodes[a0].off, "deterministic ParScope task cannot capture OS/IO capability")
+					}
+				}
+			}
+		}
+		retTy = TYInvalid
+	} else if bm == BMParScopeForEachMut {
+		if n.c != 2 {
+			addDiagStr(E2003, n.fileID, n.off, "ParScope.ForEachMut requires 2 arguments (dst []T, fn func(usize, *T))")
+		} else {
+			a0 := listPool[n.b]
+			a1 := listPool[n.b+1]
+			dstTy := c.checkExpr(a0, 0)
+			du := under(dstTy)
+			if dstTy != TYInvalid {
+				if types[du].kind != TKindSlice {
+					addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "ParScope.ForEachMut first argument must be a mutable slice []T")
+				} else if types[du].flags != 0 {
+					addDiagStr(E2014, nodes[a0].fileID, nodes[a0].off, "cannot pass const slice to ParScope.ForEachMut")
+				} else {
+					elemTy := types[du].a
+					ptrElem := makePtrType(elemTy)
+					var ps [2]u32
+					ps[0] = TYUsize
+					ps[1] = ptrElem
+					pStart, pCnt := pushTypeList(ps[:])
+					wantSig := newType(Type{kind: TKindSig, op: EffTotal, a: pStart, b: pCnt})
+					savedInPar := c.inParTask
+					c.inParTask = true
+					ft := c.checkExpr(a1, wantSig)
+					c.inParTask = savedInPar
+					fu := under(ft)
+					if ft != TYInvalid {
+						if types[fu].kind != TKindSig || types[fu].b != 2 || types[fu].d != 0 ||
+							!typeEqual(typeList[types[fu].a], TYUsize) ||
+							!typeEqual(typeList[types[fu].a+1], ptrElem) {
+							addDiagStr(E2002, nodes[a1].fileID, nodes[a1].off, "ParScope.ForEachMut callback must be pure func(usize, *T)")
+						} else if types[fu].op != EffTotal {
+							addDiagStr(E5001, nodes[a1].fileID, nodes[a1].off, "ParScope.ForEachMut callback must be a pure total func(usize, *T), not with Div")
+						}
+					}
+					c.checkSpawnDataRace(a1)
+					if nodes[a1].kind == NKFuncLit {
+						dstRoot := extractExprRootSym(a0)
+						pcs := litCapStart[a1]
+						pcc := litCapCount[a1]
+						for pi := u32(0); pi < pcc; pi++ {
+							csym := capPool[pcs+pi]
+							if dstRoot != 0 && csym == dstRoot {
+								addDiagStr(E3010, nodes[a1].fileID, nodes[a1].off, "data race: ParScope.ForEachMut closure cannot also capture destination slice/array")
+							}
+							pcty := under(syms[csym].typeID)
+							if isCapabilityType(pcty) || pcty == TYConn || pcty == TYListener || pcty == TYScope {
+								addDiagStr(E5001, nodes[a1].fileID, nodes[a1].off, "deterministic ParScope task cannot capture OS/IO capability")
+							}
+						}
+						checkForEachMutCapturedWrites(nodes[a1].b, a1)
 					}
 				}
 			}

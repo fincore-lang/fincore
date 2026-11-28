@@ -1,0 +1,121 @@
+// Package sim provides FoundationDB/TigerBeetle-style Deterministic Simulation
+// Testing (DST) for FinCore with zero heap allocation and zero libc.
+//
+// Inside `sim.Run(seed, |env| { ... })`, FinCore's runtime switches `Clock.Now()`,
+// `Clock.UnixNs()`, `Clock.Sleep(...)`, and `timeout(...)` onto an instantaneous
+// deterministic virtual clock. Unmodified production code using `std/retry`,
+// `std/sync.CircuitBreaker`, `std/sync.TokenBucket`, and structured timeouts can
+// simulate hours of outages, exponential backoffs, and recovery in < 1 millisecond,
+// 100% reproducibly from a single `u64` seed.
+package sim
+
+extern "_fc_rt_sim_enter" func rtSimEnter(startMonoNs u64, startUnixNs u64)
+extern "_fc_rt_sim_exit" func rtSimExit()
+extern "_fc_rt_sim_advance" func rtSimAdvance(deltaNs u64)
+extern "_fc_rt_sim_now" func rtSimNow() u64
+
+const (
+	DefaultStartMonoNs u64 = 1000000000          // 1s monotonic baseline
+	DefaultStartUnixNs u64 = 1704067200000000000 // 2024-01-01T00:00:00Z
+)
+
+// Env holds the deterministic PRNG state and virtual clock metrics for a simulation run.
+type Env struct {
+	Seed           u64
+	rngState       u64
+	startMonoNs    u64
+	FaultsInjected u64
+	FaultChecks    u64
+}
+
+// RunAt executes `fn` under a deterministic virtual clock starting at `startUnixNs`
+// and restores the real OS clock automatically upon exit.
+func RunAt(seed u64, startUnixNs u64, fn func(*Env) with Div) with Div {
+	var env Env
+	env.Seed = seed
+	env.rngState = seed ^ 0x9e3779b97f4a7c15
+	env.startMonoNs = DefaultStartMonoNs
+	unsafe {
+		rtSimEnter(DefaultStartMonoNs, startUnixNs)
+	}
+	defer func() with Div {
+		unsafe {
+			rtSimExit()
+		}
+	}()
+	fn(&env)
+}
+
+// Run executes `fn` under a deterministic virtual clock seeded with `seed`
+// starting at 2024-01-01T00:00:00Z.
+func Run(seed u64, fn func(*Env) with Div) with Div {
+	RunAt(seed, DefaultStartUnixNs, fn)
+}
+
+// Now returns the current virtual monotonic timestamp in nanoseconds.
+func (e *Env) Now() u64 with Div {
+	var t u64 = 0
+	unsafe {
+		t = rtSimNow()
+	}
+	return t
+}
+
+// Elapsed returns virtual nanoseconds elapsed since `sim.Run` began.
+func (e *Env) Elapsed() u64 with Div {
+	now := e.Now()
+	if now <= e.startMonoNs {
+		return 0
+	}
+	return now - e.startMonoNs
+}
+
+// Advance warps virtual monotonic and Unix time forward by `deltaNs` instantaneously.
+func (e *Env) Advance(deltaNs u64) with Div {
+	unsafe {
+		rtSimAdvance(deltaNs)
+	}
+}
+
+// NextU64 produces the next deterministic 64-bit pseudo-random integer (SplitMix64).
+func (e *Env) NextU64() u64 {
+	e.rngState += 0x9e3779b97f4a7c15
+	z := e.rngState
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+// RangeU64 returns a deterministic value in `[lo, hi)` (returns `lo` if `hi <= lo`).
+func (e *Env) RangeU64(lo u64, hi u64) u64 {
+	if hi <= lo {
+		return lo
+	}
+	span := hi - lo
+	if span == 0 {
+		return lo
+	}
+	return lo + (e.NextU64() % span)
+}
+
+// Bool returns true with probability `permille / 1000` (clamped to `[0, 1000]`).
+func (e *Env) Bool(permille u32) bool {
+	if permille == 0 {
+		return false
+	}
+	if permille >= 1000 {
+		return true
+	}
+	return (e.NextU64() % 1000) < u64(permille)
+}
+
+// Fault deterministically injects a failure with probability `permille / 1000`,
+// recording `FaultChecks` and `FaultsInjected` for simulation telemetry.
+func (e *Env) Fault(permille u32) bool {
+	e.FaultChecks++
+	if e.Bool(permille) {
+		e.FaultsInjected++
+		return true
+	}
+	return false
+}

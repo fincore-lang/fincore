@@ -1,0 +1,93 @@
+// SINCE: v0.7
+package main
+
+import (
+	"std/retry"
+	"std/sim"
+	"std/sync"
+)
+
+const (
+	Sec  u64 = 1000000000
+	Min  u64 = 60 * Sec
+	Hour u64 = 60 * Min
+)
+
+func runScenario(clock Clock, seed u64) (u64, u64, bool, bool) with Div {
+	var elapsed u64 = 0
+	var faults u64 = 0
+	var timeoutHit bool = false
+	var cbRecovered bool = false
+
+	sim.Run(seed, |env| {
+		// 1. Unmodified retry.Do with 10-minute exponential backoff (simulates > 15 min in < 1us!)
+		sched := retry.Exponential(4, 1*Min, 10*Min)
+		var attempts u32 = 0
+		rerr := retry.Do(clock, sched, |attempt| {
+			_ = attempt
+			attempts++
+			if attempts < 5 {
+				return ErrIO
+			}
+			return nil
+		})
+		_ = rerr
+
+		// 2. Unmodified structured `timeout(5 * Sec)` interrupting a 1-hour sleep instantaneously!
+		timeout(5 * Sec) {
+			serr := clock.Sleep(1 * Hour)
+			if serr == ErrTimeout {
+				timeoutHit = true
+			}
+		}
+
+		// 3. Unmodified sync.CircuitBreaker tripping after 3 seeded faults, then recovering after 30 min!
+		cb := sync.NewCircuitBreaker(3, 30*Min)
+		for i := u32(0); i < 3; i++ {
+			_ = cb.Call(clock, || {
+				return ErrIO
+			})
+		}
+		// Immediately rejected while OPEN
+		openErr := cb.Call(clock, || {
+			return nil
+		})
+		// Warp virtual time forward by 31 minutes -> HALF-OPEN -> recovers to CLOSED!
+		env.Advance(31 * Min)
+		recErr := cb.Call(clock, || {
+			return nil
+		})
+		if openErr != nil && recErr == nil && cb.State() == sync.CBClosed {
+			cbRecovered = true
+		}
+
+		// 4. Deterministic fault injection stream
+		for i := u32(0); i < 100; i++ {
+			_ = env.Fault(350)
+		}
+
+		elapsed = env.Elapsed()
+		faults = env.FaultsInjected
+	})
+
+	return elapsed, faults, timeoutHit, cbRecovered
+}
+
+func main(io Stdio, clock Clock) error with Div {
+	realStart := clock.Now()
+	e1, f1, t1, r1 := runScenario(clock, 42)
+	e2, f2, t2, r2 := runScenario(clock, 42)
+	realElapsed := clock.Now() - realStart
+
+	var buf [128]byte
+	// Virtual elapsed: 1+2+4+8 min (retry) + 5 sec (timeout) + 31 min (advance) = 46 min 5 sec = 2765 sec!
+	// Real elapsed: well under 1 second (typically < 1 millisecond)!
+	if e1 == e2 && f1 == f2 && t1 && t2 && r1 && r2 && e1 == 2765*Sec && realElapsed < 1*Sec {
+		n := formatTo(buf[:], "sim ok virtual_sec=%d faults=%d deterministic=true\n", e1/Sec, f1)
+		_ = io.WriteStdout(buf[:n])
+	} else {
+		n := formatTo(buf[:], "FAIL e1=%d e2=%d f1=%d f2=%d\n", e1/Sec, e2/Sec, f1, f2)
+		_ = io.WriteStdout(buf[:n])
+	}
+	return nil
+}

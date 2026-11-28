@@ -55,6 +55,7 @@ type FnGen struct {
 	capOffs     [64]i64
 	nCaps       u32
 	capByValue  bool
+	hasHandle   bool
 	envSaveOff  i64
 
 	// Literals directly passed to Scope.Go (value-captured)
@@ -201,6 +202,22 @@ func isNodeGoLitGlobal(litNode u32) bool {
 					return true
 				}
 				if nodes[i].c == 1 && listPool[nodes[i].b] == litNode {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isNodeParForEachLitGlobal checks whether litNode is passed directly to ParScope.ForEachMut (runs on fiber stack!).
+func isNodeParForEachLitGlobal(litNode u32) bool {
+	nc := nodeCount
+	for i := u32(1); i < nc; i++ {
+		if nodes[i].kind == NKCall && nodeCall[i] != 0 {
+			ci := calls[nodeCall[i]]
+			if ci.kind == CKBuiltinMeth && ci.builtinID == BMParScopeForEachMut {
+				if nodes[i].c == 2 && listPool[nodes[i].b+1] == litNode {
 					return true
 				}
 			}
@@ -397,6 +414,7 @@ func (f *FnGen) prescanStmt(n u32) with Div {
 		return
 	}
 	if nd.kind == NKHandleStmt {
+		f.hasHandle = true
 		if nodeHandle[n] != 0 {
 			hi := handles[nodeHandle[n]]
 			_ = f.ensureLocal(hi.evLocalSym)
@@ -522,6 +540,7 @@ func (f *FnGen) prescanExpr(en u32) with Div {
 		return
 	}
 	if n.kind == NKHandleExpr {
+		f.hasHandle = true
 		if nodeHandle[en] != 0 {
 			hi := handles[nodeHandle[en]]
 			_ = f.ensureLocal(hi.evLocalSym)
@@ -594,9 +613,14 @@ func (f *FnGen) findDeferIdx(stmtNode u32) (u32, bool) {
 
 func (f *FnGen) emitFinishedFunc() with Div {
 	frameBytes := alignUp64Safe(f.frameUsed, 16)
+	nPromoted := optPromoteFrameSlots(f)
+	regSaveBytes := u64(nPromoted) * 8
+	if (nPromoted & 1) == 1 {
+		regSaveBytes += 8
+	}
 	it := monoItems[f.monoIdx]
-	isFiber := it.litNode != 0 && isNodeGoLitGlobal(it.litNode)
-	memRecordFuncFrame(f.monoIdx, frameBytes+32, f.isMain, isFiber)
+	isFiber := it.litNode != 0 && (isNodeGoLitGlobal(it.litNode) || isNodeParForEachLitGlobal(it.litNode))
+	memRecordFuncFrame(f.monoIdx, frameBytes+32+regSaveBytes, f.isMain, isFiber)
 	if f.isMain {
 		secWriteStr(SecText, ".global _fc_main\n")
 	}
@@ -626,6 +650,18 @@ func (f *FnGen) emitFinishedFunc() with Div {
 			secWriteStr(SecText, "    cld\n")
 			secWriteStr(SecText, "    rep stosq\n")
 		}
+	}
+	if nPromoted >= 1 {
+		secWriteStr(SecText, "    pushq %r13\n    xorl %r13d, %r13d\n")
+	}
+	if nPromoted >= 2 {
+		secWriteStr(SecText, "    pushq %r14\n    xorl %r14d, %r14d\n")
+	}
+	if nPromoted >= 3 {
+		secWriteStr(SecText, "    pushq %r15\n    xorl %r15d, %r15d\n")
+	}
+	if (nPromoted & 1) == 1 {
+		secWriteStr(SecText, "    subq $8, %rsp\n")
 	}
 	if f.envSaveOff != 0 {
 		secWriteStr(SecText, "    movq %r12, ")
@@ -705,6 +741,18 @@ func (f *FnGen) emitFinishedFunc() with Div {
 		}
 	}
 
+	if (nPromoted & 1) == 1 {
+		secWriteStr(SecText, "    addq $8, %rsp\n")
+	}
+	if nPromoted >= 3 {
+		secWriteStr(SecText, "    popq %r15\n")
+	}
+	if nPromoted >= 2 {
+		secWriteStr(SecText, "    popq %r14\n")
+	}
+	if nPromoted >= 1 {
+		secWriteStr(SecText, "    popq %r13\n")
+	}
 	if frameBytes > 0 {
 		secWriteStr(SecText, "    addq $")
 		secWriteU64(SecText, frameBytes)
@@ -806,6 +854,21 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 	}
 	if s.kind == NKIncDec {
 		ty := f.typeOf(s.a)
+		if nodes[s.a].kind == NKIdent && nodeSym[s.a] != 0 {
+			u := under(ty)
+			if u == TYI64 || u == TYU64 || u == TYInt || u == TYUsize {
+				if off, ok := f.findVarOff(nodeSym[s.a]); ok {
+					if s.op == TKInc {
+						em("    incq ")
+					} else {
+						em("    decq ")
+					}
+					emI(off)
+					em("(%rbp)\n")
+					return
+				}
+			}
+		}
 		addrSlot := f.allocLocal(8, 8)
 		f.emitAddr(s.a)
 		em("    movq %rax, ")
@@ -1048,6 +1111,16 @@ func (f *FnGen) emitShortDecl(sn u32) with Div {
 		f.emitMultiCallTo(listPool[s.c], dsts[:usize(s.b)], dts[:usize(s.b)])
 		return
 	}
+	if s.b == 1 && s.d == 1 {
+		ln := listPool[s.a]
+		rn := listPool[s.c]
+		if nodes[ln].a != kwBlank && nodeSym[ln] != 0 {
+			ty := f.symType(nodeSym[ln])
+			off := f.ensureLocal(nodeSym[ln])
+			f.emitExprTo(rn, off, ty)
+			return
+		}
+	}
 	var tmps [16]i64
 	var tts [16]u32
 	for i := u32(0); i < s.d && i < 16; i++ {
@@ -1108,6 +1181,20 @@ func (f *FnGen) emitAssign(sn u32) with Div {
 		}
 		return
 	}
+	if s.b == 1 && s.d == 1 {
+		ln := listPool[s.a]
+		rn := listPool[s.c]
+		if nodes[ln].kind == NKIdent && nodes[ln].a != kwBlank && nodeSym[ln] != 0 {
+			ty := f.typeOf(ln)
+			if isScalarType(ty) {
+				if off, ok := f.findVarOff(nodeSym[ln]); ok {
+					f.emitScalar(rn, ty)
+					f.emitStoreScalarToFrame(off, ty)
+					return
+				}
+			}
+		}
+	}
 	var addrs [16]i64
 	var tmps [16]i64
 	var tts [16]u32
@@ -1157,6 +1244,41 @@ func (f *FnGen) emitCompoundAssign(sn u32) with Div {
 	ln := listPool[s.a]
 	rn := listPool[s.c]
 	lt := f.typeOf(ln)
+	var binOp u8 = TKAdd
+	if s.op == TKSubAssign {
+		binOp = TKSub
+	} else if s.op == TKMulAssign {
+		binOp = TKMul
+	} else if s.op == TKQuoAssign {
+		binOp = TKQuo
+	} else if s.op == TKRemAssign {
+		binOp = TKRem
+	} else if s.op == TKAndAssign {
+		binOp = TKAnd
+	} else if s.op == TKOrAssign {
+		binOp = TKOr
+	} else if s.op == TKXorAssign {
+		binOp = TKXor
+	} else if s.op == TKShlAssign {
+		binOp = TKShl
+	} else if s.op == TKShrAssign {
+		binOp = TKShr
+	}
+	// Fast path: local/param scalar variable without taking its address!
+	if nodes[ln].kind == NKIdent && nodeSym[ln] != 0 && isScalarType(lt) && !isFloatType(lt) {
+		if off, ok := f.findVarOff(nodeSym[ln]); ok {
+			if s.op == TKShlAssign || s.op == TKShrAssign {
+				f.emitScalar(rn, f.typeOf(rn))
+			} else {
+				f.emitScalar(rn, lt)
+			}
+			em("    movq %rax, %rcx\n")
+			f.emitLoadScalarFromFrame(off, lt)
+			f.emitIntBinOpRegs(binOp, lt)
+			f.emitStoreScalarToFrame(off, lt)
+			return
+		}
+	}
 	addrSlot := f.allocLocal(8, 8)
 	f.emitAddr(ln)
 	em("    movq %rax, ")
@@ -1178,26 +1300,6 @@ func (f *FnGen) emitCompoundAssign(sn u32) with Div {
 	em("    movq ")
 	emI(rhsSlot)
 	em("(%rbp), %rcx\n")
-	var binOp u8 = TKAdd
-	if s.op == TKSubAssign {
-		binOp = TKSub
-	} else if s.op == TKMulAssign {
-		binOp = TKMul
-	} else if s.op == TKQuoAssign {
-		binOp = TKQuo
-	} else if s.op == TKRemAssign {
-		binOp = TKRem
-	} else if s.op == TKAndAssign {
-		binOp = TKAnd
-	} else if s.op == TKOrAssign {
-		binOp = TKOr
-	} else if s.op == TKXorAssign {
-		binOp = TKXor
-	} else if s.op == TKShlAssign {
-		binOp = TKShl
-	} else if s.op == TKShrAssign {
-		binOp = TKShr
-	}
 	if isFloatType(lt) {
 		f.emitFloatBinOpRegs(binOp, lt)
 	} else {
