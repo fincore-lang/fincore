@@ -11,6 +11,7 @@ const (
 	AtomVar   u8 = 2 // sym = SymLocal / SymParam
 	AtomLen   u8 = 3 // sym = SymLocal / SymParam (len(s))
 	AtomDim   u8 = 4 // sym = DimExpr ID
+	AtomField u8 = 5 // sym = base var SymLocal/SymParam, val = fieldNameStr
 )
 
 type FactAtom struct {
@@ -46,6 +47,9 @@ driver func atomEq(a FactAtom, b FactAtom) bool {
 	if a.kind == AtomDim {
 		return dimCmp(a.sym, b.sym) == 0
 	}
+	if a.kind == AtomField {
+		return a.sym == b.sym && a.val == b.val
+	}
 	return a.sym == b.sym
 }
 
@@ -55,6 +59,15 @@ func isAtomUnsigned(a FactAtom) bool {
 	}
 	if a.kind == AtomVar && a.sym != 0 {
 		return isUnsignedInt(syms[a.sym].typeID)
+	}
+	if a.kind == AtomField && a.sym != 0 {
+		bt := syms[a.sym].typeID
+		if bt != 0 && types[under(bt)].kind == TKindPtr {
+			bt = types[under(bt)].a
+		}
+		if _, fty, ok := findStructField(bt, u32(a.val)); ok {
+			return isUnsignedInt(fty)
+		}
 	}
 	return false
 }
@@ -114,6 +127,26 @@ func (c *Checker) pushFact(lhs FactAtom, op u8, rhs FactAtom) {
 	}
 }
 
+func factMentionsSym(a FactAtom, sym u32) bool {
+	return (a.kind == AtomVar || a.kind == AtomLen || a.kind == AtomField) && a.sym == sym
+}
+
+func (c *Checker) invalidateFactsForSym(sym u32) {
+	if sym == 0 || c.nFacts == 0 {
+		return
+	}
+	w := u32(0)
+	nf := c.nFacts
+	for i := u32(0); i < nf; i++ {
+		f := c.facts[i]
+		if !factMentionsSym(f.lhs, sym) && !factMentionsSym(f.rhs, sym) {
+			c.facts[w] = f
+			w++
+		}
+	}
+	c.nFacts = w
+}
+
 driver func atomFromArrayType(arrTy u32) FactAtom {
 	u := under(arrTy)
 	if types[u].kind == TKindPtr {
@@ -160,6 +193,20 @@ driver func (c *Checker) atomFromExpr(en u32) FactAtom {
 			}
 		}
 		return FactAtom{}
+	}
+	if n.kind == NKSelector && nodes[n.a].kind == NKIdent {
+		bsym := nodeSym[n.a]
+		if bsym == 0 {
+			if idx, ok := c.lookupLocal(nodes[n.a].a); ok {
+				bsym = c.locals[idx].symID
+			}
+		}
+		if bsym != 0 && (syms[bsym].kind == SymLocal || syms[bsym].kind == SymParam) {
+			return FactAtom{kind: AtomField, sym: bsym, val: u64(n.b)}
+		}
+	}
+	if n.kind == NKCall && nodeCall[en] != 0 && calls[nodeCall[en]].kind == CKConv && n.c == 1 {
+		return c.atomFromExpr(listPool[n.b])
 	}
 	if n.kind == NKCall && nodeCall[en] != 0 && calls[nodeCall[en]].kind == CKBuiltin && calls[nodeCall[en]].builtinID == BFLen && n.c == 1 {
 		arg := listPool[n.b]
@@ -274,6 +321,26 @@ driver func (c *Checker) proveDirect(lhs FactAtom, op u8, rhs FactAtom) bool {
 		if f.op == TKNeq && op == TKNeq && atomEq(f.lhs, rhs) && atomEq(f.rhs, lhs) {
 			return true
 		}
+		// 0 < x (or C <= x with C >= 1) implies x != 0 (and 0 != x)!
+		if op == TKNeq && ((lhs.kind == AtomConst && lhs.val == 0) || (rhs.kind == AtomConst && rhs.val == 0)) {
+			target := lhs
+			if lhs.kind == AtomConst && lhs.val == 0 {
+				target = rhs
+			}
+			if atomEq(f.rhs, target) && f.lhs.kind == AtomConst {
+				if f.op == TKLss && f.lhs.val >= 0 {
+					return true
+				}
+				if (f.op == TKLeq || f.op == TKEql) && f.lhs.val > 0 {
+					return true
+				}
+			}
+			if atomEq(f.lhs, target) && f.rhs.kind == AtomConst {
+				if f.op == TKEql && f.rhs.val > 0 {
+					return true
+				}
+			}
+		}
 		// Constant tightening: lhs < C1 and C1 <= C2 => lhs < C2
 		if op == TKLss && rhs.kind == AtomConst && f.rhs.kind == AtomConst && atomEq(f.lhs, lhs) {
 			if f.op == TKLss && f.rhs.val <= rhs.val {
@@ -320,7 +387,16 @@ driver func (c *Checker) proveRel(lhs FactAtom, op u8, rhs FactAtom) bool {
 			if atomEq(f.lhs, lhs) && (f.op == TKLeq || f.op == TKEql) && c.proveDirect(f.rhs, TKLss, rhs) {
 				return true
 			}
+			if atomEq(f.rhs, rhs) && f.op == TKLss && c.proveDirect(lhs, TKLeq, f.lhs) {
+				return true
+			}
+			if atomEq(f.rhs, rhs) && (f.op == TKLeq || f.op == TKEql) && c.proveDirect(lhs, TKLss, f.lhs) {
+				return true
+			}
 			if f.op == TKEql && atomEq(f.rhs, lhs) && c.proveDirect(f.lhs, TKLss, rhs) {
+				return true
+			}
+			if f.op == TKEql && atomEq(f.lhs, rhs) && c.proveDirect(lhs, TKLss, f.rhs) {
 				return true
 			}
 		} else if op == TKLeq {
@@ -337,9 +413,63 @@ driver func (c *Checker) proveRel(lhs FactAtom, op u8, rhs FactAtom) bool {
 			if f.op == TKEql && atomEq(f.rhs, lhs) && c.proveDirect(f.lhs, TKEql, rhs) {
 				return true
 			}
+		} else if op == TKNeq {
+			if f.op == TKEql && atomEq(f.lhs, lhs) && c.proveDirect(f.rhs, TKNeq, rhs) {
+				return true
+			}
+			if f.op == TKEql && atomEq(f.rhs, lhs) && c.proveDirect(f.lhs, TKNeq, rhs) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// checkDivisorNonZeroProven checks whether integer divisor `rhsExpr` is statically proven != 0!
+driver func (c *Checker) checkDivisorNonZeroProven(rhsExpr u32) bool {
+	if rhsExpr == 0 {
+		return false
+	}
+	if nodeVal[rhsExpr] != 0 && vals[nodeVal[rhsExpr]].kind == VKInt {
+		return vals[nodeVal[rhsExpr]].u64Val != 0
+	}
+	n := nodes[rhsExpr]
+	if n.kind == NKCall && nodeCall[rhsExpr] != 0 && calls[nodeCall[rhsExpr]].kind == CKConv && n.c == 1 {
+		return c.checkDivisorNonZeroProven(listPool[n.b])
+	}
+	if n.kind == NKBinary {
+		if n.op == TKAdd {
+			if nodeVal[n.b] != 0 && vals[nodeVal[n.b]].kind == VKInt && vals[nodeVal[n.b]].flags == 0 && vals[nodeVal[n.b]].u64Val > 0 && isUnsignedInt(nodeType[n.a]) {
+				return true
+			}
+			if nodeVal[n.a] != 0 && vals[nodeVal[n.a]].kind == VKInt && vals[nodeVal[n.a]].flags == 0 && vals[nodeVal[n.a]].u64Val > 0 && isUnsignedInt(nodeType[n.b]) {
+				return true
+			}
+		}
+		if n.op == TKOr {
+			if nodeVal[n.b] != 0 && vals[nodeVal[n.b]].kind == VKInt && vals[nodeVal[n.b]].u64Val != 0 {
+				return true
+			}
+			if nodeVal[n.a] != 0 && vals[nodeVal[n.a]].kind == VKInt && vals[nodeVal[n.a]].u64Val != 0 {
+				return true
+			}
+		}
+	}
+	ra := c.atomFromExpr(rhsExpr)
+	if ra.kind == AtomConst {
+		return ra.val != 0
+	}
+	if ra.kind == AtomDim {
+		if dimExprs[ra.sym].kind == DimConst {
+			return dimExprs[ra.sym].val != 0
+		}
+		return true
+	}
+	if ra.kind == AtomNone {
+		return false
+	}
+	zero := FactAtom{kind: AtomConst, val: 0}
+	return c.proveRel(ra, TKNeq, zero) || c.proveRel(zero, TKLss, ra)
 }
 
 // checkIndexBoundsProven checks whether `base[idx]` is statically proven in-bounds!

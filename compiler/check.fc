@@ -48,6 +48,8 @@ type Checker struct {
 	// Active linear facts for dependent `where` proofs & bounds check elimination (v0.4)
 	facts          [MaxFacts]Fact
 	nFacts         u32
+	inUnsafe       bool
+	inParTask      bool
 }
 
 // Call graph edges for totality recursion check (callerSym -> calleeSym).
@@ -56,6 +58,13 @@ var cgCallee [MaxCallGraph]u32
 var cgFile [MaxCallGraph]u32
 var cgOff [MaxCallGraph]u32
 var cgCount u32
+
+// Transitive deterministic-parallelism observation tracker (E3012).
+var symParObserves [MaxSyms]bool
+var parCallCallee [512]u32
+var parCallFile [512]u32
+var parCallOff [512]u32
+var parCallCount u32
 
 driver func (c *Checker) pushLocal(nameStr u32, symID u32, ty u32, valDepth u32) u32 {
 	if c.nLocals >= MaxLocals {
@@ -190,6 +199,10 @@ func (c *Checker) checkBlockExitLeaks(fromIdx u32) {
 // checkProgram runs type, scope/linearity, and totality checking over all packages.
 driver func checkProgram() {
 	cgCount = 0
+	parCallCount = 0
+	for si := u32(0); si < symCount && si < MaxSyms; si++ {
+		symParObserves[si] = false
+	}
 	poc := pkgOrderCount
 	// Check for recursive value types (enum/struct direct value cycles)
 	for i := u32(0); i < poc; i++ {
@@ -224,6 +237,8 @@ driver func checkProgram() {
 	}
 	// Check recursion / mutual recursion totality (E4004)
 	checkTotalityCallGraph()
+	// Check transitive non-observable nondeterminism in deterministic ParScope tasks (E3012)
+	checkParDeterminismCallGraph()
 }
 
 driver func hasValueCycle(ty u32, vis []u32, depth usize) bool {
@@ -430,9 +445,11 @@ driver func (c *Checker) checkStmt(sn u32) {
 				}
 				valDepth = c.exprDepth(d.c)
 			} else if ty != 0 {
-				// Uninitialized Scoped/Linear resource (E2005): Conn, Listener, Scope, Context, Slot, CancelFunc, caps
+				// Uninitialized Scoped/Linear resource (E2005) or non-null pointer (E2015)
 				if isUninitForbidden(ty) {
 					addDiagStr(E2005, d.fileID, d.off, "uninitialized scoped or linear resource")
+				} else if types[under(ty)].kind == TKindPtr {
+					addDiagStr(E2015, d.fileID, d.off, "pointer variable must be initialized (use core.Option[*T] for nullable pointers)")
 				}
 			}
 			vsym := addSym(Sym{kind: SymLocal, nameStr: d.a, pkgID: c.pkgID, fileID: d.fileID, off: d.off, declNode: s.a, typeID: ty})
@@ -516,6 +533,12 @@ driver func (c *Checker) checkStmt(sn u32) {
 			}
 			et := defaultType(rt)
 			c.bindShortVar(ln, et, c.exprDepth(rn))
+			if nodeSym[ln] != 0 {
+				rhsA := c.atomFromExpr(rn)
+				if rhsA.kind != AtomNone {
+					c.pushFact(FactAtom{kind: AtomVar, sym: nodeSym[ln]}, TKEql, rhsA)
+				}
+			}
 		}
 		return
 	}
@@ -535,6 +558,9 @@ driver func (c *Checker) checkStmt(sn u32) {
 				}
 			} else if !assignable(rt, lt) {
 				addDiagStr(E2002, s.fileID, s.off, "type mismatch in compound assignment")
+			}
+			if nodes[ln].kind == NKIdent && nodeSym[ln] != 0 {
+				c.invalidateFactsForSym(nodeSym[ln])
 			}
 			return
 		}
@@ -714,6 +740,23 @@ driver func (c *Checker) checkStmt(sn u32) {
 		c.blockDepth--
 		return
 	}
+	if s.kind == NKUnsafeBlock {
+		if c.fnEff != EffDriver {
+			addDiagStr(E5001, s.fileID, s.off, "unsafe block is only allowed in driver functions")
+		}
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		savedUnsafe := c.inUnsafe
+		c.inUnsafe = true
+		c.blockDepth++
+		c.checkBlock(s.a)
+		c.checkBlockExitLeaks(saved)
+		c.inUnsafe = savedUnsafe
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+		return
+	}
 	if s.kind == NKCancelScope {
 		if c.fnEff != EffDriver {
 			addDiagStr(E5001, s.fileID, s.off, "timeout/shield blocks are only allowed in driver functions")
@@ -735,12 +778,14 @@ driver func (c *Checker) checkStmt(sn u32) {
 	if s.kind == NKScope {
 		vt := c.checkExpr(s.b, 0)
 		vu := under(vt)
-		if vt != 0 && vu != TYScope && vu != TYArena {
-			addDiagStr(E2002, nodes[s.b].fileID, nodes[s.b].off, "scope expression must have type Scope or Arena")
+		if vt != 0 && vu != TYScope && vu != TYParScope && vu != TYArena {
+			addDiagStr(E2002, nodes[s.b].fileID, nodes[s.b].off, "scope expression must have type Scope, ParScope, or Arena")
 		}
 		var stTy u32 = TYScope
 		if vu == TYArena {
 			stTy = TYArena
+		} else if vu == TYParScope {
+			stTy = TYParScope
 		}
 		saved := c.nLocals
 		c.blockDepth++
@@ -859,7 +904,7 @@ func isUninitForbidden(ty u32) bool {
 		return true
 	}
 	u := under(ty)
-	return u == TYConn || u == TYListener || u == TYCancelFunc || u == TYScope || u == TYArena || u == TYContext || isCapabilityType(u)
+	return u == TYConn || u == TYListener || u == TYCancelFunc || u == TYScope || u == TYParScope || u == TYArena || u == TYContext || isCapabilityType(u)
 }
 
 driver func (c *Checker) bindShortVar(idNode u32, ty u32, valDepth u32) {
@@ -1098,19 +1143,39 @@ driver func (c *Checker) checkExpr(en u32, hint u32) u32 {
 
 driver func (c *Checker) checkTry(en u32) u32 {
 	n := nodes[en]
-	if c.retCount == 0 || typeList[c.retStart+c.retCount-1] != TYError {
-		addDiagStr(E2002, n.fileID, n.off, "operator '?' requires enclosing function to return error")
-		_ = c.checkExpr(n.a, 0)
+	it := c.checkExpr(n.a, 0)
+	if it == TYInvalid || it == 0 {
 		return TYInvalid
 	}
-	it := c.checkExpr(n.a, 0)
-	if it == TYInvalid {
+	// 1. Algebraic Option[T] (`None` | `Some(T)`)
+	if valTy, isOpt := isOptionEnum(it); isOpt {
+		if c.retCount == 1 {
+			if _, retIsOpt := isOptionEnum(typeList[c.retStart]); retIsOpt {
+				return valTy
+			}
+		}
+		addDiagStr(E2002, n.fileID, n.off, "operator '?' on Option requires enclosing function to return Option")
+		return TYInvalid
+	}
+	// 2. Algebraic Result[T, E] (`Ok(T)` | `Err(E)`)
+	if okTy, errTy, isRes := isResultEnum(it); isRes {
+		if c.retCount == 1 {
+			if _, retErrTy, retIsRes := isResultEnum(typeList[c.retStart]); retIsRes && typeEqual(errTy, retErrTy) {
+				return okTy
+			}
+		}
+		addDiagStr(E2002, n.fileID, n.off, "operator '?' on Result requires enclosing function to return Result with matching error type")
+		return TYInvalid
+	}
+	// 3. Classic `error` or `(T..., error)` tuple
+	if c.retCount == 0 || typeList[c.retStart+c.retCount-1] != TYError {
+		addDiagStr(E2002, n.fileID, n.off, "operator '?' requires enclosing function to return error")
 		return TYInvalid
 	}
 	if it == TYError {
 		return 0
 	}
-	if it != 0 && types[it].kind == TKindTuple && types[it].b >= 2 {
+	if types[it].kind == TKindTuple && types[it].b >= 2 {
 		tc := types[it].b
 		if typeList[types[it].a+tc-1] == TYError {
 			if tc == 2 {
@@ -1119,7 +1184,7 @@ driver func (c *Checker) checkTry(en u32) u32 {
 			return newType(Type{kind: TKindTuple, a: types[it].a, b: tc - 1})
 		}
 	}
-	addDiagStr(E2002, n.fileID, n.off, "operator '?' requires operand returning error")
+	addDiagStr(E2002, n.fileID, n.off, "operator '?' requires operand of type Result, Option, or returning error")
 	return TYInvalid
 }
 
@@ -1239,7 +1304,10 @@ driver func (c *Checker) checkBinary(en u32, hint u32) u32 {
 	op := n.op
 	if op == TKLAnd || op == TKLOr {
 		lt := c.checkExpr(n.a, TYBool)
+		savedF := c.nFacts
+		c.pushFactFromCond(n.a, op == TKLOr)
 		rt := c.checkExpr(n.b, TYBool)
+		c.nFacts = savedF
 		if !isBoolType(lt) || !isBoolType(rt) {
 			addDiagStr(E2002, n.fileID, n.off, "logical operator requires bool operands")
 		}
@@ -1367,6 +1435,13 @@ driver func (c *Checker) checkBinary(en u32, hint u32) u32 {
 	}
 	if (isFloatType(res) || res == TYUntypedFloat) && (op == TKRem || op == TKAnd || op == TKOr || op == TKXor) {
 		addDiagStr(E2002, n.fileID, n.off, "bitwise/remainder operator not allowed on floating-point operands")
+	}
+	if (op == TKQuo || op == TKRem) && !isFloatType(res) && res != TYUntypedFloat {
+		if nodeVal[n.b] != 0 && vals[nodeVal[n.b]].kind == VKInt && vals[nodeVal[n.b]].u64Val == 0 {
+			addDiagStr(E4005, n.fileID, n.off, "division or remainder by zero")
+		} else if c.fnEff == EffTotal && !c.checkDivisorNonZeroProven(n.b) {
+			addDiagStr(E4005, n.fileID, n.off, "cannot prove integer divisor is non-zero in total function (guard with if d != 0 or where d != 0)")
+		}
 	}
 	if nodeVal[n.a] != 0 && nodeVal[n.b] != 0 && !isFloatType(res) && res != TYUntypedFloat {
 		nodeType[en] = res
@@ -1506,6 +1581,11 @@ driver func (c *Checker) checkIndex(en u32, hint u32) u32 {
 		if (nodeFlags[n.a] & NFAddressable) != 0 {
 			nodeFlags[en] |= NFAddressable
 		}
+		if types[u].b == 0 && nodeVal[idxExpr] != 0 && vals[nodeVal[idxExpr]].kind == VKInt {
+			if vals[nodeVal[idxExpr]].flags != 0 || vals[nodeVal[idxExpr]].u64Val >= types[u].lenVal {
+				addDiagStr(E4003, n.fileID, n.off, "array index out of bounds")
+			}
+		}
 		if c.checkIndexBoundsProven(n.a, xt, idxExpr) {
 			nodeFlags[en] |= NFBoundsProven
 		}
@@ -1513,6 +1593,12 @@ driver func (c *Checker) checkIndex(en u32, hint u32) u32 {
 	}
 	if types[u].kind == TKindPtr && types[under(types[u].a)].kind == TKindArray {
 		nodeFlags[en] |= NFAddressable
+		au := under(types[u].a)
+		if types[au].b == 0 && nodeVal[idxExpr] != 0 && vals[nodeVal[idxExpr]].kind == VKInt {
+			if vals[nodeVal[idxExpr]].flags != 0 || vals[nodeVal[idxExpr]].u64Val >= types[au].lenVal {
+				addDiagStr(E4003, n.fileID, n.off, "array index out of bounds")
+			}
+		}
 		if c.checkIndexBoundsProven(n.a, xt, idxExpr) {
 			nodeFlags[en] |= NFBoundsProven
 		}
@@ -1759,6 +1845,216 @@ driver func (c *Checker) checkFuncLit(en u32, hint u32) u32 {
 		}
 	}
 	return sigTy
+}
+
+// ---------------------------------------------------------------------------
+// Data-Race Freedom Analysis for Spawned Fibers (E3010)
+
+// isSyncType reports whether `*T` is safe to share mutably across concurrent fibers
+// (i.e. Atomic[U] or a synchronized struct guarded by an Atomic field).
+driver func isSyncType(ty u32) bool {
+	if ty == 0 || ty == TYInvalid {
+		return true
+	}
+	u := under(ty)
+	if isAtomicType(u) {
+		return true
+	}
+	t := types[u]
+	if t.kind == TKindArray {
+		return isSyncType(t.a)
+	}
+	if t.kind == TKindStruct && t.b > 0 {
+		for i := u32(0); i < t.b; i++ {
+			if isAtomicType(under(fields[t.a+i].typeID)) {
+				return true
+			}
+		}
+		allSync := true
+		for i := u32(0); i < t.b; i++ {
+			if !isSyncType(fields[t.a+i].typeID) {
+				allSync = false
+				break
+			}
+		}
+		return allSync
+	}
+	return false
+}
+
+// isSendSafeType reports whether capturing a value of type `ty` across a fiber boundary
+// is free of unsynchronized shared mutable aliasing.
+driver func isSendSafeType(ty u32) bool {
+	if ty == 0 || ty == TYInvalid {
+		return true
+	}
+	u := under(ty)
+	t := types[u]
+	if t.kind == TKindBasic || t.kind == TKindBuiltin || t.kind == TKindSig {
+		return true
+	}
+	if t.kind == TKindPtr {
+		if t.flags != 0 {
+			return true // const *T is read-only shared
+		}
+		return isSyncType(t.a)
+	}
+	if t.kind == TKindSlice {
+		if t.flags != 0 {
+			return true // const []T is read-only shared
+		}
+		return false // mutable []T cannot be shared unsynchronized across fibers
+	}
+	if t.kind == TKindArray {
+		return isSendSafeType(t.a)
+	}
+	if t.kind == TKindStruct {
+		for i := u32(0); i < t.b; i++ {
+			if !isSendSafeType(fields[t.a+i].typeID) {
+				return false
+			}
+		}
+		return true
+	}
+	if t.kind == TKindEnum {
+		for i := u32(0); i < t.b; i++ {
+			vr := variants[t.a+i]
+			for j := u32(0); j < vr.payCount; j++ {
+				if !isSendSafeType(typeList[vr.payStart+j]) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// checkSpawnGlobalRaces rejects unsynchronized package-level mutable variables inside a fiber body.
+driver func checkSpawnGlobalRaces(n u32) {
+	if n == 0 {
+		return
+	}
+	nd := nodes[n]
+	if nd.kind == NKIdent || nd.kind == NKSelector {
+		sym := nodeSym[n]
+		if sym != 0 && syms[sym].kind == SymVar && !isSyncType(syms[sym].typeID) {
+			addDiagStr(E3010, nd.fileID, nd.off, "data race: spawned fiber accesses unsynchronized package variable (use Atomic)")
+			return
+		}
+		if nd.kind == NKSelector {
+			checkSpawnGlobalRaces(nd.a)
+		}
+		return
+	}
+	if nd.kind == NKBlock {
+		for i := u32(0); i < nd.b; i++ {
+			checkSpawnGlobalRaces(listPool[nd.a+i])
+		}
+		return
+	}
+	if nd.kind == NKUnsafeBlock {
+		return // explicit unsafe boundary opts out of automatic race check
+	}
+	if nd.kind == NKExprStmt || nd.kind == NKUnary || nd.kind == NKDefer || nd.kind == NKIncDec || nd.kind == NKTry {
+		checkSpawnGlobalRaces(nd.a)
+		return
+	}
+	if nd.kind == NKBinary || nd.kind == NKCancelScope {
+		checkSpawnGlobalRaces(nd.a)
+		checkSpawnGlobalRaces(nd.b)
+		return
+	}
+	if nd.kind == NKIf || nd.kind == NKFor {
+		checkSpawnGlobalRaces(nd.a)
+		checkSpawnGlobalRaces(nd.b)
+		checkSpawnGlobalRaces(nd.c)
+		checkSpawnGlobalRaces(nd.d)
+		return
+	}
+	if nd.kind == NKScope {
+		checkSpawnGlobalRaces(nd.b)
+		checkSpawnGlobalRaces(nd.c)
+		return
+	}
+	if nd.kind == NKDeclStmt {
+		d := nodes[nd.a]
+		if d.kind == NKVarDecl {
+			checkSpawnGlobalRaces(d.c)
+		}
+		return
+	}
+	if nd.kind == NKAssign || nd.kind == NKShortDecl {
+		for i := u32(0); i < nd.b; i++ {
+			checkSpawnGlobalRaces(listPool[nd.a+i])
+		}
+		for i := u32(0); i < nd.d; i++ {
+			checkSpawnGlobalRaces(listPool[nd.c+i])
+		}
+		return
+	}
+	if nd.kind == NKReturn {
+		for i := u32(0); i < nd.b; i++ {
+			checkSpawnGlobalRaces(listPool[nd.a+i])
+		}
+		return
+	}
+	if nd.kind == NKCall || nd.kind == NKIndex {
+		checkSpawnGlobalRaces(nd.a)
+		for i := u32(0); i < nd.c; i++ {
+			checkSpawnGlobalRaces(listPool[nd.b+i])
+		}
+		return
+	}
+	if nd.kind == NKSlice {
+		checkSpawnGlobalRaces(nd.a)
+		checkSpawnGlobalRaces(nd.b)
+		checkSpawnGlobalRaces(nd.c)
+		checkSpawnGlobalRaces(nd.d)
+		return
+	}
+	if nd.kind == NKStructLit {
+		for i := u32(0); i < nd.c; i++ {
+			checkSpawnGlobalRaces(nodes[listPool[nd.b+i]].b)
+		}
+		return
+	}
+	if nd.kind == NKArrayLit {
+		for i := u32(0); i < nd.c; i++ {
+			checkSpawnGlobalRaces(listPool[nd.b+i])
+		}
+		return
+	}
+	if nd.kind == NKMatchStmt || nd.kind == NKMatchExpr {
+		checkSpawnGlobalRaces(nd.a)
+		for i := u32(0); i < nd.c; i++ {
+			checkSpawnGlobalRaces(nodes[listPool[nd.b+i]].b)
+		}
+		return
+	}
+	if nd.kind == NKHandleStmt || nd.kind == NKHandleExpr {
+		checkSpawnGlobalRaces(nd.a)
+		for i := u32(0); i < nd.c; i++ {
+			checkSpawnGlobalRaces(nodes[listPool[nd.b+i]].d)
+		}
+		return
+	}
+}
+
+driver func (c *Checker) checkSpawnDataRace(fnNode u32) {
+	if fnNode == 0 || nodes[fnNode].kind != NKFuncLit {
+		return
+	}
+	cs := litCapStart[fnNode]
+	cc := litCapCount[fnNode]
+	for i := u32(0); i < cc; i++ {
+		csym := capPool[cs+i]
+		cty := syms[csym].typeID
+		if !isSendSafeType(cty) {
+			addDiagStr(E3010, nodes[fnNode].fileID, nodes[fnNode].off, "data race: spawned fiber captures unsynchronized mutable pointer or slice (use const view or Atomic)")
+		}
+	}
+	checkSpawnGlobalRaces(nodes[fnNode].b)
 }
 
 // ---------------------------------------------------------------------------
@@ -2232,6 +2528,9 @@ driver func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targC
 	if sig.op == EffDriver && c.fnEff != EffDriver {
 		addDiagStr(E5001, n.fileID, n.off, "cannot call driver function from total function")
 	}
+	if dn != 0 && (nodes[dn].flags&1) != 0 && !c.inUnsafe {
+		addDiagStr(E3011, n.fileID, n.off, "calling extern C function requires unsafe { ... } block")
+	}
 	// Record call graph edge for totality check
 	if c.fnEff == EffTotal && sig.op == EffTotal && cgCount < MaxCallGraph {
 		cgCaller[cgCount] = c.fnSym
@@ -2239,6 +2538,12 @@ driver func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targC
 		cgFile[cgCount] = n.fileID
 		cgOff[cgCount] = n.off
 		cgCount++
+	}
+	if c.inParTask && parCallCount < 512 {
+		parCallCallee[parCallCount] = sym
+		parCallFile[parCallCount] = n.fileID
+		parCallOff[parCallCount] = n.off
+		parCallCount++
 	}
 	c.checkCallArgs(en, sig)
 	// Verify parameter `where` refinement constraints statically at call site (E2013)!
@@ -2348,6 +2653,19 @@ driver func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, b
 		cgFile[cgCount] = n.fileID
 		cgOff[cgCount] = n.off
 		cgCount++
+	}
+	if isParAccType(baseTy) && sliceEq(strSlice(syms[mSym].nameStr), strBytes("Get")) {
+		if c.inParTask {
+			addDiagStr(E3012, n.fileID, n.off, "cannot read Reducer/LVar (.Get) inside deterministic ParScope (read after scope exits)")
+		}
+		if c.fnSym != 0 && c.fnSym < MaxSyms {
+			symParObserves[c.fnSym] = true
+		}
+	} else if c.inParTask && parCallCount < 512 {
+		parCallCallee[parCallCount] = mSym
+		parCallFile[parCallCount] = n.fileID
+		parCallOff[parCallCount] = n.off
+		parCallCount++
 	}
 	c.checkCallArgs(en, sig)
 	// Verify parameter `where` refinement constraints statically at call site (E2013)!
@@ -2489,6 +2807,14 @@ driver func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 {
 			_ = c.checkExpr(listPool[n.b+1], TYUsize)
 		}
 		retTy = TYScope
+	} else if bid == BFNewParScope {
+		if n.c != 2 {
+			addDiagStr(E2003, n.fileID, n.off, "NewParScope requires 2 arguments (workers, maxTasks)")
+		} else {
+			_ = c.checkExpr(listPool[n.b], TYUsize)
+			_ = c.checkExpr(listPool[n.b+1], TYUsize)
+		}
+		retTy = TYParScope
 	} else if bid == BFFiberYield {
 		if n.c != 0 {
 			addDiagStr(E2003, n.fileID, n.off, "FiberYield takes no arguments")
@@ -2534,6 +2860,9 @@ driver func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 {
 			retTy = makeConstSliceType(TYU8)
 		}
 	} else if bid == BFCstr {
+		if !c.inUnsafe {
+			addDiagStr(E3011, n.fileID, n.off, "cstr requires unsafe { ... } block")
+		}
 		if n.c != 1 {
 			addDiagStr(E2003, n.fileID, n.off, "cstr requires 1 argument (string)")
 		} else {
@@ -2541,6 +2870,9 @@ driver func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 {
 		}
 		retTy = TYU64
 	} else if bid == BFPtrAddr {
+		if !c.inUnsafe {
+			addDiagStr(E3011, n.fileID, n.off, "ptrAddr requires unsafe { ... } block")
+		}
 		if n.c != 1 {
 			addDiagStr(E2003, n.fileID, n.off, "ptrAddr requires 1 argument (pointer)")
 		} else {
@@ -2551,6 +2883,9 @@ driver func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 {
 		}
 		retTy = TYU64
 	} else if bid == BFSlicePtr {
+		if !c.inUnsafe {
+			addDiagStr(E3011, n.fileID, n.off, "slicePtr requires unsafe { ... } block")
+		}
 		if n.c != 1 {
 			addDiagStr(E2003, n.fileID, n.off, "slicePtr requires 1 argument (slice)")
 		} else {
@@ -2953,6 +3288,7 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 			if ft != TYInvalid && (types[fu].kind != TKindSig || types[fu].b != 0 || types[fu].d != 0) {
 				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Go task must be func()")
 			}
+			c.checkSpawnDataRace(a0)
 			retTy = TYError
 		} else if n.c == 2 {
 			a0 := listPool[n.b]
@@ -2962,9 +3298,13 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 			}
 			c.consumeLinear(a0)
 			a1 := listPool[n.b+1]
+			savedDiags := diagCount
 			ft := c.checkExpr(a1, 0)
 			if ft != TYInvalid && (ft == 0 || types[under(ft)].kind != TKindSig) {
 				addDiagStr(E2002, nodes[a1].fileID, nodes[a1].off, "Scope.Go second argument must be a function")
+			}
+			if diagCount == savedDiags {
+				c.checkSpawnDataRace(a1)
 			}
 			var ta [1]u32
 			ta[0] = slotElemType(st)
@@ -2983,17 +3323,20 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 			if ft != TYInvalid && (types[fu].kind != TKindSig || types[fu].b != 0 || types[fu].d != 0) {
 				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Spawn task must be func()")
 			}
+			c.checkSpawnDataRace(a0)
 		} else if n.c == 2 {
 			a0 := listPool[n.b]
 			ct := c.checkExpr(a0, TYContext)
 			if ct != TYInvalid && ct != TYContext {
 				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Spawn first argument must be Context")
 			}
-			ft := c.checkExpr(listPool[n.b+1], drvVoidSig)
+			a1 := listPool[n.b+1]
+			ft := c.checkExpr(a1, drvVoidSig)
 			fu := under(ft)
 			if types[fu].kind != TKindSig || types[fu].b != 0 || types[fu].d != 0 {
-				addDiagStr(E2002, nodes[listPool[n.b+1]].fileID, nodes[listPool[n.b+1]].off, "Scope.Spawn task must be func()")
+				addDiagStr(E2002, nodes[a1].fileID, nodes[a1].off, "Scope.Spawn task must be func()")
 			}
+			c.checkSpawnDataRace(a1)
 		} else {
 			addDiagStr(E2003, n.fileID, n.off, "Scope.Spawn requires (fn) or (ctx, fn)")
 		}
@@ -3007,6 +3350,38 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 			addDiagStr(E2003, n.fileID, n.off, "Scope.Ready requires 0 or 1 argument")
 		}
 		retTy = TYError
+	} else if bm == BMParScopeGo {
+		if n.c != 1 {
+			addDiagStr(E2003, n.fileID, n.off, "ParScope.Go requires 1 argument (pure func())")
+		} else {
+			totalVoidSig := newType(Type{kind: TKindSig, op: EffTotal})
+			a0 := listPool[n.b]
+			savedInPar := c.inParTask
+			c.inParTask = true
+			ft := c.checkExpr(a0, totalVoidSig)
+			c.inParTask = savedInPar
+			fu := under(ft)
+			if ft != TYInvalid {
+				if types[fu].kind != TKindSig || types[fu].b != 0 || types[fu].d != 0 {
+					addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "ParScope.Go task must be pure func()")
+				} else if types[fu].op != EffTotal {
+					addDiagStr(E5001, nodes[a0].fileID, nodes[a0].off, "ParScope.Go task must be a pure total func(), not driver")
+				}
+			}
+			c.checkSpawnDataRace(a0)
+			// Hermetically forbid capturing OS capabilities / IO handles inside deterministic ParScope!
+			if nodes[a0].kind == NKFuncLit {
+				pcs := litCapStart[a0]
+				pcc := litCapCount[a0]
+				for pi := u32(0); pi < pcc; pi++ {
+					pcty := under(syms[capPool[pcs+pi]].typeID)
+					if isCapabilityType(pcty) || pcty == TYConn || pcty == TYListener || pcty == TYScope {
+						addDiagStr(E5001, nodes[a0].fileID, nodes[a0].off, "deterministic ParScope task cannot capture OS/IO capability")
+					}
+				}
+			}
+		}
+		retTy = TYInvalid
 	} else if bm == BMScopeCancel {
 		if n.c != 0 {
 			addDiagStr(E2003, n.fileID, n.off, "Scope.Cancel takes no arguments")
@@ -3140,6 +3515,11 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 	} else if bm == BMArenaReset {
 		retTy = TYInvalid
 	} else if bm >= BMAtomicLoad && bm <= BMAtomicCAS {
+		if c.inParTask {
+			addDiagStr(E3012, n.fileID, n.off, "cannot access raw Atomic inside deterministic ParScope (use std/par reducers/LVars)")
+		} else if c.fnSym != 0 && c.fnSym < MaxSyms && !sliceEq(strSlice(pkgs[c.pkgID].importPathStr), strBytes("std/par")) {
+			symParObserves[c.fnSym] = true
+		}
 		atTy := under(recvTy)
 		var isPtrRecv bool = false
 		if types[atTy].kind == TKindPtr {
@@ -3399,6 +3779,30 @@ driver func checkTotalityCallGraph() {
 		} else if isFirst {
 			// Mutual recursion SCC without decreases(...) -> E4004 once at first member in source order
 			addDiagStr(E4004, syms[u].fileID, syms[u].off, "mutually recursive total functions require decreases(...) clause")
+		}
+	}
+}
+
+driver func checkParDeterminismCallGraph() {
+	if parCallCount == 0 {
+		return
+	}
+	for i := u32(0); i < parCallCount; i++ {
+		callee := parCallCallee[i]
+		if callee == 0 || callee >= MaxSyms {
+			continue
+		}
+		observes := symParObserves[callee]
+		if !observes {
+			for s := u32(1); s < symCount && s < MaxSyms; s++ {
+				if symParObserves[s] && cgReaches(callee, s) {
+					observes = true
+					break
+				}
+			}
+		}
+		if observes {
+			addDiagStr(E3012, parCallFile[i], parCallOff[i], "cannot call function that observes Atomic or Reducer/LVar inside deterministic ParScope")
 		}
 	}
 }
