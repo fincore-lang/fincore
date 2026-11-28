@@ -714,6 +714,24 @@ driver func (c *Checker) checkStmt(sn u32) {
 		c.blockDepth--
 		return
 	}
+	if s.kind == NKCancelScope {
+		if c.fnEff != EffDriver {
+			addDiagStr(E5001, s.fileID, s.off, "timeout/shield blocks are only allowed in driver functions")
+		}
+		dt := c.checkExpr(s.a, TYU64)
+		if dt != TYInvalid && !assignable(dt, TYU64) {
+			addDiagStr(E2002, nodes[s.a].fileID, nodes[s.a].off, "timeout/shield duration must be u64")
+		}
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		c.blockDepth++
+		c.checkBlock(s.b)
+		c.checkBlockExitLeaks(saved)
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+		return
+	}
 	if s.kind == NKScope {
 		vt := c.checkExpr(s.b, 0)
 		vu := under(vt)
@@ -2476,6 +2494,14 @@ driver func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 {
 			addDiagStr(E2003, n.fileID, n.off, "FiberYield takes no arguments")
 		}
 		retTy = TYInvalid
+	} else if bid == BFCancelled {
+		if c.fnEff != EffDriver {
+			addDiagStr(E5001, n.fileID, n.off, "Cancelled() is only allowed in driver functions")
+		}
+		if n.c != 0 {
+			addDiagStr(E2003, n.fileID, n.off, "Cancelled takes no arguments")
+		}
+		retTy = TYError
 	} else if bid == BFNewArena {
 		if n.c != 1 {
 			addDiagStr(E2003, n.fileID, n.off, "NewArena requires 1 argument (capacity in bytes)")
@@ -2800,7 +2826,9 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 		rs[1] = TYError
 		retTy = makeTupleType(rs[:])
 	} else if bm == BMNetDialTCP || bm == BMNetDialUDP {
-		if n.c == 2 {
+		if n.c == 1 {
+			_ = c.checkExpr(listPool[n.b], TYString)
+		} else if n.c == 2 {
 			_ = c.checkExpr(listPool[n.b], TYContext)
 			_ = c.checkExpr(listPool[n.b+1], TYString)
 		}
@@ -2824,9 +2852,15 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 	} else if bm == BMConnCloseWrite {
 		retTy = TYError
 	} else if bm == BMConnRead || bm == BMConnWrite {
-		if n.c == 2 {
+		bufTy := makeSliceType(TYU8)
+		if bm == BMConnWrite {
+			bufTy = makeConstSliceType(TYU8)
+		}
+		if n.c == 1 {
+			_ = c.checkExpr(listPool[n.b], bufTy)
+		} else if n.c == 2 {
 			_ = c.checkExpr(listPool[n.b], TYContext)
-			_ = c.checkExpr(listPool[n.b+1], makeSliceType(TYU8))
+			_ = c.checkExpr(listPool[n.b+1], bufTy)
 		}
 		var rs [2]u32
 		rs[0] = TYUsize
@@ -2840,14 +2874,26 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 		rs[0] = TYContext
 		rs[1] = TYCancelFunc
 		retTy = makeTupleType(rs[:])
+	} else if bm == BMSignalsCancelOn {
+		if n.c < 2 {
+			addDiagStr(E2003, n.fileID, n.off, "Signals.CancelOn requires (scope, sig...)")
+		} else {
+			_ = c.checkExpr(listPool[n.b], TYScope)
+			for i := u32(1); i < n.c; i++ {
+				_ = c.checkExpr(listPool[n.b+i], TYU32)
+			}
+		}
+		retTy = TYInvalid
 	} else if bm == BMClockNow || bm == BMClockUnixNs {
 		retTy = TYU64
 	} else if bm == BMClockSleep {
-		if n.c != 2 {
-			addDiagStr(E2003, n.fileID, n.off, "Clock.Sleep requires (Context, u64)")
-		} else {
+		if n.c == 1 {
+			_ = c.checkExpr(listPool[n.b], TYU64)
+		} else if n.c == 2 {
 			_ = c.checkExpr(listPool[n.b], TYContext)
 			_ = c.checkExpr(listPool[n.b+1], TYU64)
+		} else {
+			addDiagStr(E2003, n.fileID, n.off, "Clock.Sleep requires (u64) or (Context, u64)")
 		}
 		retTy = TYError
 	} else if bm == BMCtxDone {
@@ -2898,13 +2944,21 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 		}
 		retTy = TYInvalid
 	} else if bm == BMScopeGo {
-		if n.c != 2 {
-			addDiagStr(E2003, n.fileID, n.off, "Scope.Go requires 2 arguments (slot, fn)")
-		} else {
+		if n.c == 1 {
+			// Clean structured-concurrency form: `scope.Go(|| { ... }) -> error`
+			drvVoidSig := newType(Type{kind: TKindSig, op: EffDriver})
+			a0 := listPool[n.b]
+			ft := c.checkExpr(a0, drvVoidSig)
+			fu := under(ft)
+			if ft != TYInvalid && (types[fu].kind != TKindSig || types[fu].b != 0 || types[fu].d != 0) {
+				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Go task must be func()")
+			}
+			retTy = TYError
+		} else if n.c == 2 {
 			a0 := listPool[n.b]
 			st := c.checkExpr(a0, 0)
 			if st != TYInvalid && !isSlotType(st) {
-				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Go requires a Slot argument (use Scope.Spawn for Context)")
+				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Go requires (fn) or (slot, fn)")
 			}
 			c.consumeLinear(a0)
 			a1 := listPool[n.b+1]
@@ -2915,31 +2969,49 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 			var ta [1]u32
 			ta[0] = slotElemType(st)
 			tstart, tcnt = pushTypeList(ta[:])
-		}
-		retTy = TYInvalid
-	} else if bm == BMScopeSpawn {
-		if n.c != 2 {
-			addDiagStr(E2003, n.fileID, n.off, "Scope.Spawn requires 2 arguments (ctx, fn)")
+			retTy = TYInvalid
 		} else {
+			addDiagStr(E2003, n.fileID, n.off, "Scope.Go requires 1 argument (fn)")
+			retTy = TYError
+		}
+	} else if bm == BMScopeSpawn {
+		drvVoidSig := newType(Type{kind: TKindSig, op: EffDriver})
+		if n.c == 1 {
+			a0 := listPool[n.b]
+			ft := c.checkExpr(a0, drvVoidSig)
+			fu := under(ft)
+			if ft != TYInvalid && (types[fu].kind != TKindSig || types[fu].b != 0 || types[fu].d != 0) {
+				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Spawn task must be func()")
+			}
+		} else if n.c == 2 {
 			a0 := listPool[n.b]
 			ct := c.checkExpr(a0, TYContext)
 			if ct != TYInvalid && ct != TYContext {
 				addDiagStr(E2002, nodes[a0].fileID, nodes[a0].off, "Scope.Spawn first argument must be Context")
 			}
-			ft := c.checkExpr(listPool[n.b+1], 0)
+			ft := c.checkExpr(listPool[n.b+1], drvVoidSig)
 			fu := under(ft)
 			if types[fu].kind != TKindSig || types[fu].b != 0 || types[fu].d != 0 {
 				addDiagStr(E2002, nodes[listPool[n.b+1]].fileID, nodes[listPool[n.b+1]].off, "Scope.Spawn task must be func()")
 			}
+		} else {
+			addDiagStr(E2003, n.fileID, n.off, "Scope.Spawn requires (fn) or (ctx, fn)")
 		}
 		retTy = TYError
 	} else if bm == BMScopeReady {
-		if n.c != 1 {
-			addDiagStr(E2003, n.fileID, n.off, "Scope.Ready requires 1 argument (ctx)")
-		} else {
+		if n.c == 0 {
+			// Ambient structured cancellation form: `scope.Ready() -> error`
+		} else if n.c == 1 {
 			_ = c.checkExpr(listPool[n.b], TYContext)
+		} else {
+			addDiagStr(E2003, n.fileID, n.off, "Scope.Ready requires 0 or 1 argument")
 		}
 		retTy = TYError
+	} else if bm == BMScopeCancel {
+		if n.c != 0 {
+			addDiagStr(E2003, n.fileID, n.off, "Scope.Cancel takes no arguments")
+		}
+		retTy = TYInvalid
 	} else if bm == BMScopeWait {
 		retTy = TYInvalid
 	} else if bm == BMScopeWaitTimeout {
@@ -2959,7 +3031,7 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 	} else if bm == BMFSWriteFile {
 		if n.c == 2 {
 			_ = c.checkExpr(listPool[n.b], TYString)
-			_ = c.checkExpr(listPool[n.b+1], makeSliceType(TYU8))
+			_ = c.checkExpr(listPool[n.b+1], makeConstSliceType(TYU8))
 		}
 		retTy = TYError
 	} else if bm == BMFSIsDir {
@@ -3007,9 +3079,10 @@ driver func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32
 	} else if bm == BMStdioWriteStdout || bm == BMStdioWriteStderr {
 		if n.c == 1 {
 			arg := listPool[n.b]
-			at := c.checkExpr(arg, makeSliceType(TYU8))
-			if !c.checkAssignable(arg, at, makeSliceType(TYU8)) {
-				addDiagStr(E2002, nodes[arg].fileID, nodes[arg].off, "WriteStdout/WriteStderr requires []byte")
+			wantBytes := makeConstSliceType(TYU8)
+			at := c.checkExpr(arg, wantBytes)
+			if !c.checkAssignable(arg, at, wantBytes) {
+				addDiagStr(E2002, nodes[arg].fileID, nodes[arg].off, "WriteStdout/WriteStderr requires const []byte")
 			}
 		}
 		retTy = TYError

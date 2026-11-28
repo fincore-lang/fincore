@@ -1,0 +1,78 @@
+// SINCE: v0.7
+package main
+
+// Tests FinCore's structured ambient cancellation & zero-copy write API:
+// - ZERO Context arguments, ZERO CancelFunc, ZERO Slot, ZERO strBytes!
+// - `timeout(dur) { ... }` lexical deadline
+// - `scope s := NewFiberScope(...)` + `s.Go(|| { ... })?` + `s.Cancel()`
+// - `shield(dur) { ... }` bounded uncancelable cleanup inside a cancelled fiber
+// - Zero-ctx TCP Accept/DialTCP/Read/Write(strView(...)) + Clock.Sleep(dur)
+
+driver func main(io Stdio, net Net, clock Clock) error {
+	// 1. Lexical timeout(50ms) cancels a 2s sleep cleanly
+	var toErr error = nil
+	timeout(50 * Millisecond) {
+		toErr = clock.Sleep(2 * Second)
+	}
+	// After timeout block exits, ambient deadline is restored!
+	afterOk := Cancelled() == nil
+
+	// 2. Scope.Cancel() cancels child fiber, and shield(200ms) lets cleanup finish!
+	var sawCancel Atomic[u64]
+	var shieldOk Atomic[u64]
+	var shieldTo Atomic[u64]
+	scope s := NewFiberScope(4, 32) {
+		s.Go(|| {
+			err := clock.Sleep(5 * Second)
+			if err == ErrCancelled {
+				_ = sawCancel.Add(1)
+			}
+			// Bounded grace window inside cancelled fiber!
+			shield(200 * Millisecond) {
+				if clock.Sleep(10*Millisecond) == nil {
+					_ = shieldOk.Add(1)
+				}
+			}
+			shield(25 * Millisecond) {
+				if clock.Sleep(2*Second) == ErrTimeout {
+					_ = shieldTo.Add(1)
+				}
+			}
+		})?
+		clock.Sleep(20 * Millisecond)?
+		s.Cancel()
+	}
+
+	// 3. Zero-ctx TCP echo over FiberScope using s.Go(|| { ... }) and strView!
+	ln := net.ListenTCP("127.0.0.1:0")?
+	defer ln.Close()
+	addr := ln.Addr()
+
+	var echoLen Atomic[u64]
+	scope srv := NewFiberScope(2, 16) {
+		srv.Go(|| {
+			if c, err := ln.Accept(); err == nil {
+				defer c.Close()
+				var b [32]byte
+				if n, rerr := c.Read(b[:]); rerr == nil {
+					_, _ = c.Write(b[:n])
+				}
+			}
+		})?
+
+		timeout(2 * Second) {
+			cli := net.DialTCP(addr)?
+			defer cli.Close()
+			_ = cli.Write(strView("hello-finc"))?
+			var rb [32]byte
+			rn := cli.Read(rb[:])?
+			_ = echoLen.Add(u64(rn))
+		}
+	}
+
+	var out [160]byte
+	n := formatTo(out[:], "to=%v after=%v cancel=%d shOk=%d shTo=%d echo=%d\n",
+		toErr == ErrTimeout, afterOk, sawCancel.Load(), shieldOk.Load(), shieldTo.Load(), echoLen.Load())
+	io.WriteStdout(out[:n])?
+	return nil
+}

@@ -777,6 +777,110 @@ _fc_rt_clock_unix_ns:
     addq    $24, %rsp
     ret
 
+# ---------------------------------------------------------------------------
+# Ambient Structured Cancellation (zero-heap, per-fiber %fs:0 + main fallback)
+# Fiber descriptor offsets: +88 = ambient_state (u64), +96 = ambient_deadline (u64)
+
+# _fc_rt_ambient_ctx() -> (%rax = state_ptr, %rdx = deadline_ns)
+.global _fc_rt_ambient_ctx
+_fc_rt_ambient_ctx:
+    cmpq    $0, _fc_fiber_runtime_active(%rip)
+    je      .L_ac_main
+    movq    %fs:0, %rcx
+    testq   %rcx, %rcx
+    jz      .L_ac_main
+    movq    88(%rcx), %rax
+    movq    96(%rcx), %rdx
+    ret
+.L_ac_main:
+    movq    _fc_ambient_state(%rip), %rax
+    movq    _fc_ambient_deadline(%rip), %rdx
+    ret
+
+# _fc_rt_ambient_set(%rdi = state_ptr, %rsi = deadline_ns)
+.global _fc_rt_ambient_set
+_fc_rt_ambient_set:
+    cmpq    $0, _fc_fiber_runtime_active(%rip)
+    je      .L_as_main
+    movq    %fs:0, %rcx
+    testq   %rcx, %rcx
+    jz      .L_as_main
+    movq    %rdi, 88(%rcx)
+    movq    %rsi, 96(%rcx)
+    ret
+.L_as_main:
+    movq    %rdi, _fc_ambient_state(%rip)
+    movq    %rsi, _fc_ambient_deadline(%rip)
+    ret
+
+# _fc_rt_ambient_err() -> %rax = err (nil / ErrCancelled / ErrTimeout)
+.global _fc_rt_ambient_err
+_fc_rt_ambient_err:
+    call    _fc_rt_ambient_ctx
+    movq    %rax, %rdi
+    movq    %rdx, %rsi
+    jmp     _fc_rt_ctx_err
+
+# _fc_rt_ambient_push_timeout(%rdi = dur_ns, %rsi = save16_ptr)
+.global _fc_rt_ambient_push_timeout
+_fc_rt_ambient_push_timeout:
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    movq    %rdi, %rbx        # dur_ns
+    movq    %rsi, %r12        # save16_ptr
+    call    _fc_rt_ambient_ctx
+    movq    %rax, 0(%r12)     # save old state
+    movq    %rdx, 8(%r12)     # save old deadline
+    movq    %rax, %r13        # keep old state
+    movq    %rdx, %r12        # r12 = old deadline
+    call    _fc_rt_clock_now
+    addq    %rbx, %rax        # new_dl = now + dur_ns
+    # Never extend an existing tighter deadline
+    testq   %r12, %r12
+    jz      .L_apt_set
+    cmpq    %r12, %rax
+    jbe     .L_apt_set
+    movq    %r12, %rax
+.L_apt_set:
+    movq    %r13, %rdi
+    movq    %rax, %rsi
+    call    _fc_rt_ambient_set
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+
+# _fc_rt_ambient_push_shield(%rdi = dur_ns, %rsi = save16_ptr)
+.global _fc_rt_ambient_push_shield
+_fc_rt_ambient_push_shield:
+    pushq   %rbx
+    pushq   %r12
+    movq    %rdi, %rbx        # dur_ns
+    movq    %rsi, %r12        # save16_ptr
+    call    _fc_rt_ambient_ctx
+    movq    %rax, 0(%r12)     # save old state
+    movq    %rdx, 8(%r12)     # save old deadline
+    xorq    %rsi, %rsi        # new_dl = 0 if dur_ns == 0
+    testq   %rbx, %rbx
+    jz      .L_aps_set
+    call    _fc_rt_clock_now
+    addq    %rbx, %rax
+    movq    %rax, %rsi
+.L_aps_set:
+    xorq    %rdi, %rdi        # shielded: cancel state = 0
+    call    _fc_rt_ambient_set
+    popq    %r12
+    popq    %rbx
+    ret
+
+# _fc_rt_ambient_pop(%rdi = save16_ptr)
+.global _fc_rt_ambient_pop
+_fc_rt_ambient_pop:
+    movq    8(%rdi), %rsi
+    movq    0(%rdi), %rdi
+    jmp     _fc_rt_ambient_set
+
 # _fc_rt_clock_sleep(%rdi = ctx_state, %rsi = ctx_deadline, %rdx = dur_ns) -> %rax = err
 .weak _fc_rt_fiber_sleep
 .global _fc_rt_clock_sleep
@@ -1589,6 +1693,10 @@ _fc_tmp_seq:       .skip 8
 _fc_rt_stderr_written: .skip 8
 .global _fc_fiber_runtime_active
 _fc_fiber_runtime_active: .skip 8
+.global _fc_ambient_state
+_fc_ambient_state:        .skip 8
+.global _fc_ambient_deadline
+_fc_ambient_deadline:     .skip 8
 _fc_term_saved:    .skip 8
 _fc_term_orig:     .skip 64
 _fc_str_arena_pos: .skip 8

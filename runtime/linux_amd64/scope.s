@@ -370,6 +370,21 @@ _fc_rt_scope_wait_timeout:
     movq    $1, %rax
     ret
 
+# _fc_rt_scope_cancel(%rdi = scope)
+.weak _fc_rt_fscope_cancel
+.global _fc_rt_scope_cancel
+_fc_rt_scope_cancel:
+    testq   %rdi, %rdi
+    jz      .L_sc_done
+    cmpl    $1, 28(%rdi)
+    jne     .L_sc_done
+    leaq    _fc_rt_fscope_cancel(%rip), %rax
+    testq   %rax, %rax
+    jz      .L_sc_done
+    jmp     *%rax
+.L_sc_done:
+    ret
+
 # _fc_rt_scope_destroy(%rdi = scope) — waits then munmaps the bounded scope region!
 .weak _fc_rt_fscope_destroy
 .weak _fc_rt_fscope_ready

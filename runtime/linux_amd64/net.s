@@ -240,6 +240,45 @@ _fc_rt_sig_notify:
     popq    %rbx
     ret
 
+# _fc_rt_sig_cancel_scope(%rdi = sig_bitmask, %rsi = fscope)
+.global _fc_rt_sig_cancel_scope
+_fc_rt_sig_cancel_scope:
+    testq   %rsi, %rsi
+    jz      .L_scs_ret
+    pushq   %rbx
+    subq    $32, %rsp
+    movq    %rdi, %rbx        # sig mask
+    leaq    128(%rsi), %rax   # &fscope->cancel_state
+    movq    %rax, _fc_sig_ctx(%rip)
+    leaq    .L_sig_handler(%rip), %rax
+    movq    %rax, 0(%rsp)
+    movq    $SA_RESTORER, 8(%rsp)
+    leaq    .L_sig_restorer(%rip), %rax
+    movq    %rax, 16(%rsp)
+    movq    $0, 24(%rsp)
+    movq    $1, %rcx
+.L_scs_loop:
+    cmpq    $32, %rcx
+    jae     .L_scs_done
+    btq     %rcx, %rbx
+    jnc     .L_scs_next
+    pushq   %rcx
+    movq    $SYS_rt_sigaction, %rax
+    movq    %rcx, %rdi
+    leaq    8(%rsp), %rsi
+    xorq    %rdx, %rdx
+    movq    $8, %r10
+    syscall
+    popq    %rcx
+.L_scs_next:
+    incq    %rcx
+    jmp     .L_scs_loop
+.L_scs_done:
+    addq    $32, %rsp
+    popq    %rbx
+.L_scs_ret:
+    ret
+
 # ---------------------------------------------------------------------------
 # Internal: poll one fd + optional ctx cancel pipe with optional deadline
 # _fc_rt_poll_wait(%rdi = fd, %rsi = events(POLLIN/POLLOUT), %rdx = ctx_state, %rcx = ctx_deadline) -> %rax = err

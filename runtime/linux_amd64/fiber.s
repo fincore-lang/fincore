@@ -50,7 +50,7 @@
 .equ WORKER_STACK_SIZE,  65536
 .equ FIBER_DESC_SIZE,    128
 .equ WORKER_TLS_SIZE,    64
-.equ FSCOPE_HDR_SIZE,    128
+.equ FSCOPE_HDR_SIZE,    144
 .equ MAX_REG_FSCOPES,    32
 
 .equ FIBER_STATE_FREE,   0
@@ -273,6 +273,10 @@ _fc_rt_fscope_new:
     movl    $-1,  112(%rsi)     # reg_idx
     movl    $0,   116(%rsi)     # wait_count
     movl    $0,   120(%rsi)     # high_water
+    movl    $0,   128(%rsi)     # embedded cancel_state.cancelled = 0
+    movl    $-1,  132(%rsi)     # embedded cancel_state.rfd = -1
+    movl    $-1,  136(%rsi)     # embedded cancel_state.wfd = -1
+    movl    $1,   140(%rsi)     # embedded cancel_state.used = 1
 
     movq    %rsi, %rbx          # rbx = fscope
 
@@ -926,6 +930,10 @@ _fc_rt_fscope_ready:
     subq    $24, %rsp
     movq    %rdi, %rbx
     movq    %rsi, %r12
+    testq   %r12, %r12
+    jnz     .L_fr_st_ok
+    leaq    128(%rbx), %r12     # default to FiberScope's embedded cancel_state
+.L_fr_st_ok:
     movq    %rdx, %r13
 .L_fr_loop:
     movq    %r12, %rdi
@@ -969,6 +977,10 @@ _fc_rt_fscope_spawn:
     subq    $40, %rsp
     movq    %rdi, %rbx          # fscope
     movq    %rsi, %r12          # ctx_state
+    testq   %r12, %r12
+    jnz     .L_fsp_st_ok
+    leaq    128(%rbx), %r12     # default to FiberScope's own embedded cancel_state!
+.L_fsp_st_ok:
     movq    %rdx, %r13          # ctx_deadline
     movq    %rcx, 0(%rsp)       # fn_ptr
     movq    %r8,  8(%rsp)       # env_ptr
@@ -1043,6 +1055,14 @@ _fc_rt_fscope_spawn:
     movq    %rcx, 32(%r15)      # env_ptr
     movl    $-1,  48(%r15)      # wait_fd = -1
     movl    $0,   80(%r15)      # in_epoll = 0
+    # Propagate structured cancel state & deadline into child fiber's ambient TLS!
+    movq    %r12, %rdx          # ctx_state arg
+    testq   %rdx, %rdx
+    jnz     .L_fsp_has_st
+    leaq    128(%rbx), %rdx     # default to this FiberScope's embedded cancel_state!
+.L_fsp_has_st:
+    movq    %rdx, 88(%r15)      # fiber->ambient_state
+    movq    %r13, 96(%r15)      # fiber->ambient_deadline
     # Build initial fiber stack frame: ret addr (.L_fiber_entry) + 6 zero regs (48 bytes)
     # Alignment: %rax is 16-byte aligned; pushing ret addr (8) makes rsp%16==8 on entry to .L_fiber_entry!
     subq    $56, %rax
@@ -1095,6 +1115,16 @@ _fc_rt_fscope_spawn:
     popq    %r13
     popq    %r12
     popq    %rbx
+    ret
+
+# _fc_rt_fscope_cancel(%rdi = fscope) — cancels this FiberScope and wakes all fibers
+.global _fc_rt_fscope_cancel
+_fc_rt_fscope_cancel:
+    testq   %rdi, %rdi
+    jz      .L_fsc_done
+    leaq    128(%rdi), %rdi     # &fscope->cancel_state
+    jmp     _fc_rt_ctx_cancel_state
+.L_fsc_done:
     ret
 
 # _fc_rt_fscope_destroy(%rdi = fscope)

@@ -62,13 +62,14 @@ type FnGen struct {
 	goLitEnvSz  [MaxGoLits]u64
 	nGoLits     u32
 
-	// Active scopes & all scopes in function (Scope or Arena)
-	activeScopes       [MaxFnScopes]i64
-	activeScopeIsArena [MaxFnScopes]bool
-	nActiveScope       u32
-	allScopes          [MaxFnScopes]i64
-	allScopeIsArena    [MaxFnScopes]bool
-	nAllScope          u32
+	// Active scopes & all scopes in function (0=Scope, 1=Arena, 2=CancelScope)
+	activeScopes    [MaxFnScopes]i64
+	activeScopeKind [MaxFnScopes]u8
+	nActiveScope    u32
+	allScopes       [MaxFnScopes]i64
+	allScopeKind    [MaxFnScopes]u8
+	allScopeNode    [MaxFnScopes]u32
+	nAllScope       u32
 
 	// Defers
 	defers      [MaxFnDefers]DeferSlot
@@ -189,14 +190,17 @@ func (f *FnGen) getGoLitEnvSize(litNode u32) u64 {
 	return 0
 }
 
-// isNodeGoLitGlobal checks whether litNode is passed directly as arg 1 to any Scope.Go call in the AST.
+// isNodeGoLitGlobal checks whether litNode is passed directly to any Scope.Go / Scope.Spawn call in the AST.
 func isNodeGoLitGlobal(litNode u32) bool {
 	nc := nodeCount
 	for i := u32(1); i < nc; i++ {
 		if nodes[i].kind == NKCall && nodeCall[i] != 0 {
 			ci := calls[nodeCall[i]]
-			if ci.kind == CKBuiltinMeth && (ci.builtinID == BMScopeGo || ci.builtinID == BMScopeSpawn) && nodes[i].c == 2 {
-				if listPool[nodes[i].b+1] == litNode {
+			if ci.kind == CKBuiltinMeth && (ci.builtinID == BMScopeGo || ci.builtinID == BMScopeSpawn) {
+				if nodes[i].c == 2 && listPool[nodes[i].b+1] == litNode {
+					return true
+				}
+				if nodes[i].c == 1 && listPool[nodes[i].b] == litNode {
 					return true
 				}
 			}
@@ -406,12 +410,29 @@ driver func (f *FnGen) prescanStmt(n u32) {
 		}
 		return
 	}
+	if nd.kind == NKCancelScope {
+		f.prescanExpr(nd.a)
+		off := f.allocLocal(24, 8) // +0: active u64, +8: saved_state, +16: saved_deadline
+		if f.nAllScope < MaxFnScopes {
+			f.allScopes[f.nAllScope] = off
+			f.allScopeKind[f.nAllScope] = 2
+			f.allScopeNode[f.nAllScope] = n
+			f.nAllScope++
+		}
+		f.prescanStmt(nd.b)
+		return
+	}
 	if nd.kind == NKScope {
 		if nodeSym[n] != 0 {
 			off := f.ensureLocal(nodeSym[n])
 			if f.nAllScope < MaxFnScopes {
 				f.allScopes[f.nAllScope] = off
-				f.allScopeIsArena[f.nAllScope] = (nodeType[n] == TYArena)
+				if nodeType[n] == TYArena {
+					f.allScopeKind[f.nAllScope] = 1
+				} else {
+					f.allScopeKind[f.nAllScope] = 0
+				}
+				f.allScopeNode[f.nAllScope] = n
 				f.nAllScope++
 			}
 		}
@@ -468,9 +489,14 @@ driver func (f *FnGen) prescanExpr(en u32) {
 	if n.kind == NKCall {
 		if nodeCall[en] != 0 {
 			ci := calls[nodeCall[en]]
-			if ci.kind == CKBuiltinMeth && (ci.builtinID == BMScopeGo || ci.builtinID == BMScopeSpawn) && n.c == 2 {
-				lit := listPool[n.b+1]
-				if nodes[lit].kind == NKFuncLit && f.nGoLits < MaxGoLits {
+			if ci.kind == CKBuiltinMeth && (ci.builtinID == BMScopeGo || ci.builtinID == BMScopeSpawn) {
+				var lit u32 = 0
+				if n.c == 2 {
+					lit = listPool[n.b+1]
+				} else if n.c == 1 {
+					lit = listPool[n.b]
+				}
+				if lit != 0 && nodes[lit].kind == NKFuncLit && f.nGoLits < MaxGoLits {
 					f.goLits[f.nGoLits] = lit
 					f.nGoLits++
 				}
@@ -628,7 +654,11 @@ driver func (f *FnGen) emitFinishedFunc() {
 			secWriteStr(SecText, "    movq $0, ")
 			secWriteI64(SecText, off)
 			secWriteStr(SecText, "(%rbp)\n")
-			if f.allScopeIsArena[i] {
+			if f.allScopeKind[i] == 2 {
+				secWriteStr(SecText, "    leaq ")
+				secWriteI64(SecText, off+8)
+				secWriteStr(SecText, "(%rbp), %rdi\n    call _fc_rt_ambient_pop\n")
+			} else if f.allScopeKind[i] == 1 {
 				secWriteStr(SecText, "    call _fc_rt_arena_destroy\n")
 			} else {
 				secWriteStr(SecText, "    call _fc_rt_scope_destroy\n")
@@ -707,7 +737,11 @@ driver func (f *FnGen) emitScopeCleanupTo(targetDepth u32) {
 		emLbl("scx", skip)
 		em("\n    movq $0, ")
 		emI(off)
-		if f.activeScopeIsArena[i] {
+		if f.activeScopeKind[i] == 2 {
+			em("(%rbp)\n    leaq ")
+			emI(off + 8)
+			em("(%rbp), %rdi\n    call _fc_rt_ambient_pop\n")
+		} else if f.activeScopeKind[i] == 1 {
 			em("(%rbp)\n    call _fc_rt_arena_destroy\n")
 		} else {
 			em("(%rbp)\n    call _fc_rt_scope_destroy\n")
@@ -870,6 +904,39 @@ driver func (f *FnGen) emitStmt(sn u32) {
 		}
 		return
 	}
+	if s.kind == NKCancelScope {
+		var saveOff i64 = 0
+		for i := u32(0); i < f.nAllScope; i++ {
+			if f.allScopeNode[i] == sn {
+				saveOff = f.allScopes[i]
+				break
+			}
+		}
+		if saveOff == 0 {
+			saveOff = f.allocLocal(24, 8)
+		}
+		f.emitScalar(s.a, TYU64)
+		em("    movq %rax, %rdi\n    leaq ")
+		emI(saveOff + 8)
+		if s.op == 1 {
+			em("(%rbp), %rsi\n    call _fc_rt_ambient_push_shield\n")
+		} else {
+			em("(%rbp), %rsi\n    call _fc_rt_ambient_push_timeout\n")
+		}
+		em("    movq $1, ")
+		emI(saveOff)
+		em("(%rbp)\n")
+		savedDepth := f.nActiveScope
+		if f.nActiveScope < MaxFnScopes {
+			f.activeScopes[f.nActiveScope] = saveOff
+			f.activeScopeKind[f.nActiveScope] = 2
+			f.nActiveScope++
+		}
+		f.emitBlock(s.b)
+		f.emitScopeCleanupTo(savedDepth)
+		f.nActiveScope = savedDepth
+		return
+	}
 	if s.kind == NKScope {
 		sym := nodeSym[sn]
 		off := f.ensureLocal(sym)
@@ -881,7 +948,11 @@ driver func (f *FnGen) emitStmt(sn u32) {
 		savedDepth := f.nActiveScope
 		if f.nActiveScope < MaxFnScopes {
 			f.activeScopes[f.nActiveScope] = off
-			f.activeScopeIsArena[f.nActiveScope] = (st == TYArena)
+			if st == TYArena {
+				f.activeScopeKind[f.nActiveScope] = 1
+			} else {
+				f.activeScopeKind[f.nActiveScope] = 0
+			}
 			f.nActiveScope++
 		}
 		f.emitBlock(s.c)
