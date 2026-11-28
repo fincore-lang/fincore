@@ -513,3 +513,65 @@ func TestDwarfAndLSP(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticMemoryCertificateAndFiberOverflow(t *testing.T) {
+	fincBin := requireFinc0(t)
+	cMaj, cMin := compilerVersion(t)
+	if cMaj == 0 && cMin < 7 {
+		t.Skip("needs v0.7")
+	}
+
+	root := moduleRoot(t)
+	baseEnv := append(os.Environ(), "FINCORE_ROOT="+root, "FINCROOT="+root)
+
+	// 1. `finc mem` produces an EXACT STATIC BOUND certificate on pure deterministic ParScope!
+	parTarget := filepath.Join(root, "testdata", "v07", "pass", "pass_v07_par_deterministic.fc")
+	cmdMem := exec.Command(fincBin, "mem", parTarget)
+	cmdMem.Env = baseEnv
+	outMem, err := cmdMem.CombinedOutput()
+	if err != nil {
+		t.Fatalf("finc mem failed: %v\n%s", err, outMem)
+	}
+	memStr := string(outMem)
+	for _, want := range []string{
+		"=== FinCore Static Memory Certificate ===",
+		"Main max stack (WCSE):",
+		"(EXACT DAG)",
+		"Max fiber stack (WCSE):",
+		"/ 32768 bytes (SAFE",
+		"Total Worst-Case RAM:",
+		"(EXACT STATIC BOUND)",
+	} {
+		if !strings.Contains(memStr, want) {
+			t.Errorf("finc mem output missing %q\nfull output:\n%s", want, memStr)
+		}
+	}
+
+	// 2. `finc mem --budget=1024` rejects a program exceeding the RAM budget
+	cmdBudget := exec.Command(fincBin, "mem", "--budget=1024", parTarget)
+	cmdBudget.Env = baseEnv
+	outBudget, err := cmdBudget.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected finc mem --budget=1024 to fail, succeeded:\n%s", outBudget)
+	}
+	if !strings.Contains(string(outBudget), "exceeds --budget=1024") {
+		t.Errorf("unexpected --budget error:\n%s", outBudget)
+	}
+
+	// 3. Compile-time fiber stack-overflow detection (E3013): 40 KiB local inside 32 KiB fiber!
+	tmp := t.TempDir()
+	ovfSrc := "package main\n\nfunc main() error with Div {\n\tscope s := NewFiberScope(2, 4) {\n\t\t_ = s.Go(|| {\n\t\t\tvar huge [40000]byte\n\t\t\thuge[0] = 1\n\t\t})\n\t}\n\treturn nil\n}\n"
+	ovfPath := filepath.Join(tmp, "ovf.fc")
+	if err := os.WriteFile(ovfPath, []byte(ovfSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmdOvf := exec.Command(fincBin, "build", "-o", filepath.Join(tmp, "ovf"), ovfPath)
+	cmdOvf.Env = baseEnv
+	outOvf, err := cmdOvf.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected fiber stack overflow E3013, build succeeded:\n%s", outOvf)
+	}
+	if !strings.Contains(string(outOvf), "error[E3013]") {
+		t.Errorf("expected error[E3013], got:\n%s", outOvf)
+	}
+}
