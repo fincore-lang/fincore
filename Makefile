@@ -80,6 +80,12 @@ test-corpus: finc0 ## run finc0 test on testdata/ (native static ELF64 binaries)
 test-examples: finc ## compile all examples/*.fc and versioned examples/v0{3,4,5,6,7}/*.fc with self-hosted bin/finc
 	@set -eo pipefail; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	for f in examples/*.fc examples/v03/*.fc examples/v04/*.fc examples/v05/*.fc examples/v06/*.fc examples/v07/*.fc; do \
+	  case "$$f" in \
+	    examples/rp2040_*.fc) \
+	      $(FINC) build --target=rp2040 -o "$$d/rp2040.uf2" "$$f"; \
+	      $(FINC) mem --target=rp2040 "$$f" >/dev/null; \
+	      continue ;; \
+	  esac; \
 	  o=$${f%.fc}.out; \
 	  $(FINC) build --comptime-fuel=$(FUEL) -o "$$d/example" "$$f"; \
 	  if [ -f "$$o" ]; then \
