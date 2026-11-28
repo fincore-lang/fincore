@@ -320,12 +320,9 @@ func ParseRequest(r *Request) (usize, bool, bool) {
 	return totalNeed, true, true
 }
 
-func writeAll(ctx Context, conn Conn, data []byte) error {
+func writeAll(conn Conn, data const []byte) error {
 	for rem := data; len(rem) > 0; {
-		n, err := conn.Write(ctx, rem)
-		if err != nil {
-			return err
-		}
+		n := conn.Write(rem)?
 		if n == 0 {
 			return ErrZeroWrite
 		}
@@ -334,7 +331,7 @@ func writeAll(ctx Context, conn Conn, data []byte) error {
 	return nil
 }
 
-func sendResponse(ctx Context, conn Conn, w *ResponseWriter, keepAlive bool) error {
+func sendResponse(conn Conn, w *ResponseWriter, keepAlive bool) error {
 	if !w.written {
 		w.WriteText(StatusOK, "")
 	}
@@ -343,11 +340,11 @@ func sendResponse(ctx Context, conn Conn, w *ResponseWriter, keepAlive bool) err
 	if keepAlive {
 		connHdr = "keep-alive"
 	}
-	var ct []byte
+	var ct const []byte
 	if w.ctLen > 0 {
 		ct = w.ctBuf[:w.ctLen]
 	} else {
-		ct = strBytes("text/plain; charset=utf-8")
+		ct = strView("text/plain; charset=utf-8")
 	}
 	n := formatTo(hdr[:], "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: %s\r\n",
 		u32(w.status), StatusText(w.status), ct, w.bodyLen, connHdr)
@@ -367,22 +364,19 @@ func sendResponse(ctx Context, conn Conn, w *ResponseWriter, keepAlive bool) err
 		for i := usize(0); i < w.bodyLen; i++ {
 			hdr[n+i] = w.bodyBuf[i]
 		}
-		return writeAll(ctx, conn, hdr[:n+w.bodyLen])
+		return writeAll(conn, hdr[:n+w.bodyLen])
 	}
-	if err := writeAll(ctx, conn, hdr[:n]); err != nil {
-		return err
-	}
+	writeAll(conn, hdr[:n])?
 	if w.bodyLen > 0 {
-		return writeAll(ctx, conn, w.bodyBuf[:w.bodyLen])
+		return writeAll(conn, w.bodyBuf[:w.bodyLen])
 	}
 	return nil
 }
 
 driver func serveConn(
-	drainCtx Context,
-	hardCtx Context,
 	conn Conn,
 	idleTimeout u64,
+	drainHorizon u64,
 	handler func(const *Request, *ResponseWriter),
 	totalReqs *Atomic[u64],
 ) {
@@ -391,18 +385,23 @@ driver func serveConn(
 	var rw ResponseWriter
 	req.bufLen = 0
 
-	driver for !drainCtx.Done() {
+	driver for Cancelled() == nil {
 		// Try parsing buffered pipelined/partial bytes first
 		consumed, complete, ok := ParseRequest(&req)
 		if !ok {
 			rw.reset()
 			rw.WriteText(StatusBadRequest, "bad request\n")
-			_ = sendResponse(hardCtx, conn, &rw, false)
+			shield(drainHorizon) {
+				_ = sendResponse(conn, &rw, false)
+			}
 			return
 		}
 		if !complete {
-			readCtx := hardCtx.WithTimeout(idleTimeout)
-			n, err := conn.Read(readCtx, req.buf[req.bufLen:])
+			var n usize = 0
+			var err error = nil
+			timeout(idleTimeout) {
+				n, err = conn.Read(req.buf[req.bufLen:])
+			}
 			if err != nil || n == 0 {
 				return
 			}
@@ -415,8 +414,12 @@ driver func serveConn(
 		handler(&req, &rw)
 		_ = totalReqs.Add(1)
 
-		keep := req.keepAlive && !drainCtx.Done()
-		if err := sendResponse(hardCtx, conn, &rw, keep); err != nil {
+		keep := req.keepAlive && Cancelled() == nil
+		var werr error = nil
+		shield(drainHorizon) {
+			werr = sendResponse(conn, &rw, keep)
+		}
+		if werr != nil {
 			return
 		}
 		if !keep {
@@ -443,10 +446,10 @@ type Server struct {
 	TotalRequests Atomic[u64]
 }
 
-// Serve accepts connections on an already-bound Listener until drainCtx is cancelled.
+// Serve accepts connections on an already-bound Listener until the enclosing
+// scope/timeout is cancelled or ln is closed.
 // Ideal for both production servers and embedded tests (with "127.0.0.1:0").
 driver func (s *Server) Serve(
-	drainCtx Context,
 	ln Listener,
 	handler func(const *Request, *ResponseWriter),
 ) error {
@@ -468,31 +471,28 @@ driver func (s *Server) Serve(
 		drainHorizon = 5 * Second
 	}
 
-	hardCtx, cancelHard := NewContext()
-	defer cancelHard()
-
 	reqCounter := &s.TotalRequests
 
 	scope conns := NewFiberScope(workers, maxConns) {
 		driver for {
-			if err := conns.Ready(drainCtx); err != nil {
+			if err := conns.Ready(); err != nil {
 				break
 			}
-			conn, err := ln.Accept(drainCtx)
+			conn, err := ln.Accept()
 			if err != nil {
-				if drainCtx.Done() {
+				if Cancelled() != nil {
 					break
 				}
 				continue
 			}
-			if err := conns.Spawn(drainCtx, driver func() {
-				serveConn(drainCtx, hardCtx, conn, idleTimeout, handler, reqCounter)
+			if err := conns.Go(|| {
+				serveConn(conn, idleTimeout, drainHorizon, handler, reqCounter)
 			}); err != nil {
 				break
 			}
 		}
 		if !conns.WaitTimeout(drainHorizon) {
-			cancelHard()
+			conns.Cancel()
 			conns.Wait()
 		}
 	}
@@ -505,15 +505,14 @@ driver func (s *Server) ListenAndServe(
 	sig Signals,
 	handler func(const *Request, *ResponseWriter),
 ) error {
-	ln, err := net.ListenTCP(s.Addr)
-	if err != nil {
-		return err
+	ln := net.ListenTCP(s.Addr)?
+	scope srv := NewFiberScope(1, 1) {
+		sig.CancelOn(srv, SIGINT, SIGTERM)
+		_ = srv.Go(|| {
+			_ = s.Serve(ln, handler)
+		})
 	}
-
-	drainCtx, stopSignals := sig.NotifyContext(SIGINT, SIGTERM)
-	defer stopSignals()
-
-	return s.Serve(drainCtx, ln, handler)
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -653,7 +652,6 @@ func parseClientResponse(r *ClientResponse) (bool, bool) {
 
 // Do executes a single HTTP/1.1 request to addr (e.g. "127.0.0.1:8080") and populates out.
 driver func Do(
-	ctx Context,
 	net Net,
 	method string,
 	addr string,
@@ -668,10 +666,7 @@ driver func Do(
 	out.bodyLen = 0
 	out.nHeaders = 0
 
-	conn, err := net.DialTCP(ctx, addr)
-	if err != nil {
-		return err
-	}
+	conn := net.DialTCP(addr)?
 	defer conn.Close()
 
 	var reqHdr [1024]byte
@@ -683,21 +678,9 @@ driver func Do(
 		hn = formatTo(reqHdr[:], "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
 			method, path, addr)
 	}
-	if err := writeAll(ctx, conn, reqHdr[:hn]); err != nil {
-		return err
-	}
+	writeAll(conn, reqHdr[:hn])?
 	if len(body) > 0 {
-		var bodyTmp [MaxReqBuf]byte
-		bl := len(body)
-		if bl > MaxReqBuf {
-			return ErrArenaFull
-		}
-		for i := usize(0); i < bl; i++ {
-			bodyTmp[i] = body[i]
-		}
-		if err := writeAll(ctx, conn, bodyTmp[:bl]); err != nil {
-			return err
-		}
+		writeAll(conn, body)?
 	}
 
 	driver for {
@@ -711,7 +694,7 @@ driver func Do(
 		if out.bufLen >= MaxRespBuf {
 			return ErrArenaFull
 		}
-		n, rerr := conn.Read(ctx, out.buf[out.bufLen:])
+		n, rerr := conn.Read(out.buf[out.bufLen:])
 		if rerr == ErrEOF || n == 0 {
 			_, okFinal := parseClientResponse(out)
 			if okFinal && out.StatusCode != 0 {
@@ -727,11 +710,11 @@ driver func Do(
 }
 
 // Get performs an HTTP/1.1 GET request.
-driver func Get(ctx Context, net Net, addr string, path string, out *ClientResponse) error {
-	return Do(ctx, net, "GET", addr, path, "", strView(""), out)
+driver func Get(net Net, addr string, path string, out *ClientResponse) error {
+	return Do(net, "GET", addr, path, "", strView(""), out)
 }
 
 // Post performs an HTTP/1.1 POST request with the given Content-Type and body.
-driver func Post(ctx Context, net Net, addr string, path string, contentType string, body const []byte, out *ClientResponse) error {
-	return Do(ctx, net, "POST", addr, path, contentType, body, out)
+driver func Post(net Net, addr string, path string, contentType string, body const []byte, out *ClientResponse) error {
+	return Do(net, "POST", addr, path, contentType, body, out)
 }
