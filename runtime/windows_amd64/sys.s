@@ -1231,6 +1231,19 @@ _fc_rt_fs_rename:
     popq    %rbp
     ret
 
+.global _fc_rt_serial_open
+_fc_rt_serial_open:
+.global _fc_rt_serial_touch1200
+_fc_rt_serial_touch1200:
+.global _fc_rt_serial_read_ms
+_fc_rt_serial_read_ms:
+.global _fc_rt_serial_write
+_fc_rt_serial_write:
+.global _fc_rt_serial_close
+_fc_rt_serial_close:
+    movq    $-1, %rax
+    ret
+
 # _fc_rt_fs_is_dir(%rdi = path_ptr, %rsi = path_len) -> %rax (0/1)
 .global _fc_rt_fs_is_dir
 _fc_rt_fs_is_dir:

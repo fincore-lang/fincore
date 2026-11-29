@@ -2128,6 +2128,162 @@ _fc_rt_exec_run:
     .quad .L_err_msg_11, 23
 
 # ---------------------------------------------------------------------------
+# Direct Linux Serial Port syscalls for zero-dependency `finc flash` (AVR109/Caterina)
+#
+# _fc_rt_serial_open(%rdi = path_ptr, %rsi = path_len, %rdx = baud_flag) -> %rax = fd or <0
+.global _fc_rt_serial_open
+_fc_rt_serial_open:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    subq    $336, %rsp          # [0..255]: cstr path, [256..319]: struct termios (60B)
+    movq    %rdx, %r12          # baud_flag (e.g. 0x1001 = B57600, 0x0009 = B1200)
+    cmpq    $250, %rsi
+    ja      .L_so_err
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rsp, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    # openat(AT_FDCWD, path, O_RDWR|O_NOCTTY = 0x102, 0)
+    movq    $SYS_openat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rsp, %rsi
+    movq    $0x102, %rdx
+    xorq    %r10, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_so_ret
+    movq    %rax, %rbx          # fd
+    # ioctl(fd, TCGETS=0x5401, &termios)
+    movq    $SYS_ioctl, %rax
+    movq    %rbx, %rdi
+    movq    $0x5401, %rsi
+    leaq    256(%rsp), %rdx
+    syscall
+    testq   %rax, %rax
+    jl      .L_so_close_err
+    # Configure raw 8N1 at requested baud: c_iflag=0, c_oflag=0, c_lflag=0, c_cflag=0x8B0|baud
+    movl    $0, 256(%rsp)       # c_iflag
+    movl    $0, 260(%rsp)       # c_oflag
+    movl    $0x08B0, %eax       # CS8 | CREAD | CLOCAL
+    orl     %r12d, %eax
+    movl    %eax, 264(%rsp)     # c_cflag
+    movl    $0, 268(%rsp)       # c_lflag
+    movb    $0, 278(%rsp)       # c_cc[VTIME=5] = 0
+    movb    $1, 279(%rsp)       # c_cc[VMIN=6] = 1
+    # ioctl(fd, TCSETS=0x5402, &termios)
+    movq    $SYS_ioctl, %rax
+    movq    %rbx, %rdi
+    movq    $0x5402, %rsi
+    leaq    256(%rsp), %rdx
+    syscall
+    testq   %rax, %rax
+    jl      .L_so_close_err
+    movq    %rbx, %rax
+    jmp     .L_so_ret
+.L_so_close_err:
+    movq    $SYS_close, %rax
+    movq    %rbx, %rdi
+    syscall
+.L_so_err:
+    movq    $-1, %rax
+.L_so_ret:
+    addq    $336, %rsp
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_serial_touch1200(%rdi = path_ptr, %rsi = path_len) -> %rax = 0 or -1
+.global _fc_rt_serial_touch1200
+_fc_rt_serial_touch1200:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    subq    $24, %rsp
+    movq    $0x0009, %rdx       # B1200
+    call    _fc_rt_serial_open
+    testq   %rax, %rax
+    jl      .L_st_ret
+    movq    %rax, %rbx
+    # Clear DTR via TIOCMGET (0x5415) / TIOCMSET (0x5418)
+    movq    $SYS_ioctl, %rax
+    movq    %rbx, %rdi
+    movq    $0x5415, %rsi
+    movq    %rsp, %rdx
+    syscall
+    andl    $~2, (%rsp)         # clear TIOCM_DTR (0x02)
+    movq    $SYS_ioctl, %rax
+    movq    %rbx, %rdi
+    movq    $0x5418, %rsi
+    movq    %rsp, %rdx
+    syscall
+    movq    $SYS_close, %rax
+    movq    %rbx, %rdi
+    syscall
+    xorq    %rax, %rax
+.L_st_ret:
+    addq    $24, %rsp
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_serial_read_ms(%rdi = fd, %rsi = buf, %rdx = count, %rcx = timeout_ms) -> %rax = bytes read or <0
+.global _fc_rt_serial_read_ms
+_fc_rt_serial_read_ms:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    subq    $16, %rsp           # pollfd at (%rsp)
+    movq    %rdi, %rbx          # fd
+    movq    %rsi, %r12          # buf
+    movq    %rdx, %r13          # count
+    movq    %rcx, %r14          # timeout_ms
+    movl    %ebx, (%rsp)        # pfd.fd
+    movw    $1, 4(%rsp)         # pfd.events = POLLIN
+    movw    $0, 6(%rsp)         # pfd.revents = 0
+    movq    $SYS_poll, %rax
+    movq    %rsp, %rdi
+    movq    $1, %rsi
+    movq    %r14, %rdx
+    syscall
+    testq   %rax, %rax
+    jle     .L_sr_ret
+    movq    $SYS_read, %rax
+    movq    %rbx, %rdi
+    movq    %r12, %rsi
+    movq    %r13, %rdx
+    syscall
+.L_sr_ret:
+    addq    $16, %rsp
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_serial_write(%rdi = fd, %rsi = buf, %rdx = count) -> %rax = bytes written
+.global _fc_rt_serial_write
+_fc_rt_serial_write:
+    movq    $SYS_write, %rax
+    syscall
+    ret
+
+# _fc_rt_serial_close(%rdi = fd) -> %rax
+.global _fc_rt_serial_close
+_fc_rt_serial_close:
+    movq    $SYS_close, %rax
+    syscall
+    ret
+
+# ---------------------------------------------------------------------------
 # Zero-initialized static runtime storage (.bss)
 .section .bss
 .balign 8

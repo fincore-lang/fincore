@@ -1,0 +1,1609 @@
+package main
+
+// Native AVR (ATmega32U4 / Arduino Micro / RobotDyn Micro) Code Generator for FinCore.
+// Compiles monomorphized FinCore programs directly to ATmega32U4 Flash + Intel HEX
+// with cooperative fibers (`scope s := NewFiberScope(...)`, `s.Go(...)`, `FiberYield()`,
+// `clock.Sleep(...)`), direct hardware MMIO (`mmioRead8`/`mmioWrite8`), and static
+// Flash (28 KiB) + SRAM (2.5 KiB) overflow verification!
+
+type AvrFnGen struct {
+	monoIdx     u32
+	funcSym     u32
+	litNode     u32
+	isMain      bool
+	tpSyms      [16]u32
+	targs       [16]u32
+	nTP         u32
+
+	frameUsed   u32
+	abi         CallABI
+	recvType    u32
+	params      [32]u32
+	nParams     u32
+	results     [16]u32
+	nResults    u32
+
+	varSyms     [MaxFnVars]u32
+	varOffs     [MaxFnVars]u32
+	varIsArg    [MaxFnVars]bool
+	nVars       u32
+
+	capSyms     [64]u32
+	capOffs     [64]u32
+	nCaps       u32
+	envSaveOff  u32
+	hasEnvSave  bool
+
+	loops       [MaxFnLoops]LoopCtx
+	nLoops      u32
+	epilogueLbl u32
+}
+
+var (
+	avrMonoLbl     [MaxMonoItems]u32
+	avrMonoEmitted [MaxMonoItems]bool
+	avrGlobalAddr  [MaxSyms]u16
+	avrGlobalInit  [MaxSyms]bool
+	avrStaticStack u32
+)
+
+func avrGetMonoLbl(mi u32) u32 {
+	if usize(mi) >= MaxMonoItems {
+		return 0
+	}
+	if avrMonoLbl[mi] == 0 {
+		avrMonoLbl[mi] = avrNewLabel()
+	}
+	return avrMonoLbl[mi]
+}
+
+// ---------------------------------------------------------------------------
+// AvrFnGen Type & Frame Helpers
+
+func (f *AvrFnGen) subst(ty u32) u32 with Div {
+	if f.nTP == 0 || ty == 0 {
+		return ty
+	}
+	return substType(ty, f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)])
+}
+
+func (f *AvrFnGen) typeOf(en u32) u32 with Div {
+	if en == 0 {
+		return 0
+	}
+	return f.subst(nodeType[en])
+}
+
+func (f *AvrFnGen) symType(sym u32) u32 with Div {
+	if sym == 0 {
+		return 0
+	}
+	return f.subst(syms[sym].typeID)
+}
+
+func (f *AvrFnGen) allocLocal(sz u64) u32 {
+	if sz == 0 {
+		sz = 1
+	}
+	off := f.frameUsed
+	f.frameUsed += u32(sz)
+	return off
+}
+
+func (f *AvrFnGen) setVar(sym u32, off u32, isArg bool) {
+	for i := u32(0); i < f.nVars; i++ {
+		if f.varSyms[i] == sym {
+			f.varOffs[i] = off
+			f.varIsArg[i] = isArg
+			return
+		}
+	}
+	if usize(f.nVars) < MaxFnVars {
+		f.varSyms[f.nVars] = sym
+		f.varOffs[f.nVars] = off
+		f.varIsArg[f.nVars] = isArg
+		f.nVars++
+	}
+}
+
+func (f *AvrFnGen) findVar(sym u32) (u32, bool, bool) {
+	for i := u32(0); i < f.nVars; i++ {
+		if f.varSyms[i] == sym {
+			return f.varOffs[i], f.varIsArg[i], true
+		}
+	}
+	return 0, false, false
+}
+
+func (f *AvrFnGen) findCap(sym u32) (u32, bool) {
+	for i := u32(0); i < f.nCaps; i++ {
+		if f.capSyms[i] == sym {
+			return f.capOffs[i], true
+		}
+	}
+	return 0, false
+}
+
+func avrLeaSlotToZ(off u32, isArg bool) {
+	if isArg {
+		avrMovw(AR30, AR14)
+	} else {
+		avrMovw(AR30, AR28)
+	}
+	if off > 0 {
+		if off <= 63 {
+			avrAdiw(30, u8(off))
+		} else {
+			avrLdi(AR16, u8(off&0xFF))
+			avrLdi(AR17, u8((off>>8)&0xFF))
+			avrAdd(AR30, AR16)
+			avrAdc(AR31, AR17)
+		}
+	}
+}
+
+func avrScalarBytes(ty u32) u32 with Div {
+	sz, _ := layoutOf(ty)
+	if sz == 0 {
+		return 1
+	}
+	if sz > 4 {
+		return 4
+	}
+	return u32(sz)
+}
+
+func avrIsSigned(ty u32) bool {
+	u := under(ty)
+	return u == TYI8 || u == TYI16 || u == TYI32 || u == TYI64 || u == TYInt
+}
+
+func avrLoadZToA(ty u32) with Div {
+	nb := avrScalarBytes(ty)
+	signed := avrIsSigned(ty)
+	if nb == 1 {
+		avrLdZ(AR22)
+		if signed {
+			avrClr(AR23)
+			avrTst(AR22)
+			posLbl := avrNewLabel()
+			avrBrge(posLbl)
+			avrDec(AR23)
+			avrBindLabel(posLbl)
+			avrMov(AR24, AR23)
+			avrMov(AR25, AR23)
+		} else {
+			avrClr(AR23)
+			avrClr(AR24)
+			avrClr(AR25)
+		}
+	} else if nb == 2 {
+		avrLdZInc(AR22)
+		avrLdZ(AR23)
+		if signed {
+			avrClr(AR24)
+			avrTst(AR23)
+			posLbl := avrNewLabel()
+			avrBrge(posLbl)
+			avrDec(AR24)
+			avrBindLabel(posLbl)
+			avrMov(AR25, AR24)
+		} else {
+			avrClr(AR24)
+			avrClr(AR25)
+		}
+	} else {
+		avrLdZInc(AR22)
+		avrLdZInc(AR23)
+		avrLdZInc(AR24)
+		avrLdZ(AR25)
+	}
+}
+
+func avrStoreAToZ(ty u32) with Div {
+	nb := avrScalarBytes(ty)
+	if nb == 1 {
+		avrStZ(AR22)
+	} else if nb == 2 {
+		avrStZInc(AR22)
+		avrStZ(AR23)
+	} else {
+		avrStZInc(AR22)
+		avrStZInc(AR23)
+		avrStZInc(AR24)
+		avrStZ(AR25)
+	}
+}
+
+func avrLoadSlotToA(off u32, isArg bool, ty u32) with Div {
+	avrLeaSlotToZ(off, isArg)
+	avrLoadZToA(ty)
+}
+
+func avrStoreAToSlot(off u32, isArg bool, ty u32) with Div {
+	avrLeaSlotToZ(off, isArg)
+	avrStoreAToZ(ty)
+}
+
+func avrCopyZToX(sz u32) {
+	if sz == 0 {
+		return
+	}
+	if sz <= 4 {
+		for i := u32(0); i < sz; i++ {
+			avrLdZInc(AR16)
+			avrStXInc(AR16)
+		}
+		return
+	}
+	avrLdi16(AR24, AR25, u16(sz))
+	avrCall(avrLblMemcpy)
+}
+
+func avrSubSP(n u32) {
+	if n == 0 {
+		return
+	}
+	avrIn(AR16, AVRIoSPL)
+	avrIn(AR17, AVRIoSPH)
+	avrSubi(AR16, u8(n&0xFF))
+	avrSbci(AR17, u8((n>>8)&0xFF))
+	avrCli()
+	avrOut(AVRIoSPH, AR17)
+	avrOut(AVRIoSPL, AR16)
+	avrSei()
+}
+
+func avrAddSP(n u32) {
+	if n == 0 {
+		return
+	}
+	avrIn(AR16, AVRIoSPL)
+	avrIn(AR17, AVRIoSPH)
+	avrSubi(AR16, u8((0-n)&0xFF))
+	avrSbci(AR17, u8(((0-n)>>8)&0xFF))
+	avrCli()
+	avrOut(AVRIoSPH, AR17)
+	avrOut(AVRIoSPL, AR16)
+	avrSei()
+}
+
+// ---------------------------------------------------------------------------
+// Global Variable Allocation (SRAM)
+
+func avrGetGlobalAddr(sym u32) u16 with Div {
+	if !avrGlobalInit[sym] {
+		sz, _ := layoutOf(syms[sym].typeID)
+		if sz == 0 {
+			sz = 1
+		}
+		avrGlobalAddr[sym] = avrAllocBss(u32(sz))
+		avrGlobalInit[sym] = true
+	}
+	return avrGlobalAddr[sym]
+}
+
+// ---------------------------------------------------------------------------
+// Pre-scan Local Variables
+
+func (f *AvrFnGen) prescanBlock(bn u32) with Div {
+	if bn == 0 {
+		return
+	}
+	b := nodes[bn]
+	for i := u32(0); i < b.b; i++ {
+		f.prescanStmt(listPool[b.a+i])
+	}
+}
+
+func (f *AvrFnGen) prescanStmt(sn u32) with Div {
+	if sn == 0 {
+		return
+	}
+	s := nodes[sn]
+	k := s.kind
+	if k == NKBlock {
+		f.prescanBlock(sn)
+	} else if k == NKUnsafeBlock {
+		f.prescanBlock(s.a)
+	} else if k == NKDeclStmt {
+		d := nodes[s.a]
+		if d.kind == NKVarDecl && nodeSym[s.a] != 0 {
+			sym := nodeSym[s.a]
+			sz, _ := layoutOf(f.symType(sym))
+			off := f.allocLocal(sz)
+			f.setVar(sym, off, false)
+		}
+	} else if k == NKShortDecl {
+		for i := u32(0); i < s.b; i++ {
+			idn := listPool[s.a+i]
+			sym := nodeSym[idn]
+			if sym != 0 {
+				if _, _, exists := f.findVar(sym); !exists {
+					sz, _ := layoutOf(f.symType(sym))
+					off := f.allocLocal(sz)
+					f.setVar(sym, off, false)
+				}
+			}
+		}
+	} else if k == NKIf {
+		f.prescanStmt(s.a)
+		f.prescanBlock(s.c)
+		f.prescanStmt(s.d)
+	} else if k == NKFor {
+		f.prescanStmt(s.a)
+		f.prescanBlock(s.d)
+	} else if k == NKScope {
+		sym := nodeSym[sn]
+		if sym != 0 {
+			off := f.allocLocal(2)
+			f.setVar(sym, off, false)
+		}
+		avrFiberEnabled = true
+		f.prescanBlock(s.c)
+	} else if k == NKExprStmt {
+		if s.a != 0 && nodes[s.a].kind == NKCall && nodeCall[s.a] != 0 {
+			ci := calls[nodeCall[s.a]]
+			if ci.kind == CKBuiltin && ci.builtinID == BFNewFiberScope {
+				avrFiberEnabled = true
+			}
+			if ci.kind == CKBuiltinMeth && (ci.builtinID == BMScopeGo || ci.builtinID == BMScopeSpawn) {
+				avrFiberEnabled = true
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Lvalue Address Emission (Result in Z = r30:r31)
+
+func (f *AvrFnGen) emitAddrToZ(en u32) with Div {
+	n := nodes[en]
+	if n.kind == NKIdent {
+		sym := nodeSym[en]
+		if off, isArg, ok := f.findVar(sym); ok {
+			avrLeaSlotToZ(off, isArg)
+			return
+		}
+		if coff, ok := f.findCap(sym); ok {
+			avrLoadSlotToA(f.envSaveOff, false, TYU16)
+			avrMovw(AR30, AR22)
+			if coff > 0 {
+				avrLdi(AR16, u8(coff&0xFF))
+				avrLdi(AR17, u8((coff>>8)&0xFF))
+				avrAdd(AR30, AR16)
+				avrAdc(AR31, AR17)
+			}
+			avrLdZInc(AR16)
+			avrLdZ(AR17)
+			avrMovw(AR30, AR16)
+			return
+		}
+		addr := avrGetGlobalAddr(sym)
+		avrLdi16(AR30, AR31, addr)
+		return
+	}
+	if n.kind == NKUnary && n.op == TKMul {
+		f.emitScalarToA(n.a)
+		avrMovw(AR30, AR22)
+		return
+	}
+	if n.kind == NKSelector {
+		baseTy := f.typeOf(n.a)
+		bu := under(baseTy)
+		if types[bu].kind == TKindPtr {
+			f.emitScalarToA(n.a)
+			avrMovw(AR30, AR22)
+			bu = under(types[bu].a)
+		} else {
+			f.emitAddrToZ(n.a)
+		}
+		if types[bu].kind == TKindStruct {
+			foff := u32(structFieldOffset(bu, nodeSelIdx[en]))
+			if foff > 0 {
+				avrLdi(AR16, u8(foff&0xFF))
+				avrLdi(AR17, u8((foff>>8)&0xFF))
+				avrAdd(AR30, AR16)
+				avrAdc(AR31, AR17)
+			}
+		}
+		return
+	}
+	if n.kind == NKIndex {
+		baseTy := f.typeOf(n.a)
+		bu := under(baseTy)
+		var elemSz u32 = 1
+		if types[bu].kind == TKindArray || types[bu].kind == TKindSlice {
+			sz, _ := layoutOf(types[bu].a)
+			elemSz = u32(sz)
+		}
+		if types[bu].kind == TKindSlice {
+			f.emitAddrToZ(n.a)
+			avrLdZInc(AR16)
+			avrLdZ(AR17)
+			avrPush(AR16)
+			avrPush(AR17)
+		} else {
+			f.emitAddrToZ(n.a)
+			avrPush(AR30)
+			avrPush(AR31)
+		}
+		idxExpr := listPool[n.b]
+		f.emitScalarToA(idxExpr)
+		if elemSz == 2 {
+			avrLsl(AR22)
+			avrRol(AR23)
+		} else if elemSz == 4 {
+			avrLsl(AR22)
+			avrRol(AR23)
+			avrLsl(AR22)
+			avrRol(AR23)
+		} else if elemSz > 1 {
+			avrLdi32(AR18, elemSz)
+			avrCall(avrLblMul32)
+		}
+		avrPop(AR31)
+		avrPop(AR30)
+		avrAdd(AR30, AR22)
+		avrAdc(AR31, AR23)
+		return
+	}
+	ty := f.typeOf(en)
+	sz, _ := layoutOf(ty)
+	tmp := f.allocLocal(sz)
+	f.emitExprToSlot(en, tmp, false, ty)
+	avrLeaSlotToZ(tmp, false)
+}
+
+// ---------------------------------------------------------------------------
+// Expression Codegen (Scalar -> A = r22..r25, Composite -> Slot)
+
+func (f *AvrFnGen) emitScalarToA(en u32) with Div {
+	if en == 0 {
+		avrLdi32(AR22, 0)
+		return
+	}
+	// Fast path: compile-time folded constant (covers IntLit, BoolLit, CharLit, Const, `500 * Millisecond`, etc.!)
+	vid := nodeVal[en]
+	if vid != 0 {
+		vk := vals[vid].kind
+		if vk == VKInt {
+			avrLdi32(AR22, u32(vals[vid].u64Val&0xFFFFFFFF))
+			return
+		}
+		if vk == VKBool {
+			if vals[vid].a != 0 {
+				avrLdi32(AR22, 1)
+			} else {
+				avrLdi32(AR22, 0)
+			}
+			return
+		}
+	}
+
+	n := nodes[en]
+	ty := f.typeOf(en)
+	k := n.kind
+
+	if k == NKIntLit {
+		avrLdi32(AR22, u32(vals[nodeVal[en]].u64Val&0xFFFFFFFF))
+		return
+	}
+	if k == NKNilLit {
+		avrLdi32(AR22, 0)
+		return
+	}
+	if k == NKIdent || k == NKSelector || k == NKIndex {
+		f.emitAddrToZ(en)
+		avrLoadZToA(ty)
+		return
+	}
+	if k == NKUnary {
+		op := n.op
+		if op == TKAnd {
+			f.emitAddrToZ(n.a)
+			avrMovw(AR22, AR30)
+			avrClr(AR24)
+			avrClr(AR25)
+			return
+		}
+		if op == TKMul {
+			f.emitScalarToA(n.a)
+			avrMovw(AR30, AR22)
+			avrLoadZToA(ty)
+			return
+		}
+		f.emitScalarToA(n.a)
+		if op == TKSub {
+			avrMovw(AR18, AR22)
+			avrMovw(AR20, AR24)
+			avrClr(AR22)
+			avrClr(AR23)
+			avrClr(AR24)
+			avrClr(AR25)
+			avrSub(AR22, AR18)
+			avrSbc(AR23, AR19)
+			avrSbc(AR24, AR20)
+			avrSbc(AR25, AR21)
+		} else if op == TKNot {
+			avrMov(AR16, AR22)
+			avrOr(AR16, AR23)
+			avrOr(AR16, AR24)
+			avrOr(AR16, AR25)
+			avrLdi32(AR22, 0)
+			nzLbl := avrNewLabel()
+			avrBrne(nzLbl)
+			avrLdi(AR22, 1)
+			avrBindLabel(nzLbl)
+		} else if op == TKXor {
+			avrCom(AR22)
+			avrCom(AR23)
+			avrCom(AR24)
+			avrCom(AR25)
+		}
+		return
+	}
+	if k == NKBinary {
+		op := n.op
+		if op == TKLAnd {
+			falseLbl := avrNewLabel()
+			endLbl := avrNewLabel()
+			f.emitScalarToA(n.a)
+			avrMov(AR16, AR22)
+			avrOr(AR16, AR23)
+			avrOr(AR16, AR24)
+			avrOr(AR16, AR25)
+			avrJeq(falseLbl)
+			f.emitScalarToA(n.b)
+			avrMov(AR16, AR22)
+			avrOr(AR16, AR23)
+			avrOr(AR16, AR24)
+			avrOr(AR16, AR25)
+			avrJeq(falseLbl)
+			avrLdi32(AR22, 1)
+			avrJmp(endLbl)
+			avrBindLabel(falseLbl)
+			avrLdi32(AR22, 0)
+			avrBindLabel(endLbl)
+			return
+		}
+		if op == TKLOr {
+			trueLbl := avrNewLabel()
+			endLbl := avrNewLabel()
+			f.emitScalarToA(n.a)
+			avrMov(AR16, AR22)
+			avrOr(AR16, AR23)
+			avrOr(AR16, AR24)
+			avrOr(AR16, AR25)
+			avrJne(trueLbl)
+			f.emitScalarToA(n.b)
+			avrMov(AR16, AR22)
+			avrOr(AR16, AR23)
+			avrOr(AR16, AR24)
+			avrOr(AR16, AR25)
+			avrJne(trueLbl)
+			avrLdi32(AR22, 0)
+			avrJmp(endLbl)
+			avrBindLabel(trueLbl)
+			avrLdi32(AR22, 1)
+			avrBindLabel(endLbl)
+			return
+		}
+
+		lhsTy := f.typeOf(n.a)
+		f.emitScalarToA(n.a)
+		avrPush(AR22)
+		avrPush(AR23)
+		avrPush(AR24)
+		avrPush(AR25)
+		f.emitScalarToA(n.b)
+		avrMovw(AR18, AR22)
+		avrMovw(AR20, AR24)
+		avrPop(AR25)
+		avrPop(AR24)
+		avrPop(AR23)
+		avrPop(AR22)
+
+		if op == TKAdd {
+			avrAdd(AR22, AR18)
+			avrAdc(AR23, AR19)
+			avrAdc(AR24, AR20)
+			avrAdc(AR25, AR21)
+		} else if op == TKSub {
+			avrSub(AR22, AR18)
+			avrSbc(AR23, AR19)
+			avrSbc(AR24, AR20)
+			avrSbc(AR25, AR21)
+		} else if op == TKMul {
+			avrCall(avrLblMul32)
+		} else if op == TKQuo {
+			avrCall(avrLblUdiv32)
+		} else if op == TKRem {
+			avrCall(avrLblUdiv32)
+			avrMovw(AR22, AR18)
+			avrMovw(AR24, AR20)
+		} else if op == TKAnd {
+			avrAnd(AR22, AR18)
+			avrAnd(AR23, AR19)
+			avrAnd(AR24, AR20)
+			avrAnd(AR25, AR21)
+		} else if op == TKOr {
+			avrOr(AR22, AR18)
+			avrOr(AR23, AR19)
+			avrOr(AR24, AR20)
+			avrOr(AR25, AR21)
+		} else if op == TKXor {
+			avrEor(AR22, AR18)
+			avrEor(AR23, AR19)
+			avrEor(AR24, AR20)
+			avrEor(AR25, AR21)
+		} else if op == TKShl {
+			shLoop := avrNewLabel()
+			shDone := avrNewLabel()
+			avrAndi(AR18, 31)
+			avrBindLabel(shLoop)
+			avrTst(AR18)
+			avrBreq(shDone)
+			avrLsl(AR22)
+			avrRol(AR23)
+			avrRol(AR24)
+			avrRol(AR25)
+			avrDec(AR18)
+			avrRjmp(shLoop)
+			avrBindLabel(shDone)
+		} else if op == TKShr {
+			shLoop := avrNewLabel()
+			shDone := avrNewLabel()
+			signed := avrIsSigned(lhsTy)
+			avrAndi(AR18, 31)
+			avrBindLabel(shLoop)
+			avrTst(AR18)
+			avrBreq(shDone)
+			if signed {
+				avrAsr(AR25)
+			} else {
+				avrLsr(AR25)
+			}
+			avrRor(AR24)
+			avrRor(AR23)
+			avrRor(AR22)
+			avrDec(AR18)
+			avrRjmp(shLoop)
+			avrBindLabel(shDone)
+		} else {
+			signed := avrIsSigned(lhsTy)
+			trueLbl := avrNewLabel()
+			endLbl := avrNewLabel()
+			if op == TKEql || op == TKNeq {
+				avrCp(AR22, AR18)
+				avrCpc(AR23, AR19)
+				avrCpc(AR24, AR20)
+				avrCpc(AR25, AR21)
+				if op == TKEql {
+					avrBreq(trueLbl)
+				} else {
+					avrBrne(trueLbl)
+				}
+			} else if op == TKLss {
+				avrCp(AR22, AR18)
+				avrCpc(AR23, AR19)
+				avrCpc(AR24, AR20)
+				avrCpc(AR25, AR21)
+				if signed {
+					avrBrlt(trueLbl)
+				} else {
+					avrBrcs(trueLbl)
+				}
+			} else if op == TKGeq {
+				avrCp(AR22, AR18)
+				avrCpc(AR23, AR19)
+				avrCpc(AR24, AR20)
+				avrCpc(AR25, AR21)
+				if signed {
+					avrBrge(trueLbl)
+				} else {
+					avrBrcc(trueLbl)
+				}
+			} else if op == TKGtr {
+				avrCp(AR18, AR22)
+				avrCpc(AR19, AR23)
+				avrCpc(AR20, AR24)
+				avrCpc(AR21, AR25)
+				if signed {
+					avrBrlt(trueLbl)
+				} else {
+					avrBrcs(trueLbl)
+				}
+			} else if op == TKLeq {
+				avrCp(AR18, AR22)
+				avrCpc(AR19, AR23)
+				avrCpc(AR20, AR24)
+				avrCpc(AR21, AR25)
+				if signed {
+					avrBrge(trueLbl)
+				} else {
+					avrBrcc(trueLbl)
+				}
+			}
+			avrLdi32(AR22, 0)
+			avrRjmp(endLbl)
+			avrBindLabel(trueLbl)
+			avrLdi32(AR22, 1)
+			avrBindLabel(endLbl)
+		}
+		return
+	}
+	if k == NKCall {
+		sz, _ := layoutOf(ty)
+		if sz == 0 {
+			f.emitCall(en, 0, false, false)
+			avrLdi32(AR22, 0)
+			return
+		}
+		tmp := f.allocLocal(sz)
+		f.emitCall(en, tmp, false, true)
+		avrLoadSlotToA(tmp, false, ty)
+		return
+	}
+	avrLdi32(AR22, 0)
+}
+
+func (f *AvrFnGen) emitExprToSlot(en u32, dstOff u32, dstIsArg bool, dstTy u32) with Div {
+	n := nodes[en]
+	if n.kind == NKCall {
+		f.emitCall(en, dstOff, dstIsArg, true)
+		return
+	}
+	if n.kind == NKFuncLit {
+		mi := requestLit(en, f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)])
+		lbl := avrGetMonoLbl(mi)
+		avrLeaSlotToZ(dstOff, dstIsArg)
+		avrLdiWordAddr(AR16, AR17, lbl)
+		avrStZInc(AR16)
+		avrStZInc(AR17)
+		cc := litCapCount[en]
+		if cc == 0 {
+			avrStZInc(AR1)
+			avrStZ(AR1)
+		} else {
+			envOff := f.allocLocal(u64(cc) * 2)
+			cs := litCapStart[en]
+			for i := u32(0); i < cc; i++ {
+				csym := capPool[cs+i]
+				if coff, isArg, ok := f.findVar(csym); ok {
+					avrLeaSlotToZ(coff, isArg)
+				} else {
+					avrLdi16(AR30, AR31, avrGetGlobalAddr(csym))
+				}
+				avrMovw(AR22, AR30)
+				avrStoreAToSlot(envOff+i*2, false, TYU16)
+			}
+			avrLeaSlotToZ(envOff, false)
+			avrMovw(AR22, AR30)
+			avrLeaSlotToZ(dstOff+2, dstIsArg)
+			avrStZInc(AR22)
+			avrStZ(AR23)
+		}
+		return
+	}
+	if n.kind == NKStructLit {
+		tu := under(dstTy)
+		sz, _ := layoutOf(tu)
+		avrLeaSlotToZ(dstOff, dstIsArg)
+		for zi := u32(0); zi < u32(sz); zi++ {
+			avrStZInc(AR1)
+		}
+		for i := u32(0); i < n.c; i++ {
+			fi := nodes[listPool[n.b+i]]
+			idx, fty, ok := findStructField(tu, fi.a)
+			if ok {
+				fo := u32(structFieldOffset(tu, idx))
+				f.emitExprToSlot(fi.b, dstOff+fo, dstIsArg, fty)
+			}
+		}
+		return
+	}
+	if n.kind == NKArrayLit {
+		tu := under(dstTy)
+		sz, _ := layoutOf(tu)
+		avrLeaSlotToZ(dstOff, dstIsArg)
+		for zi := u32(0); zi < u32(sz); zi++ {
+			avrStZInc(AR1)
+		}
+		et := types[tu].a
+		esz, _ := layoutOf(et)
+		for i := u32(0); i < n.c; i++ {
+			f.emitExprToSlot(listPool[n.b+i], dstOff+i*u32(esz), dstIsArg, et)
+		}
+		return
+	}
+
+	tu := under(dstTy)
+	tk := types[tu].kind
+	if tk == TKindStruct || tk == TKindArray || tk == TKindSlice || isStringType(tu) || tk == TKindSig {
+		sz, _ := layoutOf(tu)
+		f.emitAddrToZ(en)
+		avrPush(AR30)
+		avrPush(AR31)
+		avrLeaSlotToZ(dstOff, dstIsArg)
+		avrMovw(AR26, AR30)
+		avrPop(AR31)
+		avrPop(AR30)
+		avrCopyZToX(u32(sz))
+		return
+	}
+
+	f.emitScalarToA(en)
+	avrStoreAToSlot(dstOff, dstIsArg, dstTy)
+}
+
+// ---------------------------------------------------------------------------
+// Call Codegen (Conversions, Builtins, Fibers, Clock, MMIO, Direct Calls)
+
+func (f *AvrFnGen) emitCall(en u32, dstOff u32, dstIsArg bool, hasDst bool) with Div {
+	n := nodes[en]
+	ci := calls[nodeCall[en]]
+
+	if ci.kind == CKConv {
+		dstTy := f.subst(ci.convType)
+		f.emitScalarToA(listPool[n.b])
+		nb := avrScalarBytes(dstTy)
+		if nb == 1 {
+			if avrIsSigned(dstTy) {
+				avrClr(AR23)
+				avrTst(AR22)
+				p := avrNewLabel()
+				avrBrge(p)
+				avrDec(AR23)
+				avrBindLabel(p)
+				avrMov(AR24, AR23)
+				avrMov(AR25, AR23)
+			} else {
+				avrClr(AR23)
+				avrClr(AR24)
+				avrClr(AR25)
+			}
+		} else if nb == 2 {
+			if avrIsSigned(dstTy) {
+				avrClr(AR24)
+				avrTst(AR23)
+				p := avrNewLabel()
+				avrBrge(p)
+				avrDec(AR24)
+				avrBindLabel(p)
+				avrMov(AR25, AR24)
+			} else {
+				avrClr(AR24)
+				avrClr(AR25)
+			}
+		}
+		if hasDst {
+			avrStoreAToSlot(dstOff, dstIsArg, dstTy)
+		}
+		return
+	}
+
+	if ci.kind == CKBuiltin {
+		bid := ci.builtinID
+		if bid == BFMMIORead8 {
+			f.emitScalarToA(listPool[n.b])
+			avrMovw(AR30, AR22)
+			avrLdZ(AR22)
+			avrClr(AR23)
+			avrClr(AR24)
+			avrClr(AR25)
+			if hasDst {
+				avrStoreAToSlot(dstOff, dstIsArg, TYU8)
+			}
+			return
+		}
+		if bid == BFMMIOWrite8 {
+			f.emitScalarToA(listPool[n.b])
+			avrPush(AR22)
+			avrPush(AR23)
+			f.emitScalarToA(listPool[n.b+1])
+			avrPop(AR31)
+			avrPop(AR30)
+			avrStZ(AR22)
+			return
+		}
+		if bid == BFMMIORead32 {
+			f.emitScalarToA(listPool[n.b])
+			avrMovw(AR30, AR22)
+			avrLdZInc(AR22)
+			avrLdZInc(AR23)
+			avrLdZInc(AR24)
+			avrLdZ(AR25)
+			if hasDst {
+				avrStoreAToSlot(dstOff, dstIsArg, TYU32)
+			}
+			return
+		}
+		if bid == BFMMIOWrite32 {
+			f.emitScalarToA(listPool[n.b])
+			avrPush(AR22)
+			avrPush(AR23)
+			f.emitScalarToA(listPool[n.b+1])
+			avrPop(AR31)
+			avrPop(AR30)
+			avrStZInc(AR22)
+			avrStZInc(AR23)
+			avrStZInc(AR24)
+			avrStZ(AR25)
+			return
+		}
+		if bid == BFFiberYield {
+			avrFiberEnabled = true
+			avrCall(avrLblFiberYield)
+			return
+		}
+		if bid == BFNewFiberScope {
+			avrFiberEnabled = true
+			if hasDst {
+				avrLdi32(AR22, 1)
+				avrStoreAToSlot(dstOff, dstIsArg, TYU16)
+			}
+			return
+		}
+		if bid == BFLen {
+			arg := listPool[n.b]
+			at := under(f.typeOf(arg))
+			if types[at].kind == TKindArray {
+				avrLdi32(AR22, u32(types[at].lenVal))
+			} else {
+				f.emitAddrToZ(arg)
+				avrAdiw(30, 2)
+				avrLdZInc(AR22)
+				avrLdZ(AR23)
+				avrClr(AR24)
+				avrClr(AR25)
+			}
+			if hasDst {
+				avrStoreAToSlot(dstOff, dstIsArg, TYUsize)
+			}
+			return
+		}
+		if bid == BFPtrAddr {
+			f.emitScalarToA(listPool[n.b])
+			if hasDst {
+				avrStoreAToSlot(dstOff, dstIsArg, TYU16)
+			}
+			return
+		}
+		return
+	}
+
+	if ci.kind == CKBuiltinMeth {
+		bm := ci.builtinID
+		if bm == BMScopeGo || bm == BMScopeSpawn {
+			avrFiberEnabled = true
+			fnArg := listPool[n.b]
+			if n.c >= 2 {
+				fnArg = listPool[n.b+1]
+			}
+			fnOff := f.allocLocal(4)
+			f.emitExprToSlot(fnArg, fnOff, false, f.typeOf(fnArg))
+			avrLeaSlotToZ(fnOff, false)
+			avrLdZInc(AR22)
+			avrLdZInc(AR23)
+			avrLdZInc(AR24)
+			avrLdZ(AR25)
+			avrCall(avrLblFiberSpawn)
+			return
+		}
+		if bm == BMScopeWait {
+			avrFiberEnabled = true
+			avrCall(avrLblFiberJoin)
+			return
+		}
+		if bm == BMClockNow || bm == BMClockUnixNs {
+			avrCli()
+			avrLds(AR22, avrTicksAddr)
+			avrLds(AR23, avrTicksAddr+1)
+			avrLds(AR24, avrTicksAddr+2)
+			avrLds(AR25, avrTicksAddr+3)
+			avrSei()
+			if hasDst {
+				avrStoreAToSlot(dstOff, dstIsArg, TYU32)
+			}
+			return
+		}
+		if bm == BMClockSleep {
+			avrFiberEnabled = true
+			durNode := listPool[n.b]
+			// Constant-folded nanosecond duration -> exact ms immediately without runtime division!
+			dvid := nodeVal[durNode]
+			if dvid != 0 && vals[dvid].kind == VKInt {
+				ms := u32(vals[dvid].u64Val / 1000000)
+				avrLdi32(AR22, ms)
+				avrCall(avrLblSleepMs)
+				return
+			}
+			f.emitScalarToA(durNode)
+			avrLdi32(AR18, 1000000)
+			avrCall(avrLblUdiv32)
+			avrCall(avrLblSleepMs)
+			return
+		}
+		return
+	}
+
+	if ci.kind == CKFunc || ci.kind == CKMethod {
+		var ta [16]u32
+		for i := u32(0); i < ci.targCount && i < 16; i++ {
+			ta[i] = f.subst(typeList[ci.targStart+i])
+		}
+		mi := requestFunc(ci.calleeSym, ta[:usize(ci.targCount)])
+		calleeLbl := avrGetMonoLbl(mi)
+		sigTy := f.subst(ci.sigType)
+		sig := types[sigTy]
+		var rty u32 = 0
+		if ci.kind == CKMethod {
+			dn := syms[ci.calleeSym].declNode
+			rn := nodes[dn].b
+			if rn != 0 {
+				rty = f.subst(nodeType[rn])
+			}
+		}
+		var ptypes [32]u32
+		for i := u32(0); i < sig.b && i < 32; i++ {
+			ptypes[i] = f.subst(typeList[sig.a+i])
+		}
+		var rtypes [16]u32
+		for i := u32(0); i < sig.d && i < 16; i++ {
+			rtypes[i] = f.subst(typeList[sig.c+i])
+		}
+		cabi := computeCallABI(rty, ptypes[:usize(sig.b)], rtypes[:usize(sig.d)])
+
+		var recvSlot u32 = 0
+		if ci.kind == CKMethod && rty != 0 {
+			rsz, _ := layoutOf(rty)
+			recvSlot = f.allocLocal(rsz)
+			recvExpr := nodes[n.a].a
+			ru := under(rty)
+			eu := under(f.typeOf(recvExpr))
+			if types[ru].kind == TKindPtr && types[eu].kind != TKindPtr {
+				f.emitAddrToZ(recvExpr)
+				avrMovw(AR22, AR30)
+				avrStoreAToSlot(recvSlot, false, rty)
+			} else {
+				f.emitExprToSlot(recvExpr, recvSlot, false, rty)
+			}
+		}
+		var argSlots [16]u32
+		for i := u32(0); i < sig.b && i < 16; i++ {
+			asz, _ := layoutOf(ptypes[i])
+			argSlots[i] = f.allocLocal(asz)
+			if i < n.c {
+				f.emitExprToSlot(listPool[n.b+i], argSlots[i], false, ptypes[i])
+			}
+		}
+
+		tot := u32(cabi.totalSize)
+		if tot > 0 {
+			avrSubSP(tot)
+			if ci.kind == CKMethod && rty != 0 {
+				rsz, _ := layoutOf(rty)
+				avrIn(AR26, AVRIoSPL)
+				avrIn(AR27, AVRIoSPH)
+				avrAdiw(26, 1)
+				if cabi.recvOff > 0 {
+					avrLdi(AR16, u8(cabi.recvOff&0xFF))
+					avrLdi(AR17, u8((cabi.recvOff>>8)&0xFF))
+					avrAdd(AR26, AR16)
+					avrAdc(AR27, AR17)
+				}
+				avrLeaSlotToZ(recvSlot, false)
+				avrCopyZToX(u32(rsz))
+			}
+			for i := u32(0); i < sig.b && i < 16; i++ {
+				asz, _ := layoutOf(ptypes[i])
+				avrIn(AR26, AVRIoSPL)
+				avrIn(AR27, AVRIoSPH)
+				avrAdiw(26, 1)
+				ao := u32(cabi.argOffs[i])
+				if ao > 0 {
+					avrLdi(AR16, u8(ao&0xFF))
+					avrLdi(AR17, u8((ao>>8)&0xFF))
+					avrAdd(AR26, AR16)
+					avrAdc(AR27, AR17)
+				}
+				avrLeaSlotToZ(argSlots[i], false)
+				avrCopyZToX(u32(asz))
+			}
+		}
+
+		avrCall(calleeLbl)
+
+		if hasDst && sig.d >= 1 {
+			rsz, _ := layoutOf(rtypes[0])
+			avrIn(AR30, AVRIoSPL)
+			avrIn(AR31, AVRIoSPH)
+			avrAdiw(30, 1)
+			ro := u32(cabi.retOffs[0])
+			if ro > 0 {
+				avrLdi(AR16, u8(ro&0xFF))
+				avrLdi(AR17, u8((ro>>8)&0xFF))
+				avrAdd(AR30, AR16)
+				avrAdc(AR31, AR17)
+			}
+			avrPush(AR30)
+			avrPush(AR31)
+			avrLeaSlotToZ(dstOff, dstIsArg)
+			avrMovw(AR26, AR30)
+			avrPop(AR31)
+			avrPop(AR30)
+			avrCopyZToX(u32(rsz))
+		}
+		if tot > 0 {
+			avrAddSP(tot)
+		}
+		return
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Statement Codegen
+
+func (f *AvrFnGen) emitBlock(bn u32) with Div {
+	if bn == 0 {
+		return
+	}
+	b := nodes[bn]
+	for i := u32(0); i < b.b; i++ {
+		f.emitStmt(listPool[b.a+i])
+	}
+}
+
+func (f *AvrFnGen) emitStmt(sn u32) with Div {
+	if sn == 0 {
+		return
+	}
+	s := nodes[sn]
+	k := s.kind
+
+	if k == NKBlock {
+		f.emitBlock(sn)
+		return
+	}
+	if k == NKUnsafeBlock {
+		f.emitBlock(s.a)
+		return
+	}
+	if k == NKExprStmt {
+		f.emitCallOrDiscard(s.a)
+		return
+	}
+	if k == NKDeclStmt {
+		d := nodes[s.a]
+		if d.kind == NKVarDecl && nodeSym[s.a] != 0 {
+			sym := nodeSym[s.a]
+			if off, isArg, ok := f.findVar(sym); ok {
+				vty := f.symType(sym)
+				if d.c != 0 {
+					f.emitExprToSlot(d.c, off, isArg, vty)
+				} else {
+					sz, _ := layoutOf(vty)
+					avrLeaSlotToZ(off, isArg)
+					for zi := u32(0); zi < u32(sz); zi++ {
+						avrStZInc(AR1)
+					}
+				}
+			}
+		}
+		return
+	}
+	if k == NKShortDecl {
+		for i := u32(0); i < s.b; i++ {
+			idn := listPool[s.a+i]
+			sym := nodeSym[idn]
+			if sym == 0 {
+				if i < s.d {
+					f.emitCallOrDiscard(listPool[s.c+i])
+				}
+				continue
+			}
+			off, isArg, ok := f.findVar(sym)
+			if !ok {
+				continue
+			}
+			vty := f.symType(sym)
+			if i < s.d {
+				f.emitExprToSlot(listPool[s.c+i], off, isArg, vty)
+			}
+		}
+		return
+	}
+	if k == NKAssign {
+		op := s.op
+		for i := u32(0); i < s.b && i < s.d; i++ {
+			lhs := listPool[s.a+i]
+			rhs := listPool[s.c+i]
+			if nodes[lhs].kind == NKIdent && nodeSym[lhs] == 0 {
+				f.emitCallOrDiscard(rhs)
+				continue
+			}
+			lty := f.typeOf(lhs)
+			if op == 0 || op == TKAssign {
+				lu := under(lty)
+				tk := types[lu].kind
+				if tk == TKindStruct || tk == TKindArray || tk == TKindSlice || isStringType(lu) || tk == TKindSig {
+					sz, _ := layoutOf(lu)
+					tmp := f.allocLocal(sz)
+					f.emitExprToSlot(rhs, tmp, false, lty)
+					f.emitAddrToZ(lhs)
+					avrMovw(AR26, AR30)
+					avrLeaSlotToZ(tmp, false)
+					avrCopyZToX(u32(sz))
+				} else {
+					f.emitScalarToA(rhs)
+					avrPush(AR22)
+					avrPush(AR23)
+					avrPush(AR24)
+					avrPush(AR25)
+					f.emitAddrToZ(lhs)
+					avrPop(AR25)
+					avrPop(AR24)
+					avrPop(AR23)
+					avrPop(AR22)
+					avrStoreAToZ(lty)
+				}
+			} else {
+				f.emitAddrToZ(lhs)
+				avrPush(AR30)
+				avrPush(AR31)
+				avrLoadZToA(lty)
+				avrPush(AR22)
+				avrPush(AR23)
+				avrPush(AR24)
+				avrPush(AR25)
+				f.emitScalarToA(rhs)
+				avrMovw(AR18, AR22)
+				avrMovw(AR20, AR24)
+				avrPop(AR25)
+				avrPop(AR24)
+				avrPop(AR23)
+				avrPop(AR22)
+				if op == TKAddAssign {
+					avrAdd(AR22, AR18)
+					avrAdc(AR23, AR19)
+					avrAdc(AR24, AR20)
+					avrAdc(AR25, AR21)
+				} else if op == TKSubAssign {
+					avrSub(AR22, AR18)
+					avrSbc(AR23, AR19)
+					avrSbc(AR24, AR20)
+					avrSbc(AR25, AR21)
+				} else if op == TKAndAssign {
+					avrAnd(AR22, AR18)
+					avrAnd(AR23, AR19)
+					avrAnd(AR24, AR20)
+					avrAnd(AR25, AR21)
+				} else if op == TKOrAssign {
+					avrOr(AR22, AR18)
+					avrOr(AR23, AR19)
+					avrOr(AR24, AR20)
+					avrOr(AR25, AR21)
+				} else if op == TKXorAssign {
+					avrEor(AR22, AR18)
+					avrEor(AR23, AR19)
+					avrEor(AR24, AR20)
+					avrEor(AR25, AR21)
+				}
+				avrPop(AR31)
+				avrPop(AR30)
+				avrStoreAToZ(lty)
+			}
+		}
+		return
+	}
+	if k == NKIncDec {
+		lhs := s.a
+		lty := f.typeOf(lhs)
+		f.emitAddrToZ(lhs)
+		avrPush(AR30)
+		avrPush(AR31)
+		avrLoadZToA(lty)
+		if s.op == TKInc {
+			avrSubi(AR22, 0xFF)
+			avrSbci(AR23, 0xFF)
+			avrSbci(AR24, 0xFF)
+			avrSbci(AR25, 0xFF)
+		} else {
+			avrSubi(AR22, 1)
+			avrSbci(AR23, 0)
+			avrSbci(AR24, 0)
+			avrSbci(AR25, 0)
+		}
+		avrPop(AR31)
+		avrPop(AR30)
+		avrStoreAToZ(lty)
+		return
+	}
+	if k == NKIf {
+		if s.a != 0 {
+			f.emitStmt(s.a)
+		}
+		elseLbl := avrNewLabel()
+		endLbl := avrNewLabel()
+		f.emitScalarToA(s.b)
+		avrMov(AR16, AR22)
+		avrOr(AR16, AR23)
+		avrOr(AR16, AR24)
+		avrOr(AR16, AR25)
+		avrJeq(elseLbl)
+		f.emitBlock(s.c)
+		if s.d != 0 {
+			avrJmp(endLbl)
+		}
+		avrBindLabel(elseLbl)
+		if s.d != 0 {
+			f.emitStmt(s.d)
+			avrBindLabel(endLbl)
+		}
+		return
+	}
+	if k == NKFor {
+		if s.a != 0 {
+			f.emitStmt(s.a)
+		}
+		condLbl := avrNewLabel()
+		postLbl := avrNewLabel()
+		endLbl := avrNewLabel()
+		if usize(f.nLoops) < MaxFnLoops {
+			f.loops[f.nLoops] = LoopCtx{breakLbl: endLbl, contLbl: postLbl}
+			f.nLoops++
+		}
+		avrBindLabel(condLbl)
+		if s.b != 0 {
+			f.emitScalarToA(s.b)
+			avrMov(AR16, AR22)
+			avrOr(AR16, AR23)
+			avrOr(AR16, AR24)
+			avrOr(AR16, AR25)
+			avrJeq(endLbl)
+		}
+		f.emitBlock(s.d)
+		avrBindLabel(postLbl)
+		if s.c != 0 {
+			f.emitStmt(s.c)
+		}
+		avrJmp(condLbl)
+		avrBindLabel(endLbl)
+		if f.nLoops > 0 {
+			f.nLoops--
+		}
+		return
+	}
+	if k == NKBreak {
+		if f.nLoops > 0 {
+			avrJmp(f.loops[f.nLoops-1].breakLbl)
+		}
+		return
+	}
+	if k == NKContinue {
+		if f.nLoops > 0 {
+			avrJmp(f.loops[f.nLoops-1].contLbl)
+		}
+		return
+	}
+	if k == NKReturn {
+		for i := u32(0); i < s.b && i < f.nResults; i++ {
+			f.emitExprToSlot(listPool[s.a+i], u32(f.abi.retOffs[i]), true, f.results[i])
+		}
+		avrJmp(f.epilogueLbl)
+		return
+	}
+	if k == NKScope {
+		avrFiberEnabled = true
+		sym := nodeSym[sn]
+		if sym != 0 && s.b != 0 {
+			if off, isArg, ok := f.findVar(sym); ok {
+				f.emitExprToSlot(s.b, off, isArg, f.symType(sym))
+			}
+		}
+		f.emitBlock(s.c)
+		avrCall(avrLblFiberJoin)
+		return
+	}
+}
+
+func (f *AvrFnGen) emitCallOrDiscard(en u32) with Div {
+	if en == 0 {
+		return
+	}
+	if nodes[en].kind == NKCall {
+		f.emitCall(en, 0, false, false)
+	} else {
+		f.emitScalarToA(en)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Function & Program Codegen
+
+func avrEmitMonoFunc(mi u32) with Div {
+	it := monoItems[mi]
+	var f AvrFnGen
+	f.monoIdx = mi
+	f.funcSym = it.funcSym
+	f.litNode = it.litNode
+	f.isMain = it.funcSym == mainFuncSym && it.funcSym != 0
+	f.nTP = it.tpCount
+	for i := u32(0); i < it.tpCount && i < 16; i++ {
+		f.tpSyms[i] = typeList[it.tpStart+i]
+		f.targs[i] = typeList[it.taStart+i]
+	}
+	f.epilogueLbl = avrNewLabel()
+
+	var bodyNode u32 = 0
+	var sigNode u32 = 0
+	var recvNode u32 = 0
+	var sigTy u32 = 0
+	if it.litNode != 0 {
+		ln := nodes[it.litNode]
+		sigNode = ln.a
+		bodyNode = ln.b
+		sigTy = f.typeOf(it.litNode)
+	} else {
+		dn := syms[it.funcSym].declNode
+		recvNode = nodes[dn].b
+		sigNode = nodes[dn].c
+		bodyNode = nodes[dn].d
+		sigTy = f.subst(syms[it.funcSym].typeID)
+	}
+	if bodyNode == 0 || sigTy == 0 {
+		return
+	}
+	sig := types[sigTy]
+	if recvNode != 0 {
+		f.recvType = f.subst(nodeType[recvNode])
+	}
+	f.nParams = sig.b
+	for i := u32(0); i < sig.b && i < 32; i++ {
+		f.params[i] = f.subst(typeList[sig.a+i])
+	}
+	f.nResults = sig.d
+	for i := u32(0); i < sig.d && i < 16; i++ {
+		f.results[i] = f.subst(typeList[sig.c+i])
+	}
+	f.abi = computeCallABI(f.recvType, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+
+	if recvNode != 0 && nodeSym[recvNode] != 0 {
+		f.setVar(nodeSym[recvNode], u32(f.abi.recvOff), true)
+	}
+	sn := nodes[sigNode]
+	for i := u32(0); i < sn.d && i < 32; i++ {
+		psym := nodeSym[listPool[sn.c+i]]
+		if psym != 0 {
+			f.setVar(psym, u32(f.abi.argOffs[i]), true)
+		}
+	}
+
+	if it.litNode != 0 && litCapCount[it.litNode] > 0 {
+		f.envSaveOff = f.allocLocal(2)
+		f.hasEnvSave = true
+		cs := litCapStart[it.litNode]
+		cc := litCapCount[it.litNode]
+		for i := u32(0); i < cc && i < 64; i++ {
+			f.capSyms[f.nCaps] = capPool[cs+i]
+			f.capOffs[f.nCaps] = i * 2
+			f.nCaps++
+		}
+	}
+
+	f.prescanBlock(bodyNode)
+
+	avrBindLabel(avrGetMonoLbl(mi))
+	avrPush(AR14)
+	avrPush(AR15)
+	avrPush(AR28)
+	avrPush(AR29)
+
+	avrIn(AR14, AVRIoSPL)
+	avrIn(AR15, AVRIoSPH)
+	avrLdi(AR16, 7)
+	avrAdd(AR14, AR16)
+	avrAdc(AR15, AR1)
+
+	prolSubPos := avrPos
+	avrIn(AR28, AVRIoSPL)
+	avrIn(AR29, AVRIoSPH)
+	avrSubi(AR28, 0)
+	avrSbci(AR29, 0)
+	avrCli()
+	avrOut(AVRIoSPH, AR29)
+	avrOut(AVRIoSPL, AR28)
+	avrSei()
+	avrAdiw(28, 1)
+
+	if f.hasEnvSave {
+		avrMovw(AR22, AR12)
+		avrStoreAToSlot(f.envSaveOff, false, TYU16)
+	}
+
+	f.emitBlock(bodyNode)
+
+	avrBindLabel(f.epilogueLbl)
+	frameBytes := f.frameUsed
+	lo := u8(frameBytes & 0xFF)
+	hi := u8((frameBytes >> 8) & 0xFF)
+	wSubi := u16(0x5000) | (u16(lo&0xF0) << 4) | (u16(AR28&0x0F) << 4) | u16(lo&0x0F)
+	wSbci := u16(0x4000) | (u16(hi&0xF0) << 4) | (u16(AR29&0x0F) << 4) | u16(hi&0x0F)
+	avrFlashBuf[usize(prolSubPos+4)] = byte(wSubi & 0xFF)
+	avrFlashBuf[usize(prolSubPos+5)] = byte((wSubi >> 8) & 0xFF)
+	avrFlashBuf[usize(prolSubPos+6)] = byte(wSbci & 0xFF)
+	avrFlashBuf[usize(prolSubPos+7)] = byte((wSbci >> 8) & 0xFF)
+
+	avrAddSP(frameBytes)
+	avrPop(AR29)
+	avrPop(AR28)
+	avrPop(AR15)
+	avrPop(AR14)
+	avrRet()
+
+	avrStaticStack += frameBytes + 16
+}
+
+func generateAVR() bool with Div {
+	codegenInit()
+	avrInit()
+	for i := usize(0); i < MaxMonoItems; i++ {
+		avrMonoLbl[i] = 0
+		avrMonoEmitted[i] = false
+	}
+	for i := usize(0); i < MaxSyms; i++ {
+		avrGlobalAddr[i] = 0
+		avrGlobalInit[i] = false
+	}
+	avrStaticStack = 0
+
+	if rootPkgID >= pkgCount {
+		return false
+	}
+	mainFuncSym = lookupPkgSym(rootPkgID, internStr("main"))
+	if mainFuncSym == 0 {
+		addDiagStr(E2001, 0, 0, "AVR target requires a `main` function")
+		return false
+	}
+	var emptyTA [0]u32
+	mainMono := requestFunc(mainFuncSym, emptyTA[:])
+	mainLbl := avrGetMonoLbl(mainMono)
+
+	avrEmitVectorTableAndRuntime(mainLbl)
+
+	var idx u32 = 0
+	for step := u32(0); step < MaxMonoItems; step++ {
+		if idx >= monoCount {
+			break
+		}
+		if !avrMonoEmitted[idx] {
+			avrMonoEmitted[idx] = true
+			avrEmitMonoFunc(idx)
+		}
+		idx++
+	}
+
+	if avrFiberEnabled {
+		avrFiberStkBase = avrAllocBss((AVRMaxFibers - 1) * AVRFiberStackSz)
+	} else {
+		avrFiberStkBase = u16(avrSramNext)
+	}
+	avrEmitFiberSpawnRuntime()
+
+	if avrPos > AVRFlashMaxBytes {
+		addDiagStr(E4001, 0, 0, "ATmega32U4 Flash overflow: firmware exceeds 28 KiB (28672 B) usable Flash")
+		return false
+	}
+	sramStatic := avrSramNext - AVRSramBase
+	if sramStatic+128 > AVRSramTotal {
+		addDiagStr(E4001, 0, 0, "ATmega32U4 SRAM overflow: globals + fiber stacks exceed 2.5 KiB (2560 B) SRAM")
+		return false
+	}
+
+	if !avrPatchFixups() {
+		addDiagStr(E4001, 0, 0, "AVR branch/call fixup failed (offset out of range or unbound label)")
+		return false
+	}
+	return avrBuildIntelHex()
+}
