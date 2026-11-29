@@ -901,6 +901,203 @@ _fc_rt_sim_get_faults:
     ret
 
 # ---------------------------------------------------------------------------
+# Live Native Hot-Reload Patch Loader (Phase 5)
+# _fc_rt_hot_apply(%rdi = path_ptr, %rsi = path_len) -> %rax (nPatched or -1)
+# Binary format (.fcpatch):
+#   Header (24 bytes): magic(u32="FCHP"), ver(u32=1), codeSz(u32), roSz(u32), nRelocs(u32), nExports(u32)
+#   codeBytes[codeSz], rodataBytes[roSz]
+#   relocs[nRelocs]   : { patchOff(u32), kind(u32), target(u64) } (16 bytes each)
+#   exports[nExports] : { slotAddr(u64), codeOff(u32), pad(u32) } (16 bytes each)
+.global _fc_rt_hot_apply
+_fc_rt_hot_apply:
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $560, %rsp              # [0..511]=cstr path, [512..535]=header(24B), [536..551]=rec(16B)
+    cmpq    $510, %rsi
+    ja      .L_hot_fail
+    xorq    %rcx, %rcx
+.L_hot_cp:
+    cmpq    %rsi, %rcx
+    jae     .L_hot_cp_done
+    movb    (%rdi, %rcx), %al
+    movb    %al, (%rsp, %rcx)
+    incq    %rcx
+    jmp     .L_hot_cp
+.L_hot_cp_done:
+    movb    $0, (%rsp, %rsi)
+    # openat(AT_FDCWD=-100, path, O_RDONLY=0, 0)
+    movq    $SYS_openat, %rax
+    movq    $-100, %rdi
+    movq    %rsp, %rsi
+    xorq    %rdx, %rdx
+    xorq    %r10, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_hot_fail
+    movq    %rax, %rbx              # %rbx = fd
+    # read 24-byte header into 512(%rsp)
+    movq    $SYS_read, %rax
+    movq    %rbx, %rdi
+    leaq    512(%rsp), %rsi
+    movq    $24, %rdx
+    syscall
+    cmpq    $24, %rax
+    jne     .L_hot_close_fail
+    # verify magic == 0x50484346 ("FCHP")
+    movl    512(%rsp), %eax
+    cmpl    $0x50484346, %eax
+    jne     .L_hot_close_fail
+    # codeSz -> %r12, roSz -> %r13
+    movl    520(%rsp), %r12d
+    movl    524(%rsp), %r13d
+    # roBase = align4k(codeSz) -> %r14
+    movq    %r12, %r14
+    addq    $4095, %r14
+    andq    $-4096, %r14
+    testq   %r14, %r14
+    jnz     .L_hot_ro_ok
+    movq    $4096, %r14
+.L_hot_ro_ok:
+    # mapSz = roBase + align4k(roSz) -> %rsi
+    movq    %r13, %rax
+    addq    $4095, %rax
+    andq    $-4096, %rax
+    addq    %r14, %rax
+    movq    %rax, %rsi
+    # mmap(hint=0x20000000 + seq*0x100000, mapSz, RWX=7, MAP_PRIVATE|MAP_ANON=0x22, -1, 0)
+    movq    _fc_hot_seq(%rip), %rcx
+    incq    _fc_hot_seq(%rip)
+    shlq    $20, %rcx
+    movq    $0x20000000, %rdi
+    addq    %rcx, %rdi
+    movq    $SYS_mmap, %rax
+    movq    $7, %rdx
+    movq    $0x22, %r10
+    movq    $-1, %r8
+    xorq    %r9, %r9
+    syscall
+    cmpq    $-4095, %rax
+    jae     .L_hot_close_fail
+    movq    %rax, %r15              # %r15 = patchBase
+    # read codeSz bytes into patchBase (loop for full read)
+    xorq    %rcx, %rcx
+.L_hot_rd_code:
+    cmpq    %r12, %rcx
+    jae     .L_hot_rd_ro_init
+    movq    $SYS_read, %rax
+    movq    %rbx, %rdi
+    leaq    (%r15, %rcx), %rsi
+    movq    %r12, %rdx
+    subq    %rcx, %rdx
+    pushq   %rcx
+    syscall
+    popq    %rcx
+    testq   %rax, %rax
+    jle     .L_hot_close_fail
+    addq    %rax, %rcx
+    jmp     .L_hot_rd_code
+.L_hot_rd_ro_init:
+    xorq    %rcx, %rcx
+.L_hot_rd_ro:
+    cmpq    %r13, %rcx
+    jae     .L_hot_relocs
+    movq    $SYS_read, %rax
+    movq    %rbx, %rdi
+    leaq    (%r15, %r14), %rsi
+    addq    %rcx, %rsi
+    movq    %r13, %rdx
+    subq    %rcx, %rdx
+    pushq   %rcx
+    syscall
+    popq    %rcx
+    testq   %rax, %rax
+    jle     .L_hot_close_fail
+    addq    %rax, %rcx
+    jmp     .L_hot_rd_ro
+.L_hot_relocs:
+    # %r12 = nRelocs loop counter
+    movl    528(%rsp), %r12d
+.L_hot_rel_loop:
+    testq   %r12, %r12
+    jz      .L_hot_exports
+    movq    $SYS_read, %rax
+    movq    %rbx, %rdi
+    leaq    536(%rsp), %rsi
+    movq    $16, %rdx
+    syscall
+    cmpq    $16, %rax
+    jne     .L_hot_close_fail
+    movl    536(%rsp), %ecx         # patchOff
+    movl    540(%rsp), %edx         # kind
+    movq    544(%rsp), %rax         # target / localOff
+    cmpl    $1, %edx
+    je      .L_hot_rel_apply
+    cmpl    $2, %edx
+    je      .L_hot_rel_ro
+    # kind == 3: local code offset
+    addq    %r15, %rax
+    jmp     .L_hot_rel_apply
+.L_hot_rel_ro:
+    addq    %r15, %rax
+    addq    %r14, %rax
+.L_hot_rel_apply:
+    # disp32 = target - (patchBase + patchOff)
+    leaq    (%r15, %rcx), %rsi
+    subq    %rsi, %rax
+    movl    %eax, (%rsi)
+    decq    %r12
+    jmp     .L_hot_rel_loop
+.L_hot_exports:
+    # %r12 = nExports, %r13 = applied count
+    movl    532(%rsp), %r12d
+    xorq    %r13, %r13
+.L_hot_exp_loop:
+    testq   %r12, %r12
+    jz      .L_hot_done
+    movq    $SYS_read, %rax
+    movq    %rbx, %rdi
+    leaq    536(%rsp), %rsi
+    movq    $16, %rdx
+    syscall
+    cmpq    $16, %rax
+    jne     .L_hot_close_fail
+    movq    536(%rsp), %rcx         # slotAddr in _fc_hot_tbl
+    movl    544(%rsp), %eax         # codeOff
+    addq    %r15, %rax              # newFnPtr = patchBase + codeOff
+    movq    %rax, (%rcx)            # atomic 8-byte aligned swap on x86_64!
+    incq    %r13
+    decq    %r12
+    jmp     .L_hot_exp_loop
+.L_hot_done:
+    movq    $SYS_close, %rax
+    movq    %rbx, %rdi
+    syscall
+    movq    %r13, %rax
+    addq    $560, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+.L_hot_close_fail:
+    movq    $SYS_close, %rax
+    movq    %rbx, %rdi
+    syscall
+.L_hot_fail:
+    movq    $-1, %rax
+    addq    $560, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+
+# ---------------------------------------------------------------------------
 # Ambient Structured Cancellation (zero-heap, per-fiber %fs:0 + main fallback)
 # Fiber descriptor offsets: +88 = ambient_state (u64), +96 = ambient_deadline (u64)
 
@@ -1891,6 +2088,7 @@ _fc_sim_chaos_permille: .skip 8
 _fc_sim_latency_ns:     .skip 8
 _fc_sim_net_ops:        .skip 8
 _fc_sim_fault_count:    .skip 8
+_fc_hot_seq:            .skip 8
 _fc_term_saved:    .skip 8
 _fc_term_orig:     .skip 64
 _fc_str_arena_pos: .skip 8

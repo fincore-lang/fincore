@@ -853,6 +853,11 @@ _fc_rt_sim_get_faults:
     movq    _fc_sim_fault_count(%rip), %rax
     ret
 
+.global _fc_rt_hot_apply
+_fc_rt_hot_apply:
+    movq    $-1, %rax
+    ret
+
 # _fc_rt_clock_now() -> %rax = monotonic ns
 .global _fc_rt_clock_now
 _fc_rt_clock_now:

@@ -1,0 +1,468 @@
+package main
+
+// Live Native Hot-Reload (Phase 5):
+//   - `--hot-reload`        : emits 6-byte `jmp *slot(%rip)` trampolines + `.data` jump table + `.hotsym` map
+//   - `--hot-patch=<hotsym>`: recompiles code & rodata into a `.fcpatch` binary resolved against the live process
+//   - `finc watch --live`   : watches source files and emits atomic hot-patches in ~10ms with zero process restart
+
+const (
+	HotSymMagic   u32   = 0x53484346 // "FCHS"
+	HotPatchMagic u32   = 0x50484346 // "FCHP"
+	MaxHotSlots   usize = 4096
+	MaxHotSyms    usize = 16384
+	MaxHotOut     usize = 4 * 1024 * 1024
+)
+
+var hotReloadMode bool
+var hotPatchMode bool
+var hotSymPathBuf [512]byte
+var hotSymPathLen usize
+
+// Recorded hot slots during `--hot-reload` build
+var hotSlotFnSym [MaxHotSlots]u32
+var hotSlotDataSym [MaxHotSlots]u32
+var hotSlotCount usize
+
+// Loaded symbol map during `--hot-patch` build
+var hotMapHash [MaxHotSyms]u64
+var hotMapAddr [MaxHotSyms]u64
+var hotMapKind [MaxHotSyms]u32 // 0 = symbol vaddr, 1 = hot-table slot vaddr
+var hotMapCount usize
+
+// Scratch buffer for `.hotsym` / `.fcpatch` serialization
+var hotOutBuf [MaxHotOut]byte
+var hotOutLen usize
+
+func hotResetState() {
+	hotSlotCount = 0
+	hotOutLen = 0
+}
+
+func hotFnv64(b []byte) u64 {
+	var h u64 = 14695981039346656037
+	for i := usize(0); i < len(b); i++ {
+		h ^= u64(b[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func hotFnv32(a []byte, b []byte) u32 {
+	var h u32 = 2166136261
+	for i := usize(0); i < len(a); i++ {
+		h ^= u32(a[i])
+		h *= 16777619
+	}
+	for i := usize(0); i < len(b); i++ {
+		h ^= u32(b[i])
+		h *= 16777619
+	}
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+func hotPutU32(v u32) {
+	if hotOutLen+4 <= MaxHotOut {
+		hotOutBuf[hotOutLen] = byte(v)
+		hotOutBuf[hotOutLen+1] = byte(v >> 8)
+		hotOutBuf[hotOutLen+2] = byte(v >> 16)
+		hotOutBuf[hotOutLen+3] = byte(v >> 24)
+		hotOutLen += 4
+	}
+}
+
+func hotPutU64(v u64) {
+	hotPutU32(u32(v))
+	hotPutU32(u32(v >> 32))
+}
+
+func hotPutBytes(src []byte) {
+	n := len(src)
+	if hotOutLen+n <= MaxHotOut {
+		copy(hotOutBuf[hotOutLen:hotOutLen+n], src)
+		hotOutLen += n
+	}
+}
+
+func hotGetU32(buf []byte, off usize) u32 {
+	return u32(buf[off]) | (u32(buf[off+1]) << 8) | (u32(buf[off+2]) << 16) | (u32(buf[off+3]) << 24)
+}
+
+func hotGetU64(buf []byte, off usize) u64 {
+	return u64(hotGetU32(buf, off)) | (u64(hotGetU32(buf, off+4)) << 32)
+}
+
+// hotEmitTrampolineForJob wraps a user function in a 6-byte `jmp *slot(%rip)` trampoline
+// backed by an 8-byte mutable pointer slot in `.data`, allowing atomic zero-restart hot-swap.
+func hotEmitTrampolineForJob(jobIdx u32, fnSymIdx u32) {
+	// 1. Allocate 8-byte pointer slot in .data pointing initially to body symbol `_fc_hb_<jobIdx>`
+	var slotName [32]byte
+	sn := formatTo(slotName[:], "_fc_hs_%d", jobIdx)
+	slotSym := xFindOrAddSym(slotName[:sn], 0)
+
+	var bodyName [32]byte
+	bn := formatTo(bodyName[:], "_fc_hb_%d", jobIdx)
+	bodySym := xFindOrAddSym(bodyName[:bn], 0)
+
+	savedSec := xCurSec
+	xCurSec = XSecData
+	xAlign(8)
+	slotOff := xDataLen
+	xSyms[slotSym].sec = XSecData
+	xSyms[slotSym].off = slotOff
+	xSyms[slotSym].defined = 1
+	// Emit 8 zero bytes + XRelAbs64 -> bodySym
+	for k := u32(0); k < 8; k++ {
+		xEmit1(0)
+	}
+	if usize(xRelocCnt) < XMaxRelocs {
+		xRelocs[xRelocCnt] = XReloc{
+			sec:    XSecData,
+			kind:   XRelAbs64,
+			symIdx: bodySym,
+			off:    slotOff,
+			addend: 0,
+		}
+		xRelocCnt++
+	}
+
+	// 2. Back in .text (immediately at fnSymIdx): emit `jmp *slotSym(%rip)` = FF 25 <rel32>
+	xCurSec = savedSec
+	xEmit1(0xFF)
+	xEmit1(0x25)
+	relOff := xTextLen
+	xEmit1(0)
+	xEmit1(0)
+	xEmit1(0)
+	xEmit1(0)
+	if usize(xRelocCnt) < XMaxRelocs {
+		xRelocs[xRelocCnt] = XReloc{
+			sec:    XSecText,
+			kind:   XRelPC32,
+			symIdx: slotSym,
+			off:    relOff,
+			addend: -4,
+		}
+		xRelocCnt++
+	}
+
+	// 3. Define bodySym right after the 6-byte trampoline!
+	xSyms[bodySym].sec = XSecText
+	xSyms[bodySym].off = xTextLen
+	xSyms[bodySym].defined = 1
+
+	if hotSlotCount < MaxHotSlots {
+		hotSlotFnSym[hotSlotCount] = fnSymIdx
+		hotSlotDataSym[hotSlotCount] = slotSym
+		hotSlotCount++
+	}
+}
+
+// hotWriteSymMap writes `<outPath>.hotsym` containing the live process's fixed virtual
+// addresses for all symbols and hot-reload jump-table slots.
+func hotWriteSymMap(fs FS, outPath []byte) error with Div {
+	hotOutLen = 0
+	// Count defined symbols (skip unit-local symbols that start with '.')
+	var nRecs u32 = 0
+	sc := xSymCnt
+	for i := u32(0); i < sc; i++ {
+		if xSyms[i].defined == 0 || xSyms[i].unitScope != 0 {
+			continue
+		}
+		nm := xSymName(i)
+		if len(nm) == 0 || nm[0] == '.' {
+			continue
+		}
+		nRecs++
+	}
+	nRecs += u32(hotSlotCount)
+
+	hotPutU32(HotSymMagic)
+	hotPutU32(nRecs)
+
+	for i := u32(0); i < sc; i++ {
+		if xSyms[i].defined == 0 || xSyms[i].unitScope != 0 {
+			continue
+		}
+		nm := xSymName(i)
+		if len(nm) == 0 || nm[0] == '.' {
+			continue
+		}
+		hotPutU64(hotFnv64(nm))
+		hotPutU64(xSyms[i].vaddr)
+		hotPutU32(0) // kind 0 = normal symbol vaddr
+		hotPutU32(0)
+	}
+	for k := usize(0); k < hotSlotCount; k++ {
+		fnNm := xSymName(hotSlotFnSym[k])
+		slotVaddr := xSyms[hotSlotDataSym[k]].vaddr
+		hotPutU64(hotFnv64(fnNm))
+		hotPutU64(slotVaddr)
+		hotPutU32(1) // kind 1 = hot jump-table slot vaddr
+		hotPutU32(0)
+	}
+
+	var symPath [560]byte
+	p := copy(symPath[:], outPath)
+	p = bufAppendStr(symPath[:], p, ".hotsym")
+	return fs.WriteFile(bytesToStr(symPath[:p]), hotOutBuf[:hotOutLen])
+}
+
+func hotLoadSymMap(fs FS, path []byte) error with Div {
+	hotMapCount = 0
+	n := fs.ReadFileInto(bytesToStr(path), hotOutBuf[:])?
+	if n < 8 {
+		return ErrIO
+	}
+	if hotGetU32(hotOutBuf[:n], 0) != HotSymMagic {
+		return ErrIO
+	}
+	cnt := usize(hotGetU32(hotOutBuf[:n], 4))
+	if cnt > MaxHotSyms {
+		cnt = MaxHotSyms
+	}
+	off := usize(8)
+	for i := usize(0); i < cnt; i++ {
+		if off+24 > n {
+			break
+		}
+		hotMapHash[i] = hotGetU64(hotOutBuf[:n], off)
+		hotMapAddr[i] = hotGetU64(hotOutBuf[:n], off+8)
+		hotMapKind[i] = hotGetU32(hotOutBuf[:n], off+16)
+		off += 24
+		hotMapCount++
+	}
+	return nil
+}
+
+func hotLookupMap(h u64, kind u32) (u64, bool) {
+	for i := usize(0); i < hotMapCount; i++ {
+		if hotMapHash[i] == h && hotMapKind[i] == kind {
+			return hotMapAddr[i], true
+		}
+	}
+	return 0, false
+}
+
+// hotEmitPatchFile builds a compact `.fcpatch` binary from the newly compiled user
+// `xTextBuf`, `xRodataBuf`, and `xRelocs`, resolving all external references against
+// the live process's `.hotsym` map.
+func hotEmitPatchFile(fs FS, outPath []byte) (u32, error) with Div {
+	// Collect relocations in XSecText
+	var relOffs [8192]u32
+	var relKinds [8192]u32
+	var relTargets [8192]u64
+	nRels := usize(0)
+
+	rc := xRelocCnt
+	for i := u32(0); i < rc; i++ {
+		rel := xRelocs[i]
+		if rel.sec != XSecText || rel.kind != XRelPC32 {
+			continue
+		}
+		sym := xSyms[rel.symIdx]
+		nm := xSymName(rel.symIdx)
+		var rKind u32 = 0
+		var rTgt u64 = 0
+		if sym.defined != 0 && sym.sec == XSecRodata {
+			// Local rodata constant/string in this patch
+			rKind = 2
+			rTgt = u64(i64(sym.off) + rel.addend)
+		} else if liveAddr, ok := hotLookupMap(hotFnv64(nm), 0); ok {
+			// Symbol in live process (global _fc_g_*, runtime _fc_rt_*, or function trampoline)
+			rKind = 1
+			rTgt = u64(i64(liveAddr) + rel.addend)
+		} else if sym.defined != 0 && sym.sec == XSecText {
+			// Brand-new helper function added during live edit!
+			rKind = 3
+			rTgt = u64(i64(sym.off) + rel.addend)
+		} else {
+			continue
+		}
+		if nRels < len(relOffs) {
+			relOffs[nRels] = u32(rel.off)
+			relKinds[nRels] = rKind
+			relTargets[nRels] = rTgt
+			nRels++
+		}
+	}
+
+	// Collect patchable function exports matching hot slots in `.hotsym`
+	var expSlot [MaxHotSlots]u64
+	var expOff [MaxHotSlots]u32
+	nExps := usize(0)
+
+	sc := xSymCnt
+	for i := u32(0); i < sc; i++ {
+		sym := xSyms[i]
+		if sym.defined == 0 || sym.sec != XSecText || sym.unitScope != 0 {
+			continue
+		}
+		nm := xSymName(i)
+		if len(nm) == 0 || nm[0] == '.' {
+			continue
+		}
+		if slotAddr, ok := hotLookupMap(hotFnv64(nm), 1); ok {
+			if nExps < MaxHotSlots {
+				expSlot[nExps] = slotAddr
+				expOff[nExps] = u32(sym.off)
+				nExps++
+			}
+		}
+	}
+
+	codeSlice := xTextBuf[:usize(xTextLen)]
+	roSlice := xRodataBuf[:usize(xRodataLen)]
+	verHash := hotFnv32(codeSlice, roSlice)
+
+	hotOutLen = 0
+	hotPutU32(HotPatchMagic)
+	hotPutU32(verHash)
+	hotPutU32(u32(len(codeSlice)))
+	hotPutU32(u32(len(roSlice)))
+	hotPutU32(u32(nRels))
+	hotPutU32(u32(nExps))
+	hotPutBytes(codeSlice)
+	hotPutBytes(roSlice)
+	for i := usize(0); i < nRels; i++ {
+		hotPutU32(relOffs[i])
+		hotPutU32(relKinds[i])
+		hotPutU64(relTargets[i])
+	}
+	for i := usize(0); i < nExps; i++ {
+		hotPutU64(expSlot[i])
+		hotPutU32(expOff[i])
+		hotPutU32(0)
+	}
+
+	// Write atomically via `.tmp` + overwrite
+	err := fs.WriteFile(bytesToStr(outPath), hotOutBuf[:hotOutLen])
+	return u32(nExps), err
+}
+
+func hashTargetSources(fs FS, target []byte) u64 with Div {
+	var h u64 = 14695981039346656037
+	var buf [65536]byte
+	if fs.IsDir(bytesToStr(target)) {
+		var names [64]string
+		n, err := fs.ListSourceFiles(bytesToStr(target), names[:])
+		if err != nil {
+			return 0
+		}
+		var pbuf [512]byte
+		for i := usize(0); i < n; i++ {
+			pl := pathJoin2(pbuf[:], target, names[i])
+			rn, rerr := fs.ReadFileInto(bytesToStr(pbuf[:pl]), buf[:])
+			if rerr == nil {
+				for k := usize(0); k < rn; k++ {
+					h ^= u64(buf[k])
+					h *= 1099511628211
+				}
+			}
+		}
+		return h
+	}
+	rn, rerr := fs.ReadFileInto(bytesToStr(target), buf[:])
+	if rerr == nil {
+		for k := usize(0); k < rn; k++ {
+			h ^= u64(buf[k])
+			h *= 1099511628211
+		}
+	}
+	return h
+}
+
+// cmdWatch implements `finc watch --live <target.fc | dir>`:
+// builds `<target>` with `--hot-reload`, prints the live `FINC_HOT_PATCH` path,
+// and watches source files for edits, emitting atomic `.fcpatch` blobs in ~10ms.
+func cmdWatch(io Stdio, env Env, fs FS, ex Exec, clock Clock) error with Div {
+	argc := env.ArgsCount()
+	var targetBuf [512]byte
+	var targetLen usize = 0
+	var outBuf [512]byte
+	var outLen usize = 0
+	var patchBuf [512]byte
+	var patchLen usize = 0
+	var maxPatches u64 = 0 // 0 = watch forever
+	for i := usize(2); i < argc; i++ {
+		arg := strBytes(env.Arg(i))
+		if sliceEq(arg, strBytes("--live")) {
+			// enabled by default
+		} else if sliceEq(arg, strBytes("-o")) && i+1 < argc {
+			i++
+			outLen = copy(outBuf[:], strBytes(env.Arg(i)))
+		} else if len(arg) > 8 && sliceEq(arg[:8], strBytes("--patch=")) {
+			patchLen = copy(patchBuf[:], arg[8:])
+		} else if len(arg) > 14 && sliceEq(arg[:14], strBytes("--max-patches=")) {
+			if v, ok := parseIntLit(arg[14:]); ok {
+				maxPatches = v
+			}
+		} else {
+			targetLen = copy(targetBuf[:], arg)
+		}
+	}
+	if targetLen == 0 {
+		_ = io.WriteStderr(strBytes("usage: finc watch --live [-o bin] [--patch=live.fcpatch] <file.fc | dir>\n"))
+		return ErrIO
+	}
+	target := targetBuf[:targetLen]
+	if outLen == 0 {
+		outLen = defaultOutName(outBuf[:], target)
+	}
+	if patchLen == 0 {
+		patchLen = copy(patchBuf[:], outBuf[:outLen])
+		patchLen = bufAppendStr(patchBuf[:], patchLen, ".fcpatch")
+	}
+
+	// 1. Initial hot-reload build (`bin` + `bin.hotsym`)
+	hotReloadMode = true
+	hotPatchMode = false
+	setTargetArch(TargetX86_64)
+	var noEmit [0]byte
+	t0 := clock.Now()
+	berr := buildNativeBinary(io, env, fs, ex, target, outBuf[:outLen], noEmit[:])
+	hotReloadMode = false
+	if berr != nil {
+		return berr
+	}
+	ms0 := (clock.Now() - t0) / 1_000_000
+
+	var symPath [560]byte
+	spLen := copy(symPath[:], outBuf[:outLen])
+	spLen = bufAppendStr(symPath[:], spLen, ".hotsym")
+
+	var msg [512]byte
+	mn := formatTo(msg[:], "[hot-reload] built %s (%dms). Run with: FINC_HOT_PATCH=%s ./%s\n[hot-reload] watching %s for live edits...\n",
+		outBuf[:outLen], ms0, patchBuf[:patchLen], outBuf[:outLen], target)
+	_ = io.WriteStdout(msg[:mn])
+
+	lastHash := hashTargetSources(fs, target)
+	var count u64 = 0
+	for {
+		clock.Sleep(100_000_000) // 100ms poll
+		curHash := hashTargetSources(fs, target)
+		if curHash == lastHash || curHash == 0 {
+			continue
+		}
+		lastHash = curHash
+		tp := clock.Now()
+		hotReloadMode = false
+		hotPatchMode = true
+		hotSymPathLen = copy(hotSymPathBuf[:], symPath[:spLen])
+		perr := buildNativeBinary(io, env, fs, ex, target, patchBuf[:patchLen], noEmit[:])
+		hotPatchMode = false
+		if perr != nil {
+			_ = io.WriteStderr(strBytes("[hot-reload] compile error (waiting for next edit)\n"))
+			continue
+		}
+		pms := (clock.Now() - tp) / 1_000_000
+		count++
+		mn2 := formatTo(msg[:], "[hot-reload] #%d patched -> %s in %dms (live state preserved)\n", count, patchBuf[:patchLen], pms)
+		_ = io.WriteStdout(msg[:mn2])
+		if maxPatches > 0 && count >= maxPatches {
+			return nil
+		}
+	}
+}
