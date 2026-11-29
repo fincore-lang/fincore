@@ -2129,6 +2129,7 @@ _fc_rt_exec_run:
 
 # ---------------------------------------------------------------------------
 # Direct Linux Serial Port syscalls for zero-dependency `finc flash` (AVR109/Caterina)
+.section .text
 #
 # _fc_rt_serial_open(%rdi = path_ptr, %rsi = path_len, %rdx = baud_flag) -> %rax = fd or <0
 .global _fc_rt_serial_open
