@@ -348,6 +348,9 @@ func emitMonoFunc(monoIdx u32) with Div {
 		}
 	} else {
 		f.emitBlock(bodyNode)
+		if declN != 0 {
+			f.emitNodeDrops(declN)
+		}
 	}
 
 	// Flush prologue + fnBodyBuf + epilogue into textBuf!
@@ -767,11 +770,92 @@ func (f *FnGen) emitFinishedFunc() with Div {
 // ---------------------------------------------------------------------------
 // Statement code generation
 
+func (f *FnGen) emitNodeDrops(nodeID u32) with Div {
+	if nodeID == 0 || nodeDropCount[nodeID] == 0 {
+		return
+	}
+	start := nodeDropStart[nodeID]
+	cnt := nodeDropCount[nodeID]
+	for i := u32(0); i < cnt; i++ {
+		sym := dropPool[start+i]
+		off, ok := f.findVarOff(sym)
+		if !ok {
+			continue
+		}
+		ty := f.symType(sym)
+		u := under(ty)
+		if u == TYConn || u == TYListener {
+			skip := freshLabel()
+			em("    movq ")
+			emI(off)
+			em("(%rbp), %rdi\n    testq %rdi, %rdi\n    jle ")
+			emLbl("drps", skip)
+			em("\n    call _fc_rt_close_fd\n")
+			emLbl("drps", skip)
+			em(":\n")
+		} else if u == TYCancelFunc {
+			skip := freshLabel()
+			em("    movq ")
+			emI(off)
+			em("(%rbp), %rax\n    testq %rax, %rax\n    jz ")
+			emLbl("drps", skip)
+			em("\n    movq ")
+			emI(off + 8)
+			em("(%rbp), %r12\n    call *%rax\n")
+			emLbl("drps", skip)
+			em(":\n")
+		} else if msym, hasDrop := lookupDropMethod(ty); hasDrop {
+			var targs [16]u32
+			var nt u32 = 0
+			dn := syms[msym].declNode
+			if types[ty].kind == TKindNamed && types[ty].d > 0 && dn != 0 && nodeInstCount[dn] > 0 {
+				nt = types[ty].d
+				for ti := u32(0); ti < nt && ti < 16; ti++ {
+					targs[ti] = typeList[types[ty].c+ti]
+				}
+			}
+			mi := requestFunc(msym, targs[:usize(nt)])
+			needPtr := (syms[msym].flags & 8) != 0
+			var recvTy u32 = ty
+			if needPtr {
+				recvTy = makePtrType(ty)
+			}
+			var empty [1]u32
+			abi := computeCallABI(recvTy, empty[:0], empty[:0])
+			memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
+			if abi.totalSize > 0 {
+				em("    subq $")
+				emU(abi.totalSize)
+				em(", %rsp\n")
+			}
+			if needPtr {
+				em("    leaq ")
+				emI(off)
+				em("(%rbp), %rax\n    movq %rax, ")
+				emU(abi.recvOff)
+				em("(%rsp)\n")
+			} else {
+				rsz, _ := layoutOf(ty)
+				f.emitCopyFrameToRSP(abi.recvOff, off, rsz)
+			}
+			em("    xorq %r12, %r12\n    call ")
+			emitMonoItemLabel(SecFnBody, mi)
+			em("\n")
+			if abi.totalSize > 0 {
+				em("    addq $")
+				emU(abi.totalSize)
+				em(", %rsp\n")
+			}
+		}
+	}
+}
+
 func (f *FnGen) emitBlock(blkNode u32) with Div {
 	b := nodes[blkNode]
 	for i := u32(0); i < b.b; i++ {
 		f.emitStmt(listPool[b.a+i])
 	}
+	f.emitNodeDrops(blkNode)
 }
 
 func (f *FnGen) emitScopeCleanupTo(targetDepth u32) with Div {
@@ -917,6 +1001,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		}
 		emLbl("endif", endLbl)
 		em(":\n")
+		f.emitNodeDrops(sn)
 		return
 	}
 	if s.kind == NKFor {
@@ -949,12 +1034,14 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		em("\n")
 		emLbl("fend", endLbl)
 		em(":\n")
+		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
 			f.nLoops--
 		}
 		return
 	}
 	if s.kind == NKBreak {
+		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
 			lp := f.loops[f.nLoops-1]
 			f.emitScopeCleanupTo(lp.scopeDepth)
@@ -965,6 +1052,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		return
 	}
 	if s.kind == NKContinue {
+		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
 			lp := f.loops[f.nLoops-1]
 			f.emitScopeCleanupTo(lp.scopeDepth)
@@ -976,6 +1064,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 	}
 	if s.kind == NKUnsafeBlock {
 		f.emitBlock(s.a)
+		f.emitNodeDrops(sn)
 		return
 	}
 	if s.kind == NKCancelScope {
@@ -1007,6 +1096,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 			f.nActiveScope++
 		}
 		f.emitBlock(s.b)
+		f.emitNodeDrops(sn)
 		f.emitScopeCleanupTo(savedDepth)
 		f.nActiveScope = savedDepth
 		return
@@ -1030,6 +1120,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 			f.nActiveScope++
 		}
 		f.emitBlock(s.c)
+		f.emitNodeDrops(sn)
 		f.emitScopeCleanupTo(savedDepth)
 		f.nActiveScope = savedDepth
 		return
@@ -1078,6 +1169,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 				f.emitExprTo(listPool[s.a+i], 16+i64(f.abi.retOffs[i]), f.results[i])
 			}
 		}
+		f.emitNodeDrops(sn)
 		em("    jmp ")
 		emLbl("epi", f.epilogueLbl)
 		em("\n")
@@ -1324,7 +1416,8 @@ func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) with Div 
 
 	endLbl := freshLabel()
 	for i := u32(0); i < n.c; i++ {
-		arm := nodes[listPool[n.b+i]]
+		armNode := listPool[n.b+i]
+		arm := nodes[armNode]
 		bodyLbl := freshLabel()
 		nextLbl := freshLabel()
 		f.emitMatchPatCheck(arm.a, scrutOff, st, su, bodyLbl, nextLbl)
@@ -1340,6 +1433,7 @@ func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) with Div 
 				f.emitStmt(arm.b)
 			}
 		}
+		f.emitNodeDrops(armNode)
 		em("    jmp ")
 		emLbl("mend", endLbl)
 		em("\n")

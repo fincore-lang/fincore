@@ -1517,6 +1517,7 @@ func (f *ThFnGen) emitTryTo(en u32, dstOff u32, wantTy u32, discard bool) with D
 			thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0]))
 			thEmitZeroAddr(0, rsz)
 		}
+		f.emitNodeDrops(en)
 		thB(f.epilogueLbl)
 		thBindLabel(okLbl)
 		if !discard {
@@ -1563,6 +1564,7 @@ func (f *ThFnGen) emitTryTo(en u32, dstOff u32, wantTy u32, discard bool) with D
 			thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0])+dstErrPo)
 			thEmitCopyLocalToReg(0, tmpOff+srcErrPo, esz)
 		}
+		f.emitNodeDrops(en)
 		thB(f.epilogueLbl)
 		thBindLabel(okLbl)
 		if !discard {
@@ -1586,7 +1588,8 @@ func (f *ThFnGen) emitMatch(mn u32, isExpr bool, dstOff u32, wantTy u32) with Di
 	f.emitExprTo(n.a, scrutOff, st)
 	endLbl := thNewLabel()
 	for i := u32(0); i < n.c; i++ {
-		arm := nodes[listPool[n.b+i]]
+		armNode := listPool[n.b+i]
+		arm := nodes[armNode]
 		nextLbl := thNewLabel()
 		f.emitMatchPatCheck(arm.a, scrutOff, st, su, nextLbl)
 		if isExpr {
@@ -1598,6 +1601,7 @@ func (f *ThFnGen) emitMatch(mn u32, isExpr bool, dstOff u32, wantTy u32) with Di
 				f.emitStmt(arm.b)
 			}
 		}
+		f.emitNodeDrops(armNode)
 		thB(endLbl)
 		thBindLabel(nextLbl)
 	}
@@ -1655,12 +1659,93 @@ func (f *ThFnGen) emitMatchPatCheck(pn u32, scrutOff u32, st u32, su u32, failLb
 // ---------------------------------------------------------------------------
 // Statement Codegen
 
+func (f *ThFnGen) emitNodeDrops(nodeID u32) with Div {
+	if nodeID == 0 || nodeDropCount[nodeID] == 0 {
+		return
+	}
+	start := nodeDropStart[nodeID]
+	cnt := nodeDropCount[nodeID]
+	for i := u32(0); i < cnt; i++ {
+		sym := dropPool[start+i]
+		off, isArg, ok := f.findVar(sym)
+		if !ok {
+			continue
+		}
+		ty := f.symType(sym)
+		if msym, hasDrop := lookupDropMethod(ty); hasDrop {
+			var targs [16]u32
+			var nt u32 = 0
+			dn := syms[msym].declNode
+			if types[ty].kind == TKindNamed && types[ty].d > 0 && dn != 0 && nodeInstCount[dn] > 0 {
+				nt = types[ty].d
+				for ti := u32(0); ti < nt && ti < 16; ti++ {
+					targs[ti] = typeList[types[ty].c+ti]
+				}
+			}
+			mi := requestFunc(msym, targs[:usize(nt)])
+			needPtr := (syms[msym].flags & 8) != 0
+			var recvTy u32 = ty
+			if needPtr {
+				recvTy = makePtrType(ty)
+			}
+			var empty [1]u32
+			abi := computeCallABI(recvTy, empty[:0], empty[:0])
+			memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
+			if abi.totalSize > 0 {
+				thSubSP(u32(abi.totalSize))
+			}
+			if needPtr {
+				if isArg {
+					thBaseAddr(0, 5, off)
+				} else {
+					thBaseAddr(0, 7, off)
+				}
+				thMovReg(1, 13)
+				if abi.recvOff > 0 {
+					thLoadU32(2, u32(abi.recvOff))
+					thAddReg(1, 1, 2)
+				}
+				thStr(0, 1, 0)
+			} else {
+				rsz, _ := layoutOf(ty)
+				thMovReg(0, 13)
+				if abi.recvOff > 0 {
+					thLoadU32(1, u32(abi.recvOff))
+					thAddReg(0, 0, 1)
+				}
+				if isArg {
+					thBaseAddr(1, 5, off)
+					// Copy arg struct to stack
+					for wb := u64(0); wb+4 <= rsz; wb += 4 {
+						thLoadU32(2, u32(wb))
+						thLdrReg(3, 1, 2)
+						thStrReg(3, 0, 2)
+					}
+					for bb := (rsz / 4) * 4; bb < rsz; bb++ {
+						thLoadU32(2, u32(bb))
+						thLdrbReg(3, 1, 2)
+						thStrbReg(3, 0, 2)
+					}
+				} else {
+					thEmitCopyLocalToReg(0, off, rsz)
+				}
+			}
+			thMovImm(6, 0)
+			thBL(thGetMonoLbl(mi))
+			if abi.totalSize > 0 {
+				thAddSP(u32(abi.totalSize))
+			}
+		}
+	}
+}
+
 func (f *ThFnGen) emitBlock(blkNode u32) with Div {
 	b := nodes[blkNode]
 	for i := u32(0); i < b.b; i++ {
 		f.emitStmt(listPool[b.a+i])
 		thMaybeFlushLitPool()
 	}
+	f.emitNodeDrops(blkNode)
 }
 
 func (f *ThFnGen) emitStmt(sn u32) with Div {
@@ -1888,6 +1973,7 @@ func (f *ThFnGen) emitStmt(sn u32) with Div {
 			}
 		}
 		thBindLabel(endLbl)
+		f.emitNodeDrops(sn)
 		return
 	}
 	if s.kind == NKFor {
@@ -1914,18 +2000,21 @@ func (f *ThFnGen) emitStmt(sn u32) with Div {
 		}
 		thB(condLbl)
 		thBindLabel(endLbl)
+		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
 			f.nLoops--
 		}
 		return
 	}
 	if s.kind == NKBreak {
+		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
 			thB(f.loops[f.nLoops-1].breakLbl)
 		}
 		return
 	}
 	if s.kind == NKContinue {
+		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
 			thB(f.loops[f.nLoops-1].contLbl)
 		}
@@ -1953,6 +2042,7 @@ func (f *ThFnGen) emitStmt(sn u32) with Div {
 				thEmitCopyLocalToReg(0, tmp, rsz)
 			}
 		}
+		f.emitNodeDrops(sn)
 		thB(f.epilogueLbl)
 		return
 	}
@@ -2089,6 +2179,9 @@ func emitThumbMonoFunc(monoIdx u32) with Div {
 		}
 	} else {
 		f.emitBlock(bodyNode)
+		if it.litNode == 0 && it.funcSym != 0 {
+			f.emitNodeDrops(syms[it.funcSym].declNode)
+		}
 	}
 
 	// Epilogue: `mov sp, r5; pop {r4, r5, r6, r7, pc}`

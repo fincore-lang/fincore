@@ -135,6 +135,9 @@ func TestCorpusFail(t *testing.T) {
 	for _, file := range files {
 		rel, _ := filepath.Rel(root, file)
 		t.Run(strings.TrimSuffix(filepath.Base(file), ".fc"), func(t *testing.T) {
+			if (cMaj > 0 || cMin >= 7) && filepath.Base(file) == "fail_conn_leak.fc" {
+				t.Skip("v0.7+ automatically closes Conn on lexical scope exit (no leak possible)")
+			}
 			h := parseHeader(t, file)
 			if h.sinceMaj > cMaj || (h.sinceMaj == cMaj && h.sinceMin > cMin) {
 				t.Skipf("needs v%d.%d (compiler is v%d.%d)", h.sinceMaj, h.sinceMin, cMaj, cMin)
