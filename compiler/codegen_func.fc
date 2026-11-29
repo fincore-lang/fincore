@@ -332,8 +332,8 @@ func emitMonoFunc(monoIdx u32) with Div {
 		f.prescanStmt(bodyNode)
 	}
 
-	// Emit body into fnBodyBuf
-	fnBodyLen = 0
+	// Emit body into MInst stream
+	mResetFunc()
 	if isExprBody {
 		if f.nResults == 1 {
 			f.emitExprTo(bodyNode, 16+i64(f.abi.retOffs[0]), f.results[0])
@@ -616,7 +616,26 @@ func (f *FnGen) findDeferIdx(stmtNode u32) (u32, bool) {
 
 func (f *FnGen) emitFinishedFunc() with Div {
 	frameBytes := alignUp64Safe(f.frameUsed, 16)
-	nPromoted := optPromoteFrameSlots(f)
+	var nPromoted u32 = 0
+	if !f.hasHandle {
+		var cands [32]i64
+		nc := usize(0)
+		for i := u32(0); i < f.nVars && nc < 32; i++ {
+			off := f.varOffs[i]
+			if off >= 0 {
+				continue
+			}
+			ty := f.symType(f.varSyms[i])
+			u := under(ty)
+			if u == TYI64 || u == TYU64 || u == TYInt || u == TYUsize || types[u].kind == TKindPtr {
+				cands[nc] = off
+				nc++
+			}
+		}
+		if nc > 0 {
+			nPromoted = mOptPromoteSlots(cands[:nc])
+		}
+	}
 	regSaveBytes := u64(nPromoted) * 8
 	if (nPromoted & 1) == 1 {
 		regSaveBytes += 8
@@ -624,63 +643,11 @@ func (f *FnGen) emitFinishedFunc() with Div {
 	it := monoItems[f.monoIdx]
 	isFiber := it.litNode != 0 && (isNodeGoLitGlobal(it.litNode) || isNodeParForEachLitGlobal(it.litNode))
 	memRecordFuncFrame(f.monoIdx, frameBytes+32+regSaveBytes, f.isMain, isFiber)
-	if f.isMain {
-		secWriteStr(SecText, ".global _fc_main\n")
-	}
-	emitMonoItemLabel(SecText, f.monoIdx)
-	secWriteStr(SecText, ":\n")
-	secWriteStr(SecText, "    pushq %rbp\n")
-	secWriteStr(SecText, "    movq %rsp, %rbp\n")
-	secWriteStr(SecText, "    pushq %rbx\n")
-	secWriteStr(SecText, "    pushq %r12\n")
-	if frameBytes > 0 {
-		secWriteStr(SecText, "    subq $")
-		secWriteU64(SecText, frameBytes)
-		secWriteStr(SecText, ", %rsp\n")
-		qwords := frameBytes / 8
-		if qwords <= 8 {
-			for i := u64(0); i < qwords; i++ {
-				secWriteStr(SecText, "    movq $0, ")
-				secWriteU64(SecText, i*8)
-				secWriteStr(SecText, "(%rsp)\n")
-			}
-		} else {
-			secWriteStr(SecText, "    movq %rsp, %rdi\n")
-			secWriteStr(SecText, "    xorl %eax, %eax\n")
-			secWriteStr(SecText, "    movq $")
-			secWriteU64(SecText, qwords)
-			secWriteStr(SecText, ", %rcx\n")
-			secWriteStr(SecText, "    cld\n")
-			secWriteStr(SecText, "    rep stosq\n")
-		}
-	}
-	if nPromoted >= 1 {
-		secWriteStr(SecText, "    pushq %r13\n    xorl %r13d, %r13d\n")
-	}
-	if nPromoted >= 2 {
-		secWriteStr(SecText, "    pushq %r14\n    xorl %r14d, %r14d\n")
-	}
-	if nPromoted >= 3 {
-		secWriteStr(SecText, "    pushq %r15\n    xorl %r15d, %r15d\n")
-	}
-	if (nPromoted & 1) == 1 {
-		secWriteStr(SecText, "    subq $8, %rsp\n")
-	}
-	if f.envSaveOff != 0 {
-		secWriteStr(SecText, "    movq %r12, ")
-		secWriteI64(SecText, f.envSaveOff)
-		secWriteStr(SecText, "(%rbp)\n")
-	}
 
-	// Optimize & copy generated body into .text
-	emitOptimizedFnBody()
+	// Append epilogue (scopes, defers, restore, ret) directly to mInsts[] so all
+	// jumps to f.epilogueLbl resolve in O(1) via local branch fixups!
+	miLbl(f.epilogueLbl)
 
-	// Epilogue label
-	secWriteStr(SecText, ".L_epi_")
-	secWriteU64(SecText, u64(f.epilogueLbl))
-	secWriteStr(SecText, ":\n")
-
-	// Destroy any still-active scopes (innermost first)
 	if f.nAllScope > 0 {
 		i := f.nAllScope
 		for step := u32(0); step < MaxFnScopes; step++ {
@@ -690,32 +657,22 @@ func (f *FnGen) emitFinishedFunc() with Div {
 			i--
 			off := f.allScopes[i]
 			skip := freshLabel()
-			secWriteStr(SecText, "    movq ")
-			secWriteI64(SecText, off)
-			secWriteStr(SecText, "(%rbp), %rdi\n")
-			secWriteStr(SecText, "    testq %rdi, %rdi\n")
-			secWriteStr(SecText, "    jz .L_scd_")
-			secWriteU64(SecText, u64(skip))
-			secWriteByte(SecText, '\n')
-			secWriteStr(SecText, "    movq $0, ")
-			secWriteI64(SecText, off)
-			secWriteStr(SecText, "(%rbp)\n")
+			miMovFR(8, off, MRdi)
+			miTestRR(8, MRdi, MRdi)
+			miJcc(MCCE, skip)
+			miMovIF(8, 0, off)
 			if f.allScopeKind[i] == 2 {
-				secWriteStr(SecText, "    leaq ")
-				secWriteI64(SecText, off+8)
-				secWriteStr(SecText, "(%rbp), %rdi\n    call _fc_rt_ambient_pop\n")
+				miLeaF(off+8, MRdi)
+				miCallRt("_fc_rt_ambient_pop")
 			} else if f.allScopeKind[i] == 1 {
-				secWriteStr(SecText, "    call _fc_rt_arena_destroy\n")
+				miCallRt("_fc_rt_arena_destroy")
 			} else {
-				secWriteStr(SecText, "    call _fc_rt_scope_destroy\n")
+				miCallRt("_fc_rt_scope_destroy")
 			}
-			secWriteStr(SecText, ".L_scd_")
-			secWriteU64(SecText, u64(skip))
-			secWriteStr(SecText, ":\n")
+			miLbl(skip)
 		}
 	}
 
-	// Run active defers in LIFO order
 	if f.nDefers > 0 {
 		i := f.nDefers
 		for step := u32(0); step < MaxFnDefers; step++ {
@@ -725,46 +682,36 @@ func (f *FnGen) emitFinishedFunc() with Div {
 			i--
 			ds := f.defers[i]
 			skip := freshLabel()
-			secWriteStr(SecText, "    cmpb $0, ")
-			secWriteI64(SecText, ds.activeOff)
-			secWriteStr(SecText, "(%rbp)\n")
-			secWriteStr(SecText, "    je .L_dsk_")
-			secWriteU64(SecText, u64(skip))
-			secWriteByte(SecText, '\n')
-			secWriteStr(SecText, "    movb $0, ")
-			secWriteI64(SecText, ds.activeOff)
-			secWriteStr(SecText, "(%rbp)\n")
-			// Emit deferred call into fnBodyBuf then flush to SecText!
-			fnBodyLen = 0
+			miAluIF(7, 1, 0, ds.activeOff)
+			miJcc(MCCE, skip)
+			miMovIF(1, 0, ds.activeOff)
 			f.emitDeferredCall(i)
-			secWrite(SecText, fnBodyBuf[:fnBodyLen])
-			secWriteStr(SecText, ".L_dsk_")
-			secWriteU64(SecText, u64(skip))
-			secWriteStr(SecText, ":\n")
+			miLbl(skip)
 		}
 	}
 
 	if (nPromoted & 1) == 1 {
-		secWriteStr(SecText, "    addq $8, %rsp\n")
+		miAluIR(0, 8, 8, MRsp)
 	}
 	if nPromoted >= 3 {
-		secWriteStr(SecText, "    popq %r15\n")
+		miPopR(MR15)
 	}
 	if nPromoted >= 2 {
-		secWriteStr(SecText, "    popq %r14\n")
+		miPopR(MR14)
 	}
 	if nPromoted >= 1 {
-		secWriteStr(SecText, "    popq %r13\n")
+		miPopR(MR13)
 	}
 	if frameBytes > 0 {
-		secWriteStr(SecText, "    addq $")
-		secWriteU64(SecText, frameBytes)
-		secWriteStr(SecText, ", %rsp\n")
+		miAluIR(0, 8, i64(frameBytes), MRsp)
 	}
-	secWriteStr(SecText, "    popq %r12\n")
-	secWriteStr(SecText, "    popq %rbx\n")
-	secWriteStr(SecText, "    popq %rbp\n")
-	secWriteStr(SecText, "    ret\n\n")
+	miPopR(MR12)
+	miPopR(MRbx)
+	miPopR(MRbp)
+	miRet()
+
+	mOptPeephole()
+	mEmitFnWithPrologue(f.isMain, MSymMono, f.monoIdx, frameBytes, f.envSaveOff, nPromoted)
 }
 
 // ---------------------------------------------------------------------------
@@ -786,24 +733,19 @@ func (f *FnGen) emitNodeDrops(nodeID u32) with Div {
 		u := under(ty)
 		if u == TYConn || u == TYListener {
 			skip := freshLabel()
-			em("    movq ")
-			emI(off)
-			em("(%rbp), %rdi\n    testq %rdi, %rdi\n    jle ")
-			emLbl("drps", skip)
-			em("\n    call _fc_rt_close_fd\n")
-			emLbl("drps", skip)
-			em(":\n")
+			miMovFR(8, off, MRdi)
+			miTestRR(8, MRdi, MRdi)
+			miJcc(MCCLE, skip)
+			miCallRt("_fc_rt_close_fd")
+			miLbl(skip)
 		} else if u == TYCancelFunc {
 			skip := freshLabel()
-			em("    movq ")
-			emI(off)
-			em("(%rbp), %rax\n    testq %rax, %rax\n    jz ")
-			emLbl("drps", skip)
-			em("\n    movq ")
-			emI(off + 8)
-			em("(%rbp), %r12\n    call *%rax\n")
-			emLbl("drps", skip)
-			em(":\n")
+			miMovFR(8, off, MRax)
+			miTestRR(8, MRax, MRax)
+			miJcc(MCCE, skip)
+			miMovFR(8, off+8, MR12)
+			miCallReg(MRax)
+			miLbl(skip)
 		} else if msym, hasDrop := lookupDropMethod(ty); hasDrop {
 			var targs [16]u32
 			var nt u32 = 0
@@ -824,27 +766,19 @@ func (f *FnGen) emitNodeDrops(nodeID u32) with Div {
 			abi := computeCallABI(recvTy, empty[:0], empty[:0])
 			memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
 			if abi.totalSize > 0 {
-				em("    subq $")
-				emU(abi.totalSize)
-				em(", %rsp\n")
+				miAluIR(5, 8, i64(abi.totalSize), MRsp)
 			}
 			if needPtr {
-				em("    leaq ")
-				emI(off)
-				em("(%rbp), %rax\n    movq %rax, ")
-				emU(abi.recvOff)
-				em("(%rsp)\n")
+				miLeaF(off, MRax)
+				miMovRS(8, MRax, i64(abi.recvOff))
 			} else {
 				rsz, _ := layoutOf(ty)
 				f.emitCopyFrameToRSP(abi.recvOff, off, rsz)
 			}
-			em("    xorq %r12, %r12\n    call ")
-			emitMonoItemLabel(SecFnBody, mi)
-			em("\n")
+			miAluRR(6, 8, MR12, MR12)
+			miCallSym(MSymMono, mi, false)
 			if abi.totalSize > 0 {
-				em("    addq $")
-				emU(abi.totalSize)
-				em(", %rsp\n")
+				miAluIR(0, 8, i64(abi.totalSize), MRsp)
 			}
 		}
 	}
@@ -870,23 +804,19 @@ func (f *FnGen) emitScopeCleanupTo(targetDepth u32) with Div {
 		i--
 		off := f.activeScopes[i]
 		skip := freshLabel()
-		em("    movq ")
-		emI(off)
-		em("(%rbp), %rdi\n    testq %rdi, %rdi\n    jz ")
-		emLbl("scx", skip)
-		em("\n    movq $0, ")
-		emI(off)
+		miMovFR(8, off, MRdi)
+		miTestRR(8, MRdi, MRdi)
+		miJcc(MCCE, skip)
+		miMovIF(8, 0, off)
 		if f.activeScopeKind[i] == 2 {
-			em("(%rbp)\n    leaq ")
-			emI(off + 8)
-			em("(%rbp), %rdi\n    call _fc_rt_ambient_pop\n")
+			miLeaF(off+8, MRdi)
+			miCallRt("_fc_rt_ambient_pop")
 		} else if f.activeScopeKind[i] == 1 {
-			em("(%rbp)\n    call _fc_rt_arena_destroy\n")
+			miCallRt("_fc_rt_arena_destroy")
 		} else {
-			em("(%rbp)\n    call _fc_rt_scope_destroy\n")
+			miCallRt("_fc_rt_scope_destroy")
 		}
-		emLbl("scx", skip)
-		em(":\n")
+		miLbl(skip)
 	}
 }
 
@@ -900,13 +830,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		if f.lastDbgFile != s.fileID+1 || f.lastDbgLine != ln {
 			f.lastDbgFile = s.fileID + 1
 			f.lastDbgLine = ln
-			em("    .loc ")
-			emU(u64(s.fileID + 1))
-			em(" ")
-			emU(u64(ln))
-			em(" ")
-			emU(u64(col))
-			em("\n")
+			miLoc(s.fileID+1, ln, col)
 		}
 	}
 	if s.kind == NKBlock {
@@ -943,33 +867,27 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 			if u == TYI64 || u == TYU64 || u == TYInt || u == TYUsize {
 				if off, ok := f.findVarOff(nodeSym[s.a]); ok {
 					if s.op == TKInc {
-						em("    incq ")
+						miUnaryF(0, 8, off)
 					} else {
-						em("    decq ")
+						miUnaryF(1, 8, off)
 					}
-					emI(off)
-					em("(%rbp)\n")
 					return
 				}
 			}
 		}
 		addrSlot := f.allocLocal(8, 8)
 		f.emitAddr(s.a)
-		em("    movq %rax, ")
-		emI(addrSlot)
-		em("(%rbp)\n")
-		em("    movq %rax, %rdx\n")
-		f.emitLoadScalarReg("rdx", ty)
+		miMovRF(8, MRax, addrSlot)
+		miMovRR(8, MRax, MRdx)
+		f.emitLoadScalarReg(MRdx, ty)
 		if s.op == TKInc {
-			em("    addq $1, %rax\n")
+			miAluIR(0, 8, 1, MRax)
 		} else {
-			em("    subq $1, %rax\n")
+			miAluIR(5, 8, 1, MRax)
 		}
 		f.emitMaskScalar(ty)
-		em("    movq ")
-		emI(addrSlot)
-		em("(%rbp), %rdx\n")
-		f.emitStoreScalarReg("rdx", ty)
+		miMovFR(8, addrSlot, MRdx)
+		f.emitStoreScalarReg(MRdx, ty)
 		return
 	}
 	if s.kind == NKExprStmt {
@@ -983,24 +901,19 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		elseLbl := freshLabel()
 		endLbl := freshLabel()
 		f.emitScalar(s.b, TYBool)
-		em("    testb %al, %al\n    jz ")
+		miTestRR(1, MRax, MRax)
 		if s.d != 0 {
-			emLbl("else", elseLbl)
+			miJcc(MCCE, elseLbl)
 		} else {
-			emLbl("endif", endLbl)
+			miJcc(MCCE, endLbl)
 		}
-		em("\n")
 		f.emitBlock(s.c)
 		if s.d != 0 {
-			em("    jmp ")
-			emLbl("endif", endLbl)
-			em("\n")
-			emLbl("else", elseLbl)
-			em(":\n")
+			miJmp(endLbl)
+			miLbl(elseLbl)
 			f.emitStmt(s.d)
 		}
-		emLbl("endif", endLbl)
-		em(":\n")
+		miLbl(endLbl)
 		f.emitNodeDrops(sn)
 		return
 	}
@@ -1015,25 +928,19 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 			f.loops[f.nLoops] = LoopCtx{contLbl: postLbl, breakLbl: endLbl, scopeDepth: f.nActiveScope}
 			f.nLoops++
 		}
-		emLbl("fcond", condLbl)
-		em(":\n")
+		miLblFlag(condLbl, 1)
 		if s.b != 0 {
 			f.emitScalar(s.b, TYBool)
-			em("    testb %al, %al\n    jz ")
-			emLbl("fend", endLbl)
-			em("\n")
+			miTestRR(1, MRax, MRax)
+			miJcc(MCCE, endLbl)
 		}
 		f.emitBlock(s.d)
-		emLbl("fpost", postLbl)
-		em(":\n")
+		miLbl(postLbl)
 		if s.c != 0 {
 			f.emitStmt(s.c)
 		}
-		em("    jmp ")
-		emLbl("fcond", condLbl)
-		em("\n")
-		emLbl("fend", endLbl)
-		em(":\n")
+		miJmp(condLbl)
+		miLblFlag(endLbl, 2)
 		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
 			f.nLoops--
@@ -1045,9 +952,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		if f.nLoops > 0 {
 			lp := f.loops[f.nLoops-1]
 			f.emitScopeCleanupTo(lp.scopeDepth)
-			em("    jmp ")
-			emLbl("fend", lp.breakLbl)
-			em("\n")
+			miJmp(lp.breakLbl)
 		}
 		return
 	}
@@ -1056,9 +961,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		if f.nLoops > 0 {
 			lp := f.loops[f.nLoops-1]
 			f.emitScopeCleanupTo(lp.scopeDepth)
-			em("    jmp ")
-			emLbl("fpost", lp.contLbl)
-			em("\n")
+			miJmp(lp.contLbl)
 		}
 		return
 	}
@@ -1079,16 +982,14 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 			saveOff = f.allocLocal(24, 8)
 		}
 		f.emitScalar(s.a, TYU64)
-		em("    movq %rax, %rdi\n    leaq ")
-		emI(saveOff + 8)
+		miMovRR(8, MRax, MRdi)
+		miLeaF(saveOff+8, MRsi)
 		if s.op == 1 {
-			em("(%rbp), %rsi\n    call _fc_rt_ambient_push_shield\n")
+			miCallRt("_fc_rt_ambient_push_shield")
 		} else {
-			em("(%rbp), %rsi\n    call _fc_rt_ambient_push_timeout\n")
+			miCallRt("_fc_rt_ambient_push_timeout")
 		}
-		em("    movq $1, ")
-		emI(saveOff)
-		em("(%rbp)\n")
+		miMovIF(8, 1, saveOff)
 		savedDepth := f.nActiveScope
 		if f.nActiveScope < MaxFnScopes {
 			f.activeScopes[f.nActiveScope] = saveOff
@@ -1135,9 +1036,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		if ci.kind == CKMethod || ci.kind == CKBuiltinMeth {
 			if ci.autoAddr != 0 {
 				f.emitAddr(ci.recvExpr)
-				em("    movq %rax, ")
-				emI(ds.recvOff)
-				em("(%rbp)\n")
+				miMovRF(8, MRax, ds.recvOff)
 			} else {
 				f.emitExprTo(ci.recvExpr, ds.recvOff, ds.recvType)
 			}
@@ -1148,9 +1047,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 		for i := u32(0); i < ds.nArgs; i++ {
 			f.emitExprTo(listPool[cn.b+i], ds.argOffs[i], ds.argTypes[i])
 		}
-		em("    movb $1, ")
-		emI(ds.activeOff)
-		em("(%rbp)\n")
+		miMovIF(1, 1, ds.activeOff)
 		return
 	}
 	if s.kind == NKReturn {
@@ -1170,9 +1067,7 @@ func (f *FnGen) emitStmt(sn u32) with Div {
 			}
 		}
 		f.emitNodeDrops(sn)
-		em("    jmp ")
-		emLbl("epi", f.epilogueLbl)
-		em("\n")
+		miJmp(f.epilogueLbl)
 		return
 	}
 	if s.kind == NKMatchStmt {
@@ -1267,7 +1162,7 @@ func (f *FnGen) emitAssign(sn u32) with Div {
 				continue
 			}
 			f.emitAddr(ln)
-			em("    movq %rax, %rdi\n")
+			miMovRR(8, MRax, MRdi)
 			sz, _ := layoutOf(dts[i])
 			f.emitCopyFrameToReg(tmps[i], sz)
 		}
@@ -1297,9 +1192,7 @@ func (f *FnGen) emitAssign(sn u32) with Div {
 		}
 		addrs[i] = f.allocLocal(8, 8)
 		f.emitAddr(ln)
-		em("    movq %rax, ")
-		emI(addrs[i])
-		em("(%rbp)\n")
+		miMovRF(8, MRax, addrs[i])
 	}
 	for i := u32(0); i < s.d && i < 16; i++ {
 		ln := listPool[s.a+i]
@@ -1323,9 +1216,7 @@ func (f *FnGen) emitAssign(sn u32) with Div {
 		if nodes[ln].kind == NKIdent && nodes[ln].a == kwBlank {
 			continue
 		}
-		em("    movq ")
-		emI(addrs[i])
-		em("(%rbp), %rdi\n")
+		miMovFR(8, addrs[i], MRdi)
 		sz, _ := layoutOf(tts[i])
 		f.emitCopyFrameToReg(tmps[i], sz)
 	}
@@ -1364,7 +1255,7 @@ func (f *FnGen) emitCompoundAssign(sn u32) with Div {
 			} else {
 				f.emitScalar(rn, lt)
 			}
-			em("    movq %rax, %rcx\n")
+			miMovRR(8, MRax, MRcx)
 			f.emitLoadScalarFromFrame(off, lt)
 			f.emitIntBinOpRegs(binOp, lt)
 			f.emitStoreScalarToFrame(off, lt)
@@ -1373,34 +1264,24 @@ func (f *FnGen) emitCompoundAssign(sn u32) with Div {
 	}
 	addrSlot := f.allocLocal(8, 8)
 	f.emitAddr(ln)
-	em("    movq %rax, ")
-	emI(addrSlot)
-	em("(%rbp)\n")
+	miMovRF(8, MRax, addrSlot)
 	rhsSlot := f.allocLocal(8, 8)
 	if s.op == TKShlAssign || s.op == TKShrAssign {
 		f.emitScalar(rn, f.typeOf(rn))
 	} else {
 		f.emitScalar(rn, lt)
 	}
-	em("    movq %rax, ")
-	emI(rhsSlot)
-	em("(%rbp)\n")
-	em("    movq ")
-	emI(addrSlot)
-	em("(%rbp), %rdx\n")
-	f.emitLoadScalarReg("rdx", lt)
-	em("    movq ")
-	emI(rhsSlot)
-	em("(%rbp), %rcx\n")
+	miMovRF(8, MRax, rhsSlot)
+	miMovFR(8, addrSlot, MRdx)
+	f.emitLoadScalarReg(MRdx, lt)
+	miMovFR(8, rhsSlot, MRcx)
 	if isFloatType(lt) {
 		f.emitFloatBinOpRegs(binOp, lt)
 	} else {
 		f.emitIntBinOpRegs(binOp, lt)
 	}
-	em("    movq ")
-	emI(addrSlot)
-	em("(%rbp), %rdx\n")
-	f.emitStoreScalarReg("rdx", lt)
+	miMovFR(8, addrSlot, MRdx)
+	f.emitStoreScalarReg(MRdx, lt)
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,8 +1302,7 @@ func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) with Div 
 		bodyLbl := freshLabel()
 		nextLbl := freshLabel()
 		f.emitMatchPatCheck(arm.a, scrutOff, st, su, bodyLbl, nextLbl)
-		emLbl("mbody", bodyLbl)
-		em(":\n")
+		miLbl(bodyLbl)
 		f.emitMatchPatBinds(arm.a, scrutOff, su)
 		if isExpr {
 			f.emitExprTo(arm.b, dstOff, wantTy)
@@ -1434,34 +1314,25 @@ func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) with Div 
 			}
 		}
 		f.emitNodeDrops(armNode)
-		em("    jmp ")
-		emLbl("mend", endLbl)
-		em("\n")
-		emLbl("mnext", nextLbl)
-		em(":\n")
+		miJmp(endLbl)
+		miLbl(nextLbl)
 	}
-	emLbl("mend", endLbl)
-	em(":\n")
+	miLbl(endLbl)
 }
 
 func (f *FnGen) emitMatchPatCheck(patNode u32, scrutOff i64, scrutTy u32, scrutUnder u32, hitLbl u32, missLbl u32) with Div {
 	pn := nodes[patNode]
 	if pn.kind == NKPatWild {
-		em("    jmp ")
-		emLbl("mbody", hitLbl)
-		em("\n")
+		miJmp(hitLbl)
 		return
 	}
 	if pn.kind == NKPatOr {
 		for i := u32(0); i < pn.b; i++ {
 			altNext := freshLabel()
 			f.emitMatchPatCheck(listPool[pn.a+i], scrutOff, scrutTy, scrutUnder, hitLbl, altNext)
-			emLbl("mnext", altNext)
-			em(":\n")
+			miLbl(altNext)
 		}
-		em("    jmp ")
-		emLbl("mnext", missLbl)
-		em("\n")
+		miJmp(missLbl)
 		return
 	}
 	if pn.kind == NKPatCtor && (nodeFlags[patNode]&NFVariantSel) != 0 {
@@ -1469,25 +1340,15 @@ func (f *FnGen) emitMatchPatCheck(patNode u32, scrutOff i64, scrutTy u32, scrutU
 		tagSize, _, _ := enumLayout(scrutUnder)
 		vidx := nodeSelIdx[patNode]
 		if tagSize == 1 {
-			em("    movzbl ")
-			emI(scrutOff)
-			em("(%rbp), %eax\n")
+			miMovZXFR(3, scrutOff, MRax)
 		} else if tagSize == 2 {
-			em("    movzwl ")
-			emI(scrutOff)
-			em("(%rbp), %eax\n")
+			miMovZXFR(4, scrutOff, MRax)
 		} else {
-			em("    movl ")
-			emI(scrutOff)
-			em("(%rbp), %eax\n")
+			miMovFR(4, scrutOff, MRax)
 		}
-		em("    cmpl $")
-		emU(u64(vidx))
-		em(", %eax\n    je ")
-		emLbl("mbody", hitLbl)
-		em("\n    jmp ")
-		emLbl("mnext", missLbl)
-		em("\n")
+		miAluIR(7, 4, i64(vidx), MRax)
+		miJcc(MCCE, hitLbl)
+		miJmp(missLbl)
 		return
 	}
 	// Literal or constant pattern
@@ -1496,30 +1357,23 @@ func (f *FnGen) emitMatchPatCheck(patNode u32, scrutOff i64, scrutTy u32, scrutU
 		sz, al := layoutOf(TYString)
 		pSlot := f.allocLocal(sz, al)
 		f.emitExprTo(valExpr, pSlot, TYString)
-		em("    movq ")
-		emI(scrutOff)
-		em("(%rbp), %rdi\n    movq ")
-		emI(scrutOff + 8)
-		em("(%rbp), %rsi\n    movq ")
-		emI(pSlot)
-		em("(%rbp), %rdx\n    movq ")
-		emI(pSlot + 8)
-		em("(%rbp), %rcx\n    call _fc_rt_bytes_eq\n    testb %al, %al\n    jnz ")
-		emLbl("mbody", hitLbl)
-		em("\n    jmp ")
-		emLbl("mnext", missLbl)
-		em("\n")
+		miMovFR(8, scrutOff, MRdi)
+		miMovFR(8, scrutOff+8, MRsi)
+		miMovFR(8, pSlot, MRdx)
+		miMovFR(8, pSlot+8, MRcx)
+		miCallRt("_fc_rt_bytes_eq")
+		miTestRR(1, MRax, MRax)
+		miJcc(MCCNE, hitLbl)
+		miJmp(missLbl)
 		return
 	}
 	// Scalar comparison (int / bool / error)
 	f.emitScalar(valExpr, scrutTy)
-	em("    movq %rax, %rcx\n")
+	miMovRR(8, MRax, MRcx)
 	f.emitLoadScalarFromFrame(scrutOff, scrutTy)
-	em("    cmpq %rcx, %rax\n    je ")
-	emLbl("mbody", hitLbl)
-	em("\n    jmp ")
-	emLbl("mnext", missLbl)
-	em("\n")
+	miAluRR(7, 8, MRcx, MRax)
+	miJcc(MCCE, hitLbl)
+	miJmp(missLbl)
 }
 
 func (f *FnGen) emitMatchPatBinds(patNode u32, scrutOff i64, scrutUnder u32) with Div {
