@@ -374,9 +374,9 @@ func checkFuncDecl(pkgID u32, dn u32) with Div {
 				rvd = 0
 			}
 			idx := c.pushLocal(rn.a, rsym, rty, rvd)
-			// Value-receiver method on a Drop type (e.g. `func (t Tx) Commit()` / `Drop()`) is a
-			// consuming finalizer: it consumes `t` itself rather than re-running `Drop()` on exit!
-			if _, hasDrop := lookupDropMethod(rty); hasDrop {
+			// Value-receiver method on a Drop or strict linear type (e.g. `func (t Tx[Open]) Commit()`)
+			// is a consuming state transition/finalizer: it consumes `t` itself rather than leaking on exit!
+			if _, hasDrop := lookupDropMethod(rty); hasDrop || isStrictLinearType(rty) {
 				c.locals[idx].isLinear = false
 			}
 		}
@@ -488,6 +488,9 @@ func (c *Checker) checkStmt(sn u32) with Div {
 				} else if !c.checkAssignable(d.c, vt, ty) {
 					addDiagStr(E2002, d.fileID, d.off, "type mismatch in var declaration")
 				}
+				if classOf(ty) == ClsLinear {
+					c.consumeLinear(d.c)
+				}
 				valDepth = c.exprDepth(d.c)
 			} else if ty != 0 {
 				// Uninitialized Scoped/Linear resource (E2005) or non-null pointer (E2015)
@@ -531,6 +534,9 @@ func (c *Checker) checkStmt(sn u32) with Div {
 				for i := u32(0); i < lim; i++ {
 					ln := listPool[s.a+i]
 					et := defaultType(typeList[types[rt].a+i])
+					if nodes[ln].a == kwBlank && isStrictLinearType(et) {
+						addDiagStr(E3004, nodes[ln].fileID, nodes[ln].off, "cannot discard linear resource")
+					}
 					c.bindShortVar(ln, et, c.blockDepth)
 					if i < 8 && nodes[ln].a != kwBlank {
 						if li, ok := c.lookupLocal(nodes[ln].a); ok {
@@ -577,6 +583,11 @@ func (c *Checker) checkStmt(sn u32) with Div {
 				addDiagStr(E2004, nodes[rn].fileID, nodes[rn].off, "cannot infer type from untyped nil")
 			}
 			et := defaultType(rt)
+			if nodes[ln].a == kwBlank && isStrictLinearType(et) {
+				addDiagStr(E3004, nodes[rn].fileID, nodes[rn].off, "cannot discard linear resource")
+			} else if classOf(et) == ClsLinear {
+				c.consumeLinear(rn)
+			}
 			c.bindShortVar(ln, et, c.exprDepth(rn))
 			if nodeSym[ln] != 0 {
 				rhsA := c.atomFromExpr(rn)
@@ -623,11 +634,14 @@ func (c *Checker) checkStmt(sn u32) with Div {
 				}
 				for i := u32(0); i < lim; i++ {
 					ln := listPool[s.a+i]
+					et := typeList[types[rt].a+i]
 					if nodes[ln].kind == NKIdent && nodes[ln].a == kwBlank {
+						if isStrictLinearType(et) {
+							addDiagStr(E3004, nodes[ln].fileID, nodes[ln].off, "cannot discard linear resource")
+						}
 						continue
 					}
 					lt := c.checkExpr(ln, 0)
-					et := typeList[types[rt].a+i]
 					if !assignable(et, lt) {
 						addDiagStr(E2002, nodes[ln].fileID, nodes[ln].off, "type mismatch in assignment")
 					}
@@ -651,11 +665,38 @@ func (c *Checker) checkStmt(sn u32) with Div {
 				}
 				continue
 			}
+			// Check if overwriting a strict linear local variable (must be consumed before/by RHS)
+			var linTargetIdx u32 = 0
+			var hasLinTarget bool = false
+			var linWasMoved bool = false
+			if nodes[ln].kind == NKIdent {
+				if lidx, ok := c.lookupLocal(nodes[ln].a); ok {
+					if c.locals[lidx].isLinear && isStrictLinearType(syms[c.locals[lidx].symID].typeID) {
+						linTargetIdx = lidx
+						hasLinTarget = true
+						linWasMoved = c.locals[lidx].moved
+						// Temporarily clear moved so checkExpr(ln, 0) does not report E3003 on LHS
+						c.locals[lidx].moved = false
+					}
+				}
+			}
 			lt := c.checkExpr(ln, 0)
+			if hasLinTarget {
+				c.locals[linTargetIdx].moved = linWasMoved
+			}
 			if isConstLValue(ln) {
 				addDiagStr(E2014, nodes[ln].fileID, nodes[ln].off, "cannot mutate through const view")
 			}
 			rt := c.checkExpr(rn, lt)
+			if classOf(rt) == ClsLinear {
+				c.consumeLinear(rn)
+			}
+			if hasLinTarget {
+				if !c.locals[linTargetIdx].moved && !c.locals[linTargetIdx].deferred {
+					addDiagStr(E3005, nodes[ln].fileID, nodes[ln].off, "cannot overwrite unconsumed linear resource")
+				}
+				c.locals[linTargetIdx].moved = false
+			}
 			if nodes[rn].kind == NKNilLit && isUninitForbidden(lt) {
 				addDiagStr(E2004, nodes[rn].fileID, nodes[rn].off, "nil is not valid for resource type")
 			} else if rt != 0 && types[rt].kind == TKindResume {
@@ -737,7 +778,8 @@ func (c *Checker) checkStmt(sn u32) with Div {
 				} else if elseTerm && !thenTerm {
 					c.locals[i].moved = thenMoved[i]
 				} else if !thenTerm && !elseTerm {
-					if c.locals[i].isLinear && !c.locals[i].deferred && hasAutoDrop(syms[c.locals[i].symID].typeID) && thenMoved[i] != c.locals[i].moved {
+					lty := syms[c.locals[i].symID].typeID
+					if c.locals[i].isLinear && !c.locals[i].deferred && (hasAutoDrop(lty) || isStrictLinearType(lty)) && thenMoved[i] != c.locals[i].moved {
 						if eqNilErrSym == 0 || c.locals[i].errSym != eqNilErrSym {
 							addDiagStr(E3003, s.fileID, s.off, "linear resource conditionally moved in only one branch (must be moved in both or neither)")
 						}
@@ -755,7 +797,8 @@ func (c *Checker) checkStmt(sn u32) with Div {
 			}
 		} else {
 			for i := u32(0); i < nPre; i++ {
-				if c.locals[i].isLinear && !c.locals[i].deferred && hasAutoDrop(syms[c.locals[i].symID].typeID) && c.locals[i].moved != preMoved[i] {
+				lty := syms[c.locals[i].symID].typeID
+				if c.locals[i].isLinear && !c.locals[i].deferred && (hasAutoDrop(lty) || isStrictLinearType(lty)) && c.locals[i].moved != preMoved[i] {
 					if eqNilErrSym == 0 || c.locals[i].errSym != eqNilErrSym {
 						addDiagStr(E3003, s.fileID, s.off, "linear resource conditionally moved without matching else branch")
 					}
@@ -807,7 +850,8 @@ func (c *Checker) checkStmt(sn u32) with Div {
 		c.checkBlock(s.d)
 		c.loopBase = savedLoopBase
 		for i := u32(0); i < nPre; i++ {
-			if c.locals[i].isLinear && hasAutoDrop(syms[c.locals[i].symID].typeID) && c.locals[i].moved != preMoved[i] {
+			lty := syms[c.locals[i].symID].typeID
+			if c.locals[i].isLinear && (hasAutoDrop(lty) || isStrictLinearType(lty)) && c.locals[i].moved != preMoved[i] {
 				addDiagStr(E3003, s.fileID, s.off, "linear resource declared outside loop cannot be moved inside loop body")
 			}
 		}
@@ -959,7 +1003,10 @@ func (c *Checker) checkStmt(sn u32) with Div {
 		return
 	}
 	if s.kind == NKExprStmt {
-		_ = c.checkExpr(s.a, 0)
+		et := c.checkExpr(s.a, 0)
+		if hasStrictLinearInTuple(et) {
+			addDiagStr(E3004, nodes[s.a].fileID, nodes[s.a].off, "cannot discard linear resource")
+		}
 		return
 	}
 }
@@ -987,7 +1034,7 @@ func stmtTerminates(sn u32) bool with Div {
 }
 
 func isUninitForbidden(ty u32) bool {
-	if isSlotType(ty) {
+	if isSlotType(ty) || isStrictLinearType(ty) {
 		return true
 	}
 	u := under(ty)
@@ -1758,6 +1805,9 @@ func (c *Checker) checkStructLit(en u32) u32 with Div {
 		if !c.checkAssignable(fi.b, vt, fty) {
 			addDiagStr(E2002, fi.fileID, fi.off, "field initializer type mismatch")
 		}
+		if classOf(fty) == ClsLinear {
+			c.consumeLinear(fi.b)
+		}
 		if nodeVal[fi.b] == 0 {
 			allConst = false
 		}
@@ -2306,6 +2356,9 @@ func (c *Checker) checkSpawnDataRace(fnNode u32) with Div {
 func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 with Div {
 	n := nodes[mn]
 	st := c.checkExpr(n.a, 0)
+	if classOf(st) == ClsLinear {
+		c.consumeLinear(n.a)
+	}
 	su := under(st)
 	isEnum := su != 0 && types[su].kind == TKindEnum
 	hasWild := false
@@ -2314,12 +2367,22 @@ func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 with Div {
 	if isExpr && hint != 0 && !isUntyped(hint) {
 		resTy = hint
 	}
+	var preMoved [MaxLocals]bool
+	var firstArmMoved [MaxLocals]bool
+	hasNonTermArm := false
+	nPre := c.nLocals
+	for k := u32(0); k < nPre; k++ {
+		preMoved[k] = c.locals[k].moved
+	}
 
 	for i := u32(0); i < n.c; i++ {
 		armNode := listPool[n.b+i]
 		arm := nodes[armNode]
 		if hasWild {
 			addDiagStr(E2012, arm.fileID, arm.off, "unreachable match arm after wildcard")
+		}
+		for k := u32(0); k < nPre; k++ {
+			c.locals[k].moved = preMoved[k]
 		}
 		saved := c.nLocals
 		c.blockDepth++
@@ -2350,6 +2413,30 @@ func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 with Div {
 		c.recordDropsAndCheckLeaks(armNode, saved)
 		c.nLocals = saved
 		c.blockDepth--
+		armTerm := !isExpr && stmtTerminates(arm.b)
+		if !armTerm {
+			if !hasNonTermArm {
+				for k := u32(0); k < nPre; k++ {
+					firstArmMoved[k] = c.locals[k].moved
+				}
+				hasNonTermArm = true
+			} else {
+				for k := u32(0); k < nPre; k++ {
+					lty := syms[c.locals[k].symID].typeID
+					if c.locals[k].isLinear && !c.locals[k].deferred && (hasAutoDrop(lty) || isStrictLinearType(lty)) && firstArmMoved[k] != c.locals[k].moved {
+						addDiagStr(E3003, arm.fileID, arm.off, "linear resource conditionally moved in only some match arms")
+					}
+					if c.locals[k].moved {
+						firstArmMoved[k] = true
+					}
+				}
+			}
+		}
+	}
+	if hasNonTermArm {
+		for k := u32(0); k < nPre; k++ {
+			c.locals[k].moved = firstArmMoved[k]
+		}
 	}
 
 	// Exhaustiveness check (E2012)
@@ -2557,6 +2644,9 @@ func (c *Checker) checkCall(en u32, hint u32) u32 with Div {
 				if !c.checkAssignable(arg, at, pt) {
 					addDiagStr(E2002, nodes[arg].fileID, nodes[arg].off, "variant argument type mismatch")
 				}
+				if classOf(pt) == ClsLinear {
+					c.consumeLinear(arg)
+				}
 				if nodeVal[arg] == 0 {
 					allConst = false
 				}
@@ -2594,8 +2684,12 @@ func (c *Checker) checkCall(en u32, hint u32) u32 with Div {
 		}
 		origSym := typeOriginSym(baseTy)
 		if origSym != 0 {
-			if mSym, ok := findUserMethod(origSym, fn.b); ok {
+			if mSym, ok := findUserMethodForType(baseTy, fn.b); ok {
 				return c.checkUserMethodCall(en, fn.a, rty, baseTy, isPtr, mSym)
+			}
+			if _, existsOtherState := findUserMethod(origSym, fn.b); existsOtherState {
+				addDiagStr(E2002, n.fileID, n.off, "method not valid for current typestate/protocol state")
+				return TYInvalid
 			}
 		}
 		// Otherwise maybe a struct field of function type! Fall through to CallValue.
@@ -2955,23 +3049,44 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 		addDiagStr(E2014, n.fileID, n.off, "cannot call mutable pointer-receiver method on const pointer")
 	}
 
-	// Receiver type arguments for generic methods
+	// Receiver type arguments for generic / typestate methods
 	sigTy := syms[mSym].typeID
 	var targStart u32 = 0
 	var targCount u32 = 0
-	if types[baseTy].kind == TKindNamed && types[baseTy].d > 0 && nodeInstCount[dn] > 0 {
-		targStart = types[baseTy].c
-		targCount = types[baseTy].d
+	if nodeInstCount[dn] > 0 {
 		var tpsyms [16]u32
 		var targs [16]u32
 		ntp := usize(nodeInstCount[dn])
+		if ntp > 16 {
+			ntp = 16
+		}
 		for i := usize(0); i < ntp; i++ {
 			tpsyms[i] = typeList[usize(nodeInstStart[dn])+i]
 		}
-		for i := u32(0); i < targCount; i++ {
-			targs[i] = typeList[targStart+i]
+		recvPat := nodeType[nodes[dn].b]
+		if recvPat != 0 && types[recvPat].kind == TKindPtr {
+			recvPat = types[recvPat].a
 		}
-		sigTy = substType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		if recvPat != 0 && unifyTypePattern(recvPat, baseTy, tpsyms[:ntp], targs[:ntp]) {
+			allBound := true
+			for i := usize(0); i < ntp; i++ {
+				if targs[i] == 0 {
+					allBound = false
+					break
+				}
+			}
+			if allBound {
+				targStart, targCount = pushTypeList(targs[:ntp])
+				sigTy = substType(sigTy, tpsyms[:ntp], targs[:ntp])
+			}
+		} else if types[baseTy].kind == TKindNamed && types[baseTy].d > 0 {
+			targStart = types[baseTy].c
+			targCount = types[baseTy].d
+			for i := u32(0); i < targCount && i < 16; i++ {
+				targs[i] = typeList[targStart+i]
+			}
+			sigTy = substType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		}
 	}
 	sig := types[sigTy]
 	if sig.op == EffDriver && c.fnEff != EffDriver {
@@ -2999,6 +3114,9 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 		parCallFile[parCallCount] = n.fileID
 		parCallOff[parCallCount] = n.off
 		parCallCount++
+	}
+	if !needPtr && isPtr && isStrictLinearType(baseTy) {
+		addDiagStr(E3003, n.fileID, n.off, "cannot consume linear value through pointer")
 	}
 	if !needPtr && !isPtr && classOf(baseTy) == ClsLinear {
 		c.consumeLinear(recvExpr)

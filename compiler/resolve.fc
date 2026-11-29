@@ -556,15 +556,20 @@ func registerPkgDecls(pkgID u32) {
 			dn := listPool[fn.d+di]
 			d := nodes[dn]
 			if d.kind == NKTypeDecl {
+				var tflags u8 = 0
+				if (d.flags & 2) != 0 {
+					tflags = 8 // SymFlagLinearType
+				}
 				s := addSym(Sym{
 					kind:     SymType,
+					flags:    tflags,
 					nameStr:  d.a,
 					pkgID:    pkgID,
 					fileID:   fid,
 					off:      d.off,
 					declNode: dn,
 				})
-				if d.flags == 0 {
+				if (d.flags & 1) == 0 {
 					// Pre-allocate Named type so self/mutual references resolve cleanly!
 					ty := newType(Type{kind: TKindNamed, a: s})
 					syms[s].typeID = ty
@@ -882,7 +887,7 @@ func resolveTypeDeclSym(sym u32) with Div {
 	rhs := resolveTypeNode(pkgID, d.d)
 	activeTPCount = saved
 
-	if d.flags != 0 {
+	if (d.flags & 1) != 0 {
 		// Type alias `type A = T`
 		syms[sym].typeID = rhs
 	} else {
@@ -947,6 +952,129 @@ func resolveEffectDeclSym(sym u32) with Div {
 	activeTPCount = saved
 }
 
+func resolveRecvArg(pkgID u32, an u32, origTP u32, allTPs []u32, nTP *usize, isSpec *bool) u32 with Div {
+	if an == 0 {
+		return TYInvalid
+	}
+	n := nodes[an]
+	if n.kind == NKTypeExpr {
+		return resolveRecvArg(pkgID, n.a, origTP, allTPs, nTP, isSpec)
+	}
+	if n.kind == NKIdent || (n.kind == NKTypeName && n.a == 0 && n.d == 0) {
+		var nameStr u32 = n.b
+		if n.kind == NKIdent {
+			nameStr = n.a
+		}
+		if atp := lookupActiveTP(nameStr); atp != 0 {
+			return syms[atp].typeID
+		}
+		if existing := lookupPkgOrUniverse(pkgID, nameStr); existing != 0 && syms[existing].kind == SymType {
+			if syms[existing].declNode != 0 && syms[existing].typeID == 0 {
+				resolveTypeDeclSym(existing)
+			}
+			*isSpec = true
+			return syms[existing].typeID
+		}
+		// Bind a fresh type parameter, inheriting const/constraint flags from origTP if present
+		var fl u8 = 0
+		var cty u32 = 0
+		if origTP != 0 {
+			fl = syms[origTP].flags
+			cty = types[syms[origTP].typeID].b
+		}
+		tpSym := addSym(Sym{
+			kind:     SymTypeParam,
+			flags:    fl,
+			nameStr:  nameStr,
+			pkgID:    pkgID,
+			fileID:   n.fileID,
+			off:      n.off,
+			declNode: an,
+		})
+		tpTy := newType(Type{kind: TKindTypeParam, flags: u16(fl), a: tpSym, b: cty})
+		syms[tpSym].typeID = tpTy
+		nodeSym[an] = tpSym
+		nodeType[an] = tpTy
+		if activeTPCount < 32 {
+			activeTPSyms[activeTPCount] = tpSym
+			activeTPCount++
+		}
+		idx := *nTP
+		if idx < len(allTPs) {
+			allTPs[idx] = tpSym
+			*nTP = idx + 1
+		}
+		return tpTy
+	}
+	if n.kind == NKTypeName {
+		// Qualified or generic type pattern like `Send[T, Next]` or `proto.Open`
+		*isSpec = true
+		var sym u32 = 0
+		if n.a != 0 {
+			if targetPkg, ok := lookupFileImport(n.fileID, n.a); ok {
+				sym = lookupPkgSym(targetPkg, n.b)
+			}
+		} else {
+			sym = lookupPkgOrUniverse(pkgID, n.b)
+		}
+		if sym == 0 || syms[sym].kind != SymType {
+			addDiagStr(E2001, n.fileID, n.off, "undefined type in receiver pattern")
+			return TYInvalid
+		}
+		if syms[sym].declNode != 0 {
+			resolveTypeDeclSym(sym)
+		}
+		res := syms[sym].typeID
+		if n.d > 0 {
+			var args [16]u32
+			na := usize(n.d)
+			if na > 16 {
+				na = 16
+			}
+			for i := usize(0); i < na; i++ {
+				var subOrig u32 = 0
+				if u32(i) < syms[sym].extra2 {
+					subOrig = typeList[syms[sym].extra+u32(i)]
+				}
+				args[i] = resolveRecvArg(pkgID, listPool[n.c+u32(i)], subOrig, allTPs, nTP, isSpec)
+			}
+			res = instantiateNamed(res, args[:na])
+		}
+		return res
+	}
+	if n.kind == NKIndex {
+		// Nested generic expression arg like `Recv[u64, Next]` inside `Send[...]`
+		*isSpec = true
+		baseTy := resolveExprAsType(pkgID, n.a)
+		if baseTy == 0 || types[baseTy].kind != TKindNamed {
+			return resolveExprAsType(pkgID, an)
+		}
+		sym := types[baseTy].a
+		if sym != 0 && syms[sym].declNode != 0 {
+			resolveTypeDeclSym(sym)
+		}
+		var args [16]u32
+		na := usize(n.c)
+		if na > 16 {
+			na = 16
+		}
+		for i := usize(0); i < na; i++ {
+			var subOrig u32 = 0
+			if sym != 0 && u32(i) < syms[sym].extra2 {
+				subOrig = typeList[syms[sym].extra+u32(i)]
+			}
+			args[i] = resolveRecvArg(pkgID, listPool[n.b+u32(i)], subOrig, allTPs, nTP, isSpec)
+		}
+		return instantiateNamed(baseTy, args[:na])
+	}
+	if n.kind == NKSelector {
+		*isSpec = true
+		return resolveExprAsType(pkgID, an)
+	}
+	*isSpec = true
+	return resolveTypeNode(pkgID, an)
+}
+
 func resolveFuncDeclSig(pkgID u32, dn u32) with Div {
 	d := nodes[dn]
 	sym := nodeSym[dn]
@@ -963,44 +1091,29 @@ func resolveFuncDeclSig(pkgID u32, dn u32) with Div {
 			addDiagStr(E2001, rn.fileID, rn.off, "undefined receiver type")
 		} else {
 			syms[sym].extra = recvTypeSym
-			// Register receiver type parameters aligned with recvTypeSym's type params!
-			for i := u32(0); i < rn.d; i++ {
-				tpn := listPool[rn.c+i]
-				// Inherit isConst & constType from recvTypeSym's corresponding type param
-				if i < syms[recvTypeSym].extra2 {
-					origTP := syms[typeList[syms[recvTypeSym].extra+i]]
-					nodes[tpn].flags = u16(origTP.flags)
-					tpSym := addSym(Sym{
-						kind:     SymTypeParam,
-						flags:    origTP.flags,
-						nameStr:  nodes[tpn].a,
-						pkgID:    pkgID,
-						fileID:   nodes[tpn].fileID,
-						off:      nodes[tpn].off,
-						declNode: tpn,
-					})
-					tpTy := newType(Type{kind: TKindTypeParam, flags: u16(origTP.flags), a: tpSym, b: types[origTP.typeID].b})
-					syms[tpSym].typeID = tpTy
-					nodeSym[tpn] = tpSym
-					nodeType[tpn] = tpTy
-					if activeTPCount < 32 {
-						activeTPSyms[activeTPCount] = tpSym
-						activeTPCount++
-					}
-					if nTP < len(allTPs) {
-						allTPs[nTP] = tpSym
-						nTP++
-					}
-				}
+			isSpec := false
+			var rargs [16]u32
+			nra := usize(rn.d)
+			if nra > 16 {
+				nra = 16
 			}
-			// Build instantiated receiver type
-			rty := syms[recvTypeSym].typeID
-			if nTP > 0 {
-				var rargs [16]u32
-				for i := usize(0); i < nTP; i++ {
-					rargs[i] = syms[allTPs[i]].typeID
+			for i := usize(0); i < nra; i++ {
+				an := listPool[rn.c+u32(i)]
+				var origTP u32 = 0
+				if u32(i) < syms[recvTypeSym].extra2 {
+					origTP = typeList[syms[recvTypeSym].extra+u32(i)]
 				}
-				rty = instantiateNamed(rty, rargs[:nTP])
+				rargs[i] = resolveRecvArg(pkgID, an, origTP, allTPs[:], &nTP, &isSpec)
+			}
+			// Build instantiated receiver type (pattern)
+			rty := syms[recvTypeSym].typeID
+			var patTy u32 = 0
+			if nra > 0 {
+				rty = instantiateNamed(rty, rargs[:nra])
+				patTy = rty
+			}
+			if isSpec {
+				syms[sym].flags |= 64 // specialized receiver method (disambiguate mangled symbol)
 			}
 			if (rn.flags & 2) != 0 {
 				rty = makeConstPtrType(rty)
@@ -1010,10 +1123,11 @@ func resolveFuncDeclSig(pkgID u32, dn u32) with Div {
 			nodeType[d.b] = rty
 			if methodCount < MaxMethods {
 				methods[methodCount] = MethodEntry{
-					recvTypeSym: recvTypeSym,
-					nameStr:     d.a,
-					funcSym:     sym,
-					ptrRecv:     rn.flags != 0,
+					recvTypeSym:   recvTypeSym,
+					nameStr:       d.a,
+					funcSym:       sym,
+					recvPatternTy: patTy,
+					ptrRecv:       rn.flags != 0,
 				}
 				methodCount++
 			}

@@ -1,0 +1,238 @@
+// Package proto provides zero-cost compile-time Session Types and Linear Typestate
+// protocols over FinCore's `linear type` and specialized typestate methods.
+//
+// Protocols are encoded at the type level using phantom combinators:
+//   - Send[T, Next]   : must send a value of type T, transitioning to Next
+//   - Recv[T, Next]   : must receive a value of type T, transitioning to Next
+//   - Choose[L, R]    : active choice between protocol L (SelectLeft) or R (SelectRight)
+//   - Offer[L, R]     : passive branch offering Branch[L, R] (exhaustive match required)
+//   - End             : finished session — only Close() is valid
+//
+// Because Chan[P] is a `linear type`, the compiler statically guarantees:
+//   1. Protocol adherence (calling Send in a Recv state is a compile-time error E2002)
+//   2. Exact single-use linearity (no double-send E3003, no dropped/unclosed channel E3004/E3005)
+//   3. Zero heap allocations and zero data races across NewFiberScope fibers (Pipe is Sync)
+package proto
+
+// Protocol combinator phantom types (zero runtime size).
+type Send[T any, Next any] struct{}
+type Recv[T any, Next any] struct{}
+type Choose[L any, R any] struct{}
+type Offer[L any, R any] struct{}
+type End struct{}
+
+const ringCap usize = 4096
+
+// Ring is a lock-free SPSC byte ring buffer with cooperative FiberYield().
+type Ring struct {
+	buf  [4096]byte
+	head Atomic[u64]
+	tail Atomic[u64]
+}
+
+func (r *Ring) writeAll(src const []byte) with Div {
+	n := len(src)
+	pos := usize(0)
+	for pos < n {
+		t := r.tail.Load()
+		h := r.head.Load()
+		used := usize(t - h)
+		if used >= ringCap {
+			FiberYield()
+			continue
+		}
+		avail := ringCap - used
+		rem := n - pos
+		chunk := rem
+		if avail < chunk {
+			chunk = avail
+		}
+		idx := usize(t % u64(ringCap))
+		for i := usize(0); i < chunk; i++ {
+			r.buf[(idx+i)%ringCap] = src[pos+i]
+		}
+		r.tail.Store(t + u64(chunk))
+		pos += chunk
+	}
+}
+
+func (r *Ring) readAll(dst []byte) with Div {
+	n := len(dst)
+	pos := usize(0)
+	for pos < n {
+		h := r.head.Load()
+		t := r.tail.Load()
+		avail := usize(t - h)
+		if avail == 0 {
+			FiberYield()
+			continue
+		}
+		rem := n - pos
+		chunk := rem
+		if avail < chunk {
+			chunk = avail
+		}
+		idx := usize(h % u64(ringCap))
+		for i := usize(0); i < chunk; i++ {
+			dst[pos+i] = r.buf[(idx+i)%ringCap]
+		}
+		r.head.Store(h + u64(chunk))
+		pos += chunk
+	}
+}
+
+func (r *Ring) writeU64(v u64) with Div {
+	var b [8]byte
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+	b[4] = byte(v >> 32)
+	b[5] = byte(v >> 40)
+	b[6] = byte(v >> 48)
+	b[7] = byte(v >> 56)
+	r.writeAll(b[:])
+}
+
+func (r *Ring) readU64() u64 with Div {
+	var b [8]byte
+	r.readAll(b[:])
+	return u64(b[0]) |
+		(u64(b[1]) << 8) |
+		(u64(b[2]) << 16) |
+		(u64(b[3]) << 24) |
+		(u64(b[4]) << 32) |
+		(u64(b[5]) << 40) |
+		(u64(b[6]) << 48) |
+		(u64(b[7]) << 56)
+}
+
+// Pipe holds the bidirectional zero-allocation transport backing a Chan pair.
+// Zero-value is ready to use immediately and is Sync (safe to share across fibers).
+type Pipe struct {
+	a2b Ring
+	b2a Ring
+}
+
+func (p *Pipe) txRing(side u8) *Ring {
+	if side == 0 {
+		return &p.a2b
+	}
+	return &p.b2a
+}
+
+func (p *Pipe) rxRing(side u8) *Ring {
+	if side == 0 {
+		return &p.b2a
+	}
+	return &p.a2b
+}
+
+// Chan[P] is a linear session-typed channel endpoint currently in protocol state P.
+linear type Chan[P any] struct {
+	pipe *Pipe
+	side u8
+}
+
+// Branch[L, R] is the linear sum type returned by Offer() on Chan[Offer[L, R]].
+// Exhaustive `match` is statically required, and each arm must complete its sub-protocol.
+type Branch[L any, R any] enum {
+	Left(Chan[L])
+	Right(Chan[R])
+}
+
+// Pair creates two connected linear endpoints (P for side A, DualP for side B)
+// backed by a caller-owned Pipe.
+func Pair[P any, DualP any](p *Pipe) (Chan[P], Chan[DualP]) {
+	return Chan[P]{pipe: p, side: 0}, Chan[DualP]{pipe: p, side: 1}
+}
+
+func (c Chan[Send[u64, Next]]) SendU64(v u64) Chan[Next] with Div {
+	c.pipe.txRing(c.side).writeU64(v)
+	return Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Recv[u64, Next]]) RecvU64() (u64, Chan[Next]) with Div {
+	v := c.pipe.rxRing(c.side).readU64()
+	return v, Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Send[i64, Next]]) SendI64(v i64) Chan[Next] with Div {
+	c.pipe.txRing(c.side).writeU64(u64(v))
+	return Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Recv[i64, Next]]) RecvI64() (i64, Chan[Next]) with Div {
+	v := c.pipe.rxRing(c.side).readU64()
+	return i64(v), Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Send[bool, Next]]) SendBool(v bool) Chan[Next] with Div {
+	var b [1]byte
+	if v {
+		b[0] = 1
+	}
+	c.pipe.txRing(c.side).writeAll(b[:])
+	return Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Recv[bool, Next]]) RecvBool() (bool, Chan[Next]) with Div {
+	var b [1]byte
+	c.pipe.rxRing(c.side).readAll(b[:])
+	return b[0] != 0, Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Send[string, Next]]) SendBytes(src const []byte) Chan[Next] with Div {
+	r := c.pipe.txRing(c.side)
+	r.writeU64(u64(len(src)))
+	r.writeAll(src)
+	return Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Recv[string, Next]]) RecvBytes(dst []byte) (usize, Chan[Next]) with Div {
+	r := c.pipe.rxRing(c.side)
+	n := usize(r.readU64())
+	if n <= len(dst) {
+		r.readAll(dst[:n])
+		return n, Chan[Next]{pipe: c.pipe, side: c.side}
+	}
+	r.readAll(dst)
+	var trash [64]byte
+	rem := n - len(dst)
+	for rem > 0 {
+		chunk := rem
+		if chunk > 64 {
+			chunk = 64
+		}
+		r.readAll(trash[:chunk])
+		rem -= chunk
+	}
+	return len(dst), Chan[Next]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Choose[L, R]]) SelectLeft() Chan[L] with Div {
+	var b [1]byte
+	b[0] = 0
+	c.pipe.txRing(c.side).writeAll(b[:])
+	return Chan[L]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Choose[L, R]]) SelectRight() Chan[R] with Div {
+	var b [1]byte
+	b[0] = 1
+	c.pipe.txRing(c.side).writeAll(b[:])
+	return Chan[R]{pipe: c.pipe, side: c.side}
+}
+
+func (c Chan[Offer[L, R]]) Offer() Branch[L, R] with Div {
+	var b [1]byte
+	c.pipe.rxRing(c.side).readAll(b[:])
+	if b[0] == 0 {
+		return Branch[L, R].Left(Chan[L]{pipe: c.pipe, side: c.side})
+	}
+	return Branch[L, R].Right(Chan[R]{pipe: c.pipe, side: c.side})
+}
+
+func (c Chan[End]) Close() {
+	// Consumes the terminal End endpoint, proving the session completed cleanly.
+}

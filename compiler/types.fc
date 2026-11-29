@@ -331,10 +331,11 @@ type Variant struct {
 }
 
 type MethodEntry struct {
-	recvTypeSym u32 // SymID of origin named type
-	nameStr     u32
-	funcSym     u32 // SymID of SymMethod
-	ptrRecv     bool
+	recvTypeSym   u32 // SymID of origin named type
+	nameStr       u32
+	funcSym       u32 // SymID of SymMethod
+	recvPatternTy u32 // instantiated receiver pattern (e.g. Tx[Open], Chan[Send[T, Next]]), 0 for non-generic
+	ptrRecv       bool
 }
 
 type CallInfo struct {
@@ -1308,6 +1309,34 @@ func assignable(src u32, dst u32) bool with Div {
 	return false
 }
 
+// isStrictLinearType reports whether ty is a user-defined `linear type` (exact single-use typestate resource).
+func isStrictLinearType(ty u32) bool {
+	if ty == 0 || ty >= typeCount {
+		return false
+	}
+	t := types[ty]
+	return t.kind == TKindNamed && t.a != 0 && (syms[t.a].flags&8) != 0
+}
+
+// hasStrictLinearInTuple reports whether ty is a strict linear type or a tuple containing one.
+func hasStrictLinearInTuple(ty u32) bool {
+	if isStrictLinearType(ty) {
+		return true
+	}
+	if ty == 0 || ty >= typeCount {
+		return false
+	}
+	t := types[ty]
+	if t.kind == TKindTuple {
+		for i := u32(0); i < t.b; i++ {
+			if isStrictLinearType(typeList[t.a+i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // classOf computes the resource class (Value=0, Scoped=1, Linear=2) of ty.
 func classOf(ty u32) u8 with Div {
 	if ty == 0 || ty >= typeCount {
@@ -1336,6 +1365,9 @@ func classOf(ty u32) u8 with Div {
 		return ClsLinear
 	}
 	if t.kind == TKindNamed {
+		if t.a != 0 && (syms[t.a].flags&8) != 0 {
+			return ClsLinear
+		}
 		if _, ok := lookupDropMethod(ty); ok {
 			return ClsLinear
 		}
@@ -1986,6 +2018,133 @@ func findUserMethod(recvTypeSym u32, nameStr u32) (u32, bool) {
 		}
 	}
 	return 0, false
+}
+
+// unifyTypePattern matches a method receiver pattern `pat` (which may contain
+// TKindTypeParam placeholders from `tpSyms`) against a concrete type `concrete`.
+func unifyTypePattern(pat u32, concrete u32, tpSyms []u32, bound []u32) bool with Div {
+	if pat == 0 || concrete == 0 || pat >= typeCount || concrete >= typeCount {
+		return false
+	}
+	tp := types[pat]
+	if tp.kind == TKindTypeParam {
+		for i := usize(0); i < len(tpSyms); i++ {
+			if tpSyms[i] == tp.a {
+				if bound[i] == 0 {
+					bound[i] = concrete
+					return true
+				}
+				return typeEqual(bound[i], concrete)
+			}
+		}
+		return typeEqual(pat, concrete)
+	}
+	tc := types[concrete]
+	if tp.kind != tc.kind {
+		return false
+	}
+	if tp.kind == TKindNamed {
+		if tp.flags != tc.flags {
+			return false
+		}
+		if typeOriginSym(pat) != typeOriginSym(concrete) {
+			return false
+		}
+		if tp.d != tc.d {
+			return false
+		}
+		for i := u32(0); i < tp.d; i++ {
+			if !unifyTypePattern(typeList[tp.c+i], typeList[tc.c+i], tpSyms, bound) {
+				return false
+			}
+		}
+		return true
+	}
+	if tp.kind == TKindPtr || tp.kind == TKindSlice {
+		return tp.flags == tc.flags && unifyTypePattern(tp.a, tc.a, tpSyms, bound)
+	}
+	if tp.kind == TKindArray {
+		if tp.b != 0 && types[tp.b].kind == TKindTypeParam {
+			var lenArg u32 = tc.b
+			if lenArg == 0 {
+				lenArg = newType(Type{kind: TKindConstArg, lenVal: tc.lenVal})
+			}
+			if !unifyTypePattern(tp.b, lenArg, tpSyms, bound) {
+				return false
+			}
+		} else if !dimEqual(tp.b, tp.lenVal, tc.b, tc.lenVal) {
+			return false
+		}
+		return unifyTypePattern(tp.a, tc.a, tpSyms, bound)
+	}
+	return typeEqual(pat, concrete)
+}
+
+func patternSpecificity(pat u32) u32 with Div {
+	if pat == 0 || pat >= typeCount {
+		return 0
+	}
+	t := types[pat]
+	if t.kind == TKindTypeParam {
+		return 0
+	}
+	if t.kind == TKindNamed {
+		var score u32 = 1
+		for i := u32(0); i < t.d; i++ {
+			score += patternSpecificity(typeList[t.c+i])
+		}
+		return score
+	}
+	if t.kind == TKindPtr || t.kind == TKindSlice || t.kind == TKindArray {
+		return 1 + patternSpecificity(t.a)
+	}
+	return 1
+}
+
+// findUserMethodForType resolves a method on concrete receiver type `baseTy`,
+// supporting specialized typestate & session-type receivers (e.g. Tx[Open], Chan[Send[T, Next]]).
+func findUserMethodForType(baseTy u32, nameStr u32) (u32, bool) with Div {
+	origSym := typeOriginSym(baseTy)
+	if origSym == 0 {
+		return 0, false
+	}
+	var bestSym u32 = 0
+	var bestScore u32 = 0
+	found := false
+	for i := u32(0); i < methodCount; i++ {
+		m := methods[i]
+		if m.recvTypeSym != origSym || m.nameStr != nameStr {
+			continue
+		}
+		pat := m.recvPatternTy
+		if pat == 0 {
+			if !found {
+				bestSym = m.funcSym
+				bestScore = 0
+				found = true
+			}
+			continue
+		}
+		dn := syms[m.funcSym].declNode
+		ntp := usize(nodeInstCount[dn])
+		if ntp > 16 {
+			ntp = 16
+		}
+		var tpsyms [16]u32
+		var bound [16]u32
+		for k := usize(0); k < ntp; k++ {
+			tpsyms[k] = typeList[usize(nodeInstStart[dn])+k]
+		}
+		if unifyTypePattern(pat, baseTy, tpsyms[:ntp], bound[:ntp]) {
+			sc := patternSpecificity(pat)
+			if !found || sc > bestScore {
+				bestSym = m.funcSym
+				bestScore = sc
+				found = true
+			}
+		}
+	}
+	return bestSym, found
 }
 
 func lookupBuiltinMethod(recvTy u32, nameStr u32) u16 {
