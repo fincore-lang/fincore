@@ -156,7 +156,7 @@ const (
 // Static Wasm emission buffers (zero heap allocation).
 var wasmOutBuf [262144]byte
 var wasmOutLen usize
-var wasmDataBuf [65536]byte
+var wasmDataBuf [131072]byte
 var wasmDataLen usize
 var wasmBodyPool [131072]byte
 var wasmBodyPoolLen usize
@@ -175,7 +175,17 @@ type WasmSig struct {
 var wasmSigs [128]WasmSig
 var wasmSigCount usize
 
-// Compiled functions (func index = 1 + i; index 0 is WASI fd_write)
+// Host-imported `extern` functions (func index = 1 + i; index 0 is WASI fd_write)
+type WasmImportEntry struct {
+	symID   u32
+	nameStr u32
+	sigIdx  u32
+}
+
+var wasmImports [128]WasmImportEntry
+var wasmImportCount usize
+
+// Compiled functions (func index = 1 + wasmImportCount + i)
 type WasmFuncEntry struct {
 	symID    u32
 	sigIdx   u32
@@ -445,10 +455,43 @@ func wasmAllocGlobal(sym u32, size u64) u32 {
 	return addr
 }
 
+func wasmInternBytes(raw []byte) (u32, u32) {
+	addr := WasmDataBase + u32(wasmDataLen)
+	wPushBytes(wasmDataBuf[:], &wasmDataLen, raw)
+	wPushB(wasmDataBuf[:], &wasmDataLen, 0) // NUL pad
+	for step := u32(0); step < 4; step++ {
+		if (wasmDataLen & 3) == 0 {
+			break
+		}
+		wPushB(wasmDataBuf[:], &wasmDataLen, 0)
+	}
+	return addr, u32(len(raw))
+}
+
+func wasmIsExternCalled(sym u32) bool {
+	cc := callCount
+	for cid := u32(1); cid < cc; cid++ {
+		if calls[cid].kind == CKFunc && calls[cid].calleeSym == sym {
+			return true
+		}
+	}
+	return false
+}
+
+func wasmLookupImportIdx(sym u32) (u32, bool) {
+	for i := usize(0); i < wasmImportCount; i++ {
+		if wasmImports[i].symID == sym {
+			return u32(1 + i), true
+		}
+	}
+	return 0, false
+}
+
 func wasmLookupFuncIdx(sym u32) (u32, usize, bool) {
+	base := 1 + wasmImportCount
 	for i := usize(0); i < wasmFuncCount; i++ {
 		if wasmFuncs[i].symID == sym {
-			return u32(1 + i), i, true
+			return u32(base + i), i, true
 		}
 	}
 	return 0, 0, false
@@ -649,6 +692,10 @@ func wasmScanAddrTaken(nid u32, addrTaken []bool) with Div {
 		for i := u32(0); i < n.b; i++ {
 			wasmScanAddrTaken(listPool[n.a+i], addrTaken)
 		}
+		return
+	}
+	if n.kind == NKUnsafeBlock {
+		wasmScanAddrTaken(n.a, addrTaken)
 		return
 	}
 	if n.kind == NKDeclStmt {
@@ -1591,6 +1638,70 @@ func wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool) with Div {
 			}
 			return
 		}
+		if bid == BFSlicePtr || bid == BFPtrAddr {
+			arg := listPool[n.b]
+			if wantScalar {
+				if bid == BFSlicePtr {
+					if wasmEmitAddr(arg) {
+						wEmitB(WOpI32Load)
+						wEmitMemArg(2, 0)
+					} else {
+						tmpOff := wasmAllocFrame(12, 4)
+						wasmEmitExprToMem(arg, tmpOff, nodeType[arg])
+						wEmitB(WOpLocalGet)
+						wEmitUleb(u64(wasmFpLocal))
+						wEmitB(WOpI32Load)
+						wEmitMemArg(2, tmpOff)
+					}
+				} else {
+					wasmEmitScalar(arg, TYUsize)
+				}
+				if targetTy != 0 && !isUntyped(targetTy) {
+					wasmEmitConv(TYUsize, targetTy)
+				} else {
+					wasmEmitConv(TYUsize, TYU64)
+				}
+			}
+			return
+		}
+		if bid == BFWgslSource || bid == BFSpirvBytes {
+			arg := listPool[n.b]
+			fsym := nodeSym[arg]
+			if !wantScalar {
+				var blob []byte
+				ok := false
+				if bid == BFWgslSource {
+					blob, ok = wgslCompileFunc(fsym)
+				} else {
+					blob, ok = spirvCompileFunc(fsym)
+				}
+				var addr u32 = 0
+				var blen u32 = 0
+				if ok && len(blob) > 0 {
+					addr, blen = wasmInternBytes(blob)
+				}
+				// Store slice header {ptr, len, cap} at fp + dstOff
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(addr))
+				wEmitB(WOpI32Store)
+				wEmitMemArg(2, dstOff)
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(blen))
+				wEmitB(WOpI32Store)
+				wEmitMemArg(2, dstOff+4)
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(blen))
+				wEmitB(WOpI32Store)
+				wEmitMemArg(2, dstOff+8)
+			}
+			return
+		}
 		if bid == BFStrBytes || bid == BFStrView || bid == BFBytesToStr {
 			arg := listPool[n.b]
 			if !wantScalar {
@@ -1813,6 +1924,39 @@ func wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool) with Div {
 	}
 
 	if ci.kind == CKFunc || ci.kind == CKMethod {
+		if ci.kind == CKFunc {
+			if impIdx, impOk := wasmLookupImportIdx(ci.calleeSym); impOk {
+				sig := types[ci.sigType]
+				for i := u32(0); i < n.c && i < sig.b; i++ {
+					pt := typeList[sig.a+i]
+					arg := listPool[n.b+i]
+					if wasmIsScalar(pt) {
+						wasmEmitScalar(arg, pt)
+					} else {
+						asz, aal := layoutOf(pt)
+						aoff := wasmAllocFrame(asz, aal)
+						wasmEmitExprToMem(arg, aoff, pt)
+						wEmitB(WOpLocalGet)
+						wEmitUleb(u64(wasmFpLocal))
+						if aoff > 0 {
+							wEmitB(WOpI32Const)
+							wEmitSleb(i64(aoff))
+							wEmitB(WOpI32Add)
+						}
+					}
+				}
+				wEmitB(WOpCall)
+				wEmitUleb(u64(impIdx))
+				if sig.d >= 1 {
+					if !wantScalar {
+						wEmitB(WOpDrop)
+					} else if targetTy != 0 && !isUntyped(targetTy) {
+						wasmEmitConv(typeList[sig.c], targetTy)
+					}
+				}
+				return
+			}
+		}
 		fidx, feIdx, ok := wasmLookupFuncIdx(ci.calleeSym)
 		if !ok {
 			if wantScalar {
@@ -1913,6 +2057,10 @@ func wasmEmitStmt(sn u32, addrTaken []bool) with Div {
 	s := nodes[sn]
 	if s.kind == NKBlock {
 		wasmEmitBlock(sn, addrTaken)
+		return
+	}
+	if s.kind == NKUnsafeBlock {
+		wasmEmitBlock(s.a, addrTaken)
 		return
 	}
 	if s.kind == NKDeclStmt {
@@ -2440,6 +2588,7 @@ func generateWasm32() bool with Div {
 	wasmDataLen = 0
 	wasmBodyPoolLen = 0
 	wasmSigCount = 0
+	wasmImportCount = 0
 	wasmFuncCount = 0
 	wasmGlobCount = 0
 	wasmStrCount = 0
@@ -2455,8 +2604,65 @@ func generateWasm32() bool with Div {
 	wasiSig.rets[0] = WasmValI32
 	wasiSigIdx := wasmInternSig(wasiSig)
 
-	// Collect all non-generic functions and methods from all packages
+	// Collect all host `extern` function imports (excluding internal `_fc_rt_*`)
 	poc := pkgOrderCount
+	for pi := u32(0); pi < poc; pi++ {
+		p := pkgs[pkgOrder[pi]]
+		for fi := u32(0); fi < p.fileCount; fi++ {
+			fid := pkgFiles[p.fileStart+fi]
+			fnode := nodes[files[fid].astNode]
+			for di := u32(0); di < fnode.e; di++ {
+				dn := listPool[fnode.d+di]
+				d := nodes[dn]
+				if d.kind != NKFuncDecl || (d.flags&1) == 0 {
+					continue
+				}
+				sym := nodeSym[dn]
+				if sym == 0 || syms[sym].typeID == 0 || wasmImportCount >= len(wasmImports) {
+					continue
+				}
+				nmStr := d.e
+				if nmStr == 0 {
+					nmStr = syms[sym].nameStr
+				}
+				if bytesStartsWith(strSlice(nmStr), "_fc_rt_") {
+					continue
+				}
+				if !wasmIsExternCalled(sym) {
+					continue
+				}
+				sig := types[syms[sym].typeID]
+				var ws WasmSig
+				np := usize(0)
+				for k := u32(0); k < sig.b && np < 16; k++ {
+					pt := typeList[sig.a+k]
+					if wasmIsScalar(pt) {
+						ws.pars[np] = wasmValType(pt)
+					} else {
+						ws.pars[np] = WasmValI32
+					}
+					np++
+				}
+				if sig.d >= 1 {
+					rt := typeList[sig.c]
+					if wasmIsScalar(rt) {
+						ws.nRet = 1
+						ws.rets[0] = wasmValType(rt)
+					}
+				}
+				ws.nPar = u8(np)
+				sigIdx := wasmInternSig(ws)
+				wasmImports[wasmImportCount] = WasmImportEntry{
+					symID:   sym,
+					nameStr: nmStr,
+					sigIdx:  sigIdx,
+				}
+				wasmImportCount++
+			}
+		}
+	}
+
+	// Collect all non-generic functions and methods from all packages
 	for pi := u32(0); pi < poc; pi++ {
 		p := pkgs[pkgOrder[pi]]
 		for fi := u32(0); fi < p.fileCount; fi++ {
@@ -2510,7 +2716,7 @@ func generateWasm32() bool with Div {
 				ws.nPar = u8(np)
 				sigIdx := wasmInternSig(ws)
 				nm := strSlice(syms[sym].nameStr)
-				isExp := d.b == 0 && syms[sym].pkgID == rootPkgID && len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
+				isExp := d.b == 0 && (fnIsExportC[dn] != 0 || (syms[sym].pkgID == rootPkgID && len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'))
 				wasmFuncs[wasmFuncCount] = WasmFuncEntry{
 					symID:    sym,
 					sigIdx:   sigIdx,
@@ -2600,13 +2806,23 @@ func generateWasm32() bool with Div {
 	}
 	wasmWriteSection(WasmSecType, secBuf[:secLen])
 
-	// 2. Import Section: wasi_snapshot_preview1.fd_write
+	// 2. Import Section: wasi_snapshot_preview1.fd_write + extern host imports
 	secLen = 0
-	wPushUleb(secBuf[:], &secLen, 1)
+	wPushUleb(secBuf[:], &secLen, u64(1+wasmImportCount))
 	wPushName(secBuf[:], &secLen, strBytes("wasi_snapshot_preview1"))
 	wPushName(secBuf[:], &secLen, strBytes("fd_write"))
 	wPushB(secBuf[:], &secLen, 0x00) // func import
 	wPushUleb(secBuf[:], &secLen, u64(wasiSigIdx))
+	impMod := strBytes("env")
+	if targetArch == TargetWeb {
+		impMod = strBytes("finc_web")
+	}
+	for i := usize(0); i < wasmImportCount; i++ {
+		wPushName(secBuf[:], &secLen, impMod)
+		wPushName(secBuf[:], &secLen, strSlice(wasmImports[i].nameStr))
+		wPushB(secBuf[:], &secLen, 0x00) // func import
+		wPushUleb(secBuf[:], &secLen, u64(wasmImports[i].sigIdx))
+	}
 	wasmWriteSection(WasmSecImport, secBuf[:secLen])
 
 	// 3. Function Section
@@ -2656,7 +2872,7 @@ func generateWasm32() bool with Div {
 			wPushName(secBuf[:], &secLen, strSlice(syms[wasmFuncs[i].symID].nameStr))
 		}
 		wPushB(secBuf[:], &secLen, 0x00) // func export
-		wPushUleb(secBuf[:], &secLen, u64(1+i))
+		wPushUleb(secBuf[:], &secLen, u64(1+wasmImportCount+i))
 	}
 	wasmWriteSection(WasmSecExport, secBuf[:secLen])
 

@@ -17,6 +17,7 @@
 .equ GENERIC_WRITE,      0x40000000
 .equ FILE_SHARE_READ,    1
 .equ FILE_SHARE_WRITE,   2
+.equ FILE_SHARE_DELETE,  4
 .equ CREATE_ALWAYS,      2
 .equ OPEN_EXISTING,      3
 .equ FILE_ATTRIBUTE_NORMAL,    0x80
@@ -24,6 +25,7 @@
 .equ INVALID_HANDLE,     -1
 .equ WAIT_OBJECT_0,      0
 .equ INFINITE,           0xFFFFFFFF
+.equ MOVEFILE_REPLACE_EXISTING, 1
 
 .equ ERR_NIL,            0
 .equ ERR_EOF,            1
@@ -1062,10 +1064,10 @@ _fc_rt_fs_read_file_into:
     rep movsb
     movb    $0, (%rdi)
 
-    # CreateFileA(path, GENERIC_READ, FILE_SHARE_READ|WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
+    # CreateFileA(path, GENERIC_READ, FILE_SHARE_READ|WRITE|DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
     movq    %rbx, %rcx
     movl    $GENERIC_READ, %edx
-    movq    $(FILE_SHARE_READ | FILE_SHARE_WRITE), %r8
+    movq    $(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE), %r8
     xorq    %r9, %r9
     movq    $OPEN_EXISTING, 32(%rsp)
     movq    $FILE_ATTRIBUTE_NORMAL, 40(%rsp)
@@ -1174,6 +1176,59 @@ _fc_rt_fs_write_file:
 # _fc_rt_fs_chmod_exec — no-op on Windows (.exe executability is by extension)
 .global _fc_rt_fs_chmod_exec
 _fc_rt_fs_chmod_exec:
+    ret
+
+# _fc_rt_fs_rename(%rdi = old_ptr, %rsi = old_len, %rdx = new_ptr, %rcx = new_len) -> %rax = err
+.global _fc_rt_fs_rename
+_fc_rt_fs_rename:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $32, %rsp
+    cmpq    $4095, %rsi
+    ja      .L_wrn_io
+    cmpq    $4095, %rcx
+    ja      .L_wrn_io
+    movq    %rdx, %r12
+    movq    %rcx, %r13
+    leaq    32(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    leaq    4128(%rsp), %r14
+    movq    %r13, %rcx
+    movq    %r12, %rsi
+    movq    %r14, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    %rbx, %rcx
+    movq    %r14, %rdx
+    movq    $MOVEFILE_REPLACE_EXISTING, %r8
+    call    *__imp_MoveFileExA(%rip)
+    testl   %eax, %eax
+    jz      .L_wrn_io
+    xorq    %rax, %rax
+    jmp     .L_wrn_ret
+.L_wrn_io:
+    movq    $ERR_IO, %rax
+.L_wrn_ret:
+    addq    $8224, %rsp
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
     ret
 
 # _fc_rt_fs_is_dir(%rdi = path_ptr, %rsi = path_len) -> %rax (0/1)

@@ -39,6 +39,7 @@
 .equ SYS_mkdirat,      258
 .equ SYS_newfstatat,   262
 .equ SYS_unlinkat,     263
+.equ SYS_renameat,     264
 .equ SYS_pipe2,        293
 
 # Error sentinel IDs (must match bootstrap/internal/codegen/amd64)
@@ -66,6 +67,7 @@
 .equ O_NONBLOCK,    0x800
 .equ EINTR,         4
 .equ ENOENT,        2
+.equ EEXIST,        17
 .equ ENOTDIR,       20
 .equ CLOCK_REALTIME,  0
 .equ CLOCK_MONOTONIC, 1
@@ -1505,6 +1507,63 @@ _fc_rt_fs_chmod_exec:
     popq    %rbp
     ret
 
+# _fc_rt_fs_rename(%rdi = old_ptr, %rsi = old_len, %rdx = new_ptr, %rcx = new_len) -> %rax = err
+.global _fc_rt_fs_rename
+_fc_rt_fs_rename:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    subq    $8208, %rsp
+    cmpq    $4095, %rsi
+    ja      .L_rn_err_io
+    cmpq    $4095, %rcx
+    ja      .L_rn_err_io
+    movq    %rdx, %r12
+    movq    %rcx, %r13
+    leaq    0(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    leaq    4096(%rsp), %r14
+    movq    %r13, %rcx
+    movq    %r12, %rsi
+    movq    %r14, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_renameat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    $AT_FDCWD, %rdx
+    movq    %r14, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_rn_err
+    xorq    %rax, %rax
+    jmp     .L_rn_ret
+.L_rn_err:
+    cmpq    $-ENOENT, %rax
+    je      .L_rn_notfound
+.L_rn_err_io:
+    movq    $ERR_IO, %rax
+    jmp     .L_rn_ret
+.L_rn_notfound:
+    movq    $ERR_NOTFOUND, %rax
+.L_rn_ret:
+    addq    $8208, %rsp
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
 # _fc_rt_fs_is_dir(%rdi = path_ptr, %rsi = path_len) -> %rax (0/1)
 .global _fc_rt_fs_is_dir
 _fc_rt_fs_is_dir:
@@ -1581,13 +1640,16 @@ _fc_rt_fs_mkdir_temp:
     addq    %rax, %rbx
     movb    $'_', (%rbx)
     incq    %rbx
+    movq    %rbx, %r12
+    movq    $64, %r13
+.L_mt_try:
     movq    $1, %rax
     lock xaddq %rax, _fc_tmp_seq(%rip)
     movq    %rax, %rdi
-    movq    %rbx, %rsi
+    movq    %r12, %rsi
     movq    $24, %rdx
     call    _fc_rt_format_uint
-    addq    %rax, %rbx
+    leaq    (%r12, %rax, 1), %rbx
     movb    $0, (%rbx)
     # mkdirat(AT_FDCWD, path, 0700)
     movq    $SYS_mkdirat, %rax
@@ -1596,7 +1658,13 @@ _fc_rt_fs_mkdir_temp:
     movq    $0700, %rdx
     syscall
     testq   %rax, %rax
-    jl      .L_mt_err
+    jge     .L_mt_ok
+    cmpq    $-EEXIST, %rax
+    jne     .L_mt_err
+    decq    %r13
+    jnz     .L_mt_try
+    jmp     .L_mt_err
+.L_mt_ok:
     # Copy into bump arena and return string
     movq    %rbx, %rsi
     subq    %rsp, %rsi

@@ -5,14 +5,30 @@ package main
 // a complete, page-aligned, NX-stack static ELF64 executable directly in memory.
 
 const (
-	ELFBaseVaddr u64   = 0x400000
-	ELFPageSize  u64   = 0x1000
-	ELFMaxOut    usize = 12 * 1024 * 1024
+	ELFBaseVaddr  u64   = 0x400000
+	ELFPageSize   u64   = 0x1000
+	ELFMaxOut     usize = 12 * 1024 * 1024
+	ELFMaxNeeded  usize = 64
+	ELFMaxDynSyms usize = 2048
+	ELFMaxDynStr  usize = 65536
 )
 
 var (
 	elfOutBuf [ELFMaxOut]byte
 	elfOutLen usize
+
+	elfNeededBuf    [ELFMaxNeeded][128]byte
+	elfNeededLen    [ELFMaxNeeded]usize
+	elfNeededStrOff [ELFMaxNeeded]u32
+	elfNeededCount  usize
+
+	elfDynImpSym    [ELFMaxDynSyms]u32
+	elfDynImpStrOff [ELFMaxDynSyms]u32
+	elfDynImpCount  usize
+
+	elfDynStrBuf      [ELFMaxDynStr]byte
+	elfDynStrLen      usize
+	elfDynStrOverflow bool
 )
 
 func elfPutU16(off usize, v u16) {
@@ -190,6 +206,675 @@ func elfLinkStatic() bool {
 	for i := usize(0); i < usize(xRodataLen); i++ {
 		elfOutBuf[usize(roFileOff)+i] = xRodataBuf[i]
 	}
+	for i := usize(0); i < usize(xDataLen); i++ {
+		elfOutBuf[usize(dataFileOff)+i] = xDataBuf[i]
+	}
+
+	elfOutLen = usize(totalFileSz)
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Pure-FinCore dynamic Linux x86_64 ELF64 linker (zero external `gcc`/`ld`/`as`).
+// Synthesizes PT_PHDR, PT_INTERP (/lib64/ld-linux-x86-64.so.2), SysV .hash,
+// .dynsym, .dynstr, .rela.dyn (R_X86_64_GLOB_DAT eager binding), .plt stubs,
+// _fc_dyn_start (__libc_start_main entry stub), .dynamic (DT_NEEDED + metadata),
+// and .got directly in memory.
+
+func elfReadU16(buf []byte, off usize) u16 {
+	return u16(buf[off]) | (u16(buf[off+1]) << 8)
+}
+
+func elfReadU32(buf []byte, off usize) u32 {
+	return u32(buf[off]) | (u32(buf[off+1]) << 8) | (u32(buf[off+2]) << 16) | (u32(buf[off+3]) << 24)
+}
+
+func elfReadU64(buf []byte, off usize) u64 {
+	return u64(elfReadU32(buf, off)) | (u64(elfReadU32(buf, off+4)) << 32)
+}
+
+func elfAddNeeded(soname []byte) {
+	if len(soname) == 0 || elfNeededCount >= ELFMaxNeeded {
+		return
+	}
+	for i := usize(0); i < elfNeededCount; i++ {
+		if xBytesEq(elfNeededBuf[i][:elfNeededLen[i]], soname) {
+			return
+		}
+	}
+	n := len(soname)
+	if n > 127 {
+		n = 127
+	}
+	for i := usize(0); i < n; i++ {
+		elfNeededBuf[elfNeededCount][i] = soname[i]
+	}
+	elfNeededLen[elfNeededCount] = n
+	elfNeededCount++
+}
+
+func elfDynStrAdd(s []byte) u32 {
+	off := u32(elfDynStrLen)
+	n := len(s)
+	if elfDynStrLen+n+1 <= ELFMaxDynStr {
+		for i := usize(0); i < n; i++ {
+			elfDynStrBuf[elfDynStrLen+i] = s[i]
+		}
+		elfDynStrBuf[elfDynStrLen+n] = 0
+		elfDynStrLen += n + 1
+	} else {
+		elfDynStrOverflow = true
+	}
+	return off
+}
+
+func elfWellKnownSoname(lib []byte) (string, bool) {
+	if xBytesEqStr(lib, "c") {
+		return "libc.so.6", true
+	}
+	if xBytesEqStr(lib, "m") {
+		return "libm.so.6", true
+	}
+	if xBytesEqStr(lib, "dl") {
+		return "libdl.so.2", true
+	}
+	if xBytesEqStr(lib, "pthread") {
+		return "libpthread.so.0", true
+	}
+	if xBytesEqStr(lib, "rt") {
+		return "librt.so.1", true
+	}
+	if xBytesEqStr(lib, "vulkan") {
+		return "libvulkan.so.1", true
+	}
+	if xBytesEqStr(lib, "wayland-client") {
+		return "libwayland-client.so.0", true
+	}
+	if xBytesEqStr(lib, "wayland-egl") {
+		return "libwayland-egl.so.1", true
+	}
+	if xBytesEqStr(lib, "wayland-cursor") {
+		return "libwayland-cursor.so.0", true
+	}
+	if xBytesEqStr(lib, "xcb") {
+		return "libxcb.so.1", true
+	}
+	if xBytesEqStr(lib, "X11") {
+		return "libX11.so.6", true
+	}
+	if xBytesEqStr(lib, "Xrandr") {
+		return "libXrandr.so.2", true
+	}
+	if xBytesEqStr(lib, "Xcursor") {
+		return "libXcursor.so.1", true
+	}
+	if xBytesEqStr(lib, "Xi") {
+		return "libXi.so.6", true
+	}
+	if xBytesEqStr(lib, "GL") {
+		return "libGL.so.1", true
+	}
+	if xBytesEqStr(lib, "EGL") {
+		return "libEGL.so.1", true
+	}
+	if xBytesEqStr(lib, "SDL3") {
+		return "libSDL3.so.0", true
+	}
+	if xBytesEqStr(lib, "SDL2") {
+		return "libSDL2-2.0.so.0", true
+	}
+	if xBytesEqStr(lib, "z") {
+		return "libz.so.1", true
+	}
+	if xBytesEqStr(lib, "sqlite3") {
+		return "libsqlite3.so.0", true
+	}
+	if xBytesEqStr(lib, "ssl") {
+		return "libssl.so.3", true
+	}
+	if xBytesEqStr(lib, "crypto") {
+		return "libcrypto.so.3", true
+	}
+	if xBytesEqStr(lib, "curl") {
+		return "libcurl.so.4", true
+	}
+	if xBytesEqStr(lib, "asound") {
+		return "libasound.so.2", true
+	}
+	if xBytesEqStr(lib, "pulse") {
+		return "libpulse.so.0", true
+	}
+	if xBytesEqStr(lib, "xkbcommon") {
+		return "libxkbcommon.so.0", true
+	}
+	if xBytesEqStr(lib, "drm") {
+		return "libdrm.so.2", true
+	}
+	if xBytesEqStr(lib, "gbm") {
+		return "libgbm.so.1", true
+	}
+	if xBytesEqStr(lib, "udev") {
+		return "libudev.so.1", true
+	}
+	return "", false
+}
+
+// elfExtractSoname inspects an ELF64 shared object (or GNU ld script) in `buf`
+// and writes its SONAME into `out`, returning the byte length (0 if not found).
+func elfExtractSoname(buf []byte, out []byte) usize with Div {
+	n := len(buf)
+	if n >= 64 && buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F' && buf[4] == 2 && buf[5] == 1 {
+		phoff := elfReadU64(buf, 32)
+		phentsz := usize(elfReadU16(buf, 54))
+		phnum := usize(elfReadU16(buf, 56))
+		if phentsz >= 56 && phnum > 0 && phnum <= 64 {
+			var dynOff u64 = 0
+			var dynSz u64 = 0
+			for i := usize(0); i < phnum; i++ {
+				po := usize(phoff) + i*phentsz
+				if po+56 > n {
+					break
+				}
+				if elfReadU32(buf, po) == 2 { // PT_DYNAMIC
+					dynOff = elfReadU64(buf, po+8)
+					dynSz = elfReadU64(buf, po+32)
+					break
+				}
+			}
+			if dynOff > 0 && dynSz >= 16 && usize(dynOff+dynSz) <= n {
+				var strtabVaddr u64 = 0
+				var sonameOff u64 = 0
+				hasSoname := false
+				nEnt := usize(dynSz / 16)
+				for i := usize(0); i < nEnt; i++ {
+					do := usize(dynOff) + i*16
+					tag := elfReadU64(buf, do)
+					val := elfReadU64(buf, do+8)
+					if tag == 0 {
+						break
+					} else if tag == 5 { // DT_STRTAB
+						strtabVaddr = val
+					} else if tag == 14 { // DT_SONAME
+						sonameOff = val
+						hasSoname = true
+					}
+				}
+				if hasSoname && strtabVaddr > 0 {
+					// Translate strtabVaddr to file offset via PT_LOAD
+					var strtabFileOff u64 = 0
+					foundLoad := false
+					for i := usize(0); i < phnum; i++ {
+						po := usize(phoff) + i*phentsz
+						if po+56 > n {
+							break
+						}
+						if elfReadU32(buf, po) == 1 { // PT_LOAD
+							pOff := elfReadU64(buf, po+8)
+							pVaddr := elfReadU64(buf, po+16)
+							pFileSz := elfReadU64(buf, po+32)
+							if strtabVaddr >= pVaddr && strtabVaddr < pVaddr+pFileSz {
+								strtabFileOff = pOff + (strtabVaddr - pVaddr)
+								foundLoad = true
+								break
+							}
+						}
+					}
+					if foundLoad {
+						so := usize(strtabFileOff + sonameOff)
+						if so < n {
+							l := usize(0)
+							for so+l < n && buf[so+l] != 0 && l < len(out) {
+								out[l] = buf[so+l]
+								l++
+							}
+							return l
+						}
+					}
+				}
+			}
+		}
+		return 0
+	}
+	// Fallback: ASCII GNU ld script (`GROUP ( /usr/lib/libfoo.so.1 ... )`)
+	if n > 0 && n < 4096 {
+		i := usize(0)
+		for i < n {
+			for i < n && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r' || buf[i] == '(' || buf[i] == ')') {
+				i++
+			}
+			s := i
+			for i < n && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\n' && buf[i] != '\r' && buf[i] != '(' && buf[i] != ')' {
+				i++
+			}
+			tok := buf[s:i]
+			if bytesContains(tok, strBytes(".so.")) {
+				// Strip leading directory path
+				base := usize(0)
+				for k := usize(0); k < len(tok); k++ {
+					if tok[k] == '/' {
+						base = k + 1
+					}
+				}
+				name := tok[base:]
+				if len(name) > 0 && len(name) <= len(out) {
+					return copy(out, name)
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func elfResolveAndAddLib(fs FS, lib []byte) with Div {
+	if len(lib) == 0 {
+		return
+	}
+	// If caller already gave an explicit SONAME (e.g. libfoo.so.1), use directly
+	if bytesContains(lib, strBytes(".so")) {
+		elfAddNeeded(lib)
+		return
+	}
+	// Fast path for standard Linux libraries (works in sandboxes too)
+	if wk, ok := elfWellKnownSoname(lib); ok {
+		elfAddNeeded(strBytes(wk))
+		return
+	}
+	// Probe standard system library directories for `lib<name>.so` and read DT_SONAME.
+	// Uses `elfOutBuf` (12 MiB) as temporary scratch space before step 8 emits the output ELF,
+	// so real multi-hundred-KiB / multi-MiB `.so` files (whose PT_DYNAMIC sits near EOF) parse cleanly.
+	dirs := [6]string{
+		"/usr/lib",
+		"/usr/lib/x86_64-linux-gnu",
+		"/usr/lib64",
+		"/lib/x86_64-linux-gnu",
+		"/lib64",
+		"/usr/local/lib",
+	}
+	var pathBuf [256]byte
+	var soBuf [128]byte
+	for di := usize(0); di < 6; di++ {
+		p := bufAppendStr(pathBuf[:], 0, dirs[di])
+		p = bufAppendStr(pathBuf[:], p, "/lib")
+		p = bufAppend(pathBuf[:], p, lib)
+		p = bufAppendStr(pathBuf[:], p, ".so")
+		rn, err := fs.ReadFileInto(bytesToStr(pathBuf[:p]), elfOutBuf[:])
+		if err == nil && rn > 0 {
+			sn := elfExtractSoname(elfOutBuf[:rn], soBuf[:])
+			if sn > 0 {
+				elfAddNeeded(soBuf[:sn])
+				return
+			}
+		}
+	}
+	// Default fallback: `lib<name>.so`
+	p := bufAppendStr(soBuf[:], 0, "lib")
+	p = bufAppend(soBuf[:], p, lib)
+	p = bufAppendStr(soBuf[:], p, ".so")
+	elfAddNeeded(soBuf[:p])
+}
+
+func elfAddDynImport(symIdx u32) (usize, bool) {
+	for i := usize(0); i < elfDynImpCount; i++ {
+		if elfDynImpSym[i] == symIdx {
+			return i, true
+		}
+	}
+	if elfDynImpCount >= ELFMaxDynSyms {
+		return 0, false
+	}
+	idx := elfDynImpCount
+	elfDynImpSym[idx] = symIdx
+	elfDynImpCount++
+	return idx, true
+}
+
+func elfLinkDynamic(fs FS) bool with Div {
+	// 1. Resolve DT_NEEDED shared libraries (always include libc.so.6 for __libc_start_main)
+	elfNeededCount = 0
+	elfAddNeeded(strBytes("libc.so.6"))
+	mlc := modLinkCount
+	for li := u32(0); li < mlc; li++ {
+		elfResolveAndAddLib(fs, strSlice(modLinks[li]))
+	}
+	clc := cliLinkCount
+	for li := u32(0); li < clc; li++ {
+		elfResolveAndAddLib(fs, cliLinkBuf[li][:cliLinkLen[li]])
+	}
+
+	// 2. Verify C-ABI `main` entry point from `entry_dyn.s` is defined
+	mainSym, okMain := xFindGlobalSym("main")
+	if !okMain || xSyms[mainSym].defined == 0 {
+		xSetErr("ELF64 dynamic link: undefined symbol 'main' (missing entry_dyn.s)", 0)
+		return false
+	}
+
+	// 3. Collect all actually-referenced undefined external symbols (imp[0] = __libc_start_main)
+	elfDynImpCount = 0
+	lsmSym := xFindOrAddSym(strBytes("__libc_start_main"), 0)
+	_, _ = elfAddDynImport(lsmSym)
+
+	rc := xRelocCnt
+	for i := u32(0); i < rc; i++ {
+		rel := xRelocs[i]
+		sym := xSyms[rel.symIdx]
+		if sym.defined == 0 && sym.isWeak == 0 {
+			nm := xSymName(rel.symIdx)
+			if bytesStartsWith(nm, "_fc_fn_") {
+				xSetErrSlice("ELF64 dynamic link: undefined internal symbol", nm, 0)
+				return false
+			}
+			if _, ok := elfAddDynImport(rel.symIdx); !ok {
+				xSetErr("ELF64 dynamic link: too many dynamic imports (exceeds ELFMaxDynSyms)", 0)
+				return false
+			}
+		}
+	}
+
+	// 4. Build .dynstr table
+	elfDynStrLen = 1
+	elfDynStrBuf[0] = 0
+	elfDynStrOverflow = false
+	for i := usize(0); i < elfNeededCount; i++ {
+		elfNeededStrOff[i] = elfDynStrAdd(elfNeededBuf[i][:elfNeededLen[i]])
+	}
+	for i := usize(0); i < elfDynImpCount; i++ {
+		elfDynImpStrOff[i] = elfDynStrAdd(xSymName(elfDynImpSym[i]))
+	}
+	if elfDynStrOverflow {
+		xSetErr("ELF64 dynamic link: .dynstr exceeds buffer limit", 0)
+		return false
+	}
+
+	// 5. Compute page-aligned ELF64 dynamic layout:
+	//    7 Program Headers:
+	//      0: PT_PHDR      (R--)
+	//      1: PT_INTERP    (R--)
+	//      2: PT_LOAD      (R-X) — headers + .interp + .hash + .dynsym + .dynstr + .rela.dyn + .text + .plt
+	//      3: PT_LOAD      (R--) — .rodata
+	//      4: PT_LOAD      (RW-) — .dynamic + .got + .data + .bss
+	//      5: PT_DYNAMIC   (RW-) — .dynamic
+	//      6: PT_GNU_STACK (RW-)
+	const phNum u16 = 7
+	phOff := u64(64)
+	phTotalSz := u64(phNum) * 56
+
+	interpStr := "/lib64/ld-linux-x86-64.so.2"
+	interpOff := phOff + phTotalSz
+	interpLen := u64(len(interpStr) + 1) // includes NUL
+
+	nDynSyms := u64(1 + elfDynImpCount)
+	hashOff := alignUp64Safe(interpOff+interpLen, 4)
+	hashSz := (2 + 1 + nDynSyms) * 4
+
+	dynsymOff := alignUp64Safe(hashOff+hashSz, 8)
+	dynsymSz := nDynSyms * 24
+
+	dynstrOff := dynsymOff + dynsymSz
+	dynstrSz := u64(elfDynStrLen)
+
+	relaOff := alignUp64Safe(dynstrOff+dynstrSz, 8)
+	relaSz := u64(elfDynImpCount) * 24
+
+	textFileOff := alignUp64Safe(relaOff+relaSz, 64)
+	if textFileOff < ELFPageSize {
+		textFileOff = ELFPageSize
+	}
+	textVaddr := ELFBaseVaddr + textFileOff
+
+	pltFileOff := alignUp64Safe(textFileOff+xTextLen, 16)
+	pltVaddr := ELFBaseVaddr + pltFileOff
+	pltStubBase := pltVaddr + 32 // 32-byte _fc_dyn_start followed by 8-byte PLT stubs
+	pltSz := 32 + u64(elfDynImpCount)*8
+	rxEndOff := pltFileOff + pltSz
+
+	roFileOff := alignUp64Safe(rxEndOff, ELFPageSize)
+	roVaddr := ELFBaseVaddr + roFileOff
+	roFileSz := xRodataLen
+	if roFileSz == 0 {
+		roFileSz = 1
+	}
+	roEndOff := roFileOff + roFileSz
+
+	rwFileOff := alignUp64Safe(roEndOff, ELFPageSize)
+	rwVaddr := ELFBaseVaddr + rwFileOff
+
+	dynFileOff := rwFileOff
+	dynVaddr := rwVaddr
+	dynEntCnt := u64(elfNeededCount) + 10 // DT_NEEDED*N + HASH/STRTAB/SYMTAB/RELA/RELASZ/RELAENT/STRSZ/SYMENT/FLAGS/NULL
+	dynSz := dynEntCnt * 16
+
+	gotFileOff := alignUp64Safe(dynFileOff+dynSz, 8)
+	gotVaddr := ELFBaseVaddr + gotFileOff
+	gotSz := u64(elfDynImpCount) * 8
+
+	dataFileOff := alignUp64Safe(gotFileOff+gotSz, 16)
+	dataVaddr := ELFBaseVaddr + dataFileOff
+
+	rwDataRel := dataFileOff - rwFileOff
+	rwFileSz := rwDataRel + xDataLen
+	bssRelOff := alignUp64Safe(rwFileSz, 16)
+	bssVaddr := rwVaddr + bssRelOff
+	rwMemSz := bssRelOff + xBssLen
+	if rwMemSz == 0 {
+		rwMemSz = 16
+	}
+
+	totalFileSz := rwFileOff + rwFileSz
+	if usize(totalFileSz) > ELFMaxOut {
+		xSetErr("ELF64 dynamic output exceeds buffer limit", 0)
+		return false
+	}
+
+	// 6. Resolve all symbol virtual addresses (internal + imported PLT stubs)
+	var secVaddr [4]u64
+	secVaddr[XSecText] = textVaddr
+	secVaddr[XSecRodata] = roVaddr
+	secVaddr[XSecData] = dataVaddr
+	secVaddr[XSecBss] = bssVaddr
+
+	sc := xSymCnt
+	for i := u32(0); i < sc; i++ {
+		if xSyms[i].defined != 0 {
+			xSyms[i].vaddr = secVaddr[xSyms[i].sec] + xSyms[i].off
+		} else if xSyms[i].isWeak != 0 {
+			xSyms[i].vaddr = 0
+		}
+	}
+	for k := usize(0); k < elfDynImpCount; k++ {
+		xSyms[elfDynImpSym[k]].vaddr = pltStubBase + u64(k)*8
+	}
+
+	// 7. Apply all relocations in assembled sections
+	for i := u32(0); i < rc; i++ {
+		rel := xRelocs[i]
+		sym := xSyms[rel.symIdx]
+		if sym.defined == 0 && sym.isWeak == 0 && sym.vaddr == 0 {
+			xSetErrSlice("ELF64 dynamic link: undefined symbol", xSymName(rel.symIdx), 0)
+			return false
+		}
+		target := i64(sym.vaddr) + rel.addend
+		patchVaddr := i64(secVaddr[rel.sec] + rel.off)
+		if rel.kind == XRelPC32 {
+			disp := target - patchVaddr
+			xPatchSecU32(rel.sec, rel.off, u32(i32(disp)))
+		} else if rel.kind == XRelAbs64 {
+			xPatchSecU64(rel.sec, rel.off, u64(target))
+		} else if rel.kind == XRelAbs32 {
+			xPatchSecU32(rel.sec, rel.off, u32(target))
+		}
+	}
+
+	// 8. Zero output buffer
+	for i := usize(0); i < usize(totalFileSz); i++ {
+		elfOutBuf[i] = 0
+	}
+
+	// 9. ELF64 Header (entry point = _fc_dyn_start at pltVaddr)
+	elfOutBuf[0] = 0x7F
+	elfOutBuf[1] = 'E'
+	elfOutBuf[2] = 'L'
+	elfOutBuf[3] = 'F'
+	elfOutBuf[4] = 2 // ELFCLASS64
+	elfOutBuf[5] = 1 // ELFDATA2LSB
+	elfOutBuf[6] = 1 // EV_CURRENT
+	elfOutBuf[7] = 0 // ELFOSABI_NONE
+	elfPutU16(16, 2) // ET_EXEC
+	elfPutU16(18, 62) // EM_X86_64
+	elfPutU32(20, 1) // EV_CURRENT
+	elfPutU64(24, pltVaddr) // e_entry = _fc_dyn_start
+	elfPutU64(32, phOff) // e_phoff
+	elfPutU64(40, 0) // e_shoff
+	elfPutU32(48, 0) // e_flags
+	elfPutU16(52, 64) // e_ehsize
+	elfPutU16(54, 56) // e_phentsize
+	elfPutU16(56, phNum) // e_phnum
+	elfPutU16(58, 0)
+	elfPutU16(60, 0)
+	elfPutU16(62, 0)
+
+	// 10. Program Headers (7 * 56 bytes)
+	// 0: PT_PHDR (6, PF_R=4)
+	elfWritePhdr(64+0*56, 6, 4, phOff, ELFBaseVaddr+phOff, phTotalSz, phTotalSz, 8)
+	// 1: PT_INTERP (3, PF_R=4)
+	elfWritePhdr(64+1*56, 3, 4, interpOff, ELFBaseVaddr+interpOff, interpLen, interpLen, 1)
+	// 2: PT_LOAD (1, PF_R|PF_X=5)
+	elfWritePhdr(64+2*56, 1, 5, 0, ELFBaseVaddr, rxEndOff, rxEndOff, ELFPageSize)
+	// 3: PT_LOAD (1, PF_R=4) — .rodata
+	elfWritePhdr(64+3*56, 1, 4, roFileOff, roVaddr, roFileSz, roFileSz, ELFPageSize)
+	// 4: PT_LOAD (1, PF_R|PF_W=6) — .dynamic + .got + .data + .bss
+	elfWritePhdr(64+4*56, 1, 6, rwFileOff, rwVaddr, rwFileSz, rwMemSz, ELFPageSize)
+	// 5: PT_DYNAMIC (2, PF_R|PF_W=6)
+	elfWritePhdr(64+5*56, 2, 6, dynFileOff, dynVaddr, dynSz, dynSz, 8)
+	// 6: PT_GNU_STACK (0x6474e551, PF_R|PF_W=6)
+	elfWritePhdr(64+6*56, 0x6474e551, 6, 0, 0, 0, 0, 16)
+
+	// 11. Write .interp
+	ib := strBytes(interpStr)
+	for i := usize(0); i < len(ib); i++ {
+		elfOutBuf[usize(interpOff)+i] = ib[i]
+	}
+	elfOutBuf[usize(interpOff)+len(ib)] = 0
+
+	// 12. Write SysV .hash (nbucket=1, nchain=nDynSyms, buckets/chains=0)
+	elfPutU32(usize(hashOff)+0, 1)
+	elfPutU32(usize(hashOff)+4, u32(nDynSyms))
+
+	// 13. Write .dynsym (index 0 = STN_UNDEF, index 1.. = imported symbols)
+	for k := usize(0); k < elfDynImpCount; k++ {
+		so := usize(dynsymOff) + (k+1)*24
+		elfPutU32(so+0, elfDynImpStrOff[k]) // st_name
+		elfOutBuf[so+4] = 0x12              // (STB_GLOBAL << 4) | STT_FUNC
+		elfOutBuf[so+5] = 0                 // STV_DEFAULT
+		elfPutU16(so+6, 0)                  // SHN_UNDEF
+		elfPutU64(so+8, 0)                  // st_value = 0 (resolve from shared libs)
+		elfPutU64(so+16, 0)                 // st_size = 0
+	}
+
+	// 14. Write .dynstr
+	for i := usize(0); i < elfDynStrLen; i++ {
+		elfOutBuf[usize(dynstrOff)+i] = elfDynStrBuf[i]
+	}
+
+	// 15. Write .rela.dyn (R_X86_64_GLOB_DAT = 6 for each imported symbol's GOT slot)
+	for k := usize(0); k < elfDynImpCount; k++ {
+		ro := usize(relaOff) + k*24
+		elfPutU64(ro+0, gotVaddr+u64(k)*8)         // r_offset = &GOT[k]
+		elfPutU64(ro+8, (u64(k+1)<<32)|u64(6))     // r_info = (symIdx << 32) | R_X86_64_GLOB_DAT
+		elfPutU64(ro+16, 0)                        // r_addend = 0
+	}
+
+	// 16. Copy .text
+	for i := usize(0); i < usize(xTextLen); i++ {
+		elfOutBuf[usize(textFileOff)+i] = xTextBuf[i]
+	}
+
+	// 17. Emit _fc_dyn_start (32 bytes at pltFileOff) -> calls __libc_start_main(main, argc, argv, 0, 0, rtld_fini, stack_end)
+	mainVaddr := xSyms[mainSym].vaddr
+	po := usize(pltFileOff)
+	elfOutBuf[po+0] = 0x31 // xorl %ebp, %ebp
+	elfOutBuf[po+1] = 0xED
+	elfOutBuf[po+2] = 0x49 // movq %rdx, %r9
+	elfOutBuf[po+3] = 0x89
+	elfOutBuf[po+4] = 0xD1
+	elfOutBuf[po+5] = 0x5E // popq %rsi (argc)
+	elfOutBuf[po+6] = 0x48 // movq %rsp, %rdx (argv)
+	elfOutBuf[po+7] = 0x89
+	elfOutBuf[po+8] = 0xE2
+	elfOutBuf[po+9] = 0x48 // andq $-16, %rsp
+	elfOutBuf[po+10] = 0x83
+	elfOutBuf[po+11] = 0xE4
+	elfOutBuf[po+12] = 0xF0
+	elfOutBuf[po+13] = 0x50 // pushq %rax (align pad)
+	elfOutBuf[po+14] = 0x54 // pushq %rsp (stack_end)
+	elfOutBuf[po+15] = 0x45 // xorl %r8d, %r8d
+	elfOutBuf[po+16] = 0x31
+	elfOutBuf[po+17] = 0xC0
+	elfOutBuf[po+18] = 0x31 // xorl %ecx, %ecx
+	elfOutBuf[po+19] = 0xC9
+	elfOutBuf[po+20] = 0xBF // movl $mainVaddr, %edi
+	elfPutU32(po+21, u32(mainVaddr))
+	elfOutBuf[po+25] = 0xFF // call *got[0](%rip) (__libc_start_main)
+	elfOutBuf[po+26] = 0x15
+	lsmDisp := i64(gotVaddr) - i64(pltVaddr+31)
+	elfPutU32(po+27, u32(i32(lsmDisp)))
+	elfOutBuf[po+31] = 0xF4 // hlt
+
+	// 18. Emit 8-byte PLT stubs (`jmp *got[k](%rip); nop; nop`)
+	for k := usize(0); k < elfDynImpCount; k++ {
+		so := usize(pltFileOff) + 32 + k*8
+		stubVaddr := pltStubBase + u64(k)*8
+		slotVaddr := gotVaddr + u64(k)*8
+		disp := i64(slotVaddr) - i64(stubVaddr+6)
+		elfOutBuf[so+0] = 0xFF
+		elfOutBuf[so+1] = 0x25
+		elfPutU32(so+2, u32(i32(disp)))
+		elfOutBuf[so+6] = 0x90
+		elfOutBuf[so+7] = 0x90
+	}
+
+	// 19. Copy .rodata
+	for i := usize(0); i < usize(xRodataLen); i++ {
+		elfOutBuf[usize(roFileOff)+i] = xRodataBuf[i]
+	}
+
+	// 20. Write .dynamic entries
+	dp := usize(dynFileOff)
+	for i := usize(0); i < elfNeededCount; i++ {
+		elfPutU64(dp, 1) // DT_NEEDED
+		elfPutU64(dp+8, u64(elfNeededStrOff[i]))
+		dp += 16
+	}
+	elfPutU64(dp, 4) // DT_HASH
+	elfPutU64(dp+8, ELFBaseVaddr+hashOff)
+	dp += 16
+	elfPutU64(dp, 5) // DT_STRTAB
+	elfPutU64(dp+8, ELFBaseVaddr+dynstrOff)
+	dp += 16
+	elfPutU64(dp, 6) // DT_SYMTAB
+	elfPutU64(dp+8, ELFBaseVaddr+dynsymOff)
+	dp += 16
+	elfPutU64(dp, 7) // DT_RELA
+	elfPutU64(dp+8, ELFBaseVaddr+relaOff)
+	dp += 16
+	elfPutU64(dp, 8) // DT_RELASZ
+	elfPutU64(dp+8, relaSz)
+	dp += 16
+	elfPutU64(dp, 9) // DT_RELAENT
+	elfPutU64(dp+8, 24)
+	dp += 16
+	elfPutU64(dp, 10) // DT_STRSZ
+	elfPutU64(dp+8, dynstrSz)
+	dp += 16
+	elfPutU64(dp, 11) // DT_SYMENT
+	elfPutU64(dp+8, 24)
+	dp += 16
+	elfPutU64(dp, 30) // DT_FLAGS
+	elfPutU64(dp+8, 8) // DF_BIND_NOW
+	dp += 16
+	elfPutU64(dp, 0) // DT_NULL
+	elfPutU64(dp+8, 0)
+
+	// 21. Copy .data
 	for i := usize(0); i < usize(xDataLen); i++ {
 		elfOutBuf[usize(dataFileOff)+i] = xDataBuf[i]
 	}

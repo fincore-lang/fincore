@@ -125,6 +125,7 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 	typesInit()
 	valsInit()
 	spvResetCache()
+	wgslResetCache()
 	resolveInit(env)
 	if wantTime {
 		tInit = nowNs()
@@ -168,6 +169,31 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 			return ErrIO
 		}
 		fs.WriteFile(bytesToStr(outPath), blob)?
+		return nil
+	}
+	if targetArch == TargetWGSL {
+		blob, ok := wgslCompileProgram()
+		if !ok || len(blob) == 0 {
+			_ = io.WriteStderr(strBytes("finc build --target=wgsl: no shader(vertex|fragment|compute) function found\n"))
+			return ErrIO
+		}
+		fs.WriteFile(bytesToStr(outPath), blob)?
+		return nil
+	}
+	if targetArch == TargetWeb {
+		if bytesEndsWith(outPath, ".wasm") {
+			if !generateWasm32() {
+				_ = io.WriteStderr(strBytes("finc build --target=web: failed to emit WebAssembly module\n"))
+				return ErrIO
+			}
+			fs.WriteFile(bytesToStr(outPath), wasmOutBuf[:wasmOutLen])?
+			return nil
+		}
+		if !generateWebBundle() {
+			_ = io.WriteStderr(strBytes("finc build --target=web: failed to emit WebGPU HTML5 bundle\n"))
+			return ErrIO
+		}
+		fs.WriteFile(bytesToStr(outPath), webOutBuf[:webOutLen])?
 		return nil
 	}
 	if targetArch == TargetWasm32 {
@@ -218,10 +244,10 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 	rtDirLen := findRuntimeDir(env, fs, rtDir[:])
 	rtNames := [6]string{"sys.s", "fmt.s", "net.s", "scope.s", "effect.s", "fiber.s"}
 
-	// Direct binary emission mode (zero intermediate .s text assembly!):
+	// Direct binary emission mode (zero intermediate .s text assembly, zero gcc/ld/as!):
 	wantDirectBin := hotPatchMode ||
 		(targetArch == TargetWin64 && len(emitAsmPath) == 0 && !emitDebugInfo) ||
-		(targetArch == TargetX86_64 && !useDynLink && !emitDebugInfo && len(emitAsmPath) == 0)
+		(targetArch == TargetX86_64 && !emitDebugInfo && len(emitAsmPath) == 0)
 
 	if wantDirectBin {
 		xAsmReset()
@@ -260,6 +286,17 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 					srcPLen := pathJoin2(srcP[:], rtDir[:rtDirLen], rtNames[i])
 					rn := fs.ReadFileInto(bytesToStr(srcP[:srcPLen]), rtSrcBuf[:])?
 					if !xAssembleUnit(rtSrcBuf[:rn], u32(i)) {
+						if xErrLen > 0 {
+							_ = io.WriteStderr(xErrMsg[:xErrLen])
+						}
+						return ErrIO
+					}
+				}
+				if useDynLink {
+					var dynP [512]byte
+					dynPLen := pathJoin2(dynP[:], rtDir[:rtDirLen], "entry_dyn.s")
+					rn := fs.ReadFileInto(bytesToStr(dynP[:dynPLen]), rtSrcBuf[:])?
+					if !xAssembleUnit(rtSrcBuf[:rn], 6) {
 						if xErrLen > 0 {
 							_ = io.WriteStderr(xErrMsg[:xErrLen])
 						}
@@ -315,7 +352,13 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 			}
 			return nil
 		}
-		if !elfLinkStatic() {
+		linkOk := false
+		if useDynLink {
+			linkOk = elfLinkDynamic(fs)
+		} else {
+			linkOk = elfLinkStatic()
+		}
+		if !linkOk {
 			if xErrLen > 0 {
 				_ = io.WriteStderr(xErrMsg[:xErrLen])
 			}
@@ -403,8 +446,8 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 		return nil
 	}
 
-	// Fast zero-toolchain Linux path: assemble & statically link ELF64 100% in-memory (0 `as`, 0 `ld`)!
-	if !useDynLink && !emitDebugInfo {
+	// Fast zero-toolchain Linux path: assemble & link static or dynamic ELF64 100% in-memory (0 `as`, 0 `ld`, 0 `gcc`)!
+	if !emitDebugInfo {
 		xAsmReset()
 		for i := usize(0); i < 6; i++ {
 			var srcP [512]byte
@@ -417,13 +460,32 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 				return ErrIO
 			}
 		}
-		if !xAssembleUnit(finalAsmBuf[:finalAsmLen], 6) {
+		var userUnit u32 = 6
+		if useDynLink {
+			var dynP [512]byte
+			dynPLen := pathJoin2(dynP[:], rtDir[:rtDirLen], "entry_dyn.s")
+			rn := fs.ReadFileInto(bytesToStr(dynP[:dynPLen]), rtSrcBuf[:])?
+			if !xAssembleUnit(rtSrcBuf[:rn], 6) {
+				if xErrLen > 0 {
+					_ = io.WriteStderr(xErrMsg[:xErrLen])
+				}
+				return ErrIO
+			}
+			userUnit = 7
+		}
+		if !xAssembleUnit(finalAsmBuf[:finalAsmLen], userUnit) {
 			if xErrLen > 0 {
 				_ = io.WriteStderr(xErrMsg[:xErrLen])
 			}
 			return ErrIO
 		}
-		if !elfLinkStatic() {
+		linkOk := false
+		if useDynLink {
+			linkOk = elfLinkDynamic(fs)
+		} else {
+			linkOk = elfLinkStatic()
+		}
+		if !linkOk {
 			if xErrLen > 0 {
 				_ = io.WriteStderr(xErrMsg[:xErrLen])
 			}
@@ -580,7 +642,7 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 			if ga >= 62 {
 				break
 			}
-			lb := strSlice(cliLinks[li])
+			lb := cliLinkBuf[li][:cliLinkLen[li]]
 			if lpos+2+len(lb) <= len(lflagBuf) {
 				start := lpos
 				lflagBuf[lpos] = '-'
@@ -646,6 +708,10 @@ func cmdBuild(io Stdio, env Env, fs FS, ex Exec) error with Div {
 			setTargetArch(TargetRP2040)
 		} else if sliceEq(arg, strBytes("--target=spirv")) || sliceEq(arg, strBytes("--target=spv")) {
 			setTargetArch(TargetSpirv)
+		} else if sliceEq(arg, strBytes("--target=wgsl")) {
+			setTargetArch(TargetWGSL)
+		} else if sliceEq(arg, strBytes("--target=web")) || sliceEq(arg, strBytes("--target=webgpu")) {
+			setTargetArch(TargetWeb)
 		} else if sliceEq(arg, strBytes("--target=wasm32")) || sliceEq(arg, strBytes("--target=wasm")) {
 			setTargetArch(TargetWasm32)
 		} else if sliceEq(arg, strBytes("--target=windows_amd64")) || sliceEq(arg, strBytes("--target=windows")) || sliceEq(arg, strBytes("--target=win64")) {
@@ -654,7 +720,7 @@ func cmdBuild(io Stdio, env Env, fs FS, ex Exec) error with Div {
 			setTargetArch(TargetX86_64)
 		} else if len(arg) > 2 && arg[0] == '-' && arg[1] == 'l' {
 			if cliLinkCount < MaxModLinks {
-				cliLinks[cliLinkCount] = internBytes(arg[2:])
+				cliLinkLen[cliLinkCount] = copy(cliLinkBuf[cliLinkCount][:], arg[2:])
 				cliLinkCount++
 			}
 		} else if len(arg) > 11 && sliceEq(arg[:11], strBytes("--emit-asm=")) {
@@ -679,6 +745,10 @@ func cmdBuild(io Stdio, env Env, fs FS, ex Exec) error with Div {
 			outLen = bufAppendStr(outBuf[:], outLen, ".uf2")
 		} else if targetArch == TargetSpirv {
 			outLen = bufAppendStr(outBuf[:], outLen, ".spv")
+		} else if targetArch == TargetWGSL {
+			outLen = bufAppendStr(outBuf[:], outLen, ".wgsl")
+		} else if targetArch == TargetWeb {
+			outLen = bufAppendStr(outBuf[:], outLen, ".html")
 		} else if targetArch == TargetWasm32 {
 			outLen = bufAppendStr(outBuf[:], outLen, ".wasm")
 		} else if targetArch == TargetWin64 {
@@ -953,6 +1023,7 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 	typesInit()
 	valsInit()
 	spvResetCache()
+	wgslResetCache()
 	resolveInit(env)
 	comptimeFuelBudget = 1_000_000
 

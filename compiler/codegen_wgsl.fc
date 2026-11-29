@@ -1,0 +1,1301 @@
+package main
+
+// Native Zero-Toolchain WGSL (WebGPU Shading Language) Shader Compiler.
+// Compiles FinCore `shader(vertex|fragment|compute) func` (and their pure total
+// helper functions) directly to WebGPU 1.0 WGSL source text with zero external
+// tools — enabling the exact same FinCore GPU shaders to target both Vulkan 1.3
+// (via SPIR-V) and WebGPU browsers (via WGSL).
+
+var (
+	wgslOutBuf [131072]byte
+	wgslOutLen usize
+
+	wgslStructSyms  [64]u32 // typeID of emitted structs
+	wgslStructIface [64]bool
+	wgslStructCount usize
+
+	wgslHelperSyms  [128]u32
+	wgslHelperCount usize
+
+	wgslBindTypes [8]u32
+	wgslBindCount usize
+
+	wgslCacheSym   [64]u32
+	wgslCacheEid   [64]u32
+	wgslCacheCount usize
+
+	wgslCurIndent u32
+	wgslCurRetTy  u32
+)
+
+func wgslIsIntType(ty u32) bool {
+	if ty == 0 {
+		return false
+	}
+	u := under(ty)
+	if u == TYI8 || u == TYI16 || u == TYI32 || u == TYInt || u == TYI64 ||
+		u == TYU8 || u == TYU16 || u == TYU32 || u == TYUsize || u == TYU64 {
+		return true
+	}
+	isVec, isFloat, _ := spvVectorKind(u)
+	return isVec && !isFloat
+}
+
+func wgslRegisterBindType(ty u32) usize {
+	for i := usize(0); i < wgslBindCount; i++ {
+		if wgslBindTypes[i] == ty {
+			return i
+		}
+	}
+	if wgslBindCount < len(wgslBindTypes) {
+		idx := wgslBindCount
+		wgslBindTypes[idx] = ty
+		wgslBindCount++
+		return idx
+	}
+	return 0
+}
+
+func wgslEmitBindVarName(idx usize) {
+	wgslPutStr("_fc_draws")
+	if idx > 0 {
+		wgslPutB('_')
+		wgslPutU64(u64(idx))
+	}
+}
+
+func wgslResetCache() {
+	wgslCacheCount = 0
+}
+
+func wgslPutB(b byte) {
+	if wgslOutLen < len(wgslOutBuf) {
+		wgslOutBuf[wgslOutLen] = b
+		wgslOutLen++
+	}
+}
+
+func wgslPutStr(s string) {
+	b := strBytes(s)
+	n := len(b)
+	if wgslOutLen+n <= len(wgslOutBuf) {
+		copy(wgslOutBuf[wgslOutLen:wgslOutLen+n], b)
+		wgslOutLen += n
+	}
+}
+
+func wgslPutBytes(b []byte) {
+	n := len(b)
+	if wgslOutLen+n <= len(wgslOutBuf) {
+		copy(wgslOutBuf[wgslOutLen:wgslOutLen+n], b)
+		wgslOutLen += n
+	}
+}
+
+func wgslPutU64(v u64) {
+	var tmp [32]byte
+	n := formatTo(tmp[:], "%d", v)
+	wgslPutBytes(tmp[:n])
+}
+
+func wgslPutI64(v i64) {
+	var tmp [32]byte
+	n := formatTo(tmp[:], "%d", v)
+	wgslPutBytes(tmp[:n])
+}
+
+func wgslPutHexU32(v u32) {
+	hex := "0123456789abcdef"
+	hb := strBytes(hex)
+	wgslPutStr("0x")
+	for i := u32(0); i < 8; i++ {
+		shift := (7 - i) * 4
+		nib := (v >> shift) & 0xF
+		wgslPutB(hb[usize(nib)])
+	}
+	wgslPutB('u')
+}
+
+func wgslPutIndent() {
+	for i := u32(0); i < wgslCurIndent; i++ {
+		wgslPutStr("    ")
+	}
+}
+
+func wgslStructName(ty u32) {
+	if ty != 0 && types[ty].kind == TKindNamed && types[ty].a != 0 {
+		wgslPutStr("_fc_S_")
+		wgslPutBytes(strSlice(syms[types[ty].a].nameStr))
+		wgslPutB('_')
+		wgslPutU64(u64(ty))
+		return
+	}
+	wgslPutStr("_fc_Struct_")
+	wgslPutU64(u64(ty))
+}
+
+func wgslRegisterStruct(ty u32, isIface bool) with Div {
+	if ty == 0 {
+		return
+	}
+	u := under(ty)
+	isVec, _, _ := spvVectorKind(u)
+	if isVec {
+		return
+	}
+	if types[u].kind == TKindArray {
+		wgslRegisterStruct(types[u].a, false)
+		return
+	}
+	if types[u].kind != TKindStruct {
+		return
+	}
+	for i := usize(0); i < wgslStructCount; i++ {
+		if wgslStructSyms[i] == ty {
+			if isIface {
+				wgslStructIface[i] = true
+			}
+			return
+		}
+	}
+	// Register field types first so nested structs appear in dependency order
+	st := types[u]
+	for fi := u32(0); fi < st.b; fi++ {
+		wgslRegisterStruct(fields[st.a+fi].typeID, false)
+	}
+	if wgslStructCount < len(wgslStructSyms) {
+		wgslStructSyms[wgslStructCount] = ty
+		wgslStructIface[wgslStructCount] = isIface
+		wgslStructCount++
+	}
+}
+
+func wgslEmitType(ty u32) with Div {
+	if ty == 0 {
+		wgslPutStr("i32")
+		return
+	}
+	u := under(ty)
+	if u == TYBool {
+		wgslPutStr("bool")
+		return
+	}
+	if u == TYF32 || u == TYF64 {
+		wgslPutStr("f32")
+		return
+	}
+	if u == TYU8 || u == TYU16 || u == TYU32 || u == TYUsize || u == TYU64 {
+		wgslPutStr("u32")
+		return
+	}
+	if u == TYI8 || u == TYI16 || u == TYI32 || u == TYInt || u == TYI64 {
+		wgslPutStr("i32")
+		return
+	}
+	isVec, isFloat, nComps := spvVectorKind(u)
+	if isVec {
+		wgslPutStr("vec")
+		wgslPutU64(u64(nComps))
+		if isFloat {
+			wgslPutStr("<f32>")
+		} else {
+			wgslPutStr("<u32>")
+		}
+		return
+	}
+	if types[u].kind == TKindArray {
+		wgslPutStr("array<")
+		wgslEmitType(types[u].a)
+		wgslPutStr(", ")
+		wgslPutU64(types[u].lenVal)
+		wgslPutB('>')
+		return
+	}
+	if types[u].kind == TKindStruct {
+		wgslStructName(ty)
+		return
+	}
+	wgslPutStr("i32")
+}
+
+func wgslFindHelper(sym u32) (usize, bool) {
+	for i := usize(0); i < wgslHelperCount; i++ {
+		if wgslHelperSyms[i] == sym {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func wgslCollectAST(nid u32) with Div {
+	if nid == 0 {
+		return
+	}
+	if nodeType[nid] != 0 {
+		wgslRegisterStruct(nodeType[nid], false)
+	}
+	n := nodes[nid]
+	if n.kind == NKBlock {
+		for i := u32(0); i < n.b; i++ {
+			wgslCollectAST(listPool[n.a+i])
+		}
+		return
+	}
+	if n.kind == NKShortDecl {
+		for i := u32(0); i < n.d; i++ {
+			wgslCollectAST(listPool[n.c+i])
+		}
+		return
+	}
+	if n.kind == NKDeclStmt {
+		wgslCollectAST(n.a)
+		return
+	}
+	if n.kind == NKVarDecl {
+		if n.c != 0 {
+			wgslCollectAST(n.c)
+		}
+		if nodeSym[nid] != 0 {
+			wgslRegisterStruct(syms[nodeSym[nid]].typeID, false)
+		}
+		return
+	}
+	if n.kind == NKAssign {
+		for i := u32(0); i < n.b; i++ {
+			wgslCollectAST(listPool[n.a+i])
+		}
+		for i := u32(0); i < n.d; i++ {
+			wgslCollectAST(listPool[n.c+i])
+		}
+		return
+	}
+	if n.kind == NKIncDec || n.kind == NKExprStmt || n.kind == NKUnary || n.kind == NKSelector {
+		wgslCollectAST(n.a)
+		return
+	}
+	if n.kind == NKIf {
+		wgslCollectAST(n.a)
+		wgslCollectAST(n.b)
+		wgslCollectAST(n.c)
+		wgslCollectAST(n.d)
+		return
+	}
+	if n.kind == NKFor {
+		wgslCollectAST(n.a)
+		wgslCollectAST(n.b)
+		wgslCollectAST(n.c)
+		wgslCollectAST(n.d)
+		return
+	}
+	if n.kind == NKReturn {
+		for i := u32(0); i < n.b; i++ {
+			wgslCollectAST(listPool[n.a+i])
+		}
+		return
+	}
+	if n.kind == NKBinary {
+		wgslCollectAST(n.a)
+		wgslCollectAST(n.b)
+		return
+	}
+	if n.kind == NKIndex {
+		wgslCollectAST(n.a)
+		for i := u32(0); i < n.c; i++ {
+			wgslCollectAST(listPool[n.b+i])
+		}
+		return
+	}
+	if n.kind == NKStructLit {
+		for i := u32(0); i < n.c; i++ {
+			fi := nodes[listPool[n.b+i]]
+			wgslCollectAST(fi.b)
+		}
+		return
+	}
+	if n.kind == NKArrayLit {
+		for i := u32(0); i < n.c; i++ {
+			wgslCollectAST(listPool[n.b+i])
+		}
+		return
+	}
+	if n.kind == NKCall {
+		for i := u32(0); i < n.c; i++ {
+			wgslCollectAST(listPool[n.b+i])
+		}
+		cid := nodeCall[nid]
+		if cid != 0 && calls[cid].kind == CKFunc {
+			csym := calls[cid].calleeSym
+			if csym != 0 && syms[csym].declNode != 0 {
+				if _, exists := wgslFindHelper(csym); !exists && wgslHelperCount < len(wgslHelperSyms) {
+					cdn := syms[csym].declNode
+					cd := nodes[cdn]
+					csig := types[syms[csym].typeID]
+					for pi := u32(0); pi < csig.b; pi++ {
+						wgslRegisterStruct(typeList[csig.a+pi], false)
+					}
+					if csig.d >= 1 {
+						wgslRegisterStruct(typeList[csig.c], false)
+					}
+					wgslCollectAST(cd.d)
+					if _, exists2 := wgslFindHelper(csym); !exists2 && wgslHelperCount < len(wgslHelperSyms) {
+						wgslHelperSyms[wgslHelperCount] = csym
+						wgslHelperCount++
+					}
+				}
+			}
+		}
+	}
+}
+
+func wgslEmitVarName(sym u32, nameStr u32) {
+	wgslPutStr("_v_")
+	if sym != 0 {
+		wgslPutBytes(strSlice(syms[sym].nameStr))
+		wgslPutB('_')
+		wgslPutU64(u64(sym))
+	} else {
+		wgslPutBytes(strSlice(nameStr))
+	}
+}
+
+func wgslEmitZeroExpr(ty u32) with Div {
+	u := under(ty)
+	if u == TYBool {
+		wgslPutStr("false")
+		return
+	}
+	if u == TYF32 || u == TYF64 {
+		wgslPutStr("0.0")
+		return
+	}
+	if u == TYU8 || u == TYU16 || u == TYU32 || u == TYUsize || u == TYU64 {
+		wgslPutStr("0u")
+		return
+	}
+	if u == TYI8 || u == TYI16 || u == TYI32 || u == TYInt || u == TYI64 {
+		wgslPutStr("0i")
+		return
+	}
+	wgslEmitType(ty)
+	wgslPutStr("()")
+}
+
+func wgslEmitExpr(en u32, hintTy u32) with Div {
+	if en == 0 {
+		wgslPutStr("0i")
+		return
+	}
+	n := nodes[en]
+	fcTy := nodeType[en]
+	if fcTy == 0 || isUntyped(fcTy) {
+		if hintTy != 0 && !isUntyped(hintTy) {
+			fcTy = hintTy
+		}
+	}
+	u := under(fcTy)
+
+	if n.kind == NKBoolLit {
+		if n.a != 0 {
+			wgslPutStr("true")
+		} else {
+			wgslPutStr("false")
+		}
+		return
+	}
+	if n.kind == NKIntLit {
+		iv := u64Pool[n.b]
+		if u == TYF32 || u == TYF64 {
+			wgslPutU64(iv)
+			wgslPutStr(".0")
+			return
+		}
+		if u == TYU8 || u == TYU16 || u == TYU32 || u == TYUsize || u == TYU64 {
+			wgslPutU64(iv)
+			wgslPutB('u')
+			return
+		}
+		wgslPutU64(iv)
+		wgslPutB('i')
+		return
+	}
+	if n.kind == NKFloatLit {
+		if n.a != 0 {
+			raw := strSlice(n.a)
+			hasDot := false
+			for i := usize(0); i < len(raw); i++ {
+				ch := raw[i]
+				if ch == '_' {
+					continue
+				}
+				if ch == '.' || ch == 'e' || ch == 'E' {
+					hasDot = true
+				}
+				wgslPutB(ch)
+			}
+			if !hasDot {
+				wgslPutStr(".0")
+			}
+			wgslPutB('f')
+			return
+		}
+		bits32 := f64BitsToF32Bits(u64Pool[n.b])
+		wgslPutStr("bitcast<f32>(")
+		wgslPutHexU32(bits32)
+		wgslPutB(')')
+		return
+	}
+	if n.kind == NKIdent {
+		sym := nodeSym[en]
+		if sym != 0 && syms[sym].kind == SymConst && syms[sym].valID != 0 {
+			v := vals[syms[sym].valID]
+			if v.kind == VKBool {
+				if v.u64Val != 0 {
+					wgslPutStr("true")
+				} else {
+					wgslPutStr("false")
+				}
+				return
+			}
+			if v.kind == VKFloat {
+				bits32 := f64BitsToF32Bits(v.u64Val)
+				wgslPutStr("bitcast<f32>(")
+				wgslPutHexU32(bits32)
+				wgslPutB(')')
+				return
+			}
+			if v.kind == VKInt {
+				if u == TYF32 || u == TYF64 {
+					wgslPutStr("f32(")
+					wgslPutI64(i64(v.u64Val))
+					wgslPutB(')')
+					return
+				}
+				if u == TYU8 || u == TYU16 || u == TYU32 || u == TYUsize || u == TYU64 {
+					wgslPutU64(v.u64Val)
+					wgslPutB('u')
+					return
+				}
+				wgslPutI64(i64(v.u64Val))
+				wgslPutB('i')
+				return
+			}
+		}
+		wgslEmitVarName(sym, n.a)
+		return
+	}
+	if n.kind == NKUnary {
+		wgslPutB('(')
+		if n.op == TKSub {
+			wgslPutB('-')
+		} else if n.op == TKNot {
+			wgslPutB('!')
+		} else if n.op == TKXor {
+			wgslPutB('~')
+		}
+		wgslEmitExpr(n.a, fcTy)
+		wgslPutB(')')
+		return
+	}
+	if n.kind == NKBinary {
+		opHint := fcTy
+		if n.op == TKLss || n.op == TKGtr || n.op == TKLeq || n.op == TKGeq || n.op == TKEql || n.op == TKNeq {
+			lt := nodeType[n.a]
+			rt := nodeType[n.b]
+			if lt != 0 && !isUntyped(lt) {
+				opHint = lt
+			} else if rt != 0 && !isUntyped(rt) {
+				opHint = rt
+			}
+		}
+		wgslPutB('(')
+		wgslEmitExpr(n.a, opHint)
+		if n.op == TKAdd {
+			wgslPutStr(" + ")
+		} else if n.op == TKSub {
+			wgslPutStr(" - ")
+		} else if n.op == TKMul {
+			wgslPutStr(" * ")
+		} else if n.op == TKQuo {
+			wgslPutStr(" / ")
+		} else if n.op == TKRem {
+			wgslPutStr(" % ")
+		} else if n.op == TKLAnd {
+			wgslPutStr(" && ")
+		} else if n.op == TKLOr {
+			wgslPutStr(" || ")
+		} else if n.op == TKEql {
+			wgslPutStr(" == ")
+		} else if n.op == TKNeq {
+			wgslPutStr(" != ")
+		} else if n.op == TKLss {
+			wgslPutStr(" < ")
+		} else if n.op == TKLeq {
+			wgslPutStr(" <= ")
+		} else if n.op == TKGtr {
+			wgslPutStr(" > ")
+		} else if n.op == TKGeq {
+			wgslPutStr(" >= ")
+		} else if n.op == TKAnd {
+			wgslPutStr(" & ")
+		} else if n.op == TKOr {
+			wgslPutStr(" | ")
+		} else if n.op == TKXor {
+			wgslPutStr(" ^ ")
+		} else if n.op == TKShl {
+			wgslPutStr(" << ")
+		} else if n.op == TKShr {
+			wgslPutStr(" >> ")
+		} else {
+			wgslPutStr(" + ")
+		}
+		if n.op == TKShl || n.op == TKShr {
+			wgslPutStr("u32(")
+			wgslEmitExpr(n.b, TYU32)
+			wgslPutB(')')
+		} else {
+			wgslEmitExpr(n.b, opHint)
+		}
+		wgslPutB(')')
+		return
+	}
+	if n.kind == NKSelector {
+		baseTy := nodeType[n.a]
+		bu := under(baseTy)
+		isVec, _, _ := spvVectorKind(bu)
+		wgslEmitExpr(n.a, 0)
+		wgslPutB('.')
+		fnm := strSlice(n.b)
+		if isVec && len(fnm) == 1 {
+			ch := fnm[0]
+			if ch == 'X' || ch == 'x' {
+				wgslPutB('x')
+			} else if ch == 'Y' || ch == 'y' {
+				wgslPutB('y')
+			} else if ch == 'Z' || ch == 'z' {
+				wgslPutB('z')
+			} else if ch == 'W' || ch == 'w' {
+				wgslPutB('w')
+			} else {
+				wgslPutBytes(fnm)
+			}
+		} else {
+			wgslPutBytes(fnm)
+		}
+		return
+	}
+	if n.kind == NKIndex {
+		wgslEmitExpr(n.a, 0)
+		wgslPutB('[')
+		if n.c > 0 {
+			wgslEmitExpr(listPool[n.b], TYI32)
+		} else {
+			wgslPutStr("0i")
+		}
+		wgslPutB(']')
+		return
+	}
+	if n.kind == NKStructLit {
+		stTy := nodeType[en]
+		su := under(stTy)
+		st := types[su]
+		nf := usize(st.b)
+		if nf > 32 {
+			nf = 32
+		}
+		var initNodes [32]u32
+		for i := usize(0); i < nf; i++ {
+			initNodes[i] = 0
+		}
+		for i := u32(0); i < n.c; i++ {
+			fi := nodes[listPool[n.b+i]]
+			if fi.a != 0 {
+				fidx, _, ok := findStructField(stTy, fi.a)
+				if ok && usize(fidx) < nf {
+					initNodes[usize(fidx)] = fi.b
+				}
+			} else if usize(i) < nf {
+				initNodes[usize(i)] = fi.b
+			}
+		}
+		wgslEmitType(stTy)
+		wgslPutB('(')
+		for i := usize(0); i < nf; i++ {
+			if i > 0 {
+				wgslPutStr(", ")
+			}
+			fty := fields[st.a+u32(i)].typeID
+			if initNodes[i] != 0 {
+				wgslEmitExpr(initNodes[i], fty)
+			} else {
+				wgslEmitZeroExpr(fty)
+			}
+		}
+		wgslPutB(')')
+		return
+	}
+	if n.kind == NKArrayLit {
+		arrTy := nodeType[en]
+		au := under(arrTy)
+		elemTy := types[au].a
+		alen := usize(types[au].lenVal)
+		wgslEmitType(arrTy)
+		wgslPutB('(')
+		for i := usize(0); i < alen; i++ {
+			if i > 0 {
+				wgslPutStr(", ")
+			}
+			if i < usize(n.c) {
+				wgslEmitExpr(listPool[n.b+u32(i)], elemTy)
+			} else {
+				wgslEmitZeroExpr(elemTy)
+			}
+		}
+		wgslPutB(')')
+		return
+	}
+	if n.kind == NKCall {
+		cid := nodeCall[en]
+		if cid != 0 && calls[cid].kind == CKBuiltin {
+			if calls[cid].builtinID == BFLen && n.c > 0 {
+				argTy := nodeType[listPool[n.b]]
+				au := under(argTy)
+				if types[au].kind == TKindArray {
+					wgslPutU64(types[au].lenVal)
+					if u == TYI8 || u == TYI16 || u == TYI32 || u == TYInt || u == TYI64 {
+						wgslPutB('i')
+					} else {
+						wgslPutB('u')
+					}
+					return
+				}
+			}
+		}
+		if cid != 0 && calls[cid].kind == CKConv {
+			dstTy := calls[cid].convType
+			wgslEmitType(dstTy)
+			wgslPutB('(')
+			if n.c > 0 {
+				wgslEmitExpr(listPool[n.b], dstTy)
+			}
+			wgslPutB(')')
+			return
+		}
+		if cid != 0 && calls[cid].kind == CKFunc {
+			csym := calls[cid].calleeSym
+			csig := types[syms[csym].typeID]
+			wgslPutStr("_fc_h_")
+			wgslPutU64(u64(csym))
+			wgslPutB('(')
+			for i := u32(0); i < n.c; i++ {
+				if i > 0 {
+					wgslPutStr(", ")
+				}
+				var pty u32 = 0
+				if i < csig.b {
+					pty = typeList[csig.a+i]
+				}
+				wgslEmitExpr(listPool[n.b+i], pty)
+			}
+			wgslPutB(')')
+			return
+		}
+	}
+	wgslPutStr("0i")
+}
+
+func wgslEmitStmt(sn u32) with Div {
+	if sn == 0 {
+		return
+	}
+	s := nodes[sn]
+	if s.kind == NKBlock {
+		wgslPutIndent()
+		wgslPutStr("{\n")
+		wgslCurIndent++
+		for i := u32(0); i < s.b; i++ {
+			wgslEmitStmt(listPool[s.a+i])
+		}
+		wgslCurIndent--
+		wgslPutIndent()
+		wgslPutStr("}\n")
+		return
+	}
+	if s.kind == NKShortDecl {
+		for i := u32(0); i < s.b && i < s.d; i++ {
+			ln := listPool[s.a+i]
+			rn := listPool[s.c+i]
+			lsym := nodeSym[ln]
+			lty := nodeType[ln]
+			if lty == 0 && lsym != 0 {
+				lty = syms[lsym].typeID
+			}
+			if nodes[ln].kind == NKIdent && nodes[ln].a == kwBlank {
+				wgslPutIndent()
+				wgslPutStr("_ = ")
+				wgslEmitExpr(rn, 0)
+				wgslPutStr(";\n")
+				continue
+			}
+			wgslPutIndent()
+			wgslPutStr("var ")
+			wgslEmitVarName(lsym, nodes[ln].a)
+			wgslPutStr(": ")
+			wgslEmitType(lty)
+			wgslPutStr(" = ")
+			wgslEmitExpr(rn, lty)
+			wgslPutStr(";\n")
+		}
+		return
+	}
+	if s.kind == NKDeclStmt {
+		wgslEmitStmt(s.a)
+		return
+	}
+	if s.kind == NKVarDecl {
+		vsym := nodeSym[sn]
+		vty := syms[vsym].typeID
+		wgslPutIndent()
+		wgslPutStr("var ")
+		wgslEmitVarName(vsym, s.a)
+		wgslPutStr(": ")
+		wgslEmitType(vty)
+		if s.c != 0 {
+			wgslPutStr(" = ")
+			wgslEmitExpr(s.c, vty)
+		}
+		wgslPutStr(";\n")
+		return
+	}
+	if s.kind == NKAssign {
+		if s.op != TKAssign && s.b > 0 && s.d > 0 {
+			ln := listPool[s.a]
+			rn := listPool[s.c]
+			wgslPutIndent()
+			wgslEmitExpr(ln, 0)
+			if s.op == TKAddAssign {
+				wgslPutStr(" += ")
+			} else if s.op == TKSubAssign {
+				wgslPutStr(" -= ")
+			} else if s.op == TKMulAssign {
+				wgslPutStr(" *= ")
+			} else if s.op == TKQuoAssign {
+				wgslPutStr(" /= ")
+			} else if s.op == TKRemAssign {
+				wgslPutStr(" %= ")
+			} else if s.op == TKAndAssign {
+				wgslPutStr(" &= ")
+			} else if s.op == TKOrAssign {
+				wgslPutStr(" |= ")
+			} else if s.op == TKXorAssign {
+				wgslPutStr(" ^= ")
+			} else {
+				wgslPutStr(" = ")
+			}
+			wgslEmitExpr(rn, nodeType[ln])
+			wgslPutStr(";\n")
+			return
+		}
+		for i := u32(0); i < s.b && i < s.d; i++ {
+			ln := listPool[s.a+i]
+			rn := listPool[s.c+i]
+			wgslPutIndent()
+			if nodes[ln].kind == NKIdent && nodes[ln].a == kwBlank {
+				wgslPutStr("_ = ")
+				wgslEmitExpr(rn, 0)
+			} else {
+				wgslEmitExpr(ln, 0)
+				wgslPutStr(" = ")
+				wgslEmitExpr(rn, nodeType[ln])
+			}
+			wgslPutStr(";\n")
+		}
+		return
+	}
+	if s.kind == NKIncDec {
+		wgslPutIndent()
+		wgslEmitExpr(s.a, 0)
+		au := under(nodeType[s.a])
+		isUns := au == TYU8 || au == TYU16 || au == TYU32 || au == TYUsize || au == TYU64
+		if s.op == TKInc {
+			if isUns {
+				wgslPutStr(" += 1u;\n")
+			} else {
+				wgslPutStr(" += 1i;\n")
+			}
+		} else {
+			if isUns {
+				wgslPutStr(" -= 1u;\n")
+			} else {
+				wgslPutStr(" -= 1i;\n")
+			}
+		}
+		return
+	}
+	if s.kind == NKIf {
+		if s.a != 0 {
+			wgslPutIndent()
+			wgslPutStr("{\n")
+			wgslCurIndent++
+			wgslEmitStmt(s.a)
+		}
+		wgslPutIndent()
+		wgslPutStr("if (")
+		wgslEmitExpr(s.b, TYBool)
+		wgslPutStr(") {\n")
+		wgslCurIndent++
+		thenBlk := nodes[s.c]
+		for i := u32(0); i < thenBlk.b; i++ {
+			wgslEmitStmt(listPool[thenBlk.a+i])
+		}
+		wgslCurIndent--
+		if s.d != 0 {
+			wgslPutIndent()
+			wgslPutStr("} else {\n")
+			wgslCurIndent++
+			ed := nodes[s.d]
+			if ed.kind == NKBlock {
+				for i := u32(0); i < ed.b; i++ {
+					wgslEmitStmt(listPool[ed.a+i])
+				}
+			} else {
+				wgslEmitStmt(s.d)
+			}
+			wgslCurIndent--
+		}
+		wgslPutIndent()
+		wgslPutStr("}\n")
+		if s.a != 0 {
+			wgslCurIndent--
+			wgslPutIndent()
+			wgslPutStr("}\n")
+		}
+		return
+	}
+	if s.kind == NKFor {
+		wgslPutIndent()
+		wgslPutStr("{\n")
+		wgslCurIndent++
+		if s.a != 0 {
+			wgslEmitStmt(s.a)
+		}
+		wgslPutIndent()
+		wgslPutStr("loop {\n")
+		wgslCurIndent++
+		if s.b != 0 {
+			wgslPutIndent()
+			wgslPutStr("if (!(")
+			wgslEmitExpr(s.b, TYBool)
+			wgslPutStr(")) { break; }\n")
+		}
+		body := nodes[s.d]
+		for i := u32(0); i < body.b; i++ {
+			wgslEmitStmt(listPool[body.a+i])
+		}
+		if s.c != 0 {
+			wgslPutIndent()
+			wgslPutStr("continuing {\n")
+			wgslCurIndent++
+			wgslEmitStmt(s.c)
+			wgslCurIndent--
+			wgslPutIndent()
+			wgslPutStr("}\n")
+		}
+		wgslCurIndent--
+		wgslPutIndent()
+		wgslPutStr("}\n")
+		wgslCurIndent--
+		wgslPutIndent()
+		wgslPutStr("}\n")
+		return
+	}
+	if s.kind == NKBreak {
+		wgslPutIndent()
+		wgslPutStr("break;\n")
+		return
+	}
+	if s.kind == NKContinue {
+		wgslPutIndent()
+		wgslPutStr("continue;\n")
+		return
+	}
+	if s.kind == NKReturn {
+		wgslPutIndent()
+		if s.b > 0 {
+			wgslPutStr("return ")
+			wgslEmitExpr(listPool[s.a], wgslCurRetTy)
+			wgslPutStr(";\n")
+		} else {
+			wgslPutStr("return;\n")
+		}
+		return
+	}
+	if s.kind == NKExprStmt {
+		wgslPutIndent()
+		wgslEmitExpr(s.a, 0)
+		wgslPutStr(";\n")
+		return
+	}
+}
+
+func wgslEmitStructDecl(idx usize) with Div {
+	ty := wgslStructSyms[idx]
+	isIface := wgslStructIface[idx]
+	u := under(ty)
+	st := types[u]
+	wgslPutStr("struct ")
+	wgslStructName(ty)
+	wgslPutStr(" {\n")
+	var loc u32 = 0
+	for fi := u32(0); fi < st.b; fi++ {
+		fld := fields[st.a+fi]
+		wgslPutStr("    ")
+		if isIface {
+			if spvIsPositionFieldName(fld.nameStr) {
+				wgslPutStr("@builtin(position) ")
+			} else {
+				wgslPutStr("@location(")
+				wgslPutU64(u64(loc))
+				wgslPutStr(") ")
+				if wgslIsIntType(fld.typeID) {
+					wgslPutStr("@interpolate(flat) ")
+				}
+				loc++
+			}
+		}
+		wgslPutBytes(strSlice(fld.nameStr))
+		wgslPutStr(": ")
+		wgslEmitType(fld.typeID)
+		wgslPutStr(",\n")
+	}
+	wgslPutStr("}\n\n")
+}
+
+func wgslEmitHelperFunc(hIdx usize) with Div {
+	sym := wgslHelperSyms[hIdx]
+	dn := syms[sym].declNode
+	d := nodes[dn]
+	sn := nodes[d.c]
+	sig := types[syms[sym].typeID]
+
+	wgslPutStr("fn _fc_h_")
+	wgslPutU64(u64(sym))
+	wgslPutB('(')
+	for i := u32(0); i < sn.d; i++ {
+		if i > 0 {
+			wgslPutStr(", ")
+		}
+		pn := listPool[sn.c+i]
+		wgslPutStr("_p_")
+		wgslPutU64(u64(i))
+		wgslPutStr(": ")
+		wgslEmitType(nodeType[pn])
+	}
+	wgslPutB(')')
+	wgslCurRetTy = 0
+	if sig.d >= 1 {
+		wgslCurRetTy = typeList[sig.c]
+		wgslPutStr(" -> ")
+		wgslEmitType(wgslCurRetTy)
+	}
+	wgslPutStr(" {\n")
+	wgslCurIndent = 1
+	// Copy parameters into mutable `var` locals so FinCore mutations/indexing work seamlessly
+	for i := u32(0); i < sn.d; i++ {
+		pn := listPool[sn.c+i]
+		psym := nodeSym[pn]
+		wgslPutIndent()
+		wgslPutStr("var ")
+		wgslEmitVarName(psym, nodes[pn].a)
+		wgslPutStr(": ")
+		wgslEmitType(nodeType[pn])
+		wgslPutStr(" = _p_")
+		wgslPutU64(u64(i))
+		wgslPutStr(";\n")
+	}
+	body := nodes[d.d]
+	for i := u32(0); i < body.b; i++ {
+		wgslEmitStmt(listPool[body.a+i])
+	}
+	wgslCurIndent = 0
+	wgslCurRetTy = 0
+	wgslPutStr("}\n\n")
+}
+
+func wgslCollectShaderMeta(fnSym u32) with Div {
+	dn := syms[fnSym].declNode
+	stage := fnShaderStage[dn]
+	d := nodes[dn]
+	sn := nodes[d.c]
+	sig := types[syms[fnSym].typeID]
+
+	// Inspect parameters
+	for i := u32(0); i < sn.d; i++ {
+		pn := listPool[sn.c+i]
+		pty := nodeType[pn]
+		pu := under(pty)
+		isVec, _, _ := spvVectorKind(pu)
+		if stage == ShaderVertex && types[pu].kind == TKindStruct && !isVec {
+			wgslRegisterStruct(pty, false)
+			_ = wgslRegisterBindType(pty)
+		} else if stage == ShaderFragment && types[pu].kind == TKindStruct && !isVec {
+			wgslRegisterStruct(pty, true)
+		} else {
+			wgslRegisterStruct(pty, false)
+		}
+	}
+	// Inspect return type
+	if sig.d >= 1 {
+		retTy := typeList[sig.c]
+		ru := under(retTy)
+		isVec, _, _ := spvVectorKind(ru)
+		if stage == ShaderVertex && types[ru].kind == TKindStruct && !isVec {
+			wgslRegisterStruct(retTy, true)
+		} else {
+			wgslRegisterStruct(retTy, false)
+		}
+	}
+	wgslCollectAST(d.d)
+}
+
+func wgslEmitEntryFunc(fnSym u32, useMainName bool) with Div {
+	dn := syms[fnSym].declNode
+	stage := fnShaderStage[dn]
+	d := nodes[dn]
+	sn := nodes[d.c]
+	sig := types[syms[fnSym].typeID]
+
+	if stage == ShaderVertex {
+		wgslPutStr("@vertex\n")
+	} else if stage == ShaderFragment {
+		wgslPutStr("@fragment\n")
+	} else if stage == ShaderCompute {
+		wgslPutStr("@compute @workgroup_size(64, 1, 1)\n")
+	}
+	wgslPutStr("fn ")
+	if useMainName {
+		wgslPutStr("main")
+	} else {
+		wgslPutBytes(strSlice(syms[fnSym].nameStr))
+	}
+	wgslPutB('(')
+
+	var inLoc u32 = 0
+	var paramEmitted u32 = 0
+	var hasPCParam bool = false
+	var pcParamIdx u32 = 0
+	var pcBindIdx usize = 0
+	var hasVidxParam bool = false
+	var vidxParamIdx u32 = 0
+	var hasGidParam bool = false
+	var gidParamIdx u32 = 0
+
+	for i := u32(0); i < sn.d; i++ {
+		pn := listPool[sn.c+i]
+		pty := nodeType[pn]
+		pu := under(pty)
+		isVec, _, _ := spvVectorKind(pu)
+		if stage == ShaderVertex && (pu == TYI32 || pu == TYInt || pu == TYU32) {
+			if paramEmitted > 0 {
+				wgslPutStr(", ")
+			}
+			wgslPutStr("@builtin(vertex_index) _fc_vidx: u32")
+			paramEmitted++
+			hasVidxParam = true
+			vidxParamIdx = i
+		} else if stage == ShaderVertex && types[pu].kind == TKindStruct && !isVec {
+			if paramEmitted > 0 {
+				wgslPutStr(", ")
+			}
+			wgslPutStr("@builtin(instance_index) _fc_inst: u32")
+			paramEmitted++
+			hasPCParam = true
+			pcParamIdx = i
+			pcBindIdx = wgslRegisterBindType(pty)
+		} else if stage == ShaderCompute && isVec {
+			if paramEmitted > 0 {
+				wgslPutStr(", ")
+			}
+			wgslPutStr("@builtin(global_invocation_id) _fc_gid: vec3<u32>")
+			paramEmitted++
+			hasGidParam = true
+			gidParamIdx = i
+		} else if stage == ShaderFragment && types[pu].kind == TKindStruct && !isVec {
+			if paramEmitted > 0 {
+				wgslPutStr(", ")
+			}
+			wgslPutStr("_p_")
+			wgslPutU64(u64(i))
+			wgslPutStr(": ")
+			wgslEmitType(pty)
+			paramEmitted++
+		} else {
+			if paramEmitted > 0 {
+				wgslPutStr(", ")
+			}
+			wgslPutStr("@location(")
+			wgslPutU64(u64(inLoc))
+			wgslPutStr(") ")
+			if stage == ShaderFragment && wgslIsIntType(pty) {
+				wgslPutStr("@interpolate(flat) ")
+			}
+			wgslPutStr("_p_")
+			wgslPutU64(u64(i))
+			wgslPutStr(": ")
+			wgslEmitType(pty)
+			inLoc++
+			paramEmitted++
+		}
+	}
+	wgslPutB(')')
+
+	wgslCurRetTy = 0
+	if sig.d >= 1 {
+		retTy := typeList[sig.c]
+		wgslCurRetTy = retTy
+		ru := under(retTy)
+		isVec, _, _ := spvVectorKind(ru)
+		wgslPutStr(" -> ")
+		if stage == ShaderVertex && isVec {
+			wgslPutStr("@builtin(position) ")
+		} else if stage == ShaderFragment && (isVec || types[ru].kind != TKindStruct) {
+			wgslPutStr("@location(0) ")
+		}
+		wgslEmitType(retTy)
+	}
+
+	wgslPutStr(" {\n")
+	wgslCurIndent = 1
+
+	// Bind FinCore parameter locals from WGSL entry inputs/storage
+	for i := u32(0); i < sn.d; i++ {
+		pn := listPool[sn.c+i]
+		psym := nodeSym[pn]
+		pty := nodeType[pn]
+		wgslPutIndent()
+		wgslPutStr("var ")
+		wgslEmitVarName(psym, nodes[pn].a)
+		wgslPutStr(": ")
+		wgslEmitType(pty)
+		wgslPutStr(" = ")
+		if hasVidxParam && i == vidxParamIdx {
+			pu := under(pty)
+			if pu == TYU32 {
+				wgslPutStr("_fc_vidx")
+			} else {
+				wgslPutStr("i32(_fc_vidx)")
+			}
+		} else if hasPCParam && i == pcParamIdx {
+			wgslEmitBindVarName(pcBindIdx)
+			wgslPutStr("[_fc_inst]")
+		} else if hasGidParam && i == gidParamIdx {
+			wgslPutStr("_fc_gid")
+		} else {
+			wgslPutStr("_p_")
+			wgslPutU64(u64(i))
+		}
+		wgslPutStr(";\n")
+	}
+
+	body := nodes[d.d]
+	for i := u32(0); i < body.b; i++ {
+		wgslEmitStmt(listPool[body.a+i])
+	}
+	wgslCurIndent = 0
+	wgslCurRetTy = 0
+	wgslPutStr("}\n\n")
+}
+
+func wgslCompileModule(shaderSyms []u32, useMainName bool) ([]byte, bool) with Div {
+	if len(shaderSyms) == 0 {
+		return wgslOutBuf[:0], false
+	}
+	wgslOutLen = 0
+	wgslStructCount = 0
+	wgslHelperCount = 0
+	wgslBindCount = 0
+	wgslCurIndent = 0
+	wgslCurRetTy = 0
+
+	for i := usize(0); i < len(shaderSyms); i++ {
+		wgslCollectShaderMeta(shaderSyms[i])
+	}
+
+	wgslPutStr("// Generated by finc native zero-toolchain WGSL backend (WebGPU 1.0)\n\n")
+	for i := usize(0); i < wgslStructCount; i++ {
+		wgslEmitStructDecl(i)
+	}
+	for i := usize(0); i < wgslBindCount; i++ {
+		wgslPutStr("@group(0) @binding(")
+		wgslPutU64(u64(i))
+		wgslPutStr(") var<storage, read> ")
+		wgslEmitBindVarName(i)
+		wgslPutStr(": array<")
+		wgslEmitType(wgslBindTypes[i])
+		wgslPutStr(">;\n")
+	}
+	if wgslBindCount > 0 {
+		wgslPutB('\n')
+	}
+	for i := usize(0); i < wgslHelperCount; i++ {
+		wgslEmitHelperFunc(i)
+	}
+	for i := usize(0); i < len(shaderSyms); i++ {
+		wgslEmitEntryFunc(shaderSyms[i], useMainName)
+	}
+	return wgslOutBuf[:wgslOutLen], wgslOutLen > 0
+}
+
+// wgslCompileFunc compiles a single FinCore `shader(...) func` to standalone WGSL.
+func wgslCompileFunc(fnSym u32) ([]byte, bool) with Div {
+	if fnSym == 0 || syms[fnSym].declNode == 0 || fnShaderStage[syms[fnSym].declNode] == ShaderNone {
+		return wgslOutBuf[:0], false
+	}
+	var one [1]u32
+	one[0] = fnSym
+	return wgslCompileModule(one[:], true)
+}
+
+// wgslCompileProgram compiles all `shader(...) func`s in the root package into a unified WGSL module.
+func wgslCompileProgram() ([]byte, bool) with Div {
+	var list [32]u32
+	cnt := usize(0)
+	rp := pkgs[rootPkgID]
+	for fi := u32(0); fi < rp.fileCount; fi++ {
+		fid := pkgFiles[rp.fileStart+fi]
+		fnode := nodes[files[fid].astNode]
+		for di := u32(0); di < fnode.e; di++ {
+			dn := listPool[fnode.d+di]
+			if nodes[dn].kind == NKFuncDecl && fnShaderStage[dn] != ShaderNone {
+				if cnt < len(list) && nodeSym[dn] != 0 {
+					list[cnt] = nodeSym[dn]
+					cnt++
+				}
+			}
+		}
+	}
+	if cnt == 0 {
+		return wgslOutBuf[:0], false
+	}
+	return wgslCompileModule(list[:cnt], false)
+}
+
+// wgslEmbedForFunc compiles `fnSym` to WGSL once, stores it in the `.rodata`
+// embed pool, and returns its 1-based embed ID.
+func wgslEmbedForFunc(fnSym u32) u32 with Div {
+	for i := usize(0); i < wgslCacheCount; i++ {
+		if wgslCacheSym[i] == fnSym {
+			return wgslCacheEid[i]
+		}
+	}
+	blob, ok := wgslCompileFunc(fnSym)
+	if !ok || len(blob) == 0 {
+		return 0
+	}
+	eid := embedAddBlob(blob)
+	if eid != 0 && wgslCacheCount < len(wgslCacheSym) {
+		wgslCacheSym[wgslCacheCount] = fnSym
+		wgslCacheEid[wgslCacheCount] = eid
+		wgslCacheCount++
+	}
+	return eid
+}

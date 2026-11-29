@@ -45,7 +45,11 @@ func fnv64(b const []byte) u64 {
 	return h
 }
 
-var hotPollBuf [262144]byte
+func getU32LE(b const []byte, off usize) u32 {
+	return u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
+}
+
+var hotPollBuf [1048576]byte
 
 // Poll checks whether the `.fcpatch` pointed to by `FINC_HOT_PATCH` (set automatically
 // by `finc watch --live`) has been updated on disk, and if so applies it atomically.
@@ -58,7 +62,19 @@ func (w *Watcher) Poll(env Env, fs FS) (u64, bool) with Div {
 	if err != nil || n < 24 {
 		return 0, false
 	}
-	h := fnv64(hotPollBuf[:24])
+	// Verify magic ("FCHP") and complete patch size before applying (safe against concurrent writes)
+	if getU32LE(hotPollBuf[:n], 0) != 0x50484346 {
+		return 0, false
+	}
+	codeSz := u64(getU32LE(hotPollBuf[:n], 8))
+	roSz := u64(getU32LE(hotPollBuf[:n], 12))
+	nRels := u64(getU32LE(hotPollBuf[:n], 16))
+	nExps := u64(getU32LE(hotPollBuf[:n], 20))
+	expected := u64(24) + codeSz + roSz + nRels*16 + nExps*16
+	if u64(n) < expected {
+		return 0, false
+	}
+	h := fnv64(hotPollBuf[:n])
 	if u64(n) == w.lastSize && h == w.lastHash {
 		return 0, false
 	}
@@ -70,4 +86,53 @@ func (w *Watcher) Poll(env Env, fs FS) (u64, bool) with Div {
 	w.lastHash = h
 	w.Applied++
 	return patched, true
+}
+
+// BytesHash computes a fast FNV-1a 64-bit fingerprint of a byte slice (e.g. `spirvBytes(fn)` or `wgslSource(fn)`).
+func BytesHash(b const []byte) u64 {
+	return fnv64(b)
+}
+
+// ShaderHash computes a combined 64-bit fingerprint of a vertex + fragment shader pair.
+func ShaderHash(vert const []byte, frag const []byte) u64 {
+	var h u64 = 14695981039346656037
+	for i := usize(0); i < len(vert); i++ {
+		h ^= u64(vert[i])
+		h *= 1099511628211
+	}
+	h ^= 0xFF
+	h *= 1099511628211
+	for i := usize(0); i < len(frag); i++ {
+		h ^= u64(frag[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+// ShaderWatcher tracks compiled GPU shader bytecode hashes so Vulkan/WebGPU render loops
+// rebuild pipelines ONLY when GPU shaders actually change during a live hot-reload.
+type ShaderWatcher struct {
+	LastHash    u64
+	ReloadCount u64
+}
+
+// Init records the initial vertex + fragment shader fingerprint.
+func (sw *ShaderWatcher) Init(vert const []byte, frag const []byte) {
+	sw.LastHash = ShaderHash(vert, frag)
+}
+
+// Changed returns true (and updates LastHash / ReloadCount) when the live-patched
+// vertex or fragment shader bytecode differs from the previously active GPU pipeline.
+func (sw *ShaderWatcher) Changed(vert const []byte, frag const []byte) bool {
+	h := ShaderHash(vert, frag)
+	if sw.LastHash == 0 {
+		sw.LastHash = h
+		return false
+	}
+	if h == sw.LastHash {
+		return false
+	}
+	sw.LastHash = h
+	sw.ReloadCount++
+	return true
 }
