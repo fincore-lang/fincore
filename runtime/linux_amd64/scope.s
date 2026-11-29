@@ -275,11 +275,29 @@ _fc_rt_scope_go:
     movq    %rdx, 0(%rsp)
     call    *%rax
     addq    $16, %rsp
-    # Release slot
-    movq    %rbx, %rdi
-    movq    %r13, %rsi
-    call    _fc_rt_scope_release
-    # Decrement active; if 0, wake waiters
+    # IMPORTANT: From here on, NEVER touch (%rsp) — releasing slot_idx makes this
+    # thread's stack immediately reusable by a newly cloned worker!
+    # Inline spinlock acquire on 16(%rbx)
+.L_ce_lock:
+    movl    $1, %eax
+    xchgl   %eax, 16(%rbx)
+    testl   %eax, %eax
+    jz      .L_ce_locked
+    pause
+    jmp     .L_ce_lock
+.L_ce_locked:
+    movl    24(%rbx), %eax
+    movl    %r13d, 40(%rbx, %rax, 4)
+    incl    %eax
+    movl    %eax, 24(%rbx)
+    movl    $0, 16(%rbx)      # unlock (stack of slot_idx may now be reused immediately!)
+    # Wake one waiter on free_count (register-only syscall)
+    movq    $SYS_futex, %rax
+    leaq    24(%rbx), %rdi
+    movq    $FUTEX_WAKE_PRIVATE, %rsi
+    movq    $1, %rdx
+    syscall
+    # Decrement active; if 0, wake Wait/WaitTimeout waiters (register-only)
     lock decl 20(%rbx)
     jnz     .L_child_exit
     movq    $SYS_futex, %rax

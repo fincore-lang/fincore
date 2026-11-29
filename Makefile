@@ -89,7 +89,8 @@ test-examples: finc ## compile all examples/*.fc and versioned examples/v0{3,4,5
 	  o=$${f%.fc}.out; \
 	  $(FINC) build --comptime-fuel=$(FUEL) -o "$$d/example" "$$f"; \
 	  if [ -f "$$o" ]; then \
-	    "$$d/example" | cmp -s - "$$o" || { echo "test-examples: $$f output differs from $$o"; exit 1; }; \
+	    "$$d/example" > "$$d/actual.out"; \
+	    cmp -s "$$d/actual.out" "$$o" || { echo "test-examples: $$f output differs from $$o"; diff -u "$$o" "$$d/actual.out" || true; exit 1; }; \
 	  fi; \
 	done; \
 	echo "test-examples: ok"
