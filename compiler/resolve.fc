@@ -4,8 +4,10 @@ package main
 // and type-expression resolver.
 
 const (
-	MaxUniSyms = 128
-	MaxFileImps = 512
+	MaxUniSyms     = 128
+	MaxFileImps    = 512
+	PkgSymHashSize = 16384
+	PkgSymHashMask = PkgSymHashSize - 1
 )
 
 type FileImport struct {
@@ -16,6 +18,9 @@ type FileImport struct {
 
 var uniSyms [MaxUniSyms]u32
 var uniSymCount u32
+var uniSymByStr [512]u32
+var pkgSymHashKey [PkgSymHashSize]u64
+var pkgSymHashVal [PkgSymHashSize]u32
 var fileImports [MaxFileImps]FileImport
 var fileImportCount u32
 
@@ -50,6 +55,12 @@ func isTestSourceName(name string) bool {
 
 func resolveInit(env Env) {
 	uniSymCount = 0
+	for i := usize(0); i < 512; i++ {
+		uniSymByStr[i] = 0
+	}
+	for i := usize(0); i < PkgSymHashSize; i++ {
+		pkgSymHashVal[i] = 0
+	}
 	fileImportCount = 0
 	fincRootLen = 0
 	fr, ok := env.GetEnv("FINCROOT")
@@ -77,10 +88,14 @@ func addSym(s Sym) u32 {
 }
 
 func addUniType(name string, ty u32) {
-	s := addSym(Sym{kind: SymType, nameStr: internStr(name), typeID: ty})
+	ns := internStr(name)
+	s := addSym(Sym{kind: SymType, nameStr: ns, typeID: ty})
 	if uniSymCount < MaxUniSyms {
 		uniSyms[uniSymCount] = s
 		uniSymCount++
+	}
+	if usize(ns) < 512 {
+		uniSymByStr[ns] = s
 	}
 }
 
@@ -89,18 +104,26 @@ func addUniConst(name string, ty u32, valID u32, untyped bool) {
 	if untyped {
 		fl = 1
 	}
-	s := addSym(Sym{kind: SymConst, flags: fl, nameStr: internStr(name), typeID: ty, valID: valID})
+	ns := internStr(name)
+	s := addSym(Sym{kind: SymConst, flags: fl, nameStr: ns, typeID: ty, valID: valID})
 	if uniSymCount < MaxUniSyms {
 		uniSyms[uniSymCount] = s
 		uniSymCount++
 	}
+	if usize(ns) < 512 {
+		uniSymByStr[ns] = s
+	}
 }
 
 func addUniBuiltin(name string, bid u16) {
-	s := addSym(Sym{kind: SymBuiltin, builtin: bid, nameStr: internStr(name)})
+	ns := internStr(name)
+	s := addSym(Sym{kind: SymBuiltin, builtin: bid, nameStr: ns})
 	if uniSymCount < MaxUniSyms {
 		uniSyms[uniSymCount] = s
 		uniSymCount++
+	}
+	if usize(ns) < 512 {
+		uniSymByStr[ns] = s
 	}
 }
 
@@ -217,6 +240,9 @@ func initUniverse() {
 }
 
 func lookupUniverse(nameStr u32) u32 {
+	if usize(nameStr) < 512 {
+		return uniSymByStr[nameStr]
+	}
 	for i := u32(0); i < uniSymCount; i++ {
 		if syms[uniSyms[i]].nameStr == nameStr {
 			return uniSyms[i]
@@ -225,15 +251,36 @@ func lookupUniverse(nameStr u32) u32 {
 	return 0
 }
 
+func insertPkgSymHash(pkgID u32, nameStr u32, symID u32) {
+	key := (u64(pkgID+1) << 32) | u64(nameStr)
+	h := usize((u64(pkgID)*2654435761 ^ u64(nameStr)*40503) & PkgSymHashMask)
+	for probe := usize(0); probe < PkgSymHashSize; probe++ {
+		idx := (h + probe) & PkgSymHashMask
+		if pkgSymHashVal[idx] == 0 {
+			pkgSymHashKey[idx] = key
+			pkgSymHashVal[idx] = symID
+			return
+		}
+		if pkgSymHashKey[idx] == key {
+			return
+		}
+	}
+}
+
 func lookupPkgSym(pkgID u32, nameStr u32) u32 {
 	if pkgID >= pkgCount {
 		return 0
 	}
-	p := pkgs[pkgID]
-	for i := u32(0); i < p.symCount; i++ {
-		s := pkgSyms[p.symStart+i]
-		if syms[s].nameStr == nameStr {
-			return s
+	key := (u64(pkgID+1) << 32) | u64(nameStr)
+	h := usize((u64(pkgID)*2654435761 ^ u64(nameStr)*40503) & PkgSymHashMask)
+	for probe := usize(0); probe < PkgSymHashSize; probe++ {
+		idx := (h + probe) & PkgSymHashMask
+		v := pkgSymHashVal[idx]
+		if v == 0 {
+			return 0
+		}
+		if pkgSymHashKey[idx] == key {
+			return v
 		}
 	}
 	return 0
@@ -349,16 +396,20 @@ func loadPkg(fs FS, path []byte, isRoot bool, impFileID u32, impOff u32) (u32, e
 				p = bufAppendByte(fpBuf[:], p, '/')
 			}
 			p = bufAppendStr(fpBuf[:], p, names[i])
-			fid := loadAndParseFile(fs, fpBuf[:p])?
+			fid := loadFileSource(fs, fpBuf[:p])?
 			if nf < len(localFids) {
 				localFids[nf] = fid
 				nf++
 			}
 		}
 		if testMode && isRoot && testHarnessLen > 0 && nf < len(localFids) {
-			hfid := loadAndParseMem(strView("_finc_testmain.fc"), testHarnessBuf[:testHarnessLen])?
+			hfid := loadMemSource(strView("_finc_testmain.fc"), testHarnessBuf[:testHarnessLen])?
 			localFids[nf] = hfid
 			nf++
+		}
+		lexFilesParallel(localFids[:nf])
+		for i := usize(0); i < nf; i++ {
+			_ = parseFile(localFids[i])
 		}
 	} else {
 		fid := loadAndParseFile(fs, dirBuf[:dirLen])?
@@ -417,9 +468,9 @@ func isStdImport(path []byte) bool {
 	return len(path) >= 4 && path[0] == 's' && path[1] == 't' && path[2] == 'd' && path[3] == '/'
 }
 
-func loadAndParseFile(fs FS, path []byte) (u32, error) with Div {
+func loadFileSource(fs FS, path []byte) (u32, error) with Div {
 	if ov, ok := lspLookupOverlay(path); ok {
-		return loadAndParseMem(path, ov)
+		return loadMemSource(path, ov)
 	}
 	off := srcUsed
 	if usize(off) >= MaxSrcBytes {
@@ -427,13 +478,10 @@ func loadAndParseFile(fs FS, path []byte) (u32, error) with Div {
 	}
 	n := fs.ReadFileInto(bytesToStr(path), srcBuf[usize(off):])?
 	srcUsed += u32(n)
-	fid := addSourceFile(path, off, u32(n))
-	lexFile(fid)
-	_ = parseFile(fid)
-	return fid, nil
+	return addSourceFile(path, off, u32(n)), nil
 }
 
-func loadAndParseMem(path const []byte, data const []byte) (u32, error) with Div {
+func loadMemSource(path const []byte, data const []byte) (u32, error) with Div {
 	off := srcUsed
 	if usize(off)+len(data) >= MaxSrcBytes {
 		return 0, ErrArenaFull
@@ -450,7 +498,18 @@ func loadAndParseMem(path const []byte, data const []byte) (u32, error) with Div
 	for i := usize(0); i < pl; i++ {
 		pbuf[i] = path[i]
 	}
-	fid := addSourceFile(pbuf[:pl], off, u32(len(data)))
+	return addSourceFile(pbuf[:pl], off, u32(len(data))), nil
+}
+
+func loadAndParseFile(fs FS, path []byte) (u32, error) with Div {
+	fid := loadFileSource(fs, path)?
+	lexFile(fid)
+	_ = parseFile(fid)
+	return fid, nil
+}
+
+func loadAndParseMem(path const []byte, data const []byte) (u32, error) with Div {
+	fid := loadMemSource(path, data)?
 	lexFile(fid)
 	_ = parseFile(fid)
 	return fid, nil
@@ -612,6 +671,10 @@ func registerPkgDecls(pkgID u32) {
 	}
 	pkgs[pkgID].symStart = symStart
 	pkgs[pkgID].symCount = pkgSymCount - symStart
+	for i := symStart; i < pkgSymCount; i++ {
+		s := pkgSyms[i]
+		insertPkgSymHash(pkgID, syms[s].nameStr, s)
+	}
 }
 
 // Active type-parameter scope during signature/body checking.

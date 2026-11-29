@@ -1,0 +1,1366 @@
+package main
+
+// Parallel multi-core x86_64 backend using FinCore's deterministic `ParScope`:
+//   - Accumulates structured `MInst` functions into flat contiguous pools (`mProgInsts`)
+//   - Fans out per-function register promotion (`%r13..%r15`), O(N) peephole optimization,
+//     and direct zero-copy x86_64 machine-code encoding across CPU cores via `ParScope.ForEachMut`
+//   - Merges encoded machine code and relocations in exact deterministic function order
+//     into `xTextBuf` and `xRelocs` (100% bit-for-bit identical output regardless of scheduling).
+
+const (
+	MaxMProgInsts usize = 524288
+	MaxMJobs      usize = 4608
+	MaxMCandPool  usize = 65536
+	MaxMCodePool  usize = 8 * 1024 * 1024
+	MaxMRelocPool usize = 131072
+	MaxMFixupPool usize = 131072
+)
+
+type MParReloc struct {
+	off     u32
+	relKind u8
+	symKind u8
+	isImp   u8
+	_pad    u8
+	symID   u32
+	addend  i32
+}
+
+type MParFixup struct {
+	codeOff u32
+	lblNum  u32
+}
+
+type MFuncJob struct {
+	isMain      bool
+	isFiber     bool
+	hasHandle   bool
+	symKind     u8
+	symID       u32
+	monoIdx     u32
+	frameBytes  u64
+	envSaveOff  i64
+	nPromoted   u32
+	instStart   u32
+	bodyInstLen u32
+	instLen     u32
+	candStart   u32
+	candLen     u32
+	codeStart   u32
+	codeCap     u32
+	codeLen     u32
+	relStart    u32
+	relCap      u32
+	relLen      u32
+	fixStart    u32
+	fixCap      u32
+}
+
+type MCodeBuf struct {
+	codeBase u32
+	codeCap  u32
+	pos      u32
+	relBase  u32
+	relCap   u32
+	relLen   u32
+	fixBase  u32
+	fixCap   u32
+	fixLen   u32
+}
+
+var (
+	mProgInsts [MaxMProgInsts]MInst
+	mProgLen   u32
+	mCurStart  u32
+	mCurRelCnt u32
+	mCurFixCnt u32
+
+	mJobs     [MaxMJobs]MFuncJob
+	mJobCount u32
+
+	mCandPool [MaxMCandPool]i64
+	mCandLen  u32
+
+	mCodePool  [MaxMCodePool]byte
+	mCodeUsed  u32
+	mRelocPool [MaxMRelocPool]MParReloc
+	mRelocUsed u32
+	mFixupPool [MaxMFixupPool]MParFixup
+	mFixupUsed u32
+	mLblPool   [MaxMLocalLb]u32 // code-relative offset + 1 (disjoint per function via freshLabel())
+)
+
+func mParReset() {
+	mProgLen = 0
+	mCurStart = 0
+	mCurRelCnt = 0
+	mCurFixCnt = 0
+	mJobCount = 0
+	mCandLen = 0
+	mCodeUsed = 0
+	mRelocUsed = 0
+	mFixupUsed = 0
+}
+
+func mParBeginFunc() {
+	// If remaining pool space is low, flush accumulated batch first!
+	if usize(mJobCount)+1 >= MaxMJobs || usize(mProgLen)+MaxMInsts >= MaxMProgInsts ||
+		usize(mCodeUsed)+1024*1024 >= MaxMCodePool || usize(mRelocUsed)+8192 >= MaxMRelocPool ||
+		usize(mFixupUsed)+8192 >= MaxMFixupPool {
+		mParFlushAllJobs()
+	}
+	mCurStart = mProgLen
+	mCurRelCnt = 0
+	mCurFixCnt = 0
+}
+
+func mParPush(inst MInst) {
+	if usize(mProgLen) < MaxMProgInsts {
+		mProgInsts[mProgLen] = inst
+		mProgLen++
+		if inst.op == MOpCall {
+			if (inst.flags & MFlagIndirect) == 0 {
+				mCurRelCnt++
+			}
+		} else if inst.op == MOpLea {
+			if inst.srcK == MKSym {
+				mCurRelCnt++
+			}
+		} else if inst.op == MOpJcc {
+			if inst.dstK == MKSym {
+				mCurRelCnt++
+			} else {
+				mCurFixCnt++
+			}
+		} else if inst.op == MOpJmp {
+			if (inst.flags & MFlagIndirect) == 0 {
+				mCurFixCnt++
+			}
+		}
+	}
+}
+
+func mParQueueJob(isMain bool, isFiber bool, hasHandle bool, symKind u8, symID u32, monoIdx u32, frameBytes u64, envSaveOff i64, bodyInstLen u32, cands []i64) {
+	instLen := mProgLen - mCurStart
+	codeCap := instLen*12 + 256
+	relCap := mCurRelCnt + 4
+	fixCap := mCurFixCnt + 4
+
+	// Ensure pool capacity for this job (if exceeded, flush prior jobs and slide this function to 0)
+	if usize(mJobCount) >= MaxMJobs || usize(mCodeUsed)+usize(codeCap) > MaxMCodePool ||
+		usize(mRelocUsed)+usize(relCap) > MaxMRelocPool || usize(mFixupUsed)+usize(fixCap) > MaxMFixupPool ||
+		usize(mCandLen)+len(cands) > MaxMCandPool {
+		// Copy this function's instructions aside into mInsts[], flush prior jobs, then restore at 0
+		lim := instLen
+		if usize(lim) > MaxMInsts {
+			lim = u32(MaxMInsts)
+		}
+		for i := u32(0); i < lim; i++ {
+			mInsts[i] = mProgInsts[mCurStart+i]
+		}
+		mParFlushAllJobs()
+		for i := u32(0); i < lim; i++ {
+			mProgInsts[i] = mInsts[i]
+		}
+		mCurStart = 0
+		mProgLen = lim
+	}
+
+	cs := mCandLen
+	nc := u32(len(cands))
+	for i := u32(0); i < nc; i++ {
+		mCandPool[mCandLen] = cands[usize(i)]
+		mCandLen++
+	}
+
+	mJobs[mJobCount] = MFuncJob{
+		isMain:      isMain,
+		isFiber:     isFiber,
+		hasHandle:   hasHandle,
+		symKind:     symKind,
+		symID:       symID,
+		monoIdx:     monoIdx,
+		frameBytes:  frameBytes,
+		envSaveOff:  envSaveOff,
+		nPromoted:   0,
+		instStart:   mCurStart,
+		bodyInstLen: bodyInstLen,
+		instLen:     instLen,
+		candStart:   cs,
+		candLen:     nc,
+		codeStart:   mCodeUsed,
+		codeCap:     codeCap,
+		codeLen:     0,
+		relStart:    mRelocUsed,
+		relCap:      relCap,
+		relLen:      0,
+		fixStart:    mFixupUsed,
+		fixCap:      fixCap,
+	}
+	mJobCount++
+	mCodeUsed += codeCap
+	mRelocUsed += relCap
+	mFixupUsed += fixCap
+}
+
+// ---------------------------------------------------------------------------
+// Pure Total Per-Function Optimizer (runs concurrently across CPU cores!)
+
+func mOptPromoteSlotsRange(start u32, count u32, candStart u32, candLen u32) u32 {
+	if candLen == 0 || count == 0 {
+		return 0
+	}
+	nCand := usize(candLen)
+	if nCand > 32 {
+		nCand = 32
+	}
+	var disqualified [32]bool
+	var uses [32]u32
+	var loopDepth u32 = 0
+	end := start + count
+	for i := start; i < end; i++ {
+		in := mProgInsts[i]
+		if in.op == MOpLabel {
+			if in.flags == 1 {
+				loopDepth++
+			} else if in.flags == 2 && loopDepth > 0 {
+				loopDepth--
+			}
+			continue
+		}
+		var w u32 = 1
+		if loopDepth > 0 {
+			w = 10
+		}
+		if in.srcK == MKFrame {
+			for c := usize(0); c < nCand; c++ {
+				if in.imm == mCandPool[usize(candStart)+c] {
+					if in.op == MOpLea || in.sz != 8 || (in.op != MOpMov && in.op != MOpALU) {
+						disqualified[c] = true
+					} else {
+						uses[c] += w
+					}
+					break
+				}
+			}
+		}
+		if in.dstK == MKFrame {
+			for c := usize(0); c < nCand; c++ {
+				if in.imm2 == mCandPool[usize(candStart)+c] {
+					if in.sz != 8 || (in.op != MOpMov && in.op != MOpALU && in.op != MOpUnary) {
+						disqualified[c] = true
+					} else {
+						uses[c] += w
+					}
+					break
+				}
+			}
+		}
+	}
+
+	var promoOff [3]i64
+	var promoReg [3]u8
+	promoReg[0] = MR13
+	promoReg[1] = MR14
+	promoReg[2] = MR15
+	var nPromo u32 = 0
+	var picked [32]bool
+	for slot := u32(0); slot < 3; slot++ {
+		var bestIdx usize = 999
+		var bestUses u32 = 1
+		for c := usize(0); c < nCand; c++ {
+			if !picked[c] && !disqualified[c] && uses[c] > bestUses {
+				bestUses = uses[c]
+				bestIdx = c
+			}
+		}
+		if bestIdx == 999 {
+			break
+		}
+		picked[bestIdx] = true
+		promoOff[nPromo] = mCandPool[usize(candStart)+bestIdx]
+		nPromo++
+	}
+	if nPromo == 0 {
+		return 0
+	}
+	for i := start; i < end; i++ {
+		if mProgInsts[i].srcK == MKFrame {
+			for p := u32(0); p < nPromo; p++ {
+				if mProgInsts[i].imm == promoOff[p] {
+					mProgInsts[i].srcK = MKReg
+					mProgInsts[i].srcR = promoReg[p]
+					mProgInsts[i].imm = 0
+					break
+				}
+			}
+		}
+		if mProgInsts[i].dstK == MKFrame {
+			for p := u32(0); p < nPromo; p++ {
+				if mProgInsts[i].imm2 == promoOff[p] {
+					mProgInsts[i].dstK = MKReg
+					mProgInsts[i].dstR = promoReg[p]
+					mProgInsts[i].imm2 = 0
+					break
+				}
+			}
+		}
+	}
+	return nPromo
+}
+
+func mOptPeepholeRange(start u32, count u32) {
+	end := start + count
+	for i := start; i < end; i++ {
+		a := mProgInsts[i]
+		if a.op == MOpNop {
+			continue
+		}
+		// 1. Identity ops: mov %r, %r; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
+		if a.op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && a.srcR == a.dstR && a.sz == 8 {
+			mProgInsts[i].op = MOpNop
+			continue
+		}
+		if a.op == MOpALU && (a.flags == 0 || a.flags == 5) && a.srcK == MKImm && a.imm == 0 {
+			if i+1 >= end || !mIsFlagReader(mProgInsts[i+1]) {
+				mProgInsts[i].op = MOpNop
+				continue
+			}
+		}
+		if a.op == MOpImul && a.flags == 0 && a.srcK == MKImm && a.dstK == MKReg {
+			if a.imm == 1 {
+				mProgInsts[i].op = MOpNop
+				continue
+			}
+			var sh i64 = 0
+			if a.imm == 2 {
+				sh = 1
+			} else if a.imm == 4 {
+				sh = 2
+			} else if a.imm == 8 {
+				sh = 3
+			} else if a.imm == 16 {
+				sh = 4
+			} else if a.imm == 32 {
+				sh = 5
+			} else if a.imm == 64 {
+				sh = 6
+			}
+			if sh > 0 {
+				mProgInsts[i] = MInst{op: MOpShift, sz: 8, flags: 4, srcK: MKImm, imm: sh, dstK: MKReg, dstR: a.dstR}
+				continue
+			}
+		}
+		// 2. movq $0, %r -> xorl %r32, %r32; movq $imm32, %r -> movl $imm32, %r32
+		if a.op == MOpMov && a.sz == 8 && a.srcK == MKImm && a.dstK == MKReg {
+			if a.imm == 0 && (i+1 >= end || !mIsFlagReader(mProgInsts[i+1])) {
+				mProgInsts[i] = MInst{op: MOpALU, sz: 4, flags: 6, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
+				continue
+			}
+			if a.imm > 0 && a.imm <= 0x7FFFFFFF {
+				mProgInsts[i].sz = 4
+				continue
+			}
+		}
+		// 3. Dead fallthrough `jmp L` right before `L:`
+		if a.op == MOpJmp && (a.flags&MFlagIndirect) == 0 && i+1 < end {
+			b := mProgInsts[i+1]
+			if b.op == MOpLabel && b.imm == a.imm {
+				mProgInsts[i].op = MOpNop
+				continue
+			}
+		}
+		// 4. Branch inversion: `jcc L1; jmp L2; L1:` -> `j!cc L2; L1:`
+		if a.op == MOpJcc && a.dstK == MKLbl && i+2 < end {
+			b := mProgInsts[i+1]
+			c := mProgInsts[i+2]
+			if b.op == MOpJmp && (b.flags&MFlagIndirect) == 0 && c.op == MOpLabel && c.imm == a.imm {
+				mProgInsts[i].sz = mInvertCC(a.sz)
+				mProgInsts[i].imm = b.imm
+				mProgInsts[i+1].op = MOpNop
+				continue
+			}
+		}
+		// 5. Store-to-frame followed immediately by reload from same frame slot
+		if a.op == MOpMov && a.srcK == MKReg && a.dstK == MKFrame && i+1 < end {
+			b := mProgInsts[i+1]
+			if b.op == MOpMov && b.srcK == MKFrame && b.dstK == MKReg && b.sz == a.sz && b.imm == a.imm2 {
+				if b.dstR == a.srcR {
+					mProgInsts[i+1].op = MOpNop
+				} else {
+					mProgInsts[i+1] = MInst{op: MOpMov, sz: a.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: b.dstR}
+				}
+				continue
+			}
+		}
+		// 6. Branch fusion: `setCC %al; movzbq %al, %rax; testb %al, %al; jz/jnz L`
+		if a.op == MOpSetcc && a.dstK == MKReg && a.dstR == MRax && i+3 < end {
+			b := mProgInsts[i+1]
+			c := mProgInsts[i+2]
+			d := mProgInsts[i+3]
+			if b.op == MOpMovZX && b.sz == 1 && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR == MRax &&
+				c.op == MOpTest && c.sz == 1 && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKReg && c.dstR == MRax &&
+				d.op == MOpJcc && d.dstK == MKLbl && (d.sz == MCCE || d.sz == MCCNE) {
+				var targetCC u8 = a.sz
+				if d.sz == MCCE {
+					targetCC = mInvertCC(a.sz)
+				}
+				mProgInsts[i].op = MOpNop
+				mProgInsts[i+1].op = MOpNop
+				mProgInsts[i+2].op = MOpNop
+				mProgInsts[i+3].sz = targetCC
+				continue
+			}
+		}
+		// 7. Direct branch fusion: `setCC slot; movzbq slot, %rax; testb %al, %al; jz/jnz L`
+		if a.op == MOpSetcc && a.dstK == MKFrame && i+3 < end {
+			b := mProgInsts[i+1]
+			c := mProgInsts[i+2]
+			d := mProgInsts[i+3]
+			if b.op == MOpMovZX && b.sz == 1 && b.srcK == MKFrame && b.imm == a.imm2 && b.dstK == MKReg && b.dstR == MRax &&
+				c.op == MOpTest && c.sz == 1 && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKReg && c.dstR == MRax &&
+				d.op == MOpJcc && d.dstK == MKLbl && (d.sz == MCCE || d.sz == MCCNE) {
+				var targetCC u8 = a.sz
+				if d.sz == MCCE {
+					targetCC = mInvertCC(a.sz)
+				}
+				mProgInsts[i+1].op = MOpNop
+				mProgInsts[i+2].op = MOpNop
+				mProgInsts[i+3].sz = targetCC
+				continue
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy Direct x86_64 Machine-Code Encoder into MCodeBuf (100% Pure Total!)
+
+func (cb *MCodeBuf) e1(v u8) {
+	if cb.pos < cb.codeCap {
+		mCodePool[usize(cb.codeBase+cb.pos)] = v
+		cb.pos++
+	}
+}
+
+func (cb *MCodeBuf) e2(v u16) {
+	if cb.pos+2 <= cb.codeCap {
+		p := usize(cb.codeBase + cb.pos)
+		mCodePool[p] = u8(v & 0xFF)
+		mCodePool[p+1] = u8((v >> 8) & 0xFF)
+		cb.pos += 2
+	}
+}
+
+func (cb *MCodeBuf) e4(v u32) {
+	if cb.pos+4 <= cb.codeCap {
+		p := usize(cb.codeBase + cb.pos)
+		mCodePool[p] = u8(v & 0xFF)
+		mCodePool[p+1] = u8((v >> 8) & 0xFF)
+		mCodePool[p+2] = u8((v >> 16) & 0xFF)
+		mCodePool[p+3] = u8((v >> 24) & 0xFF)
+		cb.pos += 4
+	}
+}
+
+func (cb *MCodeBuf) e8(v u64) {
+	cb.e4(u32(v & 0xFFFFFFFF))
+	cb.e4(u32(v >> 32))
+}
+
+func (cb *MCodeBuf) addReloc(relKind u8, symKind u8, symID u32, isImp bool, addend i32) {
+	if cb.relLen < cb.relCap {
+		var imp u8 = 0
+		if isImp {
+			imp = 1
+		}
+		mRelocPool[usize(cb.relBase+cb.relLen)] = MParReloc{
+			off:     cb.pos,
+			relKind: relKind,
+			symKind: symKind,
+			isImp:   imp,
+			symID:   symID,
+			addend:  addend,
+		}
+		cb.relLen++
+	}
+}
+
+func (cb *MCodeBuf) addFixup(lblNum u32) {
+	if cb.fixLen < cb.fixCap {
+		mFixupPool[usize(cb.fixBase+cb.fixLen)] = MParFixup{codeOff: cb.pos, lblNum: lblNum}
+		cb.fixLen++
+	}
+	cb.e4(0)
+}
+
+func (cb *MCodeBuf) emitREX(w bool, r u8, x u8, b u8, force bool) {
+	var rex u8 = 0x40
+	if w {
+		rex |= 8
+	}
+	if r >= 8 {
+		rex |= 4
+	}
+	if x >= 8 {
+		rex |= 2
+	}
+	if b >= 8 {
+		rex |= 1
+	}
+	if rex != 0x40 || force {
+		cb.e1(rex)
+	}
+}
+
+func (cb *MCodeBuf) emitPrefREX(lockPfx bool, mandPfx u8, w bool, regField u8, rmK u8, rmR u8, rmSz u8, forceREX bool) {
+	if lockPfx {
+		cb.e1(0xF0)
+	}
+	if mandPfx != 0 {
+		cb.e1(mandPfx)
+	}
+	var xBit u8 = 0
+	var bBit u8 = 0
+	var rmForce bool = false
+	if rmK == MKReg || rmK == MKXmm {
+		bBit = rmR
+		if rmK == MKReg && rmSz == 1 && rmR >= 4 && rmR <= 7 {
+			rmForce = true
+		}
+	} else if rmK == MKFrame {
+		bBit = MRbp
+	} else if rmK == MKRsp {
+		bBit = MRsp
+	} else if rmK == MKMem {
+		bBit = rmR
+	} else if rmK == MKSib {
+		bBit = rmR & 15
+		xBit = (rmR >> 4) & 15
+	}
+	cb.emitREX(w, regField, xBit, bBit, forceREX || rmForce)
+}
+
+func (cb *MCodeBuf) emitModRM(regField u8, rmK u8, rmR u8, disp i64, isImp bool, ripExtra i64) {
+	rf := regField & 7
+	if rmK == MKReg || rmK == MKXmm {
+		cb.e1(0xC0 | (rf << 3) | (rmR & 7))
+		return
+	}
+	if rmK == MKSym {
+		cb.e1((rf << 3) | 5)
+		cb.addReloc(XRelPC32, rmR, u32(disp), isImp, i32(-4-ripExtra))
+		cb.e4(0)
+		return
+	}
+	if rmK == MKSib {
+		base := rmR & 15
+		idx := (rmR >> 4) & 15
+		scLog := u8(disp & 3)
+		var mod u8 = 0
+		if (base & 7) == 5 {
+			mod = 1
+		}
+		cb.e1((mod << 6) | (rf << 3) | 4)
+		cb.e1((scLog << 6) | ((idx & 7) << 3) | (base & 7))
+		if mod == 1 {
+			cb.e1(0)
+		}
+		return
+	}
+	var base u8 = rmR
+	if rmK == MKFrame {
+		base = MRbp
+	} else if rmK == MKRsp {
+		base = MRsp
+	}
+	needSIB := (base & 7) == 4
+	var mod u8 = 0
+	if disp == 0 && (base&7) != 5 {
+		mod = 0
+	} else if disp >= -128 && disp <= 127 {
+		mod = 1
+	} else {
+		mod = 2
+	}
+	var rmBits u8 = base & 7
+	if needSIB {
+		rmBits = 4
+	}
+	cb.e1((mod << 6) | (rf << 3) | rmBits)
+	if needSIB {
+		cb.e1((4 << 3) | (base & 7))
+	}
+	if mod == 1 {
+		cb.e1(u8(disp))
+	} else if mod == 2 {
+		cb.e4(u32(disp))
+	}
+}
+
+func (cb *MCodeBuf) emitMov(inst MInst) {
+	sz := inst.sz
+	sk := inst.srcK
+	dk := inst.dstK
+	// XMM <-> GP/Mem forms
+	if sk == MKXmm || dk == MKXmm {
+		if sz == 8 {
+			if sk == MKReg && dk == MKXmm {
+				cb.emitPrefREX(false, 0x66, true, inst.dstR, sk, inst.srcR, 8, false)
+				cb.e1(0x0F)
+				cb.e1(0x6E)
+				cb.emitModRM(inst.dstR, sk, inst.srcR, 0, false, 0)
+				return
+			}
+			if sk == MKXmm && dk == MKReg {
+				cb.emitPrefREX(false, 0x66, true, inst.srcR, dk, inst.dstR, 8, false)
+				cb.e1(0x0F)
+				cb.e1(0x7E)
+				cb.emitModRM(inst.srcR, dk, inst.dstR, 0, false, 0)
+				return
+			}
+		}
+		if sz == 4 {
+			if dk == MKXmm {
+				cb.emitPrefREX(false, 0x66, false, inst.dstR, sk, inst.srcR, 4, false)
+				cb.e1(0x0F)
+				cb.e1(0x6E)
+				cb.emitModRM(inst.dstR, sk, inst.srcR, inst.imm, false, 0)
+				return
+			}
+			if sk == MKXmm {
+				cb.emitPrefREX(false, 0x66, false, inst.srcR, dk, inst.dstR, 4, false)
+				cb.e1(0x0F)
+				cb.e1(0x7E)
+				cb.emitModRM(inst.srcR, dk, inst.dstR, inst.imm2, false, 0)
+				return
+			}
+		}
+		return
+	}
+
+	w := sz == 8
+	var p16 u8 = 0
+	if sz == 2 {
+		p16 = 0x66
+	}
+	if sk == MKImm {
+		if dk == MKReg {
+			if sz == 1 {
+				cb.emitREX(false, 0, 0, inst.dstR, inst.dstR >= 4 && inst.dstR <= 7)
+				cb.e1(0xB0 | (inst.dstR & 7))
+				cb.e1(u8(inst.imm))
+				return
+			}
+			if sz == 2 {
+				cb.e1(0x66)
+				cb.emitREX(false, 0, 0, inst.dstR, false)
+				cb.e1(0xB8 | (inst.dstR & 7))
+				cb.e2(u16(inst.imm))
+				return
+			}
+			if sz == 4 {
+				cb.emitREX(false, 0, 0, inst.dstR, false)
+				cb.e1(0xB8 | (inst.dstR & 7))
+				cb.e4(u32(inst.imm))
+				return
+			}
+			// sz == 8
+			if inst.imm >= -2147483648 && inst.imm <= 2147483647 {
+				cb.emitPrefREX(false, 0, true, 0, dk, inst.dstR, 8, false)
+				cb.e1(0xC7)
+				cb.emitModRM(0, dk, inst.dstR, 0, false, 4)
+				cb.e4(u32(inst.imm))
+				return
+			}
+			cb.emitREX(true, 0, 0, inst.dstR, false)
+			cb.e1(0xB8 | (inst.dstR & 7))
+			cb.e8(u64(inst.imm))
+			return
+		}
+		// imm -> mem
+		var immSz i64 = 4
+		if sz == 1 {
+			immSz = 1
+		} else if sz == 2 {
+			immSz = 2
+		}
+		cb.emitPrefREX(false, p16, w, 0, dk, inst.dstR, sz, false)
+		if sz == 1 {
+			cb.e1(0xC6)
+		} else {
+			cb.e1(0xC7)
+		}
+		cb.emitModRM(0, dk, inst.dstR, inst.imm2, false, immSz)
+		if sz == 1 {
+			cb.e1(u8(inst.imm))
+		} else if sz == 2 {
+			cb.e2(u16(inst.imm))
+		} else {
+			cb.e4(u32(inst.imm))
+		}
+		return
+	}
+	if sk == MKReg {
+		forceSrc := sz == 1 && inst.srcR >= 4 && inst.srcR <= 7
+		cb.emitPrefREX(false, p16, w, inst.srcR, dk, inst.dstR, sz, forceSrc)
+		if sz == 1 {
+			cb.e1(0x88)
+		} else {
+			cb.e1(0x89)
+		}
+		cb.emitModRM(inst.srcR, dk, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	// mem -> reg
+	forceDst := sz == 1 && inst.dstR >= 4 && inst.dstR <= 7
+	cb.emitPrefREX(false, p16, w, inst.dstR, sk, inst.srcR, sz, forceDst)
+	if sz == 1 {
+		cb.e1(0x8A)
+	} else {
+		cb.e1(0x8B)
+	}
+	cb.emitModRM(inst.dstR, sk, inst.srcR, inst.imm, false, 0)
+}
+
+func (cb *MCodeBuf) emitALU(inst MInst) {
+	aluOp := inst.flags
+	sz := inst.sz
+	sk := inst.srcK
+	dk := inst.dstK
+	w := sz == 8
+	var p16 u8 = 0
+	if sz == 2 {
+		p16 = 0x66
+	}
+	if sk == MKImm {
+		if sz == 1 {
+			cb.emitPrefREX(false, 0, false, aluOp, dk, inst.dstR, 1, false)
+			cb.e1(0x80)
+			cb.emitModRM(aluOp, dk, inst.dstR, inst.imm2, false, 1)
+			cb.e1(u8(inst.imm))
+			return
+		}
+		if inst.imm >= -128 && inst.imm <= 127 {
+			cb.emitPrefREX(false, p16, w, aluOp, dk, inst.dstR, sz, false)
+			cb.e1(0x83)
+			cb.emitModRM(aluOp, dk, inst.dstR, inst.imm2, false, 1)
+			cb.e1(u8(inst.imm))
+			return
+		}
+		var immSz i64 = 4
+		if sz == 2 {
+			immSz = 2
+		}
+		cb.emitPrefREX(false, p16, w, aluOp, dk, inst.dstR, sz, false)
+		cb.e1(0x81)
+		cb.emitModRM(aluOp, dk, inst.dstR, inst.imm2, false, immSz)
+		if sz == 2 {
+			cb.e2(u16(inst.imm))
+		} else {
+			cb.e4(u32(inst.imm))
+		}
+		return
+	}
+	if sk == MKReg {
+		var opc u8 = (aluOp << 3) | 1
+		if sz == 1 {
+			opc = aluOp << 3
+		}
+		forceSrc := sz == 1 && inst.srcR >= 4 && inst.srcR <= 7
+		cb.emitPrefREX(false, p16, w, inst.srcR, dk, inst.dstR, sz, forceSrc)
+		cb.e1(opc)
+		cb.emitModRM(inst.srcR, dk, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	// mem -> reg
+	var opc u8 = (aluOp << 3) | 3
+	if sz == 1 {
+		opc = (aluOp << 3) | 2
+	}
+	forceDst := sz == 1 && inst.dstR >= 4 && inst.dstR <= 7
+	cb.emitPrefREX(false, p16, w, inst.dstR, sk, inst.srcR, sz, forceDst)
+	cb.e1(opc)
+	cb.emitModRM(inst.dstR, sk, inst.srcR, inst.imm, false, 0)
+}
+
+func (cb *MCodeBuf) emitInst(inst MInst) {
+	op := inst.op
+	if op == MOpNop || op == MOpLoc {
+		return
+	}
+	if op == MOpLabel {
+		ln := u32(inst.imm)
+		if usize(ln) < MaxMLocalLb {
+			mLblPool[ln] = cb.pos + 1
+		}
+		return
+	}
+	if op == MOpMov {
+		cb.emitMov(inst)
+		return
+	}
+	if op == MOpALU {
+		cb.emitALU(inst)
+		return
+	}
+	if op == MOpLea {
+		cb.emitPrefREX(false, 0, true, inst.dstR, inst.srcK, inst.srcR, 8, false)
+		cb.e1(0x8D)
+		cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		return
+	}
+	if op == MOpMovZX {
+		w := inst.sz == 1 || inst.sz == 2
+		isWord := inst.sz == 2 || inst.sz == 4
+		var srcSz u8 = 1
+		if isWord {
+			srcSz = 2
+		}
+		cb.emitPrefREX(false, 0, w, inst.dstR, inst.srcK, inst.srcR, srcSz, false)
+		cb.e1(0x0F)
+		if isWord {
+			cb.e1(0xB7)
+		} else {
+			cb.e1(0xB6)
+		}
+		cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		return
+	}
+	if op == MOpMovSX {
+		cb.emitPrefREX(false, 0, true, inst.dstR, inst.srcK, inst.srcR, inst.sz, false)
+		if inst.sz == 4 {
+			cb.e1(0x63)
+		} else {
+			cb.e1(0x0F)
+			if inst.sz == 2 {
+				cb.e1(0xBF)
+			} else {
+				cb.e1(0xBE)
+			}
+		}
+		cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		return
+	}
+	if op == MOpTest {
+		sz := inst.sz
+		w := sz == 8
+		var p16 u8 = 0
+		if sz == 2 {
+			p16 = 0x66
+		}
+		if inst.srcK == MKImm {
+			var immSz i64 = 4
+			if sz == 1 {
+				immSz = 1
+			} else if sz == 2 {
+				immSz = 2
+			}
+			cb.emitPrefREX(false, p16, w, 0, inst.dstK, inst.dstR, sz, false)
+			if sz == 1 {
+				cb.e1(0xF6)
+			} else {
+				cb.e1(0xF7)
+			}
+			cb.emitModRM(0, inst.dstK, inst.dstR, inst.imm2, false, immSz)
+			if sz == 1 {
+				cb.e1(u8(inst.imm))
+			} else if sz == 2 {
+				cb.e2(u16(inst.imm))
+			} else {
+				cb.e4(u32(inst.imm))
+			}
+			return
+		}
+		forceSrc := sz == 1 && inst.srcR >= 4 && inst.srcR <= 7
+		cb.emitPrefREX(false, p16, w, inst.srcR, inst.dstK, inst.dstR, sz, forceSrc)
+		if sz == 1 {
+			cb.e1(0x84)
+		} else {
+			cb.e1(0x85)
+		}
+		cb.emitModRM(inst.srcR, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	if op == MOpJcc {
+		cb.e1(0x0F)
+		cb.e1(0x80 | inst.sz)
+		if inst.dstK == MKSym {
+			cb.addReloc(XRelPC32, inst.dstR, u32(inst.imm), false, -4)
+			cb.e4(0)
+		} else {
+			cb.addFixup(u32(inst.imm))
+		}
+		return
+	}
+	if op == MOpJmp {
+		if (inst.flags & MFlagIndirect) != 0 {
+			cb.emitPrefREX(false, 0, false, 4, inst.dstK, inst.dstR, 8, false)
+			cb.e1(0xFF)
+			cb.emitModRM(4, inst.dstK, inst.dstR, inst.imm, false, 0)
+			return
+		}
+		cb.e1(0xE9)
+		cb.addFixup(u32(inst.imm))
+		return
+	}
+	if op == MOpCall {
+		if (inst.flags & MFlagIndirect) != 0 {
+			cb.emitPrefREX(false, 0, false, 2, inst.dstK, inst.dstR, 8, false)
+			cb.e1(0xFF)
+			cb.emitModRM(2, inst.dstK, inst.dstR, inst.imm, false, 0)
+			return
+		}
+		if (inst.flags & MFlagImp) != 0 {
+			cb.e1(0xFF)
+			cb.emitModRM(2, MKSym, inst.dstR, inst.imm, true, 0)
+			return
+		}
+		cb.e1(0xE8)
+		cb.addReloc(XRelPC32, inst.dstR, u32(inst.imm), false, -4)
+		cb.e4(0)
+		return
+	}
+	if op == MOpSetcc {
+		cb.emitPrefREX(false, 0, false, 0, inst.dstK, inst.dstR, 1, false)
+		cb.e1(0x0F)
+		cb.e1(0x90 | inst.sz)
+		cb.emitModRM(0, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	if op == MOpCmov {
+		cb.emitPrefREX(false, 0, true, inst.dstR, inst.srcK, inst.srcR, 8, false)
+		cb.e1(0x0F)
+		cb.e1(0x40 | inst.sz)
+		cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		return
+	}
+	if op == MOpShift {
+		sz := inst.sz
+		w := sz == 8
+		var p16 u8 = 0
+		if sz == 2 {
+			p16 = 0x66
+		}
+		if inst.srcK == MKImm {
+			if inst.imm == 1 {
+				cb.emitPrefREX(false, p16, w, inst.flags, inst.dstK, inst.dstR, sz, false)
+				if sz == 1 {
+					cb.e1(0xD0)
+				} else {
+					cb.e1(0xD1)
+				}
+				cb.emitModRM(inst.flags, inst.dstK, inst.dstR, inst.imm2, false, 0)
+				return
+			}
+			cb.emitPrefREX(false, p16, w, inst.flags, inst.dstK, inst.dstR, sz, false)
+			if sz == 1 {
+				cb.e1(0xC0)
+			} else {
+				cb.e1(0xC1)
+			}
+			cb.emitModRM(inst.flags, inst.dstK, inst.dstR, inst.imm2, false, 1)
+			cb.e1(u8(inst.imm))
+			return
+		}
+		cb.emitPrefREX(false, p16, w, inst.flags, inst.dstK, inst.dstR, sz, false)
+		if sz == 1 {
+			cb.e1(0xD2)
+		} else {
+			cb.e1(0xD3)
+		}
+		cb.emitModRM(inst.flags, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	if op == MOpUnary {
+		sz := inst.sz
+		w := sz == 8
+		var p16 u8 = 0
+		if sz == 2 {
+			p16 = 0x66
+		}
+		cb.emitPrefREX(false, p16, w, inst.flags, inst.dstK, inst.dstR, sz, false)
+		if inst.flags <= 1 {
+			if sz == 1 {
+				cb.e1(0xFE)
+			} else {
+				cb.e1(0xFF)
+			}
+		} else {
+			if sz == 1 {
+				cb.e1(0xF6)
+			} else {
+				cb.e1(0xF7)
+			}
+		}
+		cb.emitModRM(inst.flags, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	if op == MOpImul {
+		if inst.srcK == MKImm {
+			var rmReg u8 = inst.dstR
+			if inst.flags == 1 {
+				rmReg = inst.srcR
+			}
+			if inst.imm >= -128 && inst.imm <= 127 {
+				cb.emitPrefREX(false, 0, true, inst.dstR, MKReg, rmReg, 8, false)
+				cb.e1(0x6B)
+				cb.emitModRM(inst.dstR, MKReg, rmReg, 0, false, 1)
+				cb.e1(u8(inst.imm))
+			} else {
+				cb.emitPrefREX(false, 0, true, inst.dstR, MKReg, rmReg, 8, false)
+				cb.e1(0x69)
+				cb.emitModRM(inst.dstR, MKReg, rmReg, 0, false, 4)
+				cb.e4(u32(inst.imm))
+			}
+			return
+		}
+		cb.emitPrefREX(false, 0, true, inst.dstR, inst.srcK, inst.srcR, 8, false)
+		cb.e1(0x0F)
+		cb.e1(0xAF)
+		cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		return
+	}
+	if op == MOpPush {
+		cb.emitREX(false, 0, 0, inst.dstR, false)
+		cb.e1(0x50 | (inst.dstR & 7))
+		return
+	}
+	if op == MOpPop {
+		cb.emitREX(false, 0, 0, inst.dstR, false)
+		cb.e1(0x58 | (inst.dstR & 7))
+		return
+	}
+	if op == MOpRet {
+		cb.e1(0xC3)
+		return
+	}
+	if op == MOpCqto {
+		cb.e1(0x48)
+		cb.e1(0x99)
+		return
+	}
+	if op == MOpCld {
+		cb.e1(0xFC)
+		return
+	}
+	if op == MOpRepMovsb {
+		cb.e1(0xF3)
+		cb.e1(0xA4)
+		return
+	}
+	if op == MOpRepStosq {
+		cb.e1(0xF3)
+		cb.e1(0x48)
+		cb.e1(0xAB)
+		return
+	}
+	if op == MOpRepStosb {
+		cb.e1(0xF3)
+		cb.e1(0xAA)
+		return
+	}
+	if op == MOpXchg {
+		w := inst.sz == 8
+		var p16 u8 = 0
+		if inst.sz == 2 {
+			p16 = 0x66
+		}
+		cb.emitPrefREX((inst.flags&MFlagLock) != 0, p16, w, inst.srcR, inst.dstK, inst.dstR, inst.sz, inst.sz == 1 && inst.srcR >= 4 && inst.srcR <= 7)
+		if inst.sz == 1 {
+			cb.e1(0x86)
+		} else {
+			cb.e1(0x87)
+		}
+		cb.emitModRM(inst.srcR, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	if op == MOpCmpxchg {
+		w := inst.sz == 8
+		var p16 u8 = 0
+		if inst.sz == 2 {
+			p16 = 0x66
+		}
+		cb.emitPrefREX((inst.flags&MFlagLock) != 0, p16, w, inst.srcR, inst.dstK, inst.dstR, inst.sz, inst.sz == 1 && inst.srcR >= 4 && inst.srcR <= 7)
+		cb.e1(0x0F)
+		if inst.sz == 1 {
+			cb.e1(0xB0)
+		} else {
+			cb.e1(0xB1)
+		}
+		cb.emitModRM(inst.srcR, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	if op == MOpXadd {
+		w := inst.sz == 8
+		var p16 u8 = 0
+		if inst.sz == 2 {
+			p16 = 0x66
+		}
+		cb.emitPrefREX((inst.flags&MFlagLock) != 0, p16, w, inst.srcR, inst.dstK, inst.dstR, inst.sz, inst.sz == 1 && inst.srcR >= 4 && inst.srcR <= 7)
+		cb.e1(0x0F)
+		if inst.sz == 1 {
+			cb.e1(0xC0)
+		} else {
+			cb.e1(0xC1)
+		}
+		cb.emitModRM(inst.srcR, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		return
+	}
+	if op == MOpSseMov {
+		var pfx u8 = 0xF2
+		if inst.sz == 4 {
+			pfx = 0xF3
+		}
+		if inst.dstK == MKXmm {
+			cb.emitPrefREX(false, pfx, false, inst.dstR, inst.srcK, inst.srcR, inst.sz, false)
+			cb.e1(0x0F)
+			cb.e1(0x10)
+			cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		} else {
+			cb.emitPrefREX(false, pfx, false, inst.srcR, inst.dstK, inst.dstR, inst.sz, false)
+			cb.e1(0x0F)
+			cb.e1(0x11)
+			cb.emitModRM(inst.srcR, inst.dstK, inst.dstR, inst.imm2, false, 0)
+		}
+		return
+	}
+	if op == MOpSseArith {
+		var pfx u8 = 0xF2
+		if inst.sz == 4 {
+			pfx = 0xF3
+		}
+		var opc u8 = 0x58
+		if inst.flags == 1 {
+			opc = 0x5C
+		} else if inst.flags == 2 {
+			opc = 0x59
+		} else if inst.flags == 3 {
+			opc = 0x5E
+		} else if inst.flags == 4 {
+			opc = 0x2E
+			if inst.sz == 8 {
+				pfx = 0x66
+			} else {
+				pfx = 0
+			}
+		}
+		cb.emitPrefREX(false, pfx, false, inst.dstR, inst.srcK, inst.srcR, inst.sz, false)
+		cb.e1(0x0F)
+		cb.e1(opc)
+		cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		return
+	}
+	if op == MOpSseCvt {
+		var pfx u8 = 0xF3
+		var opc u8 = 0x5A
+		w := false
+		if inst.flags == 1 {
+			pfx = 0xF2
+			opc = 0x5A
+		} else if inst.flags == 2 {
+			pfx = 0xF3
+			opc = 0x2A
+			w = true
+		} else if inst.flags == 3 {
+			pfx = 0xF2
+			opc = 0x2A
+			w = true
+		} else if inst.flags == 4 {
+			pfx = 0xF3
+			opc = 0x2C
+			w = true
+		} else if inst.flags == 5 {
+			pfx = 0xF2
+			opc = 0x2C
+			w = true
+		}
+		cb.emitPrefREX(false, pfx, w, inst.dstR, inst.srcK, inst.srcR, 8, false)
+		cb.e1(0x0F)
+		cb.e1(opc)
+		cb.emitModRM(inst.dstR, inst.srcK, inst.srcR, inst.imm, false, 0)
+		return
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Per-Function Worker Entry Point (runs in parallel via ParScope.ForEachMut!)
+
+func mParRunJob(job *MFuncJob) {
+	// 1. Register promotion (`%r13/%r14/%r15`) on function body
+	var nPromoted u32 = 0
+	if !job.hasHandle && job.candLen > 0 {
+		nPromoted = mOptPromoteSlotsRange(job.instStart, job.bodyInstLen, job.candStart, job.candLen)
+	}
+	job.nPromoted = nPromoted
+
+	// 2. O(N) structured peephole pass over body + epilogue
+	mOptPeepholeRange(job.instStart, job.instLen)
+
+	// 3. Direct zero-copy x86_64 encoding into disjoint slice of mCodePool
+	var cb MCodeBuf
+	cb.codeBase = job.codeStart
+	cb.codeCap = job.codeCap
+	cb.pos = 0
+	cb.relBase = job.relStart
+	cb.relCap = job.relCap
+	cb.relLen = 0
+	cb.fixBase = job.fixStart
+	cb.fixCap = job.fixCap
+	cb.fixLen = 0
+
+	// Prologue
+	cb.emitInst(MInst{op: MOpPush, sz: 8, dstK: MKReg, dstR: MRbp})
+	cb.emitInst(MInst{op: MOpMov, sz: 8, srcK: MKReg, srcR: MRsp, dstK: MKReg, dstR: MRbp})
+	cb.emitInst(MInst{op: MOpPush, sz: 8, dstK: MKReg, dstR: MRbx})
+	cb.emitInst(MInst{op: MOpPush, sz: 8, dstK: MKReg, dstR: MR12})
+	if job.frameBytes > 0 {
+		cb.emitInst(MInst{op: MOpALU, sz: 8, flags: 5, srcK: MKImm, imm: i64(job.frameBytes), dstK: MKReg, dstR: MRsp})
+		qwords := job.frameBytes / 8
+		if qwords <= 8 {
+			for qi := u64(0); qi < qwords; qi++ {
+				cb.emitInst(MInst{op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKRsp, imm2: i64(qi * 8)})
+			}
+		} else {
+			cb.emitInst(MInst{op: MOpMov, sz: 8, srcK: MKReg, srcR: MRsp, dstK: MKReg, dstR: MRdi})
+			cb.emitInst(MInst{op: MOpALU, sz: 4, flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
+			cb.emitInst(MInst{op: MOpMov, sz: 8, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
+			cb.emitInst(MInst{op: MOpCld})
+			cb.emitInst(MInst{op: MOpRepStosq})
+		}
+	}
+	if nPromoted >= 1 {
+		cb.emitInst(MInst{op: MOpPush, sz: 8, dstK: MKReg, dstR: MR13})
+		cb.emitInst(MInst{op: MOpALU, sz: 4, flags: 6, srcK: MKReg, srcR: MR13, dstK: MKReg, dstR: MR13})
+	}
+	if nPromoted >= 2 {
+		cb.emitInst(MInst{op: MOpPush, sz: 8, dstK: MKReg, dstR: MR14})
+		cb.emitInst(MInst{op: MOpALU, sz: 4, flags: 6, srcK: MKReg, srcR: MR14, dstK: MKReg, dstR: MR14})
+	}
+	if nPromoted >= 3 {
+		cb.emitInst(MInst{op: MOpPush, sz: 8, dstK: MKReg, dstR: MR15})
+		cb.emitInst(MInst{op: MOpALU, sz: 4, flags: 6, srcK: MKReg, srcR: MR15, dstK: MKReg, dstR: MR15})
+	}
+	if (nPromoted & 1) == 1 {
+		cb.emitInst(MInst{op: MOpALU, sz: 8, flags: 5, srcK: MKImm, imm: 8, dstK: MKReg, dstR: MRsp})
+	}
+	if job.envSaveOff != 0 {
+		cb.emitInst(MInst{op: MOpMov, sz: 8, srcK: MKReg, srcR: MR12, dstK: MKFrame, imm2: job.envSaveOff})
+	}
+
+	// Body + epilogue cleanup instructions
+	end := job.instStart + job.instLen
+	for i := job.instStart; i < end; i++ {
+		cb.emitInst(mProgInsts[i])
+	}
+
+	// Epilogue footer (restore promoted callee-saved regs + frame + ret)
+	if (nPromoted & 1) == 1 {
+		cb.emitInst(MInst{op: MOpALU, sz: 8, flags: 0, srcK: MKImm, imm: 8, dstK: MKReg, dstR: MRsp})
+	}
+	if nPromoted >= 3 {
+		cb.emitInst(MInst{op: MOpPop, sz: 8, dstK: MKReg, dstR: MR15})
+	}
+	if nPromoted >= 2 {
+		cb.emitInst(MInst{op: MOpPop, sz: 8, dstK: MKReg, dstR: MR14})
+	}
+	if nPromoted >= 1 {
+		cb.emitInst(MInst{op: MOpPop, sz: 8, dstK: MKReg, dstR: MR13})
+	}
+	if job.frameBytes > 0 {
+		cb.emitInst(MInst{op: MOpALU, sz: 8, flags: 0, srcK: MKImm, imm: i64(job.frameBytes), dstK: MKReg, dstR: MRsp})
+	}
+	cb.emitInst(MInst{op: MOpPop, sz: 8, dstK: MKReg, dstR: MR12})
+	cb.emitInst(MInst{op: MOpPop, sz: 8, dstK: MKReg, dstR: MRbx})
+	cb.emitInst(MInst{op: MOpPop, sz: 8, dstK: MKReg, dstR: MRbp})
+	cb.emitInst(MInst{op: MOpRet})
+
+	// 4. Patch all intra-function branch fixups in O(1) inside mCodePool!
+	for fi := u32(0); fi < cb.fixLen; fi++ {
+		fx := mFixupPool[usize(cb.fixBase+fi)]
+		if usize(fx.lblNum) < MaxMLocalLb && mLblPool[fx.lblNum] != 0 {
+			target := i64(mLblPool[fx.lblNum] - 1)
+			disp := u32(i32(target - i64(fx.codeOff+4)))
+			p := usize(cb.codeBase + fx.codeOff)
+			mCodePool[p] = u8(disp & 0xFF)
+			mCodePool[p+1] = u8((disp >> 8) & 0xFF)
+			mCodePool[p+2] = u8((disp >> 16) & 0xFF)
+			mCodePool[p+3] = u8((disp >> 24) & 0xFF)
+		}
+	}
+
+	job.codeLen = cb.pos
+	job.relLen = cb.relLen
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Parallel Fan-Out & Sequential Merge into xTextBuf / xRelocs
+
+func mParFlushAllJobs() {
+	nj := mJobCount
+	if nj == 0 {
+		return
+	}
+	// Run optimization + x86_64 encoding in parallel across CPU cores!
+	// Small programs (< 16 functions) run inline to avoid thread-pool startup overhead.
+	if nj >= 16 {
+		scope ps := NewParScope(8, 16) {
+			ps.ForEachMut(mJobs[:usize(nj)], |idx, job| {
+				_ = idx
+				mParRunJob(job)
+			})
+		}
+	} else {
+		for j := u32(0); j < nj; j++ {
+			mParRunJob(&mJobs[j])
+		}
+	}
+
+	// Deterministic sequential merge in exact job order 0..nj-1!
+	xCurSec = XSecText
+	for j := u32(0); j < nj; j++ {
+		job := mJobs[j]
+		if job.symKind == MSymMono {
+			regSaveBytes := u64(job.nPromoted) * 8
+			if (job.nPromoted & 1) == 1 {
+				regSaveBytes += 8
+			}
+			memRecordFuncFrame(job.monoIdx, job.frameBytes+32+regSaveBytes, job.isMain, job.isFiber)
+		}
+		xAlign(16)
+		mDefineSymAtCur(job.symKind, job.symID, job.isMain)
+		baseOff := xTextLen
+		cl := usize(job.codeLen)
+		if usize(xTextLen)+cl <= XMaxText {
+			copy(xTextBuf[usize(xTextLen):usize(xTextLen)+cl], mCodePool[usize(job.codeStart):usize(job.codeStart)+cl])
+			xTextLen += u64(cl)
+		}
+		rs := usize(job.relStart)
+		re := rs + usize(job.relLen)
+		for ri := rs; ri < re; ri++ {
+			r := mRelocPool[ri]
+			si := mResolveSym(r.symKind, r.symID, r.isImp != 0)
+			if usize(xRelocCnt) < XMaxRelocs {
+				xRelocs[xRelocCnt] = XReloc{
+					sec:    XSecText,
+					kind:   r.relKind,
+					symIdx: si,
+					off:    baseOff + u64(r.off),
+					addend: i64(r.addend),
+				}
+				xRelocCnt++
+			}
+		}
+	}
+
+	// Reset pools for any subsequent batch
+	mProgLen = 0
+	mCurStart = 0
+	mCurRelCnt = 0
+	mCurFixCnt = 0
+	mJobCount = 0
+	mCandLen = 0
+	mCodeUsed = 0
+	mRelocUsed = 0
+	mFixupUsed = 0
+}

@@ -122,21 +122,31 @@ func (f *FnGen) allocLocal(size u64, align u64) i64 {
 	return -i64(top)
 }
 
+var varOffMap [MaxSyms]i64
+var varOffGen [MaxSyms]u32
+var varOffCurGen u32
+
 func (f *FnGen) findVarOff(sym u32) (i64, bool) {
-	for i := u32(0); i < f.nVars; i++ {
-		if f.varSyms[i] == sym {
-			return f.varOffs[i], true
-		}
+	if usize(sym) < MaxSyms && varOffGen[sym] == varOffCurGen {
+		return varOffMap[sym], true
 	}
 	return 0, false
 }
 
 func (f *FnGen) setVarOff(sym u32, off i64) {
-	for i := u32(0); i < f.nVars; i++ {
-		if f.varSyms[i] == sym {
-			f.varOffs[i] = off
+	if usize(sym) < MaxSyms {
+		if varOffGen[sym] == varOffCurGen {
+			varOffMap[sym] = off
+			for i := u32(0); i < f.nVars; i++ {
+				if f.varSyms[i] == sym {
+					f.varOffs[i] = off
+					return
+				}
+			}
 			return
 		}
+		varOffMap[sym] = off
+		varOffGen[sym] = varOffCurGen
 	}
 	if f.nVars < MaxFnVars {
 		f.varSyms[f.nVars] = sym
@@ -227,6 +237,7 @@ func isNodeParForEachLitGlobal(litNode u32) bool {
 }
 
 func emitMonoFunc(monoIdx u32) with Div {
+	varOffCurGen++
 	it := monoItems[monoIdx]
 	var f FnGen
 	f.monoIdx = monoIdx
@@ -616,10 +627,9 @@ func (f *FnGen) findDeferIdx(stmtNode u32) (u32, bool) {
 
 func (f *FnGen) emitFinishedFunc() with Div {
 	frameBytes := alignUp64Safe(f.frameUsed, 16)
-	var nPromoted u32 = 0
+	var cands [32]i64
+	nc := usize(0)
 	if !f.hasHandle {
-		var cands [32]i64
-		nc := usize(0)
 		for i := u32(0); i < f.nVars && nc < 32; i++ {
 			off := f.varOffs[i]
 			if off >= 0 {
@@ -632,16 +642,65 @@ func (f *FnGen) emitFinishedFunc() with Div {
 				nc++
 			}
 		}
-		if nc > 0 {
-			nPromoted = mOptPromoteSlots(cands[:nc])
+	}
+	it := monoItems[f.monoIdx]
+	isFiber := it.litNode != 0 && (isNodeGoLitGlobal(it.litNode) || isNodeParForEachLitGlobal(it.litNode))
+
+	if directBinMode {
+		bodyInstLen := mProgLen - mCurStart
+		miLbl(f.epilogueLbl)
+		if f.nAllScope > 0 {
+			i := f.nAllScope
+			for step := u32(0); step < MaxFnScopes; step++ {
+				if i == 0 {
+					break
+				}
+				i--
+				off := f.allScopes[i]
+				skip := freshLabel()
+				miMovFR(8, off, MRdi)
+				miTestRR(8, MRdi, MRdi)
+				miJcc(MCCE, skip)
+				miMovIF(8, 0, off)
+				if f.allScopeKind[i] == 2 {
+					miLeaF(off+8, MRdi)
+					miCallRt("_fc_rt_ambient_pop")
+				} else if f.allScopeKind[i] == 1 {
+					miCallRt("_fc_rt_arena_destroy")
+				} else {
+					miCallRt("_fc_rt_scope_destroy")
+				}
+				miLbl(skip)
+			}
 		}
+		if f.nDefers > 0 {
+			i := f.nDefers
+			for step := u32(0); step < MaxFnDefers; step++ {
+				if i == 0 {
+					break
+				}
+				i--
+				ds := f.defers[i]
+				skip := freshLabel()
+				miAluIF(7, 1, 0, ds.activeOff)
+				miJcc(MCCE, skip)
+				miMovIF(1, 0, ds.activeOff)
+				f.emitDeferredCall(i)
+				miLbl(skip)
+			}
+		}
+		mParQueueJob(f.isMain, isFiber, f.hasHandle, MSymMono, f.monoIdx, f.monoIdx, frameBytes, f.envSaveOff, bodyInstLen, cands[:nc])
+		return
+	}
+
+	var nPromoted u32 = 0
+	if !f.hasHandle && nc > 0 {
+		nPromoted = mOptPromoteSlots(cands[:nc])
 	}
 	regSaveBytes := u64(nPromoted) * 8
 	if (nPromoted & 1) == 1 {
 		regSaveBytes += 8
 	}
-	it := monoItems[f.monoIdx]
-	isFiber := it.litNode != 0 && (isNodeGoLitGlobal(it.litNode) || isNodeParForEachLitGlobal(it.litNode))
 	memRecordFuncFrame(f.monoIdx, frameBytes+32+regSaveBytes, f.isMain, isFiber)
 
 	// Append epilogue (scopes, defers, restore, ret) directly to mInsts[] so all

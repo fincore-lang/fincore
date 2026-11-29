@@ -538,7 +538,8 @@ _fc_rt_fscope_cancel:
 _fc_rt_fscope_destroy:
     jmp     _fc_rt_scope_destroy
 
-# _fc_rt_fscope_foreach_mut(%rdi=fscope, %rsi=base, %rdx=len, %rcx=elem_sz, %r8=fn_ptr, %r9=env_ptr)
+# _fc_rt_fscope_foreach_mut(%rdi=fscope, %rsi=&desc)
+# desc layout (48B): {0: base_ptr, 8: len, 16: elem_size, 24: fn_ptr, 32: fn_env_ptr, 40: remaining}
 .global _fc_rt_fscope_foreach_mut
 _fc_rt_fscope_foreach_mut:
     pushq   %rbp
@@ -549,11 +550,11 @@ _fc_rt_fscope_foreach_mut:
     pushq   %r14
     pushq   %r15
     subq    $24, %rsp
-    movq    %rsi, %rbx              # base
-    movq    %rdx, %r13              # len
-    movq    %rcx, %r14              # elem_sz
-    movq    %r8, %r15               # fn_ptr
-    movq    %r9, %r12               # env_ptr
+    movq    0(%rsi), %rbx           # base
+    movq    8(%rsi), %r13           # len
+    movq    16(%rsi), %r14          # elem_sz
+    movq    24(%rsi), %r15          # fn_ptr
+    movq    32(%rsi), %r12          # env_ptr
     xorq    %rsi, %rsi              # i = 0
 .L_fem_loop:
     cmpq    %r13, %rsi
