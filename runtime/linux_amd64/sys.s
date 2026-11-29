@@ -799,6 +799,8 @@ _fc_rt_sim_enter:
 .global _fc_rt_sim_exit
 _fc_rt_sim_exit:
     movq    $0, _fc_sim_active(%rip)
+    movq    $0, _fc_sim_chaos_permille(%rip)
+    movq    $0, _fc_sim_latency_ns(%rip)
     ret
 
 .global _fc_rt_sim_advance
@@ -810,6 +812,92 @@ _fc_rt_sim_advance:
 .global _fc_rt_sim_now
 _fc_rt_sim_now:
     movq    _fc_sim_mono_ns(%rip), %rax
+    ret
+
+# _fc_rt_sim_set_chaos(%rdi = seed, %rsi = permille, %rdx = max_latency_ns)
+.global _fc_rt_sim_set_chaos
+_fc_rt_sim_set_chaos:
+    movq    %rdi, _fc_sim_seed(%rip)
+    movabsq $0x9e3779b97f4a7c15, %rax
+    xorq    %rdi, %rax
+    movq    %rax, _fc_sim_rng_state(%rip)
+    movq    %rsi, _fc_sim_chaos_permille(%rip)
+    movq    %rdx, _fc_sim_latency_ns(%rip)
+    movq    $0, _fc_sim_net_ops(%rip)
+    movq    $0, _fc_sim_fault_count(%rip)
+    ret
+
+# _fc_rt_sim_next_u64() -> %rax (SplitMix64 deterministic PRNG)
+.global _fc_rt_sim_next_u64
+_fc_rt_sim_next_u64:
+    movabsq $0x9e3779b97f4a7c15, %rcx
+    addq    %rcx, _fc_sim_rng_state(%rip)
+    movq    _fc_sim_rng_state(%rip), %rax
+    movq    %rax, %rdx
+    shrq    $30, %rdx
+    xorq    %rdx, %rax
+    movabsq $0xbf58476d1ce4e5b9, %rcx
+    imulq   %rcx, %rax
+    movq    %rax, %rdx
+    shrq    $27, %rdx
+    xorq    %rdx, %rax
+    movabsq $0x94d049bb133111eb, %rcx
+    imulq   %rcx, %rax
+    movq    %rax, %rdx
+    shrq    $31, %rdx
+    xorq    %rdx, %rax
+    ret
+
+# _fc_rt_sim_fault_check() -> %rax (1 if chaos fault injected, 0 otherwise)
+.global _fc_rt_sim_fault_check
+_fc_rt_sim_fault_check:
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_sfc_none
+    incq    _fc_sim_net_ops(%rip)
+    movq    _fc_sim_latency_ns(%rip), %rcx
+    testq   %rcx, %rcx
+    jz      .L_sfc_check_drop
+    call    _fc_rt_sim_next_u64
+    xorq    %rdx, %rdx
+    movq    _fc_sim_latency_ns(%rip), %rcx
+    divq    %rcx
+    addq    %rdx, _fc_sim_mono_ns(%rip)
+    addq    %rdx, _fc_sim_unix_ns(%rip)
+.L_sfc_check_drop:
+    movq    _fc_sim_chaos_permille(%rip), %rcx
+    testq   %rcx, %rcx
+    jz      .L_sfc_none
+    call    _fc_rt_sim_next_u64
+    xorq    %rdx, %rdx
+    movq    $1000, %rcx
+    divq    %rcx
+    cmpq    _fc_sim_chaos_permille(%rip), %rdx
+    jae     .L_sfc_none
+    incq    _fc_sim_fault_count(%rip)
+    movq    $1, %rax
+    ret
+.L_sfc_none:
+    xorq    %rax, %rax
+    ret
+
+.global _fc_rt_sim_get_seed
+_fc_rt_sim_get_seed:
+    movq    _fc_sim_seed(%rip), %rax
+    ret
+
+.global _fc_rt_sim_get_chaos
+_fc_rt_sim_get_chaos:
+    movq    _fc_sim_chaos_permille(%rip), %rax
+    ret
+
+.global _fc_rt_sim_get_ops
+_fc_rt_sim_get_ops:
+    movq    _fc_sim_net_ops(%rip), %rax
+    ret
+
+.global _fc_rt_sim_get_faults
+_fc_rt_sim_get_faults:
+    movq    _fc_sim_fault_count(%rip), %rax
     ret
 
 # ---------------------------------------------------------------------------
@@ -1793,9 +1881,16 @@ _fc_fiber_runtime_active: .skip 8
 _fc_ambient_state:        .skip 8
 .global _fc_ambient_deadline
 _fc_ambient_deadline:     .skip 8
-_fc_sim_active:    .skip 8
-_fc_sim_mono_ns:   .skip 8
-_fc_sim_unix_ns:   .skip 8
+.global _fc_sim_active
+_fc_sim_active:         .skip 8
+_fc_sim_mono_ns:        .skip 8
+_fc_sim_unix_ns:        .skip 8
+_fc_sim_seed:           .skip 8
+_fc_sim_rng_state:      .skip 8
+_fc_sim_chaos_permille: .skip 8
+_fc_sim_latency_ns:     .skip 8
+_fc_sim_net_ops:        .skip 8
+_fc_sim_fault_count:    .skip 8
 _fc_term_saved:    .skip 8
 _fc_term_orig:     .skip 64
 _fc_str_arena_pos: .skip 8

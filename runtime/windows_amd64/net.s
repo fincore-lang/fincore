@@ -573,6 +573,16 @@ _fc_rt_net_dial_tcp:
     subq    $88, %rsp               # sockaddr_in at +40, opt at +56, len at +60
     movq    %rdi, %r12              # ctx_state
     movq    %rsi, %r13              # deadline
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_dt_no_sim
+    pushq   %rdx
+    pushq   %rcx
+    call    _fc_rt_sim_fault_check
+    popq    %rcx
+    popq    %rdx
+    testq   %rax, %rax
+    jnz     .L_dt_io
+.L_dt_no_sim:
     pushq   %rdx
     pushq   %rcx
     call    .L_wsa_ensure
@@ -743,6 +753,13 @@ _fc_rt_conn_read:
     movq    %rdx, %r13
     movq    %rcx, %r14
     movq    %r8, %r15
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_cr_loop
+    call    _fc_rt_sim_fault_check
+    testq   %rax, %rax
+    jz      .L_cr_loop
+    movq    $ERR_IO, %rax
+    jmp     .L_cr_err
 .L_cr_loop:
     movq    %r12, %rdi
     movq    %r13, %rsi
@@ -810,6 +827,13 @@ _fc_rt_conn_write:
     movq    %rdx, %r13
     movq    %rcx, %r14
     movq    %r8, %r15
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_cw_loop
+    call    _fc_rt_sim_fault_check
+    testq   %rax, %rax
+    jz      .L_cw_loop
+    movq    $ERR_IO, %rax
+    jmp     .L_cw_err
 .L_cw_loop:
     movq    %r12, %rdi
     movq    %r13, %rsi

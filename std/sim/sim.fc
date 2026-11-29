@@ -13,6 +13,13 @@ extern "_fc_rt_sim_enter" func rtSimEnter(startMonoNs u64, startUnixNs u64)
 extern "_fc_rt_sim_exit" func rtSimExit()
 extern "_fc_rt_sim_advance" func rtSimAdvance(deltaNs u64)
 extern "_fc_rt_sim_now" func rtSimNow() u64
+extern "_fc_rt_sim_set_chaos" func rtSimSetChaos(seed u64, permille u64, maxLatencyNs u64)
+extern "_fc_rt_sim_next_u64" func rtSimNextU64() u64
+extern "_fc_rt_sim_fault_check" func rtSimFaultCheck() u64
+extern "_fc_rt_sim_get_seed" func rtSimGetSeed() u64
+extern "_fc_rt_sim_get_chaos" func rtSimGetChaos() u64
+extern "_fc_rt_sim_get_ops" func rtSimGetOps() u64
+extern "_fc_rt_sim_get_faults" func rtSimGetFaults() u64
 
 const (
 	DefaultStartMonoNs u64 = 1000000000          // 1s monotonic baseline
@@ -125,4 +132,198 @@ func (e *Env) Fault(permille u32) bool {
 		return true
 	}
 	return false
+}
+
+// ---------------------------------------------------------------------------
+// Global Runtime Chaos & Virtual-Clock Controls (used by `finc test --sim`)
+
+// EnterChaos enters virtual-clock simulation and configures runtime TCP/IO chaos injection.
+func EnterChaos(seed u64, permille u32, maxLatencyNs u64) with Div {
+	unsafe {
+		rtSimEnter(DefaultStartMonoNs, DefaultStartUnixNs)
+		rtSimSetChaos(seed, u64(permille), maxLatencyNs)
+	}
+}
+
+// ExitChaos restores the real OS clock and disables runtime chaos fault injection.
+func ExitChaos() with Div {
+	unsafe {
+		rtSimExit()
+	}
+}
+
+// SetChaos configures runtime network/IO chaos injection inside an active simulation.
+func SetChaos(seed u64, permille u32, maxLatencyNs u64) with Div {
+	unsafe {
+		rtSimSetChaos(seed, u64(permille), maxLatencyNs)
+	}
+}
+
+// CurrentSeed returns the active simulation seed configured by `finc test --sim` or `EnterChaos`.
+func CurrentSeed() u64 with Div {
+	var s u64 = 0
+	unsafe {
+		s = rtSimGetSeed()
+	}
+	return s
+}
+
+// CurrentChaos returns the active chaos fault probability in permille (0..1000).
+func CurrentChaos() u32 with Div {
+	var c u64 = 0
+	unsafe {
+		c = rtSimGetChaos()
+	}
+	return u32(c)
+}
+
+// ChaosStats returns (totalOpsChecked, totalFaultsInjected) for the active simulation run.
+func ChaosStats() (u64, u64) with Div {
+	var ops u64 = 0
+	var faults u64 = 0
+	unsafe {
+		ops = rtSimGetOps()
+		faults = rtSimGetFaults()
+	}
+	return ops, faults
+}
+
+// NextGlobalU64 draws the next deterministic 64-bit random value from the runtime sim PRNG.
+func NextGlobalU64() u64 with Div {
+	var v u64 = 0
+	unsafe {
+		v = rtSimNextU64()
+	}
+	return v
+}
+
+// InjectFault queries the global runtime chaos injector (advancing virtual latency and
+// returning true with the configured chaos probability).
+func InjectFault() bool with Div {
+	var f u64 = 0
+	unsafe {
+		f = rtSimFaultCheck()
+	}
+	return f != 0
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic In-Memory Partitionable Cluster Network (zero heap)
+
+const MaxSimNodes usize = 16
+const MaxSimPackets usize = 128
+
+type Packet struct {
+	From      u8
+	To        u8
+	Tag       u32
+	Payload   u64
+	DeliverAt u64
+	Active    bool
+}
+
+// SimNet is a deterministic in-memory packet network supporting asymmetric network
+// partitions, seeded message drops, message reordering, and virtual delivery latency.
+type SimNet struct {
+	packets     [128]Packet
+	blocked     [16][16]bool
+	DropPermille u32
+	MaxDelayNs  u64
+	Sent        u64
+	Dropped     u64
+	Delivered   u64
+}
+
+func (n *SimNet) Partition(a u8, b u8) {
+	if usize(a) < MaxSimNodes && usize(b) < MaxSimNodes {
+		n.blocked[usize(a)][usize(b)] = true
+		n.blocked[usize(b)][usize(a)] = true
+	}
+}
+
+func (n *SimNet) Heal(a u8, b u8) {
+	if usize(a) < MaxSimNodes && usize(b) < MaxSimNodes {
+		n.blocked[usize(a)][usize(b)] = false
+		n.blocked[usize(b)][usize(a)] = false
+	}
+}
+
+func (n *SimNet) Send(from u8, to u8, tag u32, payload u64) bool with Div {
+	n.Sent++
+	if usize(from) >= MaxSimNodes || usize(to) >= MaxSimNodes {
+		n.Dropped++
+		return false
+	}
+	if n.blocked[usize(from)][usize(to)] {
+		n.Dropped++
+		return false
+	}
+	dropP := n.DropPermille
+	if dropP == 0 {
+		dropP = CurrentChaos()
+	}
+	if dropP > 0 && (NextGlobalU64()%1000) < u64(dropP) {
+		n.Dropped++
+		return false
+	}
+	var now u64 = 0
+	unsafe {
+		now = rtSimNow()
+	}
+	var delay u64 = 1_000_000 // 1ms default delivery
+	if n.MaxDelayNs > 0 {
+		delay = 1 + (NextGlobalU64() % n.MaxDelayNs)
+	}
+	for i := usize(0); i < MaxSimPackets; i++ {
+		if !n.packets[i].Active {
+			n.packets[i] = Packet{
+				From:      from,
+				To:        to,
+				Tag:       tag,
+				Payload:   payload,
+				DeliverAt: now + delay,
+				Active:    true,
+			}
+			return true
+		}
+	}
+	n.Dropped++
+	return false
+}
+
+// DeliverNext delivers the earliest ready packet addressed to `node`, advancing
+// virtual time if `advanceClock` is true and a future packet exists.
+func (n *SimNet) DeliverNext(node u8, advanceClock bool) (Packet, bool) with Div {
+	var now u64 = 0
+	unsafe {
+		now = rtSimNow()
+	}
+	bestIdx := MaxSimPackets
+	var bestTime u64 = 0
+	for i := usize(0); i < MaxSimPackets; i++ {
+		p := n.packets[i]
+		if !p.Active || p.To != node {
+			continue
+		}
+		if bestIdx == MaxSimPackets || p.DeliverAt < bestTime {
+			bestIdx = i
+			bestTime = p.DeliverAt
+		}
+	}
+	if bestIdx == MaxSimPackets {
+		return Packet{}, false
+	}
+	if bestTime > now {
+		if !advanceClock {
+			return Packet{}, false
+		}
+		delta := bestTime - now
+		unsafe {
+			rtSimAdvance(delta)
+		}
+	}
+	pkt := n.packets[bestIdx]
+	n.packets[bestIdx].Active = false
+	n.Delivered++
+	return pkt, true
 }

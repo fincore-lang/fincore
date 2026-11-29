@@ -685,6 +685,16 @@ _fc_rt_net_dial_tcp:
     subq    $32, %rsp
     movq    %rdi, %r12
     movq    %rsi, %r13
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_dt_no_sim
+    pushq   %rdx
+    pushq   %rcx
+    call    _fc_rt_sim_fault_check
+    popq    %rcx
+    popq    %rdx
+    testq   %rax, %rax
+    jnz     .L_dt_err_io
+.L_dt_no_sim:
     movq    %rdx, %rdi
     movq    %rcx, %rsi
     call    .L_parse_ipv4_port
@@ -824,6 +834,11 @@ _fc_rt_conn_read:
     movq    %rdx, %r13
     movq    %rcx, %r14
     movq    %r8,  %r15
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_cr_loop
+    call    _fc_rt_sim_fault_check
+    testq   %rax, %rax
+    jnz     .L_cr_io
 .L_cr_loop:
     movq    %r12, %rdi
     movq    %r13, %rsi
@@ -884,6 +899,11 @@ _fc_rt_conn_write:
     movq    %rdx, %r13
     movq    %rcx, %r14
     movq    %r8,  %r15
+    cmpq    $0, _fc_sim_active(%rip)
+    je      .L_cw_loop
+    call    _fc_rt_sim_fault_check
+    testq   %rax, %rax
+    jnz     .L_cw_io
 .L_cw_loop:
     movq    %r12, %rdi
     movq    %r13, %rsi
