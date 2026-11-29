@@ -1,0 +1,80 @@
+package main
+
+import "std/testing"
+
+func peReadU16(buf const []byte, off usize) u16 {
+	return u16(buf[off]) | (u16(buf[off+1]) << 8)
+}
+
+func peReadU32(buf const []byte, off usize) u32 {
+	return u32(buf[off]) | (u32(buf[off+1]) << 8) | (u32(buf[off+2]) << 16) | (u32(buf[off+3]) << 24)
+}
+
+func peReadU64(buf const []byte, off usize) u64 {
+	return u64(peReadU32(buf, off)) | (u64(peReadU32(buf, off+4)) << 32)
+}
+
+func TestZeroToolchainPE32PlusAndImports(t *testing.T) with Div {
+	xAsmReset()
+	asmSrc := ".text\n" +
+		".global _start\n" +
+		"_start:\n" +
+		"    subq $40, %rsp\n" +
+		"    leaq .L_msg(%rip), %rdx\n" +
+		"    call *__imp_WriteFile(%rip)\n" +
+		"    call *__imp_WSAStartup(%rip)\n" +
+		"    xorq %rcx, %rcx\n" +
+		"    call *__imp_ExitProcess(%rip)\n" +
+		".section .rodata\n" +
+		".L_msg: .ascii \"hello win64\"\n" +
+		".section .data\n" +
+		".balign 8\n" +
+		"fn_ptr: .quad _start\n"
+
+	if !xAssembleUnit(strBytes(asmSrc), 0) {
+		t.Assert(false, "xAssembleUnit failed on PE32+ test assembly")
+		return
+	}
+	if !peLinkExe() {
+		t.Assert(false, "peLinkExe failed")
+		return
+	}
+
+	pe := peOutBuf[:peOutLen]
+	// 1. DOS header + PE signature + AMD64 COFF + PE32+ Optional Header
+	t.Assert(len(pe) >= 0x600, "PE output too small")
+	t.Assert(pe[0] == 'M' && pe[1] == 'Z', "missing MZ magic")
+	lfanew := usize(peReadU32(pe, 0x3C))
+	t.Assert(lfanew == 0x80, "unexpected e_lfanew")
+	t.Assert(pe[lfanew] == 'P' && pe[lfanew+1] == 'E' && pe[lfanew+2] == 0 && pe[lfanew+3] == 0, "missing PE signature")
+	t.Assert(peReadU16(pe, lfanew+4) == 0x8664, "COFF machine must be AMD64 (0x8664)")
+	t.Assert(peReadU16(pe, lfanew+6) == 4, "expected 4 sections (.text, .rdata, .data, .reloc)")
+	opt := lfanew + 24
+	t.Assert(peReadU16(pe, opt) == 0x020B, "OptionalHeader magic must be PE32+ (0x020B)")
+	t.Assert(peReadU64(pe, opt+24) == PEImageBase, "ImageBase mismatch")
+	t.Assert(peReadU16(pe, opt+68) == 3, "Subsystem must be WINDOWS_CUI (3)")
+	t.Assert(peReadU32(pe, opt+16) == 0x1000, "EntryPoint RVA must be 0x1000")
+
+	// 2. Verify Import Table (kernel32.dll + ws2_32.dll), IAT, and DIR64 Base Relocations (.reloc)
+	dd := opt + 112
+	idtRVA := peReadU32(pe, dd+1*8)
+	idtSz := peReadU32(pe, dd+1*8+4)
+	relocRVA := peReadU32(pe, dd+5*8)
+	relocSz := peReadU32(pe, dd+5*8+4)
+	iatRVA := peReadU32(pe, dd+12*8)
+	iatSz := peReadU32(pe, dd+12*8+4)
+
+	t.Assert(idtRVA >= 0x2000 && idtSz == 60, "expected 2 DLLs + null terminator (60 bytes) in Import Directory")
+	t.Assert(iatRVA >= 0x2000 && iatSz == 40, "expected 3 imports + 2 null thunks (40 bytes) in IAT")
+	t.Assert(relocRVA >= 0x3000 && relocSz == 12, "expected 1 DIR64 base relocation block (12 bytes) for .quad _start")
+
+	// 3. Verify `call *__imp_WriteFile(%rip)` at _start+11 resolves exactly to IAT slot 0!
+	//    0: subq $40, %rsp (4 bytes: 48 83 EC 28)
+	//    4: leaq .L_msg(%rip), %rdx (7 bytes: 48 8D 15 disp32)
+	//   11: call *__imp_WriteFile(%rip) (6 bytes: FF 15 disp32)
+	textOff := usize(peReadU32(pe, opt+240+20))
+	t.Assert(pe[textOff+11] == 0xFF && pe[textOff+12] == 0x15, "expected indirect RIP-relative call FF 15")
+	disp := i32(peReadU32(pe, textOff+13))
+	callTargetRVA := i64(0x1000+17) + i64(disp)
+	t.Assert(u32(callTargetRVA) == iatRVA, "call *__imp_WriteFile(%rip) did not resolve to IAT slot 0")
+}

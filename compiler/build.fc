@@ -6,8 +6,11 @@ package main
 
 const MaxFinalAsm = 16 * 1024 * 1024
 
+extern "_fc_rt_fs_chmod_exec" func rtFsChmodExec(ptr *byte, n usize)
+
 var finalAsmBuf [MaxFinalAsm]byte
 var finalAsmLen usize
+var rtSrcBuf [131072]byte
 var emitDebugInfo bool
 
 func assembleFinalAsm() {
@@ -71,21 +74,25 @@ func defaultOutName(dst []byte, target []byte) usize {
 	return copy(dst, base)
 }
 
-func findRuntimeDir(env Env, fs FS, dst []byte) usize with Div {
+func findRuntimeSubdir(env Env, fs FS, sub string, dst []byte) usize with Div {
 	if fr, ok := env.GetEnv("FINCORE_ROOT"); ok && len(fr) > 0 {
 		p := bufAppendStr(dst, 0, fr)
 		if p > 0 && dst[p-1] != '/' {
 			p = bufAppendByte(dst, p, '/')
 		}
-		p = bufAppendStr(dst, p, "runtime/linux_amd64")
+		p = bufAppendStr(dst, p, sub)
 		if fs.IsDir(bytesToStr(dst[:p])) {
 			return p
 		}
 	}
-	if fs.IsDir("runtime/linux_amd64") {
-		return bufAppendStr(dst, 0, "runtime/linux_amd64")
+	if fs.IsDir(sub) {
+		return bufAppendStr(dst, 0, sub)
 	}
-	return bufAppendStr(dst, 0, "runtime/linux_amd64")
+	return bufAppendStr(dst, 0, sub)
+}
+
+func findRuntimeDir(env Env, fs FS, dst []byte) usize with Div {
+	return findRuntimeSubdir(env, fs, "runtime/linux_amd64", dst)
 }
 
 func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath []byte, emitAsmPath []byte) error with Div {
@@ -134,6 +141,113 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 		fs.WriteFile(bytesToStr(emitAsmPath), finalAsmBuf[:finalAsmLen])?
 	}
 
+	// Check if program uses dynamic C FFI linking (via finc.mod `link`, CLI `-l`, or `extern` funcs)
+	hasExtern := false
+	poc := pkgOrderCount
+	for pi := u32(0); pi < poc; pi++ {
+		p := pkgs[pkgOrder[pi]]
+		for fi := u32(0); fi < p.fileCount; fi++ {
+			fid := pkgFiles[p.fileStart+fi]
+			fnode := nodes[files[fid].astNode]
+			for di := u32(0); di < fnode.e; di++ {
+				dn := listPool[fnode.d+di]
+				if nodes[dn].kind == NKFuncDecl && (nodes[dn].flags&1) != 0 {
+					cSym := nodes[dn].e
+					if cSym == 0 || !bytesStartsWith(strSlice(cSym), "_fc_rt_") {
+						hasExtern = true
+					}
+				}
+			}
+		}
+	}
+	useDynLink := hasExtern || modLinkCount > 0 || cliLinkCount > 0
+
+	var rtDir [512]byte
+	rtDirLen := findRuntimeDir(env, fs, rtDir[:])
+	rtNames := [6]string{"sys.s", "fmt.s", "net.s", "scope.s", "effect.s", "fiber.s"}
+
+	// Native zero-toolchain Windows x86_64 PE32+ (.exe) path (0 MinGW, 0 lld, 0 as)!
+	if targetArch == TargetWin64 {
+		var winDir [512]byte
+		winDirLen := findRuntimeSubdir(env, fs, "runtime/windows_amd64", winDir[:])
+		xAsmReset()
+		winNames := [3]string{"sys.s", "net.s", "scope.s"}
+		for i := usize(0); i < 3; i++ {
+			var srcP [512]byte
+			srcPLen := pathJoin2(srcP[:], winDir[:winDirLen], winNames[i])
+			rn := fs.ReadFileInto(bytesToStr(srcP[:srcPLen]), rtSrcBuf[:])?
+			if !xAssembleUnit(rtSrcBuf[:rn], u32(i)) {
+				if xErrLen > 0 {
+					_ = io.WriteStderr(xErrMsg[:xErrLen])
+				}
+				return ErrIO
+			}
+		}
+		sharedNames := [2]string{"fmt.s", "effect.s"}
+		for i := usize(0); i < 2; i++ {
+			var srcP [512]byte
+			srcPLen := pathJoin2(srcP[:], rtDir[:rtDirLen], sharedNames[i])
+			rn := fs.ReadFileInto(bytesToStr(srcP[:srcPLen]), rtSrcBuf[:])?
+			if !xAssembleUnit(rtSrcBuf[:rn], u32(3+i)) {
+				if xErrLen > 0 {
+					_ = io.WriteStderr(xErrMsg[:xErrLen])
+				}
+				return ErrIO
+			}
+		}
+		if !xAssembleUnit(finalAsmBuf[:finalAsmLen], 5) {
+			if xErrLen > 0 {
+				_ = io.WriteStderr(xErrMsg[:xErrLen])
+			}
+			return ErrIO
+		}
+		if !peLinkExe() {
+			if xErrLen > 0 {
+				_ = io.WriteStderr(xErrMsg[:xErrLen])
+			}
+			return ErrIO
+		}
+		fs.WriteFile(bytesToStr(outPath), peOutBuf[:peOutLen])?
+		return nil
+	}
+
+	// Fast zero-toolchain Linux path: assemble & statically link ELF64 100% in-memory (0 `as`, 0 `ld`)!
+	if !useDynLink && !emitDebugInfo {
+		xAsmReset()
+		for i := usize(0); i < 6; i++ {
+			var srcP [512]byte
+			srcPLen := pathJoin2(srcP[:], rtDir[:rtDirLen], rtNames[i])
+			rn := fs.ReadFileInto(bytesToStr(srcP[:srcPLen]), rtSrcBuf[:])?
+			if !xAssembleUnit(rtSrcBuf[:rn], u32(i)) {
+				if xErrLen > 0 {
+					_ = io.WriteStderr(xErrMsg[:xErrLen])
+				}
+				return ErrIO
+			}
+		}
+		if !xAssembleUnit(finalAsmBuf[:finalAsmLen], 6) {
+			if xErrLen > 0 {
+				_ = io.WriteStderr(xErrMsg[:xErrLen])
+			}
+			return ErrIO
+		}
+		if !elfLinkStatic() {
+			if xErrLen > 0 {
+				_ = io.WriteStderr(xErrMsg[:xErrLen])
+			}
+			return ErrIO
+		}
+		// Unlink existing binary first (like GNU ld / lld) to avoid Linux ETXTBSY when overwriting a recently executed binary
+		_ = fs.RemoveAll(bytesToStr(outPath))
+		fs.WriteFile(bytesToStr(outPath), elfOutBuf[:elfOutLen])?
+		if len(outPath) > 0 {
+			unsafe {
+				rtFsChmodExec(&outPath[0], len(outPath))
+			}
+		}
+		return nil
+	}
+
 	tmpDir := fs.MkdirTemp("finc1-build-")?
 	tmpB := strBytes(tmpDir)
 
@@ -163,9 +277,6 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 	}
 
 	// Assemble runtime/linux_amd64/{sys,fmt,net,scope,effect,fiber}.s
-	var rtDir [512]byte
-	rtDirLen := findRuntimeDir(env, fs, rtDir[:])
-	rtNames := [6]string{"sys.s", "fmt.s", "net.s", "scope.s", "effect.s", "fiber.s"}
 	rtObjNames := [6]string{"rt_sys.o", "rt_fmt.o", "rt_net.o", "rt_scope.o", "rt_effect.o", "rt_fiber.o"}
 	var rtObjStrs [6]string
 
@@ -186,27 +297,6 @@ func buildNativeBinary(io Stdio, env Env, fs FS, ex Exec, target []byte, outPath
 			return ErrExec
 		}
 	}
-
-	// Check if program uses dynamic C FFI linking (via finc.mod `link`, CLI `-l`, or `extern` funcs)
-	hasExtern := false
-	poc := pkgOrderCount
-	for pi := u32(0); pi < poc; pi++ {
-		p := pkgs[pkgOrder[pi]]
-		for fi := u32(0); fi < p.fileCount; fi++ {
-			fid := pkgFiles[p.fileStart+fi]
-			fnode := nodes[files[fid].astNode]
-			for di := u32(0); di < fnode.e; di++ {
-				dn := listPool[fnode.d+di]
-				if nodes[dn].kind == NKFuncDecl && (nodes[dn].flags&1) != 0 {
-					cSym := nodes[dn].e
-					if cSym == 0 || !bytesStartsWith(strSlice(cSym), "_fc_rt_") {
-						hasExtern = true
-					}
-				}
-			}
-		}
-	}
-	useDynLink := hasExtern || modLinkCount > 0 || cliLinkCount > 0
 
 	var lc ExitStatus
 	var len2 usize = 0
@@ -344,6 +434,10 @@ func cmdBuild(io Stdio, env Env, fs FS, ex Exec) error with Div {
 			emitDebugInfo = true
 		} else if sliceEq(arg, strBytes("--target=rp2040")) {
 			setTargetArch(TargetRP2040)
+		} else if sliceEq(arg, strBytes("--target=windows_amd64")) || sliceEq(arg, strBytes("--target=windows")) || sliceEq(arg, strBytes("--target=win64")) {
+			setTargetArch(TargetWin64)
+		} else if sliceEq(arg, strBytes("--target=linux_amd64")) || sliceEq(arg, strBytes("--target=linux")) {
+			setTargetArch(TargetX86_64)
 		} else if len(arg) > 2 && arg[0] == '-' && arg[1] == 'l' {
 			if cliLinkCount < MaxModLinks {
 				cliLinks[cliLinkCount] = internBytes(arg[2:])
@@ -369,6 +463,8 @@ func cmdBuild(io Stdio, env Env, fs FS, ex Exec) error with Div {
 		outLen = defaultOutName(outBuf[:], targetBuf[:targetLen])
 		if targetArch == TargetRP2040 {
 			outLen = bufAppendStr(outBuf[:], outLen, ".uf2")
+		} else if targetArch == TargetWin64 {
+			outLen = bufAppendStr(outBuf[:], outLen, ".exe")
 		}
 	}
 	return buildNativeBinary(io, env, fs, ex, targetBuf[:targetLen], outBuf[:outLen], emitBuf[:emitLen])

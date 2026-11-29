@@ -29,6 +29,7 @@
 .equ SYS_exit,         60
 .equ SYS_wait4,        61
 .equ SYS_chdir,        80
+.equ SYS_chmod,        90
 .equ SYS_arch_prctl,   158
 .equ SYS_getdents64,   217
 .equ ARCH_SET_FS,      0x1002
@@ -1189,6 +1190,32 @@ _fc_rt_fs_write_file:
     popq    %r14
     popq    %r13
     popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_chmod_exec(%rdi = path_ptr, %rsi = path_len) -> void (sets 0755)
+.global _fc_rt_fs_chmod_exec
+_fc_rt_fs_chmod_exec:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    subq    $4104, %rsp
+    cmpq    $4095, %rsi
+    ja      .L_ce_ret
+    leaq    0(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_chmod, %rax
+    movq    %rbx, %rdi
+    movq    $0755, %rsi
+    syscall
+.L_ce_ret:
+    addq    $4104, %rsp
     popq    %rbx
     popq    %rbp
     ret

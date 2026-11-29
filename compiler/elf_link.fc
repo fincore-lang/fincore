@@ -1,0 +1,199 @@
+package main
+
+// Pure-FinCore static Linux x86_64 ELF64 linker (zero external `ld`).
+// Takes the assembled sections/symbols/relocations from `x64_asm.fc` and emits
+// a complete, page-aligned, NX-stack static ELF64 executable directly in memory.
+
+const (
+	ELFBaseVaddr u64   = 0x400000
+	ELFPageSize  u64   = 0x1000
+	ELFMaxOut    usize = 12 * 1024 * 1024
+)
+
+var (
+	elfOutBuf [ELFMaxOut]byte
+	elfOutLen usize
+)
+
+func elfPutU16(off usize, v u16) {
+	elfOutBuf[off] = u8(v)
+	elfOutBuf[off+1] = u8(v >> 8)
+}
+
+func elfPutU32(off usize, v u32) {
+	elfOutBuf[off] = u8(v)
+	elfOutBuf[off+1] = u8(v >> 8)
+	elfOutBuf[off+2] = u8(v >> 16)
+	elfOutBuf[off+3] = u8(v >> 24)
+}
+
+func elfPutU64(off usize, v u64) {
+	elfPutU32(off, u32(v))
+	elfPutU32(off+4, u32(v>>32))
+}
+
+func xPatchSecU32(sec u8, off u64, v u32) {
+	o := usize(off)
+	if sec == XSecText {
+		xTextBuf[o] = u8(v)
+		xTextBuf[o+1] = u8(v >> 8)
+		xTextBuf[o+2] = u8(v >> 16)
+		xTextBuf[o+3] = u8(v >> 24)
+	} else if sec == XSecRodata {
+		xRodataBuf[o] = u8(v)
+		xRodataBuf[o+1] = u8(v >> 8)
+		xRodataBuf[o+2] = u8(v >> 16)
+		xRodataBuf[o+3] = u8(v >> 24)
+	} else if sec == XSecData {
+		xDataBuf[o] = u8(v)
+		xDataBuf[o+1] = u8(v >> 8)
+		xDataBuf[o+2] = u8(v >> 16)
+		xDataBuf[o+3] = u8(v >> 24)
+	}
+}
+
+func xPatchSecU64(sec u8, off u64, v u64) {
+	xPatchSecU32(sec, off, u32(v))
+	xPatchSecU32(sec, off+4, u32(v>>32))
+}
+
+func elfWritePhdr(off usize, pType u32, pFlags u32, pOff u64, pVaddr u64, pFileSz u64, pMemSz u64, pAlign u64) {
+	elfPutU32(off+0, pType)
+	elfPutU32(off+4, pFlags)
+	elfPutU64(off+8, pOff)
+	elfPutU64(off+16, pVaddr)
+	elfPutU64(off+24, pVaddr) // p_paddr
+	elfPutU64(off+32, pFileSz)
+	elfPutU64(off+40, pMemSz)
+	elfPutU64(off+48, pAlign)
+}
+
+func elfLinkStatic() bool {
+	// Layout (all PT_LOAD segments page-aligned with p_vaddr % 0x1000 == p_offset % 0x1000 == 0):
+	//   [0x0000 .. 0x1000)         ELF64 header + 4 program headers (inside RX segment)
+	//   [0x1000 .. textEndOff)     .text   (R-X)
+	//   [roFileOff .. roEndOff)    .rodata (R--)
+	//   [dataFileOff .. dataEnd)   .data + .bss (RW-)
+	textFileOff := ELFPageSize
+	textVaddr := ELFBaseVaddr + textFileOff
+	textEndOff := textFileOff + xTextLen
+
+	roFileOff := alignUp64Safe(textEndOff, ELFPageSize)
+	roVaddr := ELFBaseVaddr + roFileOff
+	roFileSz := xRodataLen
+	if roFileSz == 0 {
+		roFileSz = 1
+	}
+	roEndOff := roFileOff + roFileSz
+
+	dataFileOff := alignUp64Safe(roEndOff, ELFPageSize)
+	dataVaddr := ELFBaseVaddr + dataFileOff
+	bssRelOff := alignUp64Safe(xDataLen, 16)
+	bssVaddr := dataVaddr + bssRelOff
+	dataMemSz := bssRelOff + xBssLen
+	if dataMemSz == 0 {
+		dataMemSz = 16
+	}
+	totalFileSz := dataFileOff + xDataLen
+	if usize(totalFileSz) > ELFMaxOut {
+		xSetErr("ELF64 output exceeds buffer limit", 0)
+		return false
+	}
+
+	var secVaddr [4]u64
+	secVaddr[XSecText] = textVaddr
+	secVaddr[XSecRodata] = roVaddr
+	secVaddr[XSecData] = dataVaddr
+	secVaddr[XSecBss] = bssVaddr
+
+	// Resolve all symbol virtual addresses
+	sc := xSymCnt
+	for i := u32(0); i < sc; i++ {
+		if xSyms[i].defined != 0 {
+			xSyms[i].vaddr = secVaddr[xSyms[i].sec] + xSyms[i].off
+		} else if xSyms[i].isWeak != 0 {
+			xSyms[i].vaddr = 0
+		}
+	}
+
+	// Verify entry symbol `_start`
+	entrySym, ok := xFindGlobalSym("_start")
+	if !ok || xSyms[entrySym].defined == 0 {
+		xSetErr("ELF64 link: undefined entry symbol '_start'", 0)
+		return false
+	}
+	entryVaddr := xSyms[entrySym].vaddr
+
+	// Apply all relocations
+	rc := xRelocCnt
+	for i := u32(0); i < rc; i++ {
+		rel := xRelocs[i]
+		sym := xSyms[rel.symIdx]
+		if sym.defined == 0 && sym.isWeak == 0 {
+			xSetErrSlice("ELF64 link: undefined symbol", xSymName(rel.symIdx), 0)
+			return false
+		}
+		target := i64(sym.vaddr) + rel.addend
+		patchVaddr := i64(secVaddr[rel.sec] + rel.off)
+		if rel.kind == XRelPC32 {
+			disp := target - patchVaddr
+			xPatchSecU32(rel.sec, rel.off, u32(i32(disp)))
+		} else if rel.kind == XRelAbs64 {
+			xPatchSecU64(rel.sec, rel.off, u64(target))
+		} else if rel.kind == XRelAbs32 {
+			xPatchSecU32(rel.sec, rel.off, u32(target))
+		}
+	}
+
+	// Zero output header & padding regions
+	for i := usize(0); i < usize(totalFileSz); i++ {
+		elfOutBuf[i] = 0
+	}
+
+	// ELF64 Header (64 bytes at offset 0)
+	elfOutBuf[0] = 0x7F
+	elfOutBuf[1] = 'E'
+	elfOutBuf[2] = 'L'
+	elfOutBuf[3] = 'F'
+	elfOutBuf[4] = 2 // ELFCLASS64
+	elfOutBuf[5] = 1 // ELFDATA2LSB
+	elfOutBuf[6] = 1 // EV_CURRENT
+	elfOutBuf[7] = 0 // ELFOSABI_NONE
+	elfPutU16(16, 2)  // ET_EXEC
+	elfPutU16(18, 62) // EM_X86_64
+	elfPutU32(20, 1)  // EV_CURRENT
+	elfPutU64(24, entryVaddr)
+	elfPutU64(32, 64) // e_phoff
+	elfPutU64(40, 0)  // e_shoff
+	elfPutU32(48, 0)  // e_flags
+	elfPutU16(52, 64) // e_ehsize
+	elfPutU16(54, 56) // e_phentsize
+	elfPutU16(56, 4)  // e_phnum
+	elfPutU16(58, 0)
+	elfPutU16(60, 0)
+	elfPutU16(62, 0)
+
+	// Program Headers (4 * 56 bytes at offset 64):
+	// 0: PT_LOAD (PF_R | PF_X = 5) — headers + .text
+	elfWritePhdr(64+0*56, 1, 5, 0, ELFBaseVaddr, textEndOff, textEndOff, ELFPageSize)
+	// 1: PT_LOAD (PF_R = 4) — .rodata
+	elfWritePhdr(64+1*56, 1, 4, roFileOff, roVaddr, roFileSz, roFileSz, ELFPageSize)
+	// 2: PT_LOAD (PF_R | PF_W = 6) — .data + .bss
+	elfWritePhdr(64+2*56, 1, 6, dataFileOff, dataVaddr, xDataLen, dataMemSz, ELFPageSize)
+	// 3: PT_GNU_STACK (PF_R | PF_W = 6) — non-executable stack
+	elfWritePhdr(64+3*56, 0x6474e551, 6, 0, 0, 0, 0, 16)
+
+	// Copy .text, .rodata, .data payloads
+	for i := usize(0); i < usize(xTextLen); i++ {
+		elfOutBuf[usize(textFileOff)+i] = xTextBuf[i]
+	}
+	for i := usize(0); i < usize(xRodataLen); i++ {
+		elfOutBuf[usize(roFileOff)+i] = xRodataBuf[i]
+	}
+	for i := usize(0); i < usize(xDataLen); i++ {
+		elfOutBuf[usize(dataFileOff)+i] = xDataBuf[i]
+	}
+
+	elfOutLen = usize(totalFileSz)
+	return true
+}
