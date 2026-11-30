@@ -1336,6 +1336,10 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - checkRecDepth
 		c.checkMatch(sn, false, 0)
 		return
 	}
+	if s.Kind == syntax.NKSelect {
+		c.checkSelect(sn)
+		return
+	}
 	if s.Kind == syntax.NKHandleStmt {
 		_ = c.checkHandle(sn, false, 0)
 		return
@@ -2578,7 +2582,17 @@ func checkSpawnGlobalRaces(n u32) decreases(MaxCheckDepth - checkRecDepth) {
 	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
 		checkSpawnGlobalRaces(nd.A)
 		for i := u32(0); i < nd.C; i++ {
-			checkSpawnGlobalRaces(syntax.Nodes[syntax.ListPool[nd.B+i]].B)
+			arm := syntax.Nodes[syntax.ListPool[nd.B+i]]
+			checkSpawnGlobalRaces(arm.C)
+			checkSpawnGlobalRaces(arm.B)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKSelect {
+		for i := u32(0); i < nd.B; i++ {
+			arm := syntax.Nodes[syntax.ListPool[nd.A+i]]
+			checkSpawnGlobalRaces(arm.A)
+			checkSpawnGlobalRaces(arm.D)
 		}
 		return
 	}
@@ -2707,7 +2721,17 @@ func checkForEachMutCapturedWrites(n u32, fnNode u32) decreases(MaxCheckDepth - 
 	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
 		checkForEachMutCapturedWrites(nd.A, fnNode)
 		for i := u32(0); i < nd.C; i++ {
-			checkForEachMutCapturedWrites(syntax.Nodes[syntax.ListPool[nd.B+i]].B, fnNode)
+			arm := syntax.Nodes[syntax.ListPool[nd.B+i]]
+			checkForEachMutCapturedWrites(arm.C, fnNode)
+			checkForEachMutCapturedWrites(arm.B, fnNode)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKSelect {
+		for i := u32(0); i < nd.B; i++ {
+			arm := syntax.Nodes[syntax.ListPool[nd.A+i]]
+			checkForEachMutCapturedWrites(arm.A, fnNode)
+			checkForEachMutCapturedWrites(arm.D, fnNode)
 		}
 		return
 	}
@@ -2727,6 +2751,165 @@ func (c *Checker) checkSpawnDataRace(fnNode u32) decreases(MaxCheckDepth - check
 		}
 	}
 	checkSpawnGlobalRaces(syntax.Nodes[fnNode].B)
+}
+
+// ---------------------------------------------------------------------------
+// CSP Select Statement Checker (`select { v, ok := recv ch -> ..., send ch, x -> ..., cancelled -> ..., default -> ... }`)
+
+func (c *Checker) checkSelect(sn u32) decreases(MaxCheckDepth - checkRecDepth) {
+	s := syntax.Nodes[sn]
+	if s.B == 0 {
+		pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "select statement must have at least one arm")
+		return
+	}
+	hasDefault := (s.Flags & 1) != 0
+	if !hasDefault {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, s.FileID, s.Off, "blocking select without 'default' requires 'with Div'")
+		}
+	}
+
+	var preMoved [MaxLocals]bool
+	var firstArmMoved [MaxLocals]bool
+	hasNonTermArm := false
+	nPre := c.nLocals
+	for k := u32(0); k < nPre; k++ {
+		preMoved[k] = c.locals[k].moved
+	}
+
+	defCount := u32(0)
+	canCount := u32(0)
+
+	for i := u32(0); i < s.B; i++ {
+		armNode := syntax.ListPool[s.A+i]
+		arm := syntax.Nodes[armNode]
+		for k := u32(0); k < nPre; k++ {
+			c.locals[k].moved = preMoved[k]
+		}
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		c.blockDepth++
+
+		if arm.Op == syntax.SelDefault {
+			defCount++
+			if defCount > 1 {
+				pool.AddDiagStr(pool.E2003, arm.FileID, arm.Off, "duplicate 'default' arm in select")
+			}
+		} else if arm.Op == syntax.SelCancelled {
+			canCount++
+			if canCount > 1 {
+				pool.AddDiagStr(pool.E2003, arm.FileID, arm.Off, "duplicate 'cancelled' arm in select")
+			}
+		} else if arm.Op == syntax.SelRecv {
+			rt := c.checkExpr(arm.A, 0)
+			var valTy u32 = types.TYInvalid
+			if rt != 0 && rt != types.TYInvalid {
+				if types.Types[rt].Kind == types.TKindTuple && types.Types[rt].B == 3 &&
+					types.Under(types.TypeList[types.Types[rt].A+1]) == types.TYBool &&
+					types.Under(types.TypeList[types.Types[rt].A+2]) == types.TYBool {
+					valTy = types.TypeList[types.Types[rt].A]
+				} else {
+					pool.AddDiagStr(pool.E2002, arm.FileID, arm.Off, "select recv requires TryRecv() returning (T, bool, bool)")
+				}
+			}
+			if arm.C >= 1 {
+				b0 := syntax.ListPool[arm.B]
+				if syntax.Nodes[b0].Kind == syntax.NKIdent && syntax.Nodes[b0].A != syntax.KwBlank {
+					sym0 := addSym(types.Sym{
+						Kind:     types.SymLocal,
+						NameStr:  syntax.Nodes[b0].A,
+						PkgID:    c.PkgID,
+						FileID:   syntax.Nodes[b0].FileID,
+						Off:      syntax.Nodes[b0].Off,
+						DeclNode: b0,
+						TypeID:   valTy,
+					})
+					types.NodeSym[b0] = sym0
+					types.NodeType[b0] = valTy
+					c.pushLocal(syntax.Nodes[b0].A, sym0, valTy, c.blockDepth)
+				}
+			}
+			if arm.C >= 2 {
+				b1 := syntax.ListPool[arm.B+1]
+				if syntax.Nodes[b1].Kind == syntax.NKIdent && syntax.Nodes[b1].A != syntax.KwBlank {
+					sym1 := addSym(types.Sym{
+						Kind:     types.SymLocal,
+						NameStr:  syntax.Nodes[b1].A,
+						PkgID:    c.PkgID,
+						FileID:   syntax.Nodes[b1].FileID,
+						Off:      syntax.Nodes[b1].Off,
+						DeclNode: b1,
+						TypeID:   types.TYBool,
+					})
+					types.NodeSym[b1] = sym1
+					types.NodeType[b1] = types.TYBool
+					c.pushLocal(syntax.Nodes[b1].A, sym1, types.TYBool, c.blockDepth)
+				}
+			}
+		} else if arm.Op == syntax.SelSend {
+			rt := c.checkExpr(arm.A, 0)
+			if rt != 0 && rt != types.TYInvalid {
+				if !(types.Types[rt].Kind == types.TKindTuple && types.Types[rt].B == 2 &&
+					types.Under(types.TypeList[types.Types[rt].A]) == types.TYBool &&
+					types.Under(types.TypeList[types.Types[rt].A+1]) == types.TYError) {
+					pool.AddDiagStr(pool.E2002, arm.FileID, arm.Off, "select send requires TrySend(val) returning (bool, error)")
+				}
+			}
+			if arm.C >= 1 {
+				b0 := syntax.ListPool[arm.B]
+				if syntax.Nodes[b0].Kind == syntax.NKIdent && syntax.Nodes[b0].A != syntax.KwBlank {
+					sym0 := addSym(types.Sym{
+						Kind:     types.SymLocal,
+						NameStr:  syntax.Nodes[b0].A,
+						PkgID:    c.PkgID,
+						FileID:   syntax.Nodes[b0].FileID,
+						Off:      syntax.Nodes[b0].Off,
+						DeclNode: b0,
+						TypeID:   types.TYError,
+					})
+					types.NodeSym[b0] = sym0
+					types.NodeType[b0] = types.TYError
+					c.pushLocal(syntax.Nodes[b0].A, sym0, types.TYError, c.blockDepth)
+				}
+			}
+		}
+
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			c.checkBlock(arm.D)
+		} else {
+			c.checkStmt(arm.D)
+		}
+		c.recordDropsAndCheckLeaks(armNode, saved)
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+
+		armTerm := stmtTerminates(arm.D)
+		if !armTerm {
+			if !hasNonTermArm {
+				for k := u32(0); k < nPre; k++ {
+					firstArmMoved[k] = c.locals[k].moved
+				}
+				hasNonTermArm = true
+			} else {
+				for k := u32(0); k < nPre; k++ {
+					lty := types.Syms[c.locals[k].symID].TypeID
+					if c.locals[k].isLinear && !c.locals[k].deferred && (types.HasAutoDrop(lty) || types.IsStrictLinearType(lty)) && firstArmMoved[k] != c.locals[k].moved {
+						pool.AddDiagStr(pool.E3003, arm.FileID, arm.Off, "linear resource conditionally moved in only some select arms")
+					}
+					if c.locals[k].moved {
+						firstArmMoved[k] = true
+					}
+				}
+			}
+		}
+	}
+	if hasNonTermArm {
+		for k := u32(0); k < nPre; k++ {
+			c.locals[k].moved = firstArmMoved[k]
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2765,9 +2948,20 @@ func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 decreases(MaxChe
 		}
 		saved := c.nLocals
 		c.blockDepth++
-		armIsWild := c.checkPattern(arm.A, st, isEnum, covered[:])
-		if armIsWild {
-			hasWild = true
+		var dummyCov [128]bool
+		var armIsWild bool = false
+		if arm.C != 0 {
+			// Guarded arms may fail at runtime -> do not count toward exhaustiveness!
+			armIsWild = c.checkPattern(arm.A, st, isEnum, dummyCov[:])
+			gt := c.checkExpr(arm.C, types.TYBool)
+			if gt != types.TYInvalid && types.Under(gt) != types.TYBool {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[arm.C].FileID, syntax.Nodes[arm.C].Off, "match guard must be bool")
+			}
+		} else {
+			armIsWild = c.checkPattern(arm.A, st, isEnum, covered[:])
+			if armIsWild {
+				hasWild = true
+			}
 		}
 		if isExpr {
 			at := c.checkExpr(arm.B, resTy)
@@ -5265,6 +5459,15 @@ func nodeHasReturnOrResume(n u32) bool decreases(MaxCheckDepth - checkRecDepth) 
 		}
 		for i := u32(0); i < nd.C; i++ {
 			if nodeHasReturnOrResume(syntax.Nodes[syntax.ListPool[nd.B+i]].B) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKSelect {
+		for i := u32(0); i < nd.B; i++ {
+			arm := syntax.Nodes[syntax.ListPool[nd.A+i]]
+			if nodeHasReturnOrResume(arm.A) || nodeHasReturnOrResume(arm.D) {
 				return true
 			}
 		}

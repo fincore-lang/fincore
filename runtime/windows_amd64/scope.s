@@ -599,6 +599,24 @@ _fc_rt_fiber_sleep:
 _fc_rt_fiber_yield:
     ret
 
+.global _fc_rt_select_rr
+_fc_rt_select_rr:
+    testq   %rdi, %rdi
+    jz      .L_srr_zero
+    movq    $1, %rax
+    lock xaddq %rax, _fc_select_rr(%rip)
+    xorl    %edx, %edx
+    divq    %rdi
+    movq    %rdx, %rax
+    ret
+.L_srr_zero:
+    xorl    %eax, %eax
+    ret
+
+.section .bss
+.balign 8
+_fc_select_rr: .skip 8
+
 .section .rodata
 .L_arena_oom: .ascii "panic: arena VirtualAlloc OOM"
 .L_scope_oom: .ascii "panic: scope VirtualAlloc OOM"

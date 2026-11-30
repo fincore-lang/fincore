@@ -918,6 +918,21 @@ _fc_rt_fiber_yield:
 .L_fy_noop:
     ret
 
+# _fc_rt_select_rr(%rdi = nArms) -> %rax = fair round-robin start index in [0, nArms)
+.global _fc_rt_select_rr
+_fc_rt_select_rr:
+    testq   %rdi, %rdi
+    jz      .L_srr_zero
+    movq    $1, %rax
+    lock xaddq %rax, _fc_select_rr(%rip)
+    xorl    %edx, %edx
+    divq    %rdi
+    movq    %rdx, %rax
+    ret
+.L_srr_zero:
+    xorl    %eax, %eax
+    ret
+
 # ---------------------------------------------------------------------------
 # FiberScope Public Methods (dispatched from scope.s when scope_kind == 1)
 
@@ -1365,3 +1380,5 @@ _fc_rt_fscope_destroy:
 .section .bss
 .balign 8
 _fc_fscope_reg: .skip (MAX_REG_FSCOPES * 8)
+.balign 8
+_fc_select_rr: .skip 8

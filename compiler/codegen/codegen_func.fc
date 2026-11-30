@@ -214,6 +214,15 @@ func stmtCanRewindBlock(sn u32) bool decreases(MaxCodegenDepth - codegenRecDepth
 		}
 		return true
 	}
+	if k == syntax.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			arm := syntax.Nodes[syntax.ListPool[n.A+i]]
+			if !stmtCanRewindBlock(arm.D) {
+				return false
+			}
+		}
+		return true
+	}
 	return true
 }
 
@@ -628,7 +637,31 @@ func (f *FnGen) prescanStmt(n u32) decreases(MaxCodegenDepth - codegenRecDepth) 
 		for i := u32(0); i < nd.C; i++ {
 			arm := syntax.Nodes[syntax.ListPool[nd.B+i]]
 			f.prescanPat(arm.A)
+			if arm.C != 0 {
+				f.prescanExpr(arm.C)
+			}
 			f.prescanStmt(arm.B)
+			if canRew {
+				f.rewindFrame(bmark)
+			}
+		}
+		return
+	}
+	if nd.Kind == syntax.NKSelect {
+		canRew := !f.hasHandle && stmtCanRewindBlock(n)
+		bmark := f.frameUsed
+		for i := u32(0); i < nd.B; i++ {
+			arm := syntax.Nodes[syntax.ListPool[nd.A+i]]
+			if arm.A != 0 {
+				f.prescanExpr(arm.A)
+			}
+			for bi := u32(0); bi < arm.C; bi++ {
+				bn := syntax.ListPool[arm.B+bi]
+				if types.NodeSym[bn] != 0 {
+					_ = f.ensureLocal(types.NodeSym[bn])
+				}
+			}
+			f.prescanStmt(arm.D)
 			if canRew {
 				f.rewindFrame(bmark)
 			}
@@ -1403,10 +1436,224 @@ func (f *FnGen) emitStmtInner(sn u32) decreases(MaxCodegenDepth - codegenRecDept
 		f.emitMatch(sn, false, 0, 0)
 		return
 	}
+	if s.Kind == syntax.NKSelect {
+		f.emitSelect(sn)
+		return
+	}
 	if s.Kind == syntax.NKHandleStmt {
 		f.emitHandle(sn, false, 0, 0)
 		return
 	}
+}
+
+func (f *FnGen) emitSelectTryArm(armNode u32, gotTmpOff i64, openTmpOff i64, errTmpOff i64, bodyLbl u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	arm := syntax.Nodes[armNode]
+	callNode := arm.A
+	tu := f.typeOf(callNode)
+	if arm.Op == syntax.SelRecv {
+		var dsts [3]i64
+		var dts [3]u32
+		t0 := f.subst(types.TypeList[types.Types[tu].A])
+		dts[0] = t0
+		dts[1] = types.TYBool
+		dts[2] = types.TYBool
+		if arm.C >= 1 {
+			b0 := syntax.ListPool[arm.B]
+			if types.NodeSym[b0] != 0 {
+				dsts[0] = f.ensureLocal(types.NodeSym[b0])
+			}
+		}
+		gotOff := gotTmpOff
+		if arm.C >= 2 {
+			b1 := syntax.ListPool[arm.B+1]
+			if types.NodeSym[b1] != 0 {
+				gotOff = f.ensureLocal(types.NodeSym[b1])
+			}
+		}
+		dsts[1] = gotOff
+		dsts[2] = openTmpOff
+		mark := f.frameUsed
+		f.emitMultiCallTo(callNode, dsts[:3], dts[:3])
+		f.rewindFrame(mark)
+		// Ready if got != 0 || open == 0 (closed & drained -> fires with ok=false!)
+		miMovZXFR(1, gotOff, MRax)
+		miTestRR(1, MRax, MRax)
+		miJcc(MCCNE, bodyLbl)
+		miMovZXFR(1, openTmpOff, MRax)
+		miTestRR(1, MRax, MRax)
+		miJcc(MCCE, bodyLbl)
+		return
+	}
+	if arm.Op == syntax.SelSend {
+		var dsts [2]i64
+		var dts [2]u32
+		dts[0] = types.TYBool
+		dts[1] = types.TYError
+		dsts[0] = gotTmpOff
+		errOff := errTmpOff
+		hasErrBind := false
+		if arm.C >= 1 {
+			b0 := syntax.ListPool[arm.B]
+			if types.NodeSym[b0] != 0 {
+				errOff = f.ensureLocal(types.NodeSym[b0])
+				hasErrBind = true
+			}
+		}
+		dsts[1] = errOff
+		mark := f.frameUsed
+		f.emitMultiCallTo(callNode, dsts[:2], dts[:2])
+		f.rewindFrame(mark)
+		// Ready if sent != 0 (or err != nil when error binding is requested)
+		miMovZXFR(1, gotTmpOff, MRax)
+		miTestRR(1, MRax, MRax)
+		miJcc(MCCNE, bodyLbl)
+		if hasErrBind {
+			miMovFR(8, errOff, MRax)
+			miTestRR(8, MRax, MRax)
+			miJcc(MCCNE, bodyLbl)
+		}
+	}
+}
+
+func (f *FnGen) emitSelect(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	s := syntax.Nodes[sn]
+	var chanArms [32]u32
+	var tryLbls [32]u32
+	var bodyLbls [32]u32
+	nChan := u32(0)
+	var defArmNode u32 = 0
+	var canArmNode u32 = 0
+
+	for i := u32(0); i < s.B; i++ {
+		an := syntax.ListPool[s.A+i]
+		arm := syntax.Nodes[an]
+		if arm.Op == syntax.SelDefault {
+			defArmNode = an
+		} else if arm.Op == syntax.SelCancelled {
+			canArmNode = an
+		} else if nChan < 32 {
+			chanArms[nChan] = an
+			tryLbls[nChan] = freshLabel()
+			bodyLbls[nChan] = freshLabel()
+			nChan++
+		}
+	}
+
+	pollLbl := freshLabel()
+	afterChanLbl := freshLabel()
+	doneLbl := freshLabel()
+	defBodyLbl := freshLabel()
+	canBodyLbl := freshLabel()
+
+	// Shared scratch slots reused across poll iterations (zero stack growth in loop)
+	selMark := f.frameUsed
+	gotTmpOff := f.allocLocal(1, 1)
+	openTmpOff := f.allocLocal(1, 1)
+	errTmpOff := f.allocLocal(8, 8)
+	var startOff i64 = 0
+	var stepOff i64 = 0
+	if nChan >= 2 {
+		startOff = f.allocLocal(8, 8)
+		stepOff = f.allocLocal(8, 8)
+		miMovIR(8, i64(nChan), MRdi)
+		miCallRt("_fc_rt_select_rr")
+		miMovRF(8, MRax, startOff)
+	}
+
+	// Polling loop header (not pushed onto f.loops so break/continue target outer `for`!)
+	if defArmNode == 0 {
+		miLblFlag(pollLbl, 1)
+	} else {
+		miLbl(pollLbl)
+	}
+
+	if nChan == 1 {
+		f.emitSelectTryArm(chanArms[0], gotTmpOff, openTmpOff, errTmpOff, bodyLbls[0])
+	} else if nChan >= 2 {
+		miMovIF(8, 0, stepOff)
+		dispatchLbl := freshLabel()
+		nextStepLbl := freshLabel()
+		miLbl(dispatchLbl)
+		// idx = start + step; if idx >= nChan { idx -= nChan }
+		miMovFR(8, startOff, MRax)
+		miAluFR(0, 8, stepOff, MRax)
+		miAluIR(7, 8, i64(nChan), MRax)
+		noWrapLbl := freshLabel()
+		miJcc(MCCB, noWrapLbl)
+		miAluIR(5, 8, i64(nChan), MRax)
+		miLbl(noWrapLbl)
+		for i := u32(0); i < nChan; i++ {
+			miAluIR(7, 8, i64(i), MRax)
+			miJcc(MCCE, tryLbls[i])
+		}
+		miJmp(afterChanLbl)
+		for i := u32(0); i < nChan; i++ {
+			miLbl(tryLbls[i])
+			f.emitSelectTryArm(chanArms[i], gotTmpOff, openTmpOff, errTmpOff, bodyLbls[i])
+			miJmp(nextStepLbl)
+		}
+		miLbl(nextStepLbl)
+		miMovFR(8, stepOff, MRax)
+		miAluIR(0, 8, 1, MRax)
+		miMovRF(8, MRax, stepOff)
+		miAluIR(7, 8, i64(nChan), MRax)
+		miJcc(MCCB, dispatchLbl)
+	}
+
+	miLbl(afterChanLbl)
+	if canArmNode != 0 {
+		miCallRt("_fc_rt_ambient_err")
+		miTestRR(8, MRax, MRax)
+		miJcc(MCCNE, canBodyLbl)
+	}
+	if defArmNode != 0 {
+		miJmp(defBodyLbl)
+	} else {
+		if canArmNode == 0 {
+			// Respect enclosing timeout(...)/cancellation even without an explicit `cancelled` arm
+			miCallRt("_fc_rt_ambient_err")
+			miTestRR(8, MRax, MRax)
+			miJcc(MCCNE, doneLbl)
+		}
+		miCallRt("_fc_rt_fiber_yield")
+		if nChan >= 2 {
+			miMovFR(8, startOff, MRax)
+			miAluIR(0, 8, 1, MRax)
+			miAluIR(7, 8, i64(nChan), MRax)
+			rotOkLbl := freshLabel()
+			miJcc(MCCB, rotOkLbl)
+			miMovIR(8, 0, MRax)
+			miLbl(rotOkLbl)
+			miMovRF(8, MRax, startOff)
+		}
+		miJmp(pollLbl)
+	}
+
+	// Emit arm bodies outside the polling loop (break/continue naturally hit outer loop!)
+	for i := u32(0); i < nChan; i++ {
+		miLbl(bodyLbls[i])
+		f.emitStmt(syntax.Nodes[chanArms[i]].D)
+		f.emitNodeDrops(chanArms[i])
+		miJmp(doneLbl)
+	}
+	if canArmNode != 0 {
+		miLbl(canBodyLbl)
+		f.emitStmt(syntax.Nodes[canArmNode].D)
+		f.emitNodeDrops(canArmNode)
+		miJmp(doneLbl)
+	}
+	if defArmNode != 0 {
+		miLbl(defBodyLbl)
+		f.emitStmt(syntax.Nodes[defArmNode].D)
+		f.emitNodeDrops(defArmNode)
+	}
+
+	if defArmNode == 0 {
+		miLblFlag(doneLbl, 2)
+	} else {
+		miLbl(doneLbl)
+	}
+	f.rewindFrame(selMark)
 }
 
 func (f *FnGen) emitShortDecl(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
@@ -1669,6 +1916,13 @@ func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) decreases
 		f.emitMatchPatCheck(arm.A, scrutOff, st, su, bodyLbl, nextLbl)
 		miLbl(bodyLbl)
 		f.emitMatchPatBinds(arm.A, scrutOff, su)
+		if arm.C != 0 {
+			gmark := f.frameUsed
+			f.emitScalar(arm.C, types.TYBool)
+			f.rewindFrame(gmark)
+			miTestRR(1, MRax, MRax)
+			miJcc(MCCE, nextLbl)
+		}
 		if isExpr {
 			f.emitExprTo(arm.B, dstOff, wantTy)
 		} else {

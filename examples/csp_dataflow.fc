@@ -1,0 +1,97 @@
+// csp_dataflow.fc — Showcases FinCore's "Golden Zone" on Van Roy's paradigm map:
+//   1. Core logic (100% pure / Layer-2 Total): Discrete Synchronous Dataflow (`std/flow`)
+//      composed via `|>` and ADT `match` guards — zero GC, zero I/O, exact RAM bound.
+//   2. Concurrency shell: Object-Capability CSP (`NewFiberScope` + bounded `Chan[N, T]`
+//      + fair `select` + zero-alloc stack `chan.After` timer) — zero shared mutable state!
+package main with Stdio, Clock, Div
+
+import (
+	"std/chan"
+	"std/flow"
+)
+
+type SensorMsg enum {
+	Sample(i64)
+	Reset
+}
+
+func scaleMillivolts(raw i64) i64 {
+	return raw * 10
+}
+
+func main(io Stdio, clock Clock) error with Div {
+	var sensorCh chan.Chan[8, SensorMsg]
+	var alertCh chan.Chan[8, i64]
+
+	scope s := NewFiberScope(2, 4) {
+		pSensor := &sensorCh
+		pAlert := &alertCh
+
+		// Fiber 1: Sensor producer (pure message passing, zero shared mutable state)
+		_ = s.Go(func() with Div {
+			samples := [6]i64{3, 9, 12, 11, 13, 1}
+			for i := usize(0); i < len(samples); i++ {
+				_ = pSensor.Send(SensorMsg.Sample(samples[i]))
+				FiberYield()
+			}
+			pSensor.Close()
+		})
+
+		// Fiber 2: Pure Synchronous Dataflow Actor (`select` + `|>` + ADT `match` guards!)
+		_ = s.Go(func() with Div {
+			var win flow.WindowSum[3]
+			var schmitt flow.Hysteresis
+			schmitt.Init(40, 80, false)
+			var edge flow.RisingEdge
+
+			for {
+				select {
+					msg, ok := recv pSensor -> {
+						if !ok {
+							pAlert.Close()
+							break
+						}
+						match msg {
+							SensorMsg.Sample(raw) if raw > 0 -> {
+								mv := raw |> scaleMillivolts
+								triggered := mv |> win.StepAvg |> schmitt.Step |> edge.Step
+								if triggered {
+									_ = pAlert.Send(mv)
+								}
+							}
+							SensorMsg.Sample(_) -> {}
+							SensorMsg.Reset -> {
+								win.Reset()
+								edge.Reset()
+							}
+						}
+					}
+				}
+			}
+		})
+
+		// Main fiber: consume alerts via `select` with zero-alloc stack `chan.After` timeout!
+		alerts := u64(0)
+		var lastMv i64 = 0
+		tm := chan.After(clock, 500_000_000) // 500ms safety watchdog on stack
+		for {
+			select {
+				mv, ok := recv alertCh -> {
+					if !ok {
+						break
+					}
+					alerts++
+					lastMv = mv
+				}
+				_ := recv tm -> {
+					break
+				}
+			}
+		}
+
+		var buf [128]byte
+		n := formatTo(buf[:], "csp_dataflow: alerts=%d last_trigger_mv=%d\n", alerts, u64(lastMv))
+		_ = io.WriteStdout(buf[:n])
+	}
+	return nil
+}

@@ -1151,6 +1151,7 @@ func (p *Parser) parseStmtInner() u32 decreases(MaxParseDepth - p.depth) {
 		return p.parseScopeStmt()
 	}
 	// Contextual hermetic FFI / raw-memory boundary: `unsafe { ... }`
+	// Contextual CSP multiplex statement: `select { ... }`
 	if t.Kind == TKIdent && p.peek(1).Kind == TKLBrace {
 		if pool.SliceEq(pool.StrSlice(t.StrID), strBytes("unsafe")) {
 			_ = p.next()
@@ -1159,6 +1160,9 @@ func (p *Parser) parseStmtInner() u32 decreases(MaxParseDepth - p.depth) {
 			n := newNode(NKUnsafeBlock, p.FileID, t.Off)
 			Nodes[n].A = body
 			return n
+		}
+		if pool.SliceEq(pool.StrSlice(t.StrID), strBytes("select")) {
+			return p.parseSelectStmt()
 		}
 	}
 	// Contextual structured cancellation blocks: `timeout(dur) { ... }` and `shield(dur) { ... }`
@@ -1431,6 +1435,134 @@ func (p *Parser) parseMatchStmt() u32 decreases(MaxParseDepth - p.depth) {
 	return n
 }
 
+func (p *Parser) parseSelectStmt() u32 decreases(MaxParseDepth - p.depth) {
+	st := p.next() // 'select'
+	p.expect(TKLBrace, "expected '{' after select")
+	var arms [32]u32
+	na := usize(0)
+	var flags u16 = 0
+	for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
+		p.skipSemis()
+		if p.at(TKRBrace) || p.at(TKEof) {
+			break
+		}
+		before := p.pos
+		at := p.cur()
+		an := newNode(NKSelectArm, p.FileID, at.Off)
+
+		if at.Kind == TKIdent && pool.SliceEq(pool.StrSlice(at.StrID), strBytes("default")) && p.peek(1).Kind == TKArrow {
+			_ = p.next()
+			Nodes[an].Op = SelDefault
+			flags |= 1
+		} else if at.Kind == TKIdent && pool.SliceEq(pool.StrSlice(at.StrID), strBytes("cancelled")) && p.peek(1).Kind == TKArrow {
+			_ = p.next()
+			Nodes[an].Op = SelCancelled
+			flags |= 2
+		} else {
+			var binds [2]u32
+			nb := usize(0)
+			isBareOp := at.Kind == TKIdent &&
+				(pool.SliceEq(pool.StrSlice(at.StrID), strBytes("recv")) ||
+					pool.SliceEq(pool.StrSlice(at.StrID), strBytes("send"))) &&
+				p.peek(1).Kind != TKDefine && p.peek(1).Kind != TKComma
+			if !isBareOp {
+				b0t := p.expect(TKIdent, "expected binding name, 'recv', 'send', 'cancelled', or 'default' in select arm")
+				if b0t.StrID == KwBlank {
+					binds[0] = newNode(NKPatWild, p.FileID, b0t.Off)
+				} else {
+					bn0 := newNode(NKIdent, p.FileID, b0t.Off)
+					Nodes[bn0].A = b0t.StrID
+					binds[0] = bn0
+				}
+				nb = 1
+				if p.eat(TKComma) {
+					b1t := p.expect(TKIdent, "expected second binding name after ',' in select arm")
+					if b1t.StrID == KwBlank {
+						binds[1] = newNode(NKPatWild, p.FileID, b1t.Off)
+					} else {
+						bn1 := newNode(NKIdent, p.FileID, b1t.Off)
+						Nodes[bn1].A = b1t.StrID
+						binds[1] = bn1
+					}
+					nb = 2
+				}
+				p.expect(TKDefine, "expected ':=' after select arm binding")
+			}
+			opTok := p.expect(TKIdent, "expected 'recv' or 'send' in select arm")
+			if pool.SliceEq(pool.StrSlice(opTok.StrID), strBytes("recv")) {
+				Nodes[an].Op = SelRecv
+				saved := p.noLit
+				p.noLit = true
+				chExpr := p.parseExpr(1)
+				p.noLit = saved
+				sel := newNode(NKSelector, p.FileID, opTok.Off)
+				Nodes[sel].A = chExpr
+				Nodes[sel].B = pool.InternStr("TryRecv")
+				call := newNode(NKCall, p.FileID, opTok.Off)
+				Nodes[call].A = sel
+				Nodes[an].A = call
+			} else if pool.SliceEq(pool.StrSlice(opTok.StrID), strBytes("send")) {
+				Nodes[an].Op = SelSend
+				if nb > 1 {
+					p.syntaxErr("select send arm accepts at most 1 error binding")
+				}
+				saved := p.noLit
+				p.noLit = true
+				chExpr := p.parseExpr(1)
+				p.noLit = saved
+				p.expect(TKComma, "expected ',' and value expression in select send arm")
+				valExpr := p.parseExpr(1)
+				sel := newNode(NKSelector, p.FileID, opTok.Off)
+				Nodes[sel].A = chExpr
+				Nodes[sel].B = pool.InternStr("TrySend")
+				var argArr [1]u32
+				argArr[0] = valExpr
+				as, ac := pushList(argArr[:1])
+				call := newNode(NKCall, p.FileID, opTok.Off)
+				Nodes[call].A = sel
+				Nodes[call].B = as
+				Nodes[call].C = ac
+				Nodes[an].A = call
+			} else {
+				p.syntaxErr("expected 'recv' or 'send' in select arm")
+			}
+			if nb > 0 {
+				bs, bc := pushList(binds[:nb])
+				Nodes[an].B = bs
+				Nodes[an].C = bc
+			}
+		}
+
+		p.expect(TKArrow, "expected '->' in select arm")
+		var body u32
+		if p.at(TKLBrace) {
+			body = p.parseBlock()
+			if !p.eat(TKComma) {
+				p.expectSemi()
+			}
+		} else {
+			body = p.parseStmt()
+			_ = p.eat(TKComma)
+		}
+		Nodes[an].D = body
+		if na < len(arms) {
+			arms[na] = an
+			na++
+		}
+		if p.pos == before {
+			p.next()
+		}
+	}
+	p.expect(TKRBrace, "expected '}' after select")
+	p.expectSemi()
+	as, ac := pushList(arms[:na])
+	n := newNode(NKSelect, p.FileID, st.Off)
+	Nodes[n].Flags = flags
+	Nodes[n].A = as
+	Nodes[n].B = ac
+	return n
+}
+
 func (p *Parser) parseHandle(isExpr bool) u32 decreases(MaxParseDepth - p.depth) {
 	ht := p.expect(TKHandle, "expected 'handle'")
 	var kind u8 = NKHandleStmt
@@ -1529,6 +1661,13 @@ func (p *Parser) parseMatchArms(isExpr bool) (u32, u32) decreases(MaxParseDepth 
 		}
 		armOff := p.cur().Off
 		pat := p.parsePattern()
+		var guard u32 = 0
+		if p.eat(TKIf) {
+			saved := p.noLit
+			p.noLit = true
+			guard = p.parseExpr(1)
+			p.noLit = saved
+		}
 		p.expect(TKArrow, "expected '->' in match arm")
 		var body u32
 		if isExpr {
@@ -1548,6 +1687,7 @@ func (p *Parser) parseMatchArms(isExpr bool) (u32, u32) decreases(MaxParseDepth 
 		an := newNode(NKMatchArm, p.FileID, armOff)
 		Nodes[an].A = pat
 		Nodes[an].B = body
+		Nodes[an].C = guard
 		if na < len(arms) {
 			arms[na] = an
 			na++
@@ -1650,20 +1790,23 @@ func (p *Parser) parseSinglePattern() u32 decreases(MaxParseDepth - p.depth) {
 // Expressions (Pratt precedence climbing)
 
 func binPrec(k u8) u8 {
-	if k == TKLOr {
+	if k == TKPipe {
 		return 1
 	}
-	if k == TKLAnd {
+	if k == TKLOr {
 		return 2
 	}
-	if k == TKEql || k == TKNeq || k == TKLss || k == TKLeq || k == TKGtr || k == TKGeq {
+	if k == TKLAnd {
 		return 3
 	}
-	if k == TKAdd || k == TKSub || k == TKOr || k == TKXor {
+	if k == TKEql || k == TKNeq || k == TKLss || k == TKLeq || k == TKGtr || k == TKGeq {
 		return 4
 	}
-	if k == TKMul || k == TKQuo || k == TKRem || k == TKShl || k == TKShr || k == TKAnd {
+	if k == TKAdd || k == TKSub || k == TKOr || k == TKXor {
 		return 5
+	}
+	if k == TKMul || k == TKQuo || k == TKRem || k == TKShl || k == TKShr || k == TKAnd {
+		return 6
 	}
 	return 0
 }
@@ -1683,6 +1826,29 @@ func (p *Parser) parseExpr(minPrec u8) u32 decreases(MaxParseDepth - p.depth) {
 		}
 		opTok := p.next()
 		rhs := p.parseExpr(prec + 1)
+		if opTok.Kind == TKPipe {
+			// Dataflow pipe desugaring: `x |> f` -> `f(x)`, `x |> f(a, b)` -> `f(x, a, b)`
+			var args [32]u32
+			na := usize(0)
+			args[0] = lhs
+			na = 1
+			var funExpr u32 = rhs
+			if rhs != 0 && Nodes[rhs].Kind == NKCall {
+				funExpr = Nodes[rhs].A
+				rc := Nodes[rhs].C
+				for ai := u32(0); ai < rc && na < len(args); ai++ {
+					args[na] = ListPool[Nodes[rhs].B+ai]
+					na++
+				}
+			}
+			as, ac := pushList(args[:na])
+			cn := newNode(NKCall, p.FileID, opTok.Off)
+			Nodes[cn].A = funExpr
+			Nodes[cn].B = as
+			Nodes[cn].C = ac
+			lhs = cn
+			continue
+		}
 		bn := newNode(NKBinary, p.FileID, opTok.Off)
 		Nodes[bn].Op = opTok.Kind
 		Nodes[bn].A = lhs
