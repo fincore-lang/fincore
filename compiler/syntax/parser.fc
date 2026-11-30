@@ -1435,6 +1435,21 @@ func (p *Parser) parseMatchStmt() u32 decreases(MaxParseDepth - p.depth) {
 	return n
 }
 
+func (p *Parser) isSelectClauseStart() bool {
+	t := p.cur()
+	if t.Kind != TKIdent {
+		return false
+	}
+	sp := pool.StrSlice(t.StrID)
+	if pool.SliceEq(sp, strBytes("case")) {
+		return true
+	}
+	if pool.SliceEq(sp, strBytes("default")) && p.peek(1).Kind == TKColon {
+		return true
+	}
+	return false
+}
+
 func (p *Parser) parseSelectStmt() u32 decreases(MaxParseDepth - p.depth) {
 	st := p.next() // 'select'
 	p.expect(TKLBrace, "expected '{' after select")
@@ -1450,23 +1465,34 @@ func (p *Parser) parseSelectStmt() u32 decreases(MaxParseDepth - p.depth) {
 		at := p.cur()
 		an := newNode(NKSelectArm, p.FileID, at.Off)
 
-		if at.Kind == TKIdent && pool.SliceEq(pool.StrSlice(at.StrID), strBytes("default")) && p.peek(1).Kind == TKArrow {
+		if at.Kind == TKIdent && pool.SliceEq(pool.StrSlice(at.StrID), strBytes("default")) && p.peek(1).Kind == TKColon {
 			_ = p.next()
+			_ = p.next() // ':'
 			Nodes[an].Op = SelDefault
 			flags |= 1
-		} else if at.Kind == TKIdent && pool.SliceEq(pool.StrSlice(at.StrID), strBytes("cancelled")) && p.peek(1).Kind == TKArrow {
-			_ = p.next()
-			Nodes[an].Op = SelCancelled
-			flags |= 2
-		} else {
+		} else if at.Kind == TKIdent && pool.SliceEq(pool.StrSlice(at.StrID), strBytes("case")) {
+			caseTok := p.next()
 			var binds [2]u32
 			nb := usize(0)
-			isBareOp := at.Kind == TKIdent &&
-				(pool.SliceEq(pool.StrSlice(at.StrID), strBytes("recv")) ||
-					pool.SliceEq(pool.StrSlice(at.StrID), strBytes("send"))) &&
-				p.peek(1).Kind != TKDefine && p.peek(1).Kind != TKComma
-			if !isBareOp {
-				b0t := p.expect(TKIdent, "expected binding name, 'recv', 'send', 'cancelled', or 'default' in select arm")
+
+			if p.eat(TKLArrow) {
+				// `case <-ch:`
+				Nodes[an].Op = SelRecv
+				chExpr := p.parseExpr(1)
+				sel := newNode(NKSelector, p.FileID, caseTok.Off)
+				Nodes[sel].A = chExpr
+				Nodes[sel].B = pool.InternStr("TryRecv")
+				call := newNode(NKCall, p.FileID, caseTok.Off)
+				Nodes[call].A = sel
+				Nodes[an].A = call
+			} else if p.cur().Kind == TKIdent && pool.SliceEq(pool.StrSlice(p.cur().StrID), strBytes("cancelled")) && p.peek(1).Kind == TKColon {
+				// `case cancelled:`
+				_ = p.next()
+				Nodes[an].Op = SelCancelled
+				flags |= 2
+			} else if p.cur().Kind == TKIdent && (p.peek(1).Kind == TKDefine || p.peek(1).Kind == TKComma) {
+				// `case v := <-ch:`, `case v, ok := <-ch:`, or `case err := ch <- val:`
+				b0t := p.next()
 				if b0t.StrID == KwBlank {
 					binds[0] = newNode(NKPatWild, p.FileID, b0t.Off)
 				} else {
@@ -1476,7 +1502,7 @@ func (p *Parser) parseSelectStmt() u32 decreases(MaxParseDepth - p.depth) {
 				}
 				nb = 1
 				if p.eat(TKComma) {
-					b1t := p.expect(TKIdent, "expected second binding name after ',' in select arm")
+					b1t := p.expect(TKIdent, "expected second binding name after ',' in select case")
 					if b1t.StrID == KwBlank {
 						binds[1] = newNode(NKPatWild, p.FileID, b1t.Off)
 					} else {
@@ -1486,65 +1512,127 @@ func (p *Parser) parseSelectStmt() u32 decreases(MaxParseDepth - p.depth) {
 					}
 					nb = 2
 				}
-				p.expect(TKDefine, "expected ':=' after select arm binding")
-			}
-			opTok := p.expect(TKIdent, "expected 'recv' or 'send' in select arm")
-			if pool.SliceEq(pool.StrSlice(opTok.StrID), strBytes("recv")) {
-				Nodes[an].Op = SelRecv
-				saved := p.noLit
-				p.noLit = true
-				chExpr := p.parseExpr(1)
-				p.noLit = saved
-				sel := newNode(NKSelector, p.FileID, opTok.Off)
-				Nodes[sel].A = chExpr
-				Nodes[sel].B = pool.InternStr("TryRecv")
-				call := newNode(NKCall, p.FileID, opTok.Off)
-				Nodes[call].A = sel
-				Nodes[an].A = call
-			} else if pool.SliceEq(pool.StrSlice(opTok.StrID), strBytes("send")) {
-				Nodes[an].Op = SelSend
-				if nb > 1 {
-					p.syntaxErr("select send arm accepts at most 1 error binding")
+				p.expect(TKDefine, "expected ':=' in select case")
+				if p.eat(TKLArrow) {
+					// `case v := <-ch:` / `case v, ok := <-ch:`
+					Nodes[an].Op = SelRecv
+					chExpr := p.parseExpr(1)
+					sel := newNode(NKSelector, p.FileID, caseTok.Off)
+					Nodes[sel].A = chExpr
+					Nodes[sel].B = pool.InternStr("TryRecv")
+					call := newNode(NKCall, p.FileID, caseTok.Off)
+					Nodes[call].A = sel
+					Nodes[an].A = call
+				} else {
+					// `case err := ch <- val:`
+					Nodes[an].Op = SelSend
+					if nb > 1 {
+						p.syntaxErr("select send case accepts at most 1 error binding")
+					}
+					chExpr := p.parseExpr(1)
+					p.expect(TKLArrow, "expected '<-' in select send case")
+					valExpr := p.parseExpr(1)
+					sel := newNode(NKSelector, p.FileID, caseTok.Off)
+					Nodes[sel].A = chExpr
+					Nodes[sel].B = pool.InternStr("TrySend")
+					var argArr [1]u32
+					argArr[0] = valExpr
+					as, ac := pushList(argArr[:1])
+					call := newNode(NKCall, p.FileID, caseTok.Off)
+					Nodes[call].A = sel
+					Nodes[call].B = as
+					Nodes[call].C = ac
+					Nodes[an].A = call
 				}
-				saved := p.noLit
-				p.noLit = true
+			} else {
+				// `case ch <- val:`
+				Nodes[an].Op = SelSend
 				chExpr := p.parseExpr(1)
-				p.noLit = saved
-				p.expect(TKComma, "expected ',' and value expression in select send arm")
+				p.expect(TKLArrow, "expected '<-' in select send case")
 				valExpr := p.parseExpr(1)
-				sel := newNode(NKSelector, p.FileID, opTok.Off)
+				sel := newNode(NKSelector, p.FileID, caseTok.Off)
 				Nodes[sel].A = chExpr
 				Nodes[sel].B = pool.InternStr("TrySend")
 				var argArr [1]u32
 				argArr[0] = valExpr
 				as, ac := pushList(argArr[:1])
-				call := newNode(NKCall, p.FileID, opTok.Off)
+				call := newNode(NKCall, p.FileID, caseTok.Off)
 				Nodes[call].A = sel
 				Nodes[call].B = as
 				Nodes[call].C = ac
 				Nodes[an].A = call
-			} else {
-				p.syntaxErr("expected 'recv' or 'send' in select arm")
 			}
 			if nb > 0 {
 				bs, bc := pushList(binds[:nb])
 				Nodes[an].B = bs
 				Nodes[an].C = bc
 			}
+			p.expect(TKColon, "expected ':' after select case")
+		} else {
+			p.syntaxErr("expected 'case' or 'default:' in select")
+			p.next()
+			continue
 		}
 
-		p.expect(TKArrow, "expected '->' in select arm")
-		var body u32
-		if p.at(TKLBrace) {
-			body = p.parseBlock()
-			if !p.eat(TKComma) {
-				p.expectSemi()
+		// Parse Go-style clause body statements until next `case`, `default:`, or `}`
+		bn := newNode(NKBlock, p.FileID, p.cur().Off)
+		var stmts [256]u32
+		ns := usize(0)
+		for _slim := p.End - p.pos + 1; _slim > 0; _slim-- {
+			p.skipSemis()
+			if p.at(TKRBrace) || p.at(TKEof) || p.isSelectClauseStart() {
+				break
 			}
-		} else {
-			body = p.parseStmt()
-			_ = p.eat(TKComma)
+			sBefore := p.pos
+			if p.at(TKVar) {
+				var vds [16]u32
+				nv := p.parseVarDecls(vds[:], 0)
+				for di := usize(0); di < nv; di++ {
+					ds := newNode(NKDeclStmt, p.FileID, Nodes[vds[di]].Off)
+					Nodes[ds].A = vds[di]
+					if ns < len(stmts) {
+						stmts[ns] = ds
+						ns++
+					}
+				}
+			} else if p.at(TKConst) {
+				var cds [16]u32
+				nc := p.parseConstDecls(cds[:], 0)
+				for di := usize(0); di < nc; di++ {
+					ds := newNode(NKDeclStmt, p.FileID, Nodes[cds[di]].Off)
+					Nodes[ds].A = cds[di]
+					if ns < len(stmts) {
+						stmts[ns] = ds
+						ns++
+					}
+				}
+			} else if p.at(TKType) {
+				var tds [16]u32
+				nt := p.parseTypeDecls(tds[:], 0, 0)
+				for di := usize(0); di < nt; di++ {
+					ds := newNode(NKDeclStmt, p.FileID, Nodes[tds[di]].Off)
+					Nodes[ds].A = tds[di]
+					if ns < len(stmts) {
+						stmts[ns] = ds
+						ns++
+					}
+				}
+			} else {
+				stNode := p.parseStmt()
+				if stNode != 0 && ns < len(stmts) {
+					stmts[ns] = stNode
+					ns++
+				}
+			}
+			if p.pos == sBefore {
+				p.next()
+			}
 		}
-		Nodes[an].D = body
+		ss, sc := pushList(stmts[:ns])
+		Nodes[bn].A = ss
+		Nodes[bn].B = sc
+		Nodes[an].D = bn
+
 		if na < len(arms) {
 			arms[na] = an
 			na++
