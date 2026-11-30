@@ -1,0 +1,117 @@
+package tls
+
+import (
+	"std/testing"
+	"std/crypto/sha256"
+	"std/crypto/hkdf"
+	"std/crypto/x25519"
+)
+
+func TestTLS13RecordRoundTripBothCiphers(t *testing.T) {
+	var privC [32]byte
+	var privS [32]byte
+	for i := usize(0); i < 32; i++ {
+		privC[i] = byte(i + 1)
+		privS[i] = byte(i + 65)
+	}
+	pubC := x25519.ScalarBaseMult(privC[:])
+	pubS := x25519.ScalarBaseMult(privS[:])
+	sharedC := x25519.ScalarMult(privC[:], pubS[:])
+	sharedS := x25519.ScalarMult(privS[:], pubC[:])
+	t.Assert(hkdf.ConstantTimeEq(sharedC[:], sharedS[:]), "X25519 shared secret matches")
+
+	// Build & parse ClientHello + synthetic ServerHello
+	var ch [512]byte
+	chLen := BuildClientHello(ch[:], "api.anthropic.com", privC[:], privS[:], pubC[:])
+	t.Assert(chLen > 120 && ch[0] == HSClientHello, "ClientHello built")
+
+	var sh [128]byte
+	sh[0] = HSServerHello
+	sh[4] = 0x03
+	sh[5] = 0x03
+	// random (32 bytes at 6..38), session_id_len=0 at 38, cipher at 39..41, comp=0 at 41
+	putBE16(sh[:], 39, CipherChaCha20Poly1305)
+	// extensions at 42: total=46 (supported_versions 6 + key_share 40)
+	putBE16(sh[:], 42, 46)
+	// supported_versions (0x002b, len=2, 0x0304)
+	putBE16(sh[:], 44, 0x002b)
+	putBE16(sh[:], 46, 2)
+	putBE16(sh[:], 48, 0x0304)
+	// key_share (0x0033, len=36, x25519=0x001d, klen=32, pubS)
+	putBE16(sh[:], 50, 0x0033)
+	putBE16(sh[:], 52, 36)
+	putBE16(sh[:], 54, 0x001d)
+	putBE16(sh[:], 56, 32)
+	for i := usize(0); i < 32; i++ {
+		sh[58+i] = pubS[i]
+	}
+	putBE24(sh[:], 1, 86) // total = 90 bytes
+
+	shInfo, shOk := ParseServerHello(sh[:90])
+	t.Assert(shOk && shInfo.IsTLS13 && shInfo.HasKeyShare && !shInfo.IsRetryReq, "ServerHello parsed")
+	t.AssertEqUint(u64(shInfo.CipherSuite), u64(CipherChaCha20Poly1305), "cipher suite parsed")
+	t.Assert(hkdf.ConstantTimeEq(shInfo.PeerPub[:], pubS[:]), "peer X25519 key_share extracted")
+
+	// Derive TLS 1.3 handshake + application keys
+	tr := sha256.New()
+	tr.Write(ch[:chLen])
+	tr.Write(sh[:90])
+	h1 := tr.Sum()
+
+	var ks KeySchedule
+	ks.DeriveHandshake(sharedC[:], h1[:])
+	fin := ComputeFinishedVerifyData(ks.ServerHSTraffic[:], h1[:])
+	tr.Write(fin[:])
+	h2 := tr.Sum()
+	ks.DeriveApplication(h2[:])
+
+	// Test record Seal + Open for BOTH ChaCha20-Poly1305 (0x1303) and AES-128-GCM (0x1301)
+	msg := strView("GET / HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n")
+	var wire [256]byte
+	var scratch [256]byte
+	var dec [256]byte
+
+	ciphers := [2]u16{CipherChaCha20Poly1305, CipherAES128GCM}
+	for ci := usize(0); ci < 2; ci++ {
+		cs := ciphers[ci]
+		tx := DeriveTrafficKeys(ks.ClientAppTraffic[:], cs)
+		rx := DeriveTrafficKeys(ks.ClientAppTraffic[:], cs)
+		wn := SealRecord(wire[:], scratch[:], cs, &tx, RecAppData, msg)
+		t.AssertEqUint(u64(wn), u64(5+len(msg)+1+16), "encrypted record length")
+		dn, itype, ok := OpenRecord(dec[:], cs, &rx, wire[:5], wire[5:wn])
+		t.Assert(ok && itype == RecAppData && dn == len(msg), "decrypted record matches")
+		t.Assert(hkdf.ConstantTimeEq(dec[:dn], msg), "decrypted payload matches")
+	}
+}
+
+func TestDNSWireQueryAndParse(t *testing.T) {
+	var q [128]byte
+	qn := BuildDNSQuery(q[:], 0x1234, "example.com")
+	t.AssertEqUint(u64(qn), 29, "DNS query length for example.com")
+
+	// Synthetic DNS reply: header(12) + question(17) + compressed pointer answer(16) -> 93.184.216.34
+	var r [128]byte
+	for i := usize(0); i < qn; i++ {
+		r[i] = q[i]
+	}
+	putBE16(r[:], 2, 0x8180) // response
+	putBE16(r[:], 6, 1)      // ANCOUNT = 1
+	p := qn
+	r[p+0] = 0xc0
+	r[p+1] = 0x0c // pointer to offset 12
+	putBE16(r[:], p+2, 1) // A
+	putBE16(r[:], p+4, 1) // IN
+	putBE16(r[:], p+6, 0)
+	putBE16(r[:], p+8, 300) // TTL
+	putBE16(r[:], p+10, 4)  // RDLENGTH=4
+	r[p+12] = 93
+	r[p+13] = 184
+	r[p+14] = 216
+	r[p+15] = 34
+	ip, ok := ParseDNSAnswerA(r[:p+16], 0x1234)
+	t.Assert(ok, "DNS A record parsed")
+	t.AssertEqUint(u64(ip[0]), 93, "ip[0]")
+	t.AssertEqUint(u64(ip[1]), 184, "ip[1]")
+	t.AssertEqUint(u64(ip[2]), 216, "ip[2]")
+	t.AssertEqUint(u64(ip[3]), 34, "ip[3]")
+}

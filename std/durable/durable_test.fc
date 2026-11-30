@@ -1,0 +1,328 @@
+package durable
+
+import "std/testing"
+
+// Deterministic workflow: ONLY declares `with Durable` (zero Clock/Net/FS/Exec/Unsafe/Div!).
+func paymentWorkflow(orderID u64, amount u64) u64 with Durable {
+	ts := NowNs()
+	nonce := RandU64("idempotency_nonce")
+	txID := StepU64("charge_card", orderID*1000+amount)
+	var receipt [32]byte
+	rn := StepBytes("emit_receipt", strView("ok"), receipt[:])
+	SleepMs(5000)
+	approval := AwaitSignal("fraud_review")
+	return (ts / 1000) + (nonce % 100) + txID + u64(rn) + approval
+}
+
+// Agent-style multi-step workflow for testing Pi/Golem-style time-travel branching.
+func agentPlanWorkflow(promptID u64) u64 with Durable {
+	plan := StepU64("plan", promptID)
+	code := StepU64("generate_code", plan)
+	score := StepU64("run_tests", code)
+	return plan*100 + code*10 + score
+}
+
+func TestDurableCrashRecoveryReplay(t *testing.T) {
+	var j Journal[64, 1024]
+	var cur Cursor[64]
+	j.Reset()
+	j.StartReplay(&cur, 0)
+
+	var chargeCalls u64 = 0
+	var receiptCalls u64 = 0
+	var vClock u64 = 1_000_000
+	var vRand u64 = 42
+	signalReady := false
+	var signalVal u64 = 777
+
+	// Attempt 1: runs steps 1..4, sleeps, then SUSPENDS at AwaitSignal (simulating crash/wait!)
+	var out1 u64 = 0
+	handle {
+		out1 = paymentWorkflow(7, 250)
+	} with Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j.NextReplayU64(&cur, EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				chargeCalls++
+				res := inp + 9000
+				_ = j.CommitU64(&cur, EntryStepU64, key, res)
+				resume(res)
+			}
+		}
+		stepBytes(key, inp, out) -> {
+			_ = inp
+			if n, ok := j.NextReplayBytes(&cur, EntryStepBytes, key, out); ok {
+				resume(n)
+			} else {
+				receiptCalls++
+				msg := strView("RCPT#7")
+				for i := usize(0); i < len(msg) && i < len(out); i++ {
+					out[i] = msg[i]
+				}
+				_ = j.CommitBytes(&cur, EntryStepBytes, key, msg)
+				resume(len(msg))
+			}
+		}
+		nowNs() -> {
+			if v, ok := j.NextReplayU64(&cur, EntryNow, "now"); ok {
+				resume(v)
+			} else {
+				_ = j.CommitU64(&cur, EntryNow, "now", vClock)
+				resume(vClock)
+			}
+		}
+		randU64(label) -> {
+			if v, ok := j.NextReplayU64(&cur, EntryRand, label); ok {
+				resume(v)
+			} else {
+				_ = j.CommitU64(&cur, EntryRand, label, vRand)
+				resume(vRand)
+			}
+		}
+		sleepMs(ms) -> {
+			if _, ok := j.NextReplayU64(&cur, EntrySleep, "sleep"); ok {
+				resume()
+			} else {
+				vClock += ms * 1_000_000
+				_ = j.CommitU64(&cur, EntrySleep, "sleep", ms)
+				resume()
+			}
+		}
+		awaitSignal(name) -> {
+			if v, ok := j.NextReplayU64(&cur, EntrySignal, name); ok {
+				resume(v)
+			} else if signalReady {
+				_ = j.CommitU64(&cur, EntrySignal, name, signalVal)
+				resume(signalVal)
+			} else {
+				// Suspend cleanly by omitting resume()!
+				cur.Suspend(SuspendSignal, HashKey(name))
+			}
+		}
+	}
+
+	t.Assert(cur.Suspended, "attempt 1 suspended on missing signal")
+	t.AssertEqUint(u64(cur.SuspendReason), u64(SuspendSignal), "suspend reason is SuspendSignal")
+	t.AssertEqUint(out1, 0, "suspended workflow did not complete yet")
+	t.AssertEqUint(chargeCalls, 1, "charge executed exactly once before crash")
+	t.AssertEqUint(receiptCalls, 1, "receipt executed exactly once before crash")
+	t.AssertEqUint(u64(j.Count), 5, "5 journal entries committed before suspend")
+
+	// Serialize WAL and append torn/corrupted trailing bytes (simulating mid-write crash!)
+	var walBuf [4096]byte
+	wn := j.EncodeWAL(walBuf[:])
+	t.Assert(wn > 100, "WAL encoded")
+	walBuf[wn] = 0xDE
+	walBuf[wn+1] = 0xAD
+	walBuf[wn+2] = 0xBE
+	walBuf[wn+3] = 0xEF
+
+	// Recover into a brand-new Journal instance (simulating fresh process after restart)
+	var j2 Journal[64, 1024]
+	recCnt, decOk := j2.DecodeWAL(walBuf[:wn+4])
+	t.Assert(decOk, "DecodeWAL header valid")
+	t.AssertEqUint(u64(recCnt), 5, "DecodeWAL recovered all 5 intact entries and dropped torn tail")
+
+	// Attempt 2: signal arrives; replay steps 1..5 from WAL with ZERO duplicate side effects!
+	signalReady = true
+	vClock = 999_999_999 // different wall clock after restart -> MUST NOT affect replayed ts!
+	vRand = 999          // different RNG after restart -> MUST NOT affect replayed nonce!
+	j2.StartReplay(&cur, j2.HeadSeq)
+
+	var out2 u64 = 0
+	handle {
+		out2 = paymentWorkflow(7, 250)
+	} with Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j2.NextReplayU64(&cur, EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				chargeCalls++
+				res := inp + 9000
+				_ = j2.CommitU64(&cur, EntryStepU64, key, res)
+				resume(res)
+			}
+		}
+		stepBytes(key, inp, out) -> {
+			_ = inp
+			if n, ok := j2.NextReplayBytes(&cur, EntryStepBytes, key, out); ok {
+				resume(n)
+			} else {
+				receiptCalls++
+				_ = j2.CommitBytes(&cur, EntryStepBytes, key, strView("DUP"))
+				resume(3)
+			}
+		}
+		nowNs() -> {
+			if v, ok := j2.NextReplayU64(&cur, EntryNow, "now"); ok {
+				resume(v)
+			} else {
+				_ = j2.CommitU64(&cur, EntryNow, "now", vClock)
+				resume(vClock)
+			}
+		}
+		randU64(label) -> {
+			if v, ok := j2.NextReplayU64(&cur, EntryRand, label); ok {
+				resume(v)
+			} else {
+				_ = j2.CommitU64(&cur, EntryRand, label, vRand)
+				resume(vRand)
+			}
+		}
+		sleepMs(ms) -> {
+			if _, ok := j2.NextReplayU64(&cur, EntrySleep, "sleep"); ok {
+				resume()
+			} else {
+				_ = j2.CommitU64(&cur, EntrySleep, "sleep", ms)
+				resume()
+			}
+		}
+		awaitSignal(name) -> {
+			if v, ok := j2.NextReplayU64(&cur, EntrySignal, name); ok {
+				resume(v)
+			} else {
+				_ = j2.CommitU64(&cur, EntrySignal, name, signalVal)
+				resume(signalVal)
+			}
+		}
+	}
+
+	t.Assert(!cur.Suspended && !cur.Diverged, "attempt 2 completed without divergence")
+	t.AssertEqUint(cur.ReplayHits, 5, "all 5 prior steps served from WAL replay")
+	t.AssertEqUint(cur.LiveExecs, 1, "only the newly arrived signal committed live")
+	t.AssertEqUint(chargeCalls, 1, "charge was NOT re-executed on replay")
+	t.AssertEqUint(receiptCalls, 1, "receipt was NOT re-executed on replay")
+	// Expected: (1_000_000/1000=1000) + (42%100=42) + (7250+9000=16250) + 6 + 777 = 18075
+	t.AssertEqUint(out2, 18075, "replayed workflow result matches original virtual clock & nonce")
+}
+
+func TestDurableTimeTravelFork(t *testing.T) {
+	var j Journal[32, 256]
+	var cur Cursor[32]
+	j.Reset()
+	j.StartReplay(&cur, 0)
+
+	// Branch A (Model 1): plan=3, code=5, score=2 -> 352
+	var modelBias u64 = 1
+	var resA u64 = 0
+	handle {
+		resA = agentPlanWorkflow(2)
+	} with Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j.NextReplayU64(&cur, EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				val := inp + modelBias
+				_ = j.CommitU64(&cur, EntryStepU64, key, val)
+				resume(val)
+			}
+		}
+		stepBytes(key, inp, out) -> { _ = key; _ = inp; _ = out; resume(0) }
+		nowNs() -> { resume(0) }
+		randU64(label) -> { _ = label; resume(0) }
+		sleepMs(ms) -> { _ = ms; resume() }
+		awaitSignal(name) -> { _ = name; resume(0) }
+	}
+	branchAHead := j.HeadSeq
+	t.AssertEqUint(resA, 345, "branch A: plan=3, code=4, score=5 -> 345")
+	t.AssertEqUint(u64(branchAHead), 3, "branch A has 3 entries")
+
+	// Time-travel fork at entry #1 (reuse `plan=3`, re-run `generate_code` & `run_tests` with Model 2!)
+	j.ForkAt(&cur, 1)
+	modelBias = 2
+	var resB u64 = 0
+	handle {
+		resB = agentPlanWorkflow(2)
+	} with Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j.NextReplayU64(&cur, EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				val := inp + modelBias
+				_ = j.CommitU64(&cur, EntryStepU64, key, val)
+				resume(val)
+			}
+		}
+		stepBytes(key, inp, out) -> { _ = key; _ = inp; _ = out; resume(0) }
+		nowNs() -> { resume(0) }
+		randU64(label) -> { _ = label; resume(0) }
+		sleepMs(ms) -> { _ = ms; resume() }
+		awaitSignal(name) -> { _ = name; resume(0) }
+	}
+	branchBHead := j.HeadSeq
+	t.AssertEqUint(cur.ReplayHits, 1, "fork replayed shared ancestor step #1")
+	t.AssertEqUint(cur.LiveExecs, 2, "fork executed 2 new child steps")
+	t.AssertEqUint(resB, 357, "branch B: plan=3, code=5, score=7 -> 357")
+	t.AssertEqUint(u64(j.Entries[3].ParentSeq), 1, "branch B step #4 links back to shared ancestor #1")
+
+	// Replaying Branch A STILL yields 345 (old branch preserved in tree!)
+	j.StartReplay(&cur, branchAHead)
+	var replayA u64 = 0
+	handle {
+		replayA = agentPlanWorkflow(2)
+	} with Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j.NextReplayU64(&cur, EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				resume(9999)
+			}
+		}
+		stepBytes(key, inp, out) -> { _ = key; _ = inp; _ = out; resume(0) }
+		nowNs() -> { resume(0) }
+		randU64(label) -> { _ = label; resume(0) }
+		sleepMs(ms) -> { _ = ms; resume() }
+		awaitSignal(name) -> { _ = name; resume(0) }
+	}
+	t.AssertEqUint(replayA, 345, "original branch A replays intact")
+	t.AssertEqUint(cur.ReplayHits, 3, "all 3 entries replayed from branch A")
+
+	// Verify divergence detection if step key changes during replay
+	j.StartReplay(&cur, branchBHead)
+	_, okBad := j.NextReplayU64(&cur, EntryStepU64, "wrong_key")
+	t.Assert(!okBad && cur.Diverged, "mismatched replay key triggers Diverged flag")
+}
+
+func TestDurableStreamExactlyOnce(t *testing.T) {
+	var topic TopicLog[32, 512]
+	var store StateStore[16]
+	topic.Reset()
+	store.Reset()
+
+	// Produce 6 events across 2 partitions
+	_, _ = topic.Append(0, 100, strView("alice"), strView(""), 10)
+	_, _ = topic.Append(0, 200, strView("bob"), strView(""), 25)
+	_, _ = topic.Append(1, 300, strView("alice"), strView(""), 15)
+	_, _ = topic.Append(0, 400, strView("alice"), strView(""), 5)
+	_, _ = topic.Append(1, 500, strView("carol"), strView(""), 40)
+	_, _ = topic.Append(1, 600, strView("bob"), strView(""), 5)
+
+	// Process first 3 records (p0: 0,1 and p1: 0), then checkpoint and CRASH!
+	for i := usize(0); i < 3; i++ {
+		t.Assert(store.ApplyAdd(topic.Recs[i]), "apply first batch")
+	}
+	var chkBuf [2048]byte
+	cn := store.EncodeCheckpoint(chkBuf[:])
+	t.Assert(cn > 0, "checkpoint encoded")
+
+	// Crash & restore into fresh StateStore
+	var store2 StateStore[16]
+	t.Assert(store2.DecodeCheckpoint(chkBuf[:cn]), "checkpoint decoded cleanly")
+	t.AssertEqUint(store2.CommittedOffsets[0], 2, "partition 0 offset restored to 2")
+	t.AssertEqUint(store2.CommittedOffsets[1], 1, "partition 1 offset restored to 1")
+
+	// Re-deliver ALL 6 records from offset 0 (at-least-once broker delivery -> exactly-once state!)
+	for i := usize(0); i < topic.Count; i++ {
+		t.Assert(store2.ApplyAdd(topic.Recs[i]), "idempotent apply on redelivery")
+	}
+
+	alice, okA := store2.Get(strView("alice"))
+	bob, okB := store2.Get(strView("bob"))
+	carol, okC := store2.Get(strView("carol"))
+	t.Assert(okA && okB && okC, "all keys present")
+	t.AssertEqUint(alice, 30, "alice = 10 + 15 + 5 (zero double-counting!)")
+	t.AssertEqUint(bob, 30, "bob = 25 + 5")
+	t.AssertEqUint(carol, 40, "carol = 40")
+	t.AssertEqUint(store2.ProcessedEvents, 6, "exact processed event count = 6")
+}

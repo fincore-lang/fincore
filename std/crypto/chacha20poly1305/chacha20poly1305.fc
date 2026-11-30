@@ -1,0 +1,354 @@
+// Package chacha20poly1305 implements RFC 8439 ChaCha20, Poly1305, and the
+// AEAD_CHACHA20_POLY1305 authenticated cipher in 100% pure, Layer-2 Total,
+// zero-GC, constant-time FinCore.
+package chacha20poly1305 pure
+
+const (
+	KeySize   usize = 32
+	NonceSize usize = 12
+	TagSize   usize = 16
+)
+
+func rotl32(v u32, n u32) u32 {
+	return (v << n) | (v >> (32 - n))
+}
+
+func getLE32(b const []byte, off usize) u32 {
+	return u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
+}
+
+func putLE32(dst []byte, off usize, v u32) {
+	dst[off+0] = byte(v & 0xff)
+	dst[off+1] = byte((v >> 8) & 0xff)
+	dst[off+2] = byte((v >> 16) & 0xff)
+	dst[off+3] = byte((v >> 24) & 0xff)
+}
+
+func putLE64(dst []byte, off usize, v u64) {
+	putLE32(dst, off, u32(v&0xffffffff))
+	putLE32(dst, off+4, u32(v>>32))
+}
+
+func qround(s *[16]u32, a usize, b usize, c usize, d usize) {
+	s[a] += s[b]
+	s[d] = rotl32(s[d]^s[a], 16)
+	s[c] += s[d]
+	s[b] = rotl32(s[b]^s[c], 12)
+	s[a] += s[b]
+	s[d] = rotl32(s[d]^s[a], 8)
+	s[c] += s[d]
+	s[b] = rotl32(s[b]^s[c], 7)
+}
+
+// ChaCha20Block computes one 64-byte RFC 8439 ChaCha20 keystream block.
+func ChaCha20Block(key const []byte, counter u32, nonce const []byte) [64]byte {
+	var init [16]u32
+	init[0] = 0x61707865
+	init[1] = 0x3320646e
+	init[2] = 0x79622d32
+	init[3] = 0x6b206574
+	for i := usize(0); i < 8; i++ {
+		init[4+i] = getLE32(key, i*4)
+	}
+	init[12] = counter
+	init[13] = getLE32(nonce, 0)
+	init[14] = getLE32(nonce, 4)
+	init[15] = getLE32(nonce, 8)
+
+	w := init
+	for r := usize(0); r < 10; r++ {
+		qround(&w, 0, 4, 8, 12)
+		qround(&w, 1, 5, 9, 13)
+		qround(&w, 2, 6, 10, 14)
+		qround(&w, 3, 7, 11, 15)
+		qround(&w, 0, 5, 10, 15)
+		qround(&w, 1, 6, 11, 12)
+		qround(&w, 2, 7, 8, 13)
+		qround(&w, 3, 4, 9, 14)
+	}
+	var out [64]byte
+	for i := usize(0); i < 16; i++ {
+		putLE32(out[:], i*4, w[i]+init[i])
+	}
+	return out
+}
+
+// ChaCha20XOR XORs `src` with the ChaCha20 keystream starting at `counter`, writing to `dst`.
+func ChaCha20XOR(dst []byte, src const []byte, key const []byte, counter u32, nonce const []byte) {
+	n := len(src)
+	if len(dst) < n {
+		n = len(dst)
+	}
+	pos := usize(0)
+	ctr := counter
+	for step := usize(0); step < n; step++ {
+		if pos >= n {
+			break
+		}
+		blk := ChaCha20Block(key, ctr, nonce)
+		ctr++
+		rem := n - pos
+		if rem > 64 {
+			rem = 64
+		}
+		for i := usize(0); i < rem; i++ {
+			dst[pos+i] = src[pos+i] ^ blk[i]
+		}
+		pos += rem
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Poly1305 (RFC 8439 §2.5) — 5x26-bit Donna representation in u64 (constant-time)
+
+type Poly1305 struct {
+	r   [5]u64
+	h   [5]u64
+	pad [4]u32
+	buf [16]byte
+	bl  usize
+}
+
+func NewPoly1305(key const []byte) Poly1305 {
+	var p Poly1305
+	t0 := u64(getLE32(key, 0))
+	t1 := u64(getLE32(key, 4))
+	t2 := u64(getLE32(key, 8))
+	t3 := u64(getLE32(key, 12))
+
+	p.r[0] = t0 & 0x3ffffff
+	p.r[1] = ((t0 >> 26) | (t1 << 6)) & 0x3ffff03
+	p.r[2] = ((t1 >> 20) | (t2 << 12)) & 0x3ffc0ff
+	p.r[3] = ((t2 >> 14) | (t3 << 18)) & 0x3f03fff
+	p.r[4] = (t3 >> 8) & 0x00fffff
+
+	p.pad[0] = getLE32(key, 16)
+	p.pad[1] = getLE32(key, 20)
+	p.pad[2] = getLE32(key, 24)
+	p.pad[3] = getLE32(key, 28)
+	return p
+}
+
+func (p *Poly1305) block(blk const []byte, hibit u64) {
+	r0 := p.r[0]
+	r1 := p.r[1]
+	r2 := p.r[2]
+	r3 := p.r[3]
+	r4 := p.r[4]
+
+	s1 := r1 * 5
+	s2 := r2 * 5
+	s3 := r3 * 5
+	s4 := r4 * 5
+
+	t0 := u64(getLE32(blk, 0))
+	t1 := u64(getLE32(blk, 4))
+	t2 := u64(getLE32(blk, 8))
+	t3 := u64(getLE32(blk, 12))
+
+	h0 := p.h[0] + (t0 & 0x3ffffff)
+	h1 := p.h[1] + (((t0 >> 26) | (t1 << 6)) & 0x3ffffff)
+	h2 := p.h[2] + (((t1 >> 20) | (t2 << 12)) & 0x3ffffff)
+	h3 := p.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x3ffffff)
+	h4 := p.h[4] + (t3 >> 8) + hibit
+
+	d0 := h0*r0 + h1*s4 + h2*s3 + h3*s2 + h4*s1
+	d1 := h0*r1 + h1*r0 + h2*s4 + h3*s3 + h4*s2
+	d2 := h0*r2 + h1*r1 + h2*r0 + h3*s4 + h4*s3
+	d3 := h0*r3 + h1*r2 + h2*r1 + h3*r0 + h4*s4
+	d4 := h0*r4 + h1*r3 + h2*r2 + h3*r1 + h4*r0
+
+	c := d0 >> 26
+	h0 = d0 & 0x3ffffff
+	d1 += c
+	c = d1 >> 26
+	h1 = d1 & 0x3ffffff
+	d2 += c
+	c = d2 >> 26
+	h2 = d2 & 0x3ffffff
+	d3 += c
+	c = d3 >> 26
+	h3 = d3 & 0x3ffffff
+	d4 += c
+	c = d4 >> 26
+	h4 = d4 & 0x3ffffff
+	h0 += c * 5
+	c = h0 >> 26
+	h0 = h0 & 0x3ffffff
+	h1 += c
+
+	p.h[0] = h0
+	p.h[1] = h1
+	p.h[2] = h2
+	p.h[3] = h3
+	p.h[4] = h4
+}
+
+func (p *Poly1305) Update(msg const []byte) {
+	pos := usize(0)
+	n := len(msg)
+	if p.bl > 0 {
+		for step := usize(0); step < 16; step++ {
+			if pos >= n || p.bl >= 16 {
+				break
+			}
+			p.buf[p.bl] = msg[pos]
+			p.bl++
+			pos++
+		}
+		if p.bl == 16 {
+			p.block(p.buf[:], u64(1)<<24)
+			p.bl = 0
+		}
+	}
+	for step := usize(0); step < n; step++ {
+		if pos+16 > n {
+			break
+		}
+		p.block(msg[pos:pos+16], u64(1)<<24)
+		pos += 16
+	}
+	for step := usize(0); step < 16; step++ {
+		if pos >= n {
+			break
+		}
+		p.buf[p.bl] = msg[pos]
+		p.bl++
+		pos++
+	}
+}
+
+func (p *Poly1305) PadZero16() {
+	if p.bl == 0 {
+		return
+	}
+	var zeros [16]byte
+	p.Update(zeros[:16-p.bl])
+}
+
+func (p *Poly1305) Sum() [16]byte {
+	tmp := *p
+	if tmp.bl > 0 {
+		tmp.buf[tmp.bl] = 1
+		for i := tmp.bl + 1; i < 16; i++ {
+			tmp.buf[i] = 0
+		}
+		tmp.block(tmp.buf[:], 0)
+	}
+
+	h0 := tmp.h[0]
+	h1 := tmp.h[1]
+	h2 := tmp.h[2]
+	h3 := tmp.h[3]
+	h4 := tmp.h[4]
+
+	c := h1 >> 26
+	h1 &= 0x3ffffff
+	h2 += c
+	c = h2 >> 26
+	h2 &= 0x3ffffff
+	h3 += c
+	c = h3 >> 26
+	h3 &= 0x3ffffff
+	h4 += c
+	c = h4 >> 26
+	h4 &= 0x3ffffff
+	h0 += c * 5
+	c = h0 >> 26
+	h0 &= 0x3ffffff
+	h1 += c
+
+	// Compute g = h + 5 - 2^130
+	g0 := h0 + 5
+	c = g0 >> 26
+	g0 &= 0x3ffffff
+	g1 := h1 + c
+	c = g1 >> 26
+	g1 &= 0x3ffffff
+	g2 := h2 + c
+	c = g2 >> 26
+	g2 &= 0x3ffffff
+	g3 := h3 + c
+	c = g3 >> 26
+	g3 &= 0x3ffffff
+	g4 := (h4 + c) - (u64(1) << 26)
+
+	// Constant-time select: if g4 < 2^63 (no underflow), use g, else h.
+	mask := (g4 >> 63) - 1
+	nmask := ^mask
+	h0 = (h0 & nmask) | (g0 & mask)
+	h1 = (h1 & nmask) | (g1 & mask)
+	h2 = (h2 & nmask) | (g2 & mask)
+	h3 = (h3 & nmask) | (g3 & mask)
+	h4 = (h4 & nmask) | (g4 & mask)
+
+	f0 := (h0 | (h1 << 26)) & 0xffffffff
+	f1 := ((h1 >> 6) | (h2 << 20)) & 0xffffffff
+	f2 := ((h2 >> 12) | (h3 << 14)) & 0xffffffff
+	f3 := ((h3 >> 18) | (h4 << 8)) & 0xffffffff
+
+	f0 += u64(tmp.pad[0])
+	f1 += u64(tmp.pad[1]) + (f0 >> 32)
+	f2 += u64(tmp.pad[2]) + (f1 >> 32)
+	f3 += u64(tmp.pad[3]) + (f2 >> 32)
+
+	var tag [16]byte
+	putLE32(tag[:], 0, u32(f0&0xffffffff))
+	putLE32(tag[:], 4, u32(f1&0xffffffff))
+	putLE32(tag[:], 8, u32(f2&0xffffffff))
+	putLE32(tag[:], 12, u32(f3&0xffffffff))
+	return tag
+}
+
+func computeAEADTag(key const []byte, nonce const []byte, aad const []byte, ct const []byte) [16]byte {
+	otk := ChaCha20Block(key, 0, nonce)
+	poly := NewPoly1305(otk[:32])
+	poly.Update(aad)
+	poly.PadZero16()
+	poly.Update(ct)
+	poly.PadZero16()
+	var lens [16]byte
+	putLE64(lens[:], 0, u64(len(aad)))
+	putLE64(lens[:], 8, u64(len(ct)))
+	poly.Update(lens[:])
+	return poly.Sum()
+}
+
+// Seal encrypts `plaintext` with AEAD_CHACHA20_POLY1305 into `dst` (must have len >= len(plaintext)+16).
+// Returns total bytes written (`len(plaintext) + 16`), or 0 on invalid arguments.
+func Seal(dst []byte, key const []byte, nonce const []byte, plaintext const []byte, aad const []byte) usize {
+	if len(key) != KeySize || len(nonce) != NonceSize || len(dst) < len(plaintext)+TagSize {
+		return 0
+	}
+	ChaCha20XOR(dst[:len(plaintext)], plaintext, key, 1, nonce)
+	tag := computeAEADTag(key, nonce, aad, dst[:len(plaintext)])
+	for i := usize(0); i < TagSize; i++ {
+		dst[len(plaintext)+i] = tag[i]
+	}
+	return len(plaintext) + TagSize
+}
+
+// Open verifies the 16-byte authentication tag in constant time and decrypts
+// `ciphertextAndTag` into `dst` (must have len >= len(ciphertextAndTag)-16).
+// Returns `(plaintextLen, true)` on authentic message, or `(0, false)` on tamper.
+func Open(dst []byte, key const []byte, nonce const []byte, ciphertextAndTag const []byte, aad const []byte) (usize, bool) {
+	if len(key) != KeySize || len(nonce) != NonceSize || len(ciphertextAndTag) < TagSize {
+		return 0, false
+	}
+	ctLen := len(ciphertextAndTag) - TagSize
+	if len(dst) < ctLen {
+		return 0, false
+	}
+	ct := ciphertextAndTag[:ctLen]
+	givenTag := ciphertextAndTag[ctLen:]
+	wantTag := computeAEADTag(key, nonce, aad, ct)
+	var diff byte = 0
+	for i := usize(0); i < TagSize; i++ {
+		diff |= givenTag[i] ^ wantTag[i]
+	}
+	if diff != 0 {
+		return 0, false
+	}
+	ChaCha20XOR(dst[:ctLen], ct, key, 1, nonce)
+	return ctLen, true
+}

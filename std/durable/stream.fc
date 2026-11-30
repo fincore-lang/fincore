@@ -1,0 +1,274 @@
+// Kafka-Streams-style partitioned append-only event log (`TopicLog`) and
+// deterministic materialized KV state store (`StateStore`) with atomic
+// state+offset checkpointing (exactly-once processing semantics, zero GC).
+package durable with FS, Durable
+
+const MaxStreamPartitions usize = 16
+
+type StreamRec struct {
+	Partition   u16
+	Offset      u64
+	TimestampNs u64
+	KeyHash     u64
+	KeyOff      u32
+	KeyLen      u32
+	ValOff      u32
+	ValLen      u32
+	ValU64      u64
+}
+
+// TopicLog[MaxRecs, MaxBuf] is a bounded, zero-GC partitioned event log.
+type TopicLog[MaxRecs usize, MaxBuf usize] struct {
+	Recs        [MaxRecs]StreamRec
+	Count       usize
+	Buf         [MaxBuf]byte
+	BufUsed     usize
+	NextOffsets [MaxStreamPartitions]u64
+	Overflow    bool
+}
+
+func (t *TopicLog[MaxRecs, MaxBuf]) Reset() {
+	t.Count = 0
+	t.BufUsed = 0
+	t.Overflow = false
+	for p := usize(0); p < MaxStreamPartitions; p++ {
+		t.NextOffsets[p] = 0
+	}
+}
+
+// Append writes a keyed event with optional byte payload and scalar `valU64`
+// to `part` and returns its monotonically increasing per-partition offset.
+func (t *TopicLog[MaxRecs, MaxBuf]) Append(part u16, tsNs u64, key const []byte, val const []byte, valU64 u64) (u64, bool) {
+	if usize(part) >= MaxStreamPartitions || t.Count >= MaxRecs || t.BufUsed+len(key)+len(val) > MaxBuf {
+		t.Overflow = true
+		return 0, false
+	}
+	off := t.NextOffsets[usize(part)]
+	t.NextOffsets[usize(part)] = off + 1
+
+	ko := t.BufUsed
+	for i := usize(0); i < len(key); i++ {
+		t.Buf[ko+i] = key[i]
+	}
+	t.BufUsed += len(key)
+
+	vo := t.BufUsed
+	for i := usize(0); i < len(val); i++ {
+		t.Buf[vo+i] = val[i]
+	}
+	t.BufUsed += len(val)
+
+	t.Recs[t.Count] = StreamRec{
+		Partition:   part,
+		Offset:      off,
+		TimestampNs: tsNs,
+		KeyHash:     HashBytes(key),
+		KeyOff:      u32(ko),
+		KeyLen:      u32(len(key)),
+		ValOff:      u32(vo),
+		ValLen:      u32(len(val)),
+		ValU64:      valU64,
+	}
+	t.Count++
+	return off, true
+}
+
+func (t *TopicLog[MaxRecs, MaxBuf]) KeySlice(rec StreamRec) const []byte {
+	return t.Buf[usize(rec.KeyOff) : usize(rec.KeyOff+rec.KeyLen)]
+}
+
+func (t *TopicLog[MaxRecs, MaxBuf]) ValSlice(rec StreamRec) const []byte {
+	return t.Buf[usize(rec.ValOff) : usize(rec.ValOff+rec.ValLen)]
+}
+
+// ReadAt fetches the record in `part` at `offset`, returning `(rec, true)` if present.
+func (t *TopicLog[MaxRecs, MaxBuf]) ReadAt(part u16, offset u64) (StreamRec, bool) {
+	var zero StreamRec
+	for i := usize(0); i < t.Count; i++ {
+		r := t.Recs[i]
+		if r.Partition == part && r.Offset == offset {
+			return r, true
+		}
+	}
+	return zero, false
+}
+
+// ---------------------------------------------------------------------------
+// Materialized KV StateStore with committed partition offsets (exactly-once)
+
+type StateSlot struct {
+	Used    bool
+	KeyHash u64
+	Val     u64
+}
+
+// StateStore[MaxKeys] stores materialized u64 aggregates alongside committed
+// per-partition consumer offsets so state + offsets checkpoint atomically.
+type StateStore[MaxKeys usize] struct {
+	Slots            [MaxKeys]StateSlot
+	KeyCount         usize
+	CommittedOffsets [MaxStreamPartitions]u64
+	ProcessedEvents  u64
+}
+
+func (s *StateStore[MaxKeys]) Reset() {
+	for i := usize(0); i < MaxKeys; i++ {
+		s.Slots[i].Used = false
+		s.Slots[i].KeyHash = 0
+		s.Slots[i].Val = 0
+	}
+	s.KeyCount = 0
+	s.ProcessedEvents = 0
+	for p := usize(0); p < MaxStreamPartitions; p++ {
+		s.CommittedOffsets[p] = 0
+	}
+}
+
+func (s *StateStore[MaxKeys]) GetHash(kh u64) (u64, bool) {
+	for i := usize(0); i < s.KeyCount; i++ {
+		if s.Slots[i].Used && s.Slots[i].KeyHash == kh {
+			return s.Slots[i].Val, true
+		}
+	}
+	return 0, false
+}
+
+func (s *StateStore[MaxKeys]) Get(key const []byte) (u64, bool) {
+	return s.GetHash(HashBytes(key))
+}
+
+func (s *StateStore[MaxKeys]) PutHash(kh u64, val u64) bool {
+	for i := usize(0); i < s.KeyCount; i++ {
+		if s.Slots[i].Used && s.Slots[i].KeyHash == kh {
+			s.Slots[i].Val = val
+			return true
+		}
+	}
+	if s.KeyCount >= MaxKeys {
+		return false
+	}
+	s.Slots[s.KeyCount] = StateSlot{Used: true, KeyHash: kh, Val: val}
+	s.KeyCount++
+	return true
+}
+
+func (s *StateStore[MaxKeys]) Put(key const []byte, val u64) bool {
+	return s.PutHash(HashBytes(key), val)
+}
+
+func (s *StateStore[MaxKeys]) AddHash(kh u64, delta u64) (u64, bool) {
+	if cur, ok := s.GetHash(kh); ok {
+		nv := cur + delta
+		_ = s.PutHash(kh, nv)
+		return nv, true
+	}
+	if !s.PutHash(kh, delta) {
+		return 0, false
+	}
+	return delta, true
+}
+
+func (s *StateStore[MaxKeys]) Add(key const []byte, delta u64) (u64, bool) {
+	return s.AddHash(HashBytes(key), delta)
+}
+
+// ApplyRecordIdempotent applies `rec` iff `rec.Offset == CommittedOffsets[rec.Partition]`,
+// advancing the committed offset atomically in memory (preventing duplicate application).
+func (s *StateStore[MaxKeys]) ApplyAdd(rec StreamRec) bool {
+	p := usize(rec.Partition)
+	if p >= MaxStreamPartitions {
+		return false
+	}
+	if rec.Offset < s.CommittedOffsets[p] {
+		return true // already processed before crash -> idempotent skip
+	}
+	if rec.Offset > s.CommittedOffsets[p] {
+		return false // out-of-order gap
+	}
+	if _, ok := s.AddHash(rec.KeyHash, rec.ValU64); !ok {
+		return false
+	}
+	s.CommittedOffsets[p] = rec.Offset + 1
+	s.ProcessedEvents++
+	return true
+}
+
+// EncodeCheckpoint serializes materialized state + committed offsets with a
+// trailing 64-bit integrity checksum ("FCCHK001").
+func (s *StateStore[MaxKeys]) EncodeCheckpoint(dst []byte) usize {
+	hdr := usize(8 + 8 + MaxStreamPartitions*8 + 4)
+	body := s.KeyCount * 16
+	total := hdr + body + 8
+	if len(dst) < total {
+		return 0
+	}
+	magic := strView("FCCHK001")
+	for i := usize(0); i < 8; i++ {
+		dst[i] = magic[i]
+	}
+	pos := usize(8)
+	putU64LE(dst, pos, s.ProcessedEvents)
+	pos += 8
+	for p := usize(0); p < MaxStreamPartitions; p++ {
+		putU64LE(dst, pos, s.CommittedOffsets[p])
+		pos += 8
+	}
+	putU32LE(dst, pos, u32(s.KeyCount))
+	pos += 4
+	for i := usize(0); i < s.KeyCount; i++ {
+		putU64LE(dst, pos, s.Slots[i].KeyHash)
+		putU64LE(dst, pos+8, s.Slots[i].Val)
+		pos += 16
+	}
+	chk := HashBytes(dst[:pos])
+	putU64LE(dst, pos, chk)
+	return pos + 8
+}
+
+// DecodeCheckpoint restores materialized state + committed offsets iff the
+// full checkpoint passes magic and integrity verification.
+func (s *StateStore[MaxKeys]) DecodeCheckpoint(src const []byte) bool {
+	hdr := usize(8 + 8 + MaxStreamPartitions*8 + 4)
+	if len(src) < hdr+8 {
+		return false
+	}
+	magic := strView("FCCHK001")
+	for i := usize(0); i < 8; i++ {
+		if src[i] != magic[i] {
+			return false
+		}
+	}
+	pos := usize(8)
+	proc := getU64LE(src, pos)
+	pos += 8
+	var offs [MaxStreamPartitions]u64
+	for p := usize(0); p < MaxStreamPartitions; p++ {
+		offs[p] = getU64LE(src, pos)
+		pos += 8
+	}
+	kc := usize(getU32LE(src, pos))
+	pos += 4
+	need := pos + kc*16 + 8
+	if kc > MaxKeys || len(src) < need {
+		return false
+	}
+	wantChk := getU64LE(src, pos+kc*16)
+	if HashBytes(src[:pos+kc*16]) != wantChk {
+		return false
+	}
+	s.Reset()
+	s.ProcessedEvents = proc
+	for p := usize(0); p < MaxStreamPartitions; p++ {
+		s.CommittedOffsets[p] = offs[p]
+	}
+	s.KeyCount = kc
+	for i := usize(0); i < kc; i++ {
+		s.Slots[i] = StateSlot{
+			Used:    true,
+			KeyHash: getU64LE(src, pos),
+			Val:     getU64LE(src, pos+8),
+		}
+		pos += 16
+	}
+	return true
+}

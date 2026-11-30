@@ -1,0 +1,913 @@
+// Package tls implements an RFC 8446 TLS 1.3 client and pure-FinCore UDP DNS
+// A-record resolver with zero libc, zero OpenSSL, and zero GC.
+//
+// Supported cipher suites:
+//   - TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+//   - TLS_AES_128_GCM_SHA256       (0x1301)
+// Key exchange:
+//   - X25519 (RFC 7748, group 0x001D)
+//
+// Security note: this initial v0.12 client verifies X25519 ECDHE key agreement,
+// full AEAD record integrity, and the server `Finished` HMAC over the complete
+// handshake transcript. Full X.509 certificate chain & signature verification
+// against a root CA bundle is planned next.
+package tls with Net, Div
+
+import (
+	"std/crypto/sha256"
+	"std/crypto/hkdf"
+	"std/crypto/x25519"
+	"std/crypto/chacha20poly1305"
+	"std/crypto/aesgcm"
+)
+
+const (
+	CipherAES128GCM         u16 = 0x1301
+	CipherChaCha20Poly1305  u16 = 0x1303
+
+	RecChangeCipherSpec byte = 20
+	RecAlert            byte = 21
+	RecHandshake        byte = 22
+	RecAppData          byte = 23
+
+	HSClientHello         byte = 1
+	HSServerHello         byte = 2
+	HSNewSessionTicket    byte = 4
+	HSEncryptedExtensions byte = 8
+	HSCertificate         byte = 11
+	HSCertificateRequest  byte = 13
+	HSCertificateVerify   byte = 15
+	HSFinished            byte = 20
+
+	MaxPlainRecord usize = 16384
+	MaxWireRecord  usize = 16384 + 256 + 5
+)
+
+func putBE16(dst []byte, off usize, v u16) {
+	dst[off] = byte((v >> 8) & 0xff)
+	dst[off+1] = byte(v & 0xff)
+}
+
+func putBE24(dst []byte, off usize, v u32) {
+	dst[off] = byte((v >> 16) & 0xff)
+	dst[off+1] = byte((v >> 8) & 0xff)
+	dst[off+2] = byte(v & 0xff)
+}
+
+func getBE16(src const []byte, off usize) u16 {
+	return (u16(src[off]) << 8) | u16(src[off+1])
+}
+
+func getBE24(src const []byte, off usize) u32 {
+	return (u32(src[off]) << 16) | (u32(src[off+1]) << 8) | u32(src[off+2])
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8446 §7.1 Key Schedule & AEAD Record Crypto (100% pure Layer-2 Total)
+
+type TrafficKeys struct {
+	Key    [32]byte
+	KeyLen usize // 16 for AES-128-GCM, 32 for ChaCha20-Poly1305
+	IV     [12]byte
+	Seq    u64
+}
+
+func DeriveTrafficKeys(secret const []byte, cipher u16) TrafficKeys {
+	var tk TrafficKeys
+	if cipher == CipherChaCha20Poly1305 {
+		tk.KeyLen = 32
+	} else {
+		tk.KeyLen = 16
+	}
+	var empty [0]byte
+	_ = hkdf.ExpandLabel(secret, "key", empty[:], tk.Key[:tk.KeyLen])
+	_ = hkdf.ExpandLabel(secret, "iv", empty[:], tk.IV[:])
+	tk.Seq = 0
+	return tk
+}
+
+func ComputeRecordNonce(iv const []byte, seq u64) [12]byte {
+	var nonce [12]byte
+	for i := usize(0); i < 12; i++ {
+		nonce[i] = iv[i]
+	}
+	nonce[4] ^= byte((seq >> 56) & 0xff)
+	nonce[5] ^= byte((seq >> 48) & 0xff)
+	nonce[6] ^= byte((seq >> 40) & 0xff)
+	nonce[7] ^= byte((seq >> 32) & 0xff)
+	nonce[8] ^= byte((seq >> 24) & 0xff)
+	nonce[9] ^= byte((seq >> 16) & 0xff)
+	nonce[10] ^= byte((seq >> 8) & 0xff)
+	nonce[11] ^= byte(seq & 0xff)
+	return nonce
+}
+
+// KeySchedule holds RFC 8446 §7.1 intermediate secrets.
+type KeySchedule struct {
+	EarlySecret      [32]byte
+	HandshakeSecret  [32]byte
+	ClientHSTraffic  [32]byte
+	ServerHSTraffic  [32]byte
+	MasterSecret     [32]byte
+	ClientAppTraffic [32]byte
+	ServerAppTraffic [32]byte
+}
+
+func (ks *KeySchedule) DeriveHandshake(sharedSecret const []byte, chShHash const []byte) {
+	var zeros [32]byte
+	var empty [0]byte
+	emptyHash := sha256.Sum256(empty[:])
+
+	ks.EarlySecret = hkdf.Extract(zeros[:], zeros[:])
+	derived1 := hkdf.DeriveSecret(ks.EarlySecret[:], "derived", emptyHash[:])
+	ks.HandshakeSecret = hkdf.Extract(derived1[:], sharedSecret)
+	ks.ClientHSTraffic = hkdf.DeriveSecret(ks.HandshakeSecret[:], "c hs traffic", chShHash)
+	ks.ServerHSTraffic = hkdf.DeriveSecret(ks.HandshakeSecret[:], "s hs traffic", chShHash)
+}
+
+func (ks *KeySchedule) DeriveApplication(serverFinHash const []byte) {
+	var zeros [32]byte
+	var empty [0]byte
+	emptyHash := sha256.Sum256(empty[:])
+
+	derived2 := hkdf.DeriveSecret(ks.HandshakeSecret[:], "derived", emptyHash[:])
+	ks.MasterSecret = hkdf.Extract(derived2[:], zeros[:])
+	ks.ClientAppTraffic = hkdf.DeriveSecret(ks.MasterSecret[:], "c ap traffic", serverFinHash)
+	ks.ServerAppTraffic = hkdf.DeriveSecret(ks.MasterSecret[:], "s ap traffic", serverFinHash)
+}
+
+func ComputeFinishedVerifyData(trafficSecret const []byte, transcriptHash const []byte) [32]byte {
+	var empty [0]byte
+	var finKey [32]byte
+	_ = hkdf.ExpandLabel(trafficSecret, "finished", empty[:], finKey[:])
+	return hkdf.HMAC256(finKey[:], transcriptHash)
+}
+
+// SealRecord encrypts `content` with inner type `innerType` into a full TLS 1.3
+// ciphertext record (`5-byte header + ciphertext + 16-byte tag`) in `out`.
+// `scratch` must have len >= len(content) + 1.
+func SealRecord(out []byte, scratch []byte, cipher u16, tk *TrafficKeys, innerType byte, content const []byte) usize {
+	plainLen := len(content) + 1
+	ctLen := plainLen + 16
+	if len(scratch) < plainLen || len(out) < 5+ctLen {
+		return 0
+	}
+	for i := usize(0); i < len(content); i++ {
+		scratch[i] = content[i]
+	}
+	scratch[len(content)] = innerType
+
+	out[0] = RecAppData
+	out[1] = 0x03
+	out[2] = 0x03
+	putBE16(out, 3, u16(ctLen))
+
+	nonce := ComputeRecordNonce(tk.IV[:], tk.Seq)
+	tk.Seq++
+	var wn usize = 0
+	if cipher == CipherChaCha20Poly1305 {
+		wn = chacha20poly1305.Seal(out[5:], tk.Key[:32], nonce[:], scratch[:plainLen], out[:5])
+	} else {
+		wn = aesgcm.Seal(out[5:], tk.Key[:16], nonce[:], scratch[:plainLen], out[:5])
+	}
+	if wn != ctLen {
+		return 0
+	}
+	return 5 + ctLen
+}
+
+// OpenRecord decrypts an encrypted TLS 1.3 record body (`ctAndTag`) with its
+// 5-byte outer `hdr`, strips RFC 8446 trailing zero padding, and returns
+// `(contentLen, innerType, ok)`.
+func OpenRecord(dst []byte, cipher u16, tk *TrafficKeys, hdr const []byte, ctAndTag const []byte) (usize, byte, bool) {
+	if len(hdr) != 5 || len(ctAndTag) < 17 {
+		return 0, 0, false
+	}
+	nonce := ComputeRecordNonce(tk.IV[:], tk.Seq)
+	tk.Seq++
+	var dn usize = 0
+	ok := false
+	if cipher == CipherChaCha20Poly1305 {
+		dn, ok = chacha20poly1305.Open(dst, tk.Key[:32], nonce[:], ctAndTag, hdr)
+	} else {
+		dn, ok = aesgcm.Open(dst, tk.Key[:16], nonce[:], ctAndTag, hdr)
+	}
+	if !ok || dn == 0 {
+		return 0, 0, false
+	}
+	// Strip zero padding from the end to locate the inner ContentType byte.
+	end := dn
+	for step := usize(0); step < dn; step++ {
+		if end == 0 || dst[end-1] != 0 {
+			break
+		}
+		end--
+	}
+	if end == 0 {
+		return 0, 0, false
+	}
+	innerType := dst[end-1]
+	return end - 1, innerType, true
+}
+
+// ---------------------------------------------------------------------------
+// ClientHello Builder & ServerHello Parser (pure Layer-2 Total)
+
+// BuildClientHello constructs a complete RFC 8446 ClientHello handshake message
+// (4-byte handshake header + body, no 5-byte record header) in `dst`.
+func BuildClientHello(dst []byte, serverName string, clientRandom const []byte, sessionID const []byte, x25519Pub const []byte) usize {
+	if len(dst) < 512 || len(clientRandom) < 32 || len(sessionID) < 32 || len(x25519Pub) < 32 {
+		return 0
+	}
+	sn := strView(serverName)
+	pos := usize(4) // reserve 4-byte handshake header
+
+	// legacy_version = 0x0303 (TLS 1.2)
+	dst[pos] = 0x03
+	dst[pos+1] = 0x03
+	pos += 2
+
+	// random (32 bytes)
+	for i := usize(0); i < 32; i++ {
+		dst[pos+i] = clientRandom[i]
+	}
+	pos += 32
+
+	// legacy_session_id (32 bytes for middlebox compatibility)
+	dst[pos] = 32
+	pos++
+	for i := usize(0); i < 32; i++ {
+		dst[pos+i] = sessionID[i]
+	}
+	pos += 32
+
+	// cipher_suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303), TLS_AES_128_GCM_SHA256 (0x1301)
+	putBE16(dst, pos, 4)
+	putBE16(dst, pos+2, CipherChaCha20Poly1305)
+	putBE16(dst, pos+4, CipherAES128GCM)
+	pos += 6
+
+	// legacy_compression_methods: [0x00]
+	dst[pos] = 1
+	dst[pos+1] = 0
+	pos += 2
+
+	// Extensions length placeholder
+	extLenOff := pos
+	pos += 2
+
+	// 1. SNI (0x0000)
+	if len(sn) > 0 && len(sn) < 240 {
+		putBE16(dst, pos, 0x0000)
+		putBE16(dst, pos+2, u16(len(sn)+5))
+		putBE16(dst, pos+4, u16(len(sn)+3))
+		dst[pos+6] = 0 // host_name
+		putBE16(dst, pos+7, u16(len(sn)))
+		pos += 9
+		for i := usize(0); i < len(sn); i++ {
+			dst[pos+i] = sn[i]
+		}
+		pos += len(sn)
+	}
+
+	// 2. supported_versions (0x002B): TLS 1.3 (0x0304)
+	putBE16(dst, pos, 0x002b)
+	putBE16(dst, pos+2, 3)
+	dst[pos+4] = 2
+	dst[pos+5] = 0x03
+	dst[pos+6] = 0x04
+	pos += 7
+
+	// 3. supported_groups (0x000A): x25519 (0x001D)
+	putBE16(dst, pos, 0x000a)
+	putBE16(dst, pos+2, 4)
+	putBE16(dst, pos+4, 2)
+	putBE16(dst, pos+6, 0x001d)
+	pos += 8
+
+	// 4. key_share (0x0033): x25519 (0x001D) + 32-byte public key
+	putBE16(dst, pos, 0x0033)
+	putBE16(dst, pos+2, 38)
+	putBE16(dst, pos+4, 36)
+	putBE16(dst, pos+6, 0x001d)
+	putBE16(dst, pos+8, 32)
+	pos += 10
+	for i := usize(0); i < 32; i++ {
+		dst[pos+i] = x25519Pub[i]
+	}
+	pos += 32
+
+	// 5. signature_algorithms (0x000D)
+	putBE16(dst, pos, 0x000d)
+	putBE16(dst, pos+2, 14)
+	putBE16(dst, pos+4, 12)
+	putBE16(dst, pos+6, 0x0403)  // ecdsa_secp256r1_sha256
+	putBE16(dst, pos+8, 0x0804)  // rsa_pss_rsae_sha256
+	putBE16(dst, pos+10, 0x0401) // rsa_pkcs1_sha256
+	putBE16(dst, pos+12, 0x0807) // ed25519
+	putBE16(dst, pos+14, 0x0503) // ecdsa_secp384r1_sha384
+	putBE16(dst, pos+16, 0x0805) // rsa_pss_rsae_sha384
+	pos += 18
+
+	// 6. ALPN (0x0010): "http/1.1"
+	alpn := strView("http/1.1")
+	putBE16(dst, pos, 0x0010)
+	putBE16(dst, pos+2, u16(len(alpn)+3))
+	putBE16(dst, pos+4, u16(len(alpn)+1))
+	dst[pos+6] = byte(len(alpn))
+	pos += 7
+	for i := usize(0); i < len(alpn); i++ {
+		dst[pos+i] = alpn[i]
+	}
+	pos += len(alpn)
+
+	// Patch extensions length & 4-byte handshake header
+	extLen := pos - (extLenOff + 2)
+	putBE16(dst, extLenOff, u16(extLen))
+	dst[0] = HSClientHello
+	putBE24(dst, 1, u32(pos-4))
+	return pos
+}
+
+type ServerHelloInfo struct {
+	CipherSuite  u16
+	PeerPub      [32]byte
+	HasKeyShare  bool
+	IsTLS13      bool
+	IsRetryReq   bool
+}
+
+const hrrMagic [32]byte = [32]byte{
+	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+	0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+	0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+}
+
+// ParseServerHello parses a ServerHello handshake message (including 4-byte header).
+func ParseServerHello(msg const []byte) (ServerHelloInfo, bool) {
+	var info ServerHelloInfo
+	if len(msg) < 4+38 || msg[0] != HSServerHello {
+		return info, false
+	}
+	bodyLen := usize(getBE24(msg, 1))
+	if 4+bodyLen > len(msg) {
+		return info, false
+	}
+	pos := usize(4)
+	// legacy_version (2) + random (32)
+	pos += 2
+	isHRR := true
+	for i := usize(0); i < 32; i++ {
+		if msg[pos+i] != hrrMagic[i] {
+			isHRR = false
+			break
+		}
+	}
+	info.IsRetryReq = isHRR
+	pos += 32
+
+	// legacy_session_id_echo
+	if pos >= 4+bodyLen {
+		return info, false
+	}
+	sidLen := usize(msg[pos])
+	pos += 1 + sidLen
+	if pos+3 > 4+bodyLen {
+		return info, false
+	}
+	info.CipherSuite = getBE16(msg, pos)
+	pos += 3 // cipher(2) + compression(1)
+
+	if pos+2 > 4+bodyLen {
+		return info, false
+	}
+	extTotal := usize(getBE16(msg, pos))
+	pos += 2
+	extEnd := pos + extTotal
+	if extEnd > 4+bodyLen {
+		return info, false
+	}
+	for step := usize(0); step < 64; step++ {
+		if pos+4 > extEnd {
+			break
+		}
+		extType := getBE16(msg, pos)
+		extLen := usize(getBE16(msg, pos+2))
+		pos += 4
+		if pos+extLen > extEnd {
+			return info, false
+		}
+		if extType == 0x002b && extLen == 2 {
+			if getBE16(msg, pos) == 0x0304 {
+				info.IsTLS13 = true
+			}
+		} else if extType == 0x0033 && extLen >= 36 {
+			grp := getBE16(msg, pos)
+			klen := usize(getBE16(msg, pos+2))
+			if grp == 0x001d && klen == 32 && 4+klen <= extLen {
+				for i := usize(0); i < 32; i++ {
+					info.PeerPub[i] = msg[pos+4+i]
+				}
+				info.HasKeyShare = true
+			}
+		}
+		pos += extLen
+	}
+	return info, true
+}
+
+// ---------------------------------------------------------------------------
+// Stateful TLS 1.3 Client Session over FinCore `Conn`
+
+type Session struct {
+	Cipher        u16
+	ClientKeys    TrafficKeys
+	ServerKeys    TrafficKeys
+	HandshakeDone bool
+	Closed        bool
+	GotCert       bool
+	CertCount     u32
+
+	// Record & plaintext reassembly buffers (zero heap!)
+	wireBuf  [MaxWireRecord]byte
+	plainBuf [MaxPlainRecord + 256]byte
+	plainPos usize
+	plainLen usize
+	scratch  [MaxPlainRecord + 256]byte
+}
+
+func readExact(conn *Conn, dst []byte) error with Div {
+	got := usize(0)
+	for got < len(dst) {
+		n := (*conn).Read(dst[got:])?
+		if n == 0 {
+			return ErrEOF
+		}
+		got += n
+	}
+	return nil
+}
+
+func writeAll(conn *Conn, data const []byte) error with Div {
+	for rem := data; len(rem) > 0; {
+		n := (*conn).Write(rem)?
+		if n == 0 {
+			return ErrZeroWrite
+		}
+		rem = rem[n:]
+	}
+	return nil
+}
+
+func (s *Session) readRawRecord(conn *Conn) (byte, usize, error) with Div {
+	readExact(conn, s.wireBuf[:5])?
+	recType := s.wireBuf[0]
+	recLen := usize(getBE16(s.wireBuf[:], 3))
+	if 5+recLen > MaxWireRecord {
+		return 0, 0, ErrIO
+	}
+	readExact(conn, s.wireBuf[5:5+recLen])?
+	return recType, recLen, nil
+}
+
+// Handshake performs a full RFC 8446 TLS 1.3 client handshake over `conn`.
+// `entropy` must provide at least 96 unpredictable bytes (32 for client_random,
+// 32 for session_id, 32 for ephemeral X25519 private key).
+func (s *Session) Handshake(conn *Conn, serverName string, entropy const []byte) error with Div {
+	if len(entropy) < 96 {
+		return ErrIO
+	}
+	s.HandshakeDone = false
+	s.Closed = false
+	s.GotCert = false
+	s.CertCount = 0
+	s.plainPos = 0
+	s.plainLen = 0
+
+	clientRandom := entropy[0:32]
+	sessionID := entropy[32:64]
+	privKey := entropy[64:96]
+	pubKey := x25519.ScalarBaseMult(privKey)
+
+	transcript := sha256.New()
+
+	// 1. Build & send ClientHello
+	var chBuf [512]byte
+	chLen := BuildClientHello(chBuf[:], serverName, clientRandom, sessionID, pubKey[:])
+	if chLen == 0 {
+		return ErrIO
+	}
+	transcript.Write(chBuf[:chLen])
+
+	var recHdr [5]byte
+	recHdr[0] = RecHandshake
+	recHdr[1] = 0x03
+	recHdr[2] = 0x01 // TLS 1.0 legacy record version for ClientHello
+	putBE16(recHdr[:], 3, u16(chLen))
+	writeAll(conn, recHdr[:])?
+	writeAll(conn, chBuf[:chLen])?
+
+	// 2. Read ServerHello (skipping optional ChangeCipherSpec if any)
+	var shLen usize = 0
+	for {
+		rt, rl, err := s.readRawRecord(conn)
+		if err != nil {
+			return err
+		}
+		if rt == RecChangeCipherSpec {
+			continue
+		}
+		if rt == RecAlert {
+			return ErrIO
+		}
+		if rt != RecHandshake {
+			return ErrIO
+		}
+		shLen = rl
+		break
+	}
+	shInfo, shOk := ParseServerHello(s.wireBuf[5 : 5+shLen])
+	if !shOk || !shInfo.IsTLS13 || !shInfo.HasKeyShare || shInfo.IsRetryReq {
+		return ErrIO
+	}
+	if shInfo.CipherSuite != CipherChaCha20Poly1305 && shInfo.CipherSuite != CipherAES128GCM {
+		return ErrIO
+	}
+	s.Cipher = shInfo.CipherSuite
+	transcript.Write(s.wireBuf[5 : 5+shLen])
+
+	// 3. Derive handshake traffic secrets & keys
+	shared := x25519.ScalarMult(privKey, shInfo.PeerPub[:])
+	if x25519.IsAllZero(shared[:]) {
+		return ErrIO
+	}
+	var ks KeySchedule
+	chShHash := transcript.Sum()
+	ks.DeriveHandshake(shared[:], chShHash[:])
+	s.ClientKeys = DeriveTrafficKeys(ks.ClientHSTraffic[:], s.Cipher)
+	s.ServerKeys = DeriveTrafficKeys(ks.ServerHSTraffic[:], s.Cipher)
+
+	// 4. Read encrypted server handshake flight (reassembling fragmented or coalesced messages)
+	var hsBuf [24576]byte
+	hsPos := usize(0)
+	hsLen := usize(0)
+	gotFinished := false
+	gotCertReq := false
+
+	for !gotFinished {
+		// Compact hsBuf if needed
+		if hsPos > 0 && hsPos == hsLen {
+			hsPos = 0
+			hsLen = 0
+		} else if hsPos > 8192 {
+			rem := hsLen - hsPos
+			for i := usize(0); i < rem; i++ {
+				hsBuf[i] = hsBuf[hsPos+i]
+			}
+			hsPos = 0
+			hsLen = rem
+		}
+
+		// Need more bytes for header or full body?
+		needMore := (hsLen - hsPos) < 4
+		if !needMore {
+			msgBodyLen := usize(getBE24(hsBuf[:], hsPos+1))
+			if (hsLen - hsPos) < 4+msgBodyLen {
+				needMore = true
+			}
+		}
+		if needMore {
+			rt, rl, err := s.readRawRecord(conn)
+			if err != nil {
+				return err
+			}
+			if rt == RecChangeCipherSpec {
+				continue
+			}
+			if rt == RecAlert {
+				return ErrIO
+			}
+			if rt != RecAppData {
+				return ErrIO
+			}
+			dn, innerType, ok := OpenRecord(s.plainBuf[:], s.Cipher, &s.ServerKeys, s.wireBuf[:5], s.wireBuf[5:5+rl])
+			if !ok {
+				return ErrIO
+			}
+			if innerType == RecAlert {
+				return ErrIO
+			}
+			if innerType != RecHandshake {
+				return ErrIO
+			}
+			if hsLen+dn > len(hsBuf) {
+				return ErrIO
+			}
+			for i := usize(0); i < dn; i++ {
+				hsBuf[hsLen+i] = s.plainBuf[i]
+			}
+			hsLen += dn
+			continue
+		}
+
+		msgType := hsBuf[hsPos]
+		msgBodyLen := usize(getBE24(hsBuf[:], hsPos+1))
+		msgTotal := 4 + msgBodyLen
+		msgSlice := hsBuf[hsPos : hsPos+msgTotal]
+		hsPos += msgTotal
+
+		if msgType == HSCertificate {
+			s.GotCert = true
+			s.CertCount++
+			transcript.Write(msgSlice)
+		} else if msgType == HSCertificateRequest {
+			gotCertReq = true
+			transcript.Write(msgSlice)
+		} else if msgType == HSFinished {
+			if msgBodyLen != 32 {
+				return ErrIO
+			}
+			hBeforeFin := transcript.Sum()
+			wantFin := ComputeFinishedVerifyData(ks.ServerHSTraffic[:], hBeforeFin[:])
+			if !hkdf.ConstantTimeEq(msgSlice[4:36], wantFin[:]) {
+				return ErrIO
+			}
+			transcript.Write(msgSlice)
+			gotFinished = true
+		} else {
+			// EncryptedExtensions, CertificateVerify, etc.
+			transcript.Write(msgSlice)
+		}
+	}
+
+	// 5. Derive application traffic secrets BEFORE client Finished (RFC 8446 §7.1)
+	hAfterServerFin := transcript.Sum()
+	ks.DeriveApplication(hAfterServerFin[:])
+
+	// 6. Send optional empty Certificate (if server requested one) + client Finished
+	if gotCertReq {
+		var emptyCert [8]byte
+		emptyCert[0] = HSCertificate
+		putBE24(emptyCert[:], 1, 4)
+		// context(1)=0, cert_list_len(3)=0
+		transcript.Write(emptyCert[:])
+		wn := SealRecord(s.wireBuf[:], s.scratch[:], s.Cipher, &s.ClientKeys, RecHandshake, emptyCert[:])
+		if wn == 0 {
+			return ErrIO
+		}
+		writeAll(conn, s.wireBuf[:wn])?
+	}
+
+	hForClientFin := transcript.Sum()
+	cliVerify := ComputeFinishedVerifyData(ks.ClientHSTraffic[:], hForClientFin[:])
+	var cliFin [36]byte
+	cliFin[0] = HSFinished
+	putBE24(cliFin[:], 1, 32)
+	for i := usize(0); i < 32; i++ {
+		cliFin[4+i] = cliVerify[i]
+	}
+	wn := SealRecord(s.wireBuf[:], s.scratch[:], s.Cipher, &s.ClientKeys, RecHandshake, cliFin[:])
+	if wn == 0 {
+		return ErrIO
+	}
+	writeAll(conn, s.wireBuf[:wn])?
+
+	// 7. Switch to application traffic keys
+	s.ClientKeys = DeriveTrafficKeys(ks.ClientAppTraffic[:], s.Cipher)
+	s.ServerKeys = DeriveTrafficKeys(ks.ServerAppTraffic[:], s.Cipher)
+	s.HandshakeDone = true
+	return nil
+}
+
+// Write encrypts and sends `data` over the established TLS 1.3 session.
+func (s *Session) Write(conn *Conn, data const []byte) error with Div {
+	if !s.HandshakeDone || s.Closed {
+		return ErrIO
+	}
+	pos := usize(0)
+	for pos < len(data) {
+		chunk := len(data) - pos
+		if chunk > MaxPlainRecord {
+			chunk = MaxPlainRecord
+		}
+		wn := SealRecord(s.wireBuf[:], s.scratch[:], s.Cipher, &s.ClientKeys, RecAppData, data[pos:pos+chunk])
+		if wn == 0 {
+			return ErrIO
+		}
+		writeAll(conn, s.wireBuf[:wn])?
+		pos += chunk
+	}
+	return nil
+}
+
+// Read decrypts application data into `dst`, automatically skipping post-handshake
+// `NewSessionTicket` records and returning `(0, ErrEOF)` on `close_notify`.
+func (s *Session) Read(conn *Conn, dst []byte) (usize, error) with Div {
+	if !s.HandshakeDone {
+		return 0, ErrIO
+	}
+	if s.plainPos < s.plainLen {
+		avail := s.plainLen - s.plainPos
+		if len(dst) < avail {
+			avail = len(dst)
+		}
+		for i := usize(0); i < avail; i++ {
+			dst[i] = s.plainBuf[s.plainPos+i]
+		}
+		s.plainPos += avail
+		return avail, nil
+	}
+	if s.Closed {
+		return 0, ErrEOF
+	}
+	for {
+		rt, rl, err := s.readRawRecord(conn)
+		if err != nil {
+			return 0, err
+		}
+		if rt == RecChangeCipherSpec {
+			continue
+		}
+		if rt == RecAlert {
+			s.Closed = true
+			if rl >= 2 && s.wireBuf[6] == 0 {
+				return 0, ErrEOF
+			}
+			return 0, ErrIO
+		}
+		if rt != RecAppData {
+			return 0, ErrIO
+		}
+		dn, innerType, ok := OpenRecord(s.plainBuf[:], s.Cipher, &s.ServerKeys, s.wireBuf[:5], s.wireBuf[5:5+rl])
+		if !ok {
+			return 0, ErrIO
+		}
+		if innerType == RecHandshake {
+			// Skip post-handshake NewSessionTicket / KeyUpdate notifications
+			continue
+		}
+		if innerType == RecAlert {
+			s.Closed = true
+			if dn >= 2 && s.plainBuf[1] == 0 {
+				return 0, ErrEOF
+			}
+			return 0, ErrIO
+		}
+		if innerType == RecAppData {
+			if dn == 0 {
+				continue
+			}
+			s.plainPos = 0
+			s.plainLen = dn
+			avail := dn
+			if len(dst) < avail {
+				avail = len(dst)
+			}
+			for i := usize(0); i < avail; i++ {
+				dst[i] = s.plainBuf[i]
+			}
+			s.plainPos = avail
+			return avail, nil
+		}
+	}
+}
+
+// CloseNotify sends an encrypted TLS 1.3 close_notify alert.
+func (s *Session) CloseNotify(conn *Conn) error with Div {
+	if !s.HandshakeDone || s.Closed {
+		return nil
+	}
+	s.Closed = true
+	var alert [2]byte
+	alert[0] = 1 // warning
+	alert[1] = 0 // close_notify
+	wn := SealRecord(s.wireBuf[:], s.scratch[:], s.Cipher, &s.ClientKeys, RecAlert, alert[:])
+	if wn == 0 {
+		return ErrIO
+	}
+	return writeAll(conn, s.wireBuf[:wn])
+}
+
+// ---------------------------------------------------------------------------
+// Pure-FinCore UDP DNS A-Record Resolver (RFC 1035, zero libc)
+
+// BuildDNSQuery encodes an RFC 1035 A-record query for `host` into `dst`.
+func BuildDNSQuery(dst []byte, txID u16, host string) usize {
+	hb := strView(host)
+	if len(dst) < 12+len(hb)+6 || len(hb) == 0 || len(hb) > 250 {
+		return 0
+	}
+	putBE16(dst, 0, txID)
+	putBE16(dst, 2, 0x0100) // standard query, recursion desired (RD=1)
+	putBE16(dst, 4, 1)      // QDCOUNT = 1
+	putBE16(dst, 6, 0)
+	putBE16(dst, 8, 0)
+	putBE16(dst, 10, 0)
+	pos := usize(12)
+	lblStart := usize(0)
+	for i := usize(0); i <= len(hb); i++ {
+		if i == len(hb) || hb[i] == '.' {
+			llen := i - lblStart
+			if llen > 63 {
+				return 0
+			}
+			if llen > 0 {
+				dst[pos] = byte(llen)
+				pos++
+				for k := usize(0); k < llen; k++ {
+					dst[pos+k] = hb[lblStart+k]
+				}
+				pos += llen
+			}
+			lblStart = i + 1
+		}
+	}
+	dst[pos] = 0 // root label
+	pos++
+	putBE16(dst, pos, 1)   // QTYPE = A
+	putBE16(dst, pos+2, 1) // QCLASS = IN
+	return pos + 4
+}
+
+func skipDNSName(pkt const []byte, off usize) (usize, bool) {
+	pos := off
+	for step := usize(0); step < 128; step++ {
+		if pos >= len(pkt) {
+			return 0, false
+		}
+		b := pkt[pos]
+		if b == 0 {
+			return pos + 1, true
+		}
+		if (b & 0xc0) == 0xc0 {
+			if pos+2 > len(pkt) {
+				return 0, false
+			}
+			return pos + 2, true
+		}
+		pos += 1 + usize(b)
+	}
+	return 0, false
+}
+
+// ParseDNSAnswerA extracts the first IPv4 A record from an RFC 1035 DNS reply.
+func ParseDNSAnswerA(pkt const []byte, wantTxID u16) ([4]byte, bool) {
+	var ip [4]byte
+	if len(pkt) < 12 || getBE16(pkt, 0) != wantTxID {
+		return ip, false
+	}
+	qdCount := usize(getBE16(pkt, 4))
+	anCount := usize(getBE16(pkt, 6))
+	pos := usize(12)
+	for q := usize(0); q < qdCount; q++ {
+		np, ok := skipDNSName(pkt, pos)
+		if !ok || np+4 > len(pkt) {
+			return ip, false
+		}
+		pos = np + 4
+	}
+	for a := usize(0); a < anCount; a++ {
+		np, ok := skipDNSName(pkt, pos)
+		if !ok || np+10 > len(pkt) {
+			return ip, false
+		}
+		rtype := getBE16(pkt, np)
+		rclass := getBE16(pkt, np+2)
+		rdlen := usize(getBE16(pkt, np+8))
+		rdataOff := np + 10
+		if rdataOff+rdlen > len(pkt) {
+			return ip, false
+		}
+		if rtype == 1 && rclass == 1 && rdlen == 4 {
+			ip[0] = pkt[rdataOff+0]
+			ip[1] = pkt[rdataOff+1]
+			ip[2] = pkt[rdataOff+2]
+			ip[3] = pkt[rdataOff+3]
+			return ip, true
+		}
+		pos = rdataOff + rdlen
+	}
+	return ip, false
+}
+
+// ResolveIPv4 queries `dnsServer` (e.g. "1.1.1.1:53") over UDP for an A record
+// and formats `"a.b.c.d:port"` into `out`.
+func ResolveIPv4Port(net Net, dnsServer string, host string, port u16, out []byte) (usize, error) with Div {
+	var qBuf [300]byte
+	qLen := BuildDNSQuery(qBuf[:], 0x4643, host)
+	if qLen == 0 {
+		return 0, ErrIO
+	}
+	uconn := net.DialUDP(dnsServer)?
+	defer uconn.Close()
+	_ = uconn.Write(qBuf[:qLen])?
+	var rBuf [512]byte
+	rn := uconn.Read(rBuf[:])?
+	ip, ok := ParseDNSAnswerA(rBuf[:rn], 0x4643)
+	if !ok {
+		return 0, ErrIO
+	}
+	n := formatTo(out, "%d.%d.%d.%d:%d", u64(ip[0]), u64(ip[1]), u64(ip[2]), u64(ip[3]), u64(port))
+	return n, nil
+}

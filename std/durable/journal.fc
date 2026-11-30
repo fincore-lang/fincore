@@ -1,0 +1,462 @@
+// Package durable provides zero-GC, compile-time-deterministic Durable Execution
+// (Temporal / Restate / Golem Cloud semantics) and Kafka-Streams-style partitioned
+// event logs with exactly-once materialized state stores — 100% Layer-2 Total.
+//
+// Why FinCore makes Durable Execution structurally sound:
+//   - Zero ambient authority (`E5004`): a workflow declaring `with durable.Durable`
+//     (and no `Clock`, `Net`, `FS`, `Exec`, `Unsafe`, `Div`) is statically proven
+//     deterministic between journaled steps — eliminating production replay drift.
+//   - One-shot linear continuations (`handle`/`resume`): omitting `resume` cleanly
+//     suspends a workflow at `SleepMs` or `AwaitSignal` and unwinds all scopes/defers.
+//   - Tree-structured WAL journal (`ParentSeq`): supports crash-safe prefix recovery
+//     AND Pi/Golem-style time-travel branching (`ForkAt`) without copying history.
+package durable with FS, Durable
+
+const (
+	EntryStepU64   u8 = 1
+	EntryStepBytes u8 = 2
+	EntryNow       u8 = 3
+	EntryRand      u8 = 4
+	EntrySleep     u8 = 5
+	EntrySignal    u8 = 6
+	EntryStatePut  u8 = 7
+
+	SuspendNone   u8 = 0
+	SuspendSleep  u8 = 1
+	SuspendSignal u8 = 2
+	SuspendCrash  u8 = 3
+)
+
+// Durable is the canonical algebraic effect boundary for deterministic workflows
+// and durable autonomous agents.
+effect Durable {
+	stepU64(key string, input u64) u64
+	stepBytes(key string, input const []byte, out []byte) usize
+	nowNs() u64
+	randU64(label string) u64
+	sleepMs(ms u64)
+	awaitSignal(name string) u64
+}
+
+func StepU64(key string, input u64) u64 with Durable {
+	return stepU64(key, input)
+}
+
+func StepBytes(key string, input const []byte, out []byte) usize with Durable {
+	return stepBytes(key, input, out)
+}
+
+func NowNs() u64 with Durable {
+	return nowNs()
+}
+
+func RandU64(label string) u64 with Durable {
+	return randU64(label)
+}
+
+func SleepMs(ms u64) with Durable {
+	sleepMs(ms)
+}
+
+func AwaitSignal(name string) u64 with Durable {
+	return awaitSignal(name)
+}
+
+// HashKey computes a deterministic 64-bit FNV-1a digest of a byte slice.
+func HashBytes(b const []byte) u64 {
+	var h u64 = 14695981039346656037
+	for i := usize(0); i < len(b); i++ {
+		h ^= u64(b[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func HashKey(s string) u64 {
+	return HashBytes(strView(s))
+}
+
+func entryChecksum(seq u32, parent u32, kind u8, keyHash u64, valU64 u64, pay const []byte) u64 {
+	var h u64 = 14695981039346656037
+	h = (h ^ u64(seq)) * 1099511628211
+	h = (h ^ u64(parent)) * 1099511628211
+	h = (h ^ u64(kind)) * 1099511628211
+	h = (h ^ keyHash) * 1099511628211
+	h = (h ^ valU64) * 1099511628211
+	h = (h ^ u64(len(pay))) * 1099511628211
+	for i := usize(0); i < len(pay); i++ {
+		h = (h ^ u64(pay[i])) * 1099511628211
+	}
+	return h
+}
+
+// JournalEntry is one immutable, checksummed node in a tree-structured WAL.
+type JournalEntry struct {
+	Seq       u32 // 1-based entry ID
+	ParentSeq u32 // 0 = root, else parent entry Seq (enables branching/time-travel)
+	Kind      u8
+	KeyHash   u64
+	ValU64    u64
+	PayOff    u32
+	PayLen    u32
+	Checksum  u64
+}
+
+// Cursor tracks replay/live execution along a single active branch of a Journal.
+type Cursor[MaxEntries usize] struct {
+	BranchPath    [MaxEntries]u32 // 1-based entry Seqs from root to head
+	BranchLen     usize
+	ReplayPos     usize
+	CurrentSeq    u32 // ParentSeq for the next newly committed entry
+	ReplayHits    u64
+	LiveExecs     u64
+	Diverged      bool
+	Suspended     bool
+	SuspendReason u8
+	SuspendValue  u64
+}
+
+func (c *Cursor[MaxEntries]) Reset() {
+	c.BranchLen = 0
+	c.ReplayPos = 0
+	c.CurrentSeq = 0
+	c.ReplayHits = 0
+	c.LiveExecs = 0
+	c.Diverged = false
+	c.Suspended = false
+	c.SuspendReason = SuspendNone
+	c.SuspendValue = 0
+}
+
+func (c *Cursor[MaxEntries]) Suspend(reason u8, value u64) {
+	c.Suspended = true
+	c.SuspendReason = reason
+	c.SuspendValue = value
+}
+
+// Journal[MaxEntries, MaxPayload] is a fixed-capacity, zero-GC, tree-structured
+// append-only WAL supporting crash recovery, replay, and time-travel forks.
+type Journal[MaxEntries usize, MaxPayload usize] struct {
+	Entries   [MaxEntries]JournalEntry
+	Count     usize
+	Payload   [MaxPayload]byte
+	PayUsed   usize
+	HeadSeq   u32
+	Overflow  bool
+}
+
+func (j *Journal[MaxEntries, MaxPayload]) Reset() {
+	j.Count = 0
+	j.PayUsed = 0
+	j.HeadSeq = 0
+	j.Overflow = false
+}
+
+// StartReplay materializes the lineage from root to `headSeq` into `cur` so
+// deterministic execution replays committed entries and switches to live commit
+// automatically at the frontier.
+func (j *Journal[MaxEntries, MaxPayload]) StartReplay(cur *Cursor[MaxEntries], headSeq u32) {
+	cur.Reset()
+	if headSeq == 0 || usize(headSeq) > j.Count {
+		return
+	}
+	// Walk parent pointers from headSeq back to root into cur.BranchPath, then reverse.
+	var n usize = 0
+	seq := headSeq
+	for step := usize(0); step < MaxEntries; step++ {
+		if seq == 0 || usize(seq) > j.Count || n >= MaxEntries {
+			break
+		}
+		cur.BranchPath[n] = seq
+		n++
+		seq = j.Entries[usize(seq-1)].ParentSeq
+	}
+	for i := usize(0); i < n/2; i++ {
+		tmp := cur.BranchPath[i]
+		cur.BranchPath[i] = cur.BranchPath[n-1-i]
+		cur.BranchPath[n-1-i] = tmp
+	}
+	cur.BranchLen = n
+	cur.ReplayPos = 0
+	cur.CurrentSeq = 0
+}
+
+// ForkAt positions `cur` to replay up to `ancestorSeq` (0 = clean root), then
+// diverge onto a new sibling branch while preserving all prior branches intact.
+func (j *Journal[MaxEntries, MaxPayload]) ForkAt(cur *Cursor[MaxEntries], ancestorSeq u32) {
+	j.StartReplay(cur, ancestorSeq)
+}
+
+// NextReplayU64 checks whether the next step in `cur` is already journaled.
+// Returns `(val, true)` on a verified replay hit, or `(0, false)` at the live frontier.
+// Sets `cur.Diverged = true` if a replayed step mismatches the recorded Kind or KeyHash.
+func (j *Journal[MaxEntries, MaxPayload]) NextReplayU64(cur *Cursor[MaxEntries], kind u8, key string) (u64, bool) {
+	if cur.ReplayPos >= cur.BranchLen {
+		return 0, false
+	}
+	seq := cur.BranchPath[cur.ReplayPos]
+	if seq == 0 || usize(seq) > j.Count {
+		cur.Diverged = true
+		return 0, false
+	}
+	e := j.Entries[usize(seq-1)]
+	kh := HashKey(key)
+	if e.Kind != kind || e.KeyHash != kh {
+		cur.Diverged = true
+		return 0, false
+	}
+	cur.ReplayPos++
+	cur.CurrentSeq = seq
+	cur.ReplayHits++
+	return e.ValU64, true
+}
+
+// CommitU64 appends a new scalar durable entry to the journal as a child of `cur.CurrentSeq`.
+func (j *Journal[MaxEntries, MaxPayload]) CommitU64(cur *Cursor[MaxEntries], kind u8, key string, val u64) bool {
+	if j.Count >= MaxEntries {
+		j.Overflow = true
+		return false
+	}
+	seq := u32(j.Count + 1)
+	kh := HashKey(key)
+	var empty [0]byte
+	chk := entryChecksum(seq, cur.CurrentSeq, kind, kh, val, empty[:])
+	j.Entries[j.Count] = JournalEntry{
+		Seq:       seq,
+		ParentSeq: cur.CurrentSeq,
+		Kind:      kind,
+		KeyHash:   kh,
+		ValU64:    val,
+		PayOff:    0,
+		PayLen:    0,
+		Checksum:  chk,
+	}
+	j.Count++
+	j.HeadSeq = seq
+	if cur.BranchLen < MaxEntries {
+		cur.BranchPath[cur.BranchLen] = seq
+		cur.BranchLen++
+		cur.ReplayPos = cur.BranchLen
+	}
+	cur.CurrentSeq = seq
+	cur.LiveExecs++
+	return true
+}
+
+// NextReplayBytes checks whether the next byte-producing step is already journaled,
+// copying its payload into `dst` on a replay hit.
+func (j *Journal[MaxEntries, MaxPayload]) NextReplayBytes(cur *Cursor[MaxEntries], kind u8, key string, dst []byte) (usize, bool) {
+	if cur.ReplayPos >= cur.BranchLen {
+		return 0, false
+	}
+	seq := cur.BranchPath[cur.ReplayPos]
+	if seq == 0 || usize(seq) > j.Count {
+		cur.Diverged = true
+		return 0, false
+	}
+	e := j.Entries[usize(seq-1)]
+	kh := HashKey(key)
+	if e.Kind != kind || e.KeyHash != kh {
+		cur.Diverged = true
+		return 0, false
+	}
+	po := usize(e.PayOff)
+	pl := usize(e.PayLen)
+	if po+pl > j.PayUsed {
+		cur.Diverged = true
+		return 0, false
+	}
+	cp := pl
+	if len(dst) < cp {
+		cp = len(dst)
+	}
+	for i := usize(0); i < cp; i++ {
+		dst[i] = j.Payload[po+i]
+	}
+	cur.ReplayPos++
+	cur.CurrentSeq = seq
+	cur.ReplayHits++
+	return cp, true
+}
+
+// CommitBytes appends a new byte-payload entry to the journal as a child of `cur.CurrentSeq`.
+func (j *Journal[MaxEntries, MaxPayload]) CommitBytes(cur *Cursor[MaxEntries], kind u8, key string, data const []byte) bool {
+	if j.Count >= MaxEntries || j.PayUsed+len(data) > MaxPayload {
+		j.Overflow = true
+		return false
+	}
+	seq := u32(j.Count + 1)
+	kh := HashKey(key)
+	po := j.PayUsed
+	for i := usize(0); i < len(data); i++ {
+		j.Payload[po+i] = data[i]
+	}
+	j.PayUsed += len(data)
+	chk := entryChecksum(seq, cur.CurrentSeq, kind, kh, u64(len(data)), data)
+	j.Entries[j.Count] = JournalEntry{
+		Seq:       seq,
+		ParentSeq: cur.CurrentSeq,
+		Kind:      kind,
+		KeyHash:   kh,
+		ValU64:    u64(len(data)),
+		PayOff:    u32(po),
+		PayLen:    u32(len(data)),
+		Checksum:  chk,
+	}
+	j.Count++
+	j.HeadSeq = seq
+	if cur.BranchLen < MaxEntries {
+		cur.BranchPath[cur.BranchLen] = seq
+		cur.BranchLen++
+		cur.ReplayPos = cur.BranchLen
+	}
+	cur.CurrentSeq = seq
+	cur.LiveExecs++
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Crash-safe binary WAL encoding ("FCWAL001") with per-record integrity checks.
+// Torn trailing writes from a mid-flush crash are cleanly discarded on DecodeWAL.
+
+func putU32LE(dst []byte, off usize, v u32) {
+	dst[off+0] = byte(v & 0xFF)
+	dst[off+1] = byte((v >> 8) & 0xFF)
+	dst[off+2] = byte((v >> 16) & 0xFF)
+	dst[off+3] = byte((v >> 24) & 0xFF)
+}
+
+func putU64LE(dst []byte, off usize, v u64) {
+	putU32LE(dst, off, u32(v&0xFFFFFFFF))
+	putU32LE(dst, off+4, u32(v>>32))
+}
+
+func getU32LE(src const []byte, off usize) u32 {
+	return u32(src[off]) | (u32(src[off+1]) << 8) | (u32(src[off+2]) << 16) | (u32(src[off+3]) << 24)
+}
+
+func getU64LE(src const []byte, off usize) u64 {
+	return u64(getU32LE(src, off)) | (u64(getU32LE(src, off+4)) << 32)
+}
+
+const walRecordHdrSize usize = 40 // seq(4)+parent(4)+kind(1)+pad(3)+payLen(4)+keyHash(8)+valU64(8)+checksum(8)
+
+// EncodeWAL serializes the journal into `dst` with header + per-entry checksums.
+// Returns total bytes written (0 if `dst` is too small for the header).
+func (j *Journal[MaxEntries, MaxPayload]) EncodeWAL(dst []byte) usize {
+	if len(dst) < 8 {
+		return 0
+	}
+	magic := strView("FCWAL001")
+	for i := usize(0); i < 8; i++ {
+		dst[i] = magic[i]
+	}
+	pos := usize(8)
+	for i := usize(0); i < j.Count; i++ {
+		e := j.Entries[i]
+		need := walRecordHdrSize + usize(e.PayLen)
+		if pos+need > len(dst) {
+			break
+		}
+		putU32LE(dst, pos+0, e.Seq)
+		putU32LE(dst, pos+4, e.ParentSeq)
+		dst[pos+8] = e.Kind
+		dst[pos+9] = 0
+		dst[pos+10] = 0
+		dst[pos+11] = 0
+		putU32LE(dst, pos+12, e.PayLen)
+		putU64LE(dst, pos+16, e.KeyHash)
+		putU64LE(dst, pos+24, e.ValU64)
+		putU64LE(dst, pos+32, e.Checksum)
+		pos += walRecordHdrSize
+		po := usize(e.PayOff)
+		pl := usize(e.PayLen)
+		for k := usize(0); k < pl; k++ {
+			dst[pos+k] = j.Payload[po+k]
+		}
+		pos += pl
+	}
+	return pos
+}
+
+// DecodeWAL recovers every intact prefix record from `src` into `j`.
+// Any torn or corrupted trailing record (e.g. from a mid-write power loss) stops
+// decoding cleanly without failing recovery of prior committed records.
+// Returns `(recoveredCount, headerOk)`.
+func (j *Journal[MaxEntries, MaxPayload]) DecodeWAL(src const []byte) (usize, bool) {
+	j.Reset()
+	if len(src) < 8 {
+		return 0, false
+	}
+	magic := strView("FCWAL001")
+	for i := usize(0); i < 8; i++ {
+		if src[i] != magic[i] {
+			return 0, false
+		}
+	}
+	pos := usize(8)
+	for step := usize(0); step < MaxEntries; step++ {
+		if pos+walRecordHdrSize > len(src) || j.Count >= MaxEntries {
+			break
+		}
+		seq := getU32LE(src, pos+0)
+		parent := getU32LE(src, pos+4)
+		kind := src[pos+8]
+		payLen := getU32LE(src, pos+12)
+		keyHash := getU64LE(src, pos+16)
+		valU64 := getU64LE(src, pos+24)
+		chk := getU64LE(src, pos+32)
+		if seq != u32(j.Count+1) {
+			break
+		}
+		pl := usize(payLen)
+		if pos+walRecordHdrSize+pl > len(src) || j.PayUsed+pl > MaxPayload {
+			break
+		}
+		paySlice := src[pos+walRecordHdrSize : pos+walRecordHdrSize+pl]
+		if entryChecksum(seq, parent, kind, keyHash, valU64, paySlice) != chk {
+			break
+		}
+		po := j.PayUsed
+		for k := usize(0); k < pl; k++ {
+			j.Payload[po+k] = paySlice[k]
+		}
+		j.PayUsed += pl
+		j.Entries[j.Count] = JournalEntry{
+			Seq:       seq,
+			ParentSeq: parent,
+			Kind:      kind,
+			KeyHash:   keyHash,
+			ValU64:    valU64,
+			PayOff:    u32(po),
+			PayLen:    payLen,
+			Checksum:  chk,
+		}
+		j.Count++
+		j.HeadSeq = seq
+		pos += walRecordHdrSize + pl
+	}
+	return j.Count, true
+}
+
+// SaveWAL persists the WAL journal to disk using the explicit `FS` capability.
+func (j *Journal[MaxEntries, MaxPayload]) SaveWAL(fs FS, path string, scratch []byte) error {
+	n := j.EncodeWAL(scratch)
+	if n == 0 {
+		return ErrIO
+	}
+	return fs.WriteFile(path, scratch[:n])
+}
+
+// LoadWAL reads and crash-recovers a WAL journal from disk using the explicit `FS` capability.
+func (j *Journal[MaxEntries, MaxPayload]) LoadWAL(fs FS, path string, scratch []byte) (usize, error) {
+	n, err := fs.ReadFileInto(path, scratch)
+	if err != nil {
+		return 0, err
+	}
+	cnt, ok := j.DecodeWAL(scratch[:n])
+	if !ok {
+		return 0, ErrIO
+	}
+	return cnt, nil
+}

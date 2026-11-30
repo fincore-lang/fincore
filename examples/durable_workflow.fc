@@ -1,0 +1,134 @@
+// FinCore Durable Execution Showcase:
+//   1. Compile-time-deterministic workflow (`with durable.Durable` — zero Clock/Net/FS/Div!)
+//   2. Crash-safe WAL recovery with torn trailing bytes & zero duplicate side effects
+//   3. Pi/Golem-style time-travel branching (`ForkAt`) sharing common prefix
+//   4. Kafka-Streams-style partitioned log + exactly-once state checkpointing
+package main with Stdio, Durable
+
+import "std/durable"
+
+func agentWorkflow(taskID u64) u64 with durable.Durable {
+	plan := durable.StepU64("plan", taskID)
+	patch := durable.StepU64("patch", plan)
+	approved := durable.AwaitSignal("review")
+	return plan*1000 + patch*10 + approved
+}
+
+func main(io Stdio) error {
+	var j durable.Journal[32, 512]
+	var cur durable.Cursor[32]
+	j.Reset()
+	j.StartReplay(&cur, 0)
+
+	var sideEffects u64 = 0
+	var modelBias u64 = 1
+	approvedReady := false
+	var approvedVal u64 = 1
+
+	// Run 1: executes plan & patch, then suspends waiting for human review signal
+	handle {
+		_ = agentWorkflow(4)
+	} with durable.Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j.NextReplayU64(&cur, durable.EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				sideEffects++
+				res := inp + modelBias
+				_ = j.CommitU64(&cur, durable.EntryStepU64, key, res)
+				resume(res)
+			}
+		}
+		stepBytes(key, inp, out) -> { _ = key; _ = inp; _ = out; resume(0) }
+		nowNs() -> { resume(0) }
+		randU64(label) -> { _ = label; resume(0) }
+		sleepMs(ms) -> { _ = ms; resume() }
+		awaitSignal(name) -> {
+			if v, ok := j.NextReplayU64(&cur, durable.EntrySignal, name); ok {
+				resume(v)
+			} else if approvedReady {
+				_ = j.CommitU64(&cur, durable.EntrySignal, name, approvedVal)
+				resume(approvedVal)
+			} else {
+				cur.Suspend(durable.SuspendSignal, durable.HashKey(name))
+			}
+		}
+	}
+
+	// Simulate crash + torn WAL tail + restart into fresh Journal
+	var wal [2048]byte
+	wn := j.EncodeWAL(wal[:])
+	wal[wn] = 0xba
+	wal[wn+1] = 0xad
+	var j2 durable.Journal[32, 512]
+	recCnt, _ := j2.DecodeWAL(wal[:wn+2])
+
+	// Run 2: replay from recovered WAL + deliver signal (0 duplicate side effects!)
+	approvedReady = true
+	j2.StartReplay(&cur, j2.HeadSeq)
+	var branchA u64 = 0
+	handle {
+		branchA = agentWorkflow(4)
+	} with durable.Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j2.NextReplayU64(&cur, durable.EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				sideEffects++
+				res := inp + modelBias
+				_ = j2.CommitU64(&cur, durable.EntryStepU64, key, res)
+				resume(res)
+			}
+		}
+		stepBytes(key, inp, out) -> { _ = key; _ = inp; _ = out; resume(0) }
+		nowNs() -> { resume(0) }
+		randU64(label) -> { _ = label; resume(0) }
+		sleepMs(ms) -> { _ = ms; resume() }
+		awaitSignal(name) -> {
+			if v, ok := j2.NextReplayU64(&cur, durable.EntrySignal, name); ok {
+				resume(v)
+			} else {
+				_ = j2.CommitU64(&cur, durable.EntrySignal, name, approvedVal)
+				resume(approvedVal)
+			}
+		}
+	}
+	replayedHits := cur.ReplayHits
+
+	// Run 3: Time-travel fork at entry #1 with alternative model bias (=3)
+	j2.ForkAt(&cur, 1)
+	modelBias = 3
+	approvedVal = 2
+	var branchB u64 = 0
+	handle {
+		branchB = agentWorkflow(4)
+	} with durable.Durable {
+		stepU64(key, inp) -> {
+			if v, ok := j2.NextReplayU64(&cur, durable.EntryStepU64, key); ok {
+				resume(v)
+			} else {
+				sideEffects++
+				res := inp + modelBias
+				_ = j2.CommitU64(&cur, durable.EntryStepU64, key, res)
+				resume(res)
+			}
+		}
+		stepBytes(key, inp, out) -> { _ = key; _ = inp; _ = out; resume(0) }
+		nowNs() -> { resume(0) }
+		randU64(label) -> { _ = label; resume(0) }
+		sleepMs(ms) -> { _ = ms; resume() }
+		awaitSignal(name) -> {
+			if v, ok := j2.NextReplayU64(&cur, durable.EntrySignal, name); ok {
+				resume(v)
+			} else {
+				_ = j2.CommitU64(&cur, durable.EntrySignal, name, approvedVal)
+				resume(approvedVal)
+			}
+		}
+	}
+
+	var out [256]byte
+	n := formatTo(out[:], "recovered=%d replay_hits=%d side_effects=%d branchA=%d branchB=%d\n",
+		u64(recCnt), replayedHits, sideEffects, branchA, branchB)
+	return io.WriteStdout(out[:n])
+}
