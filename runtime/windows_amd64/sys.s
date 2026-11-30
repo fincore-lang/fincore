@@ -195,6 +195,16 @@ _fc_rt_bump_alloc:
     movq    $29, %rsi
     call    _fc_rt_panic
 
+.global _fc_rt_str_arena_reset
+_fc_rt_str_arena_reset:
+    movq    $0, _fc_str_arena_pos(%rip)
+    ret
+
+.global _fc_rt_syscall6
+_fc_rt_syscall6:
+    movq    $-38, %rax
+    ret
+
 # ---------------------------------------------------------------------------
 # Memory & String Helpers (OS-independent CPU code)
 
@@ -1353,6 +1363,81 @@ _fc_rt_fs_list_fc:
     xorq    %rax, %rax
     movq    $ERR_IO, %rdx
 .L_lf_ret:
+    addq    $4520, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_list_entries(%rdi = dir_ptr, %rsi = dir_len, %rdx = dst_ptr, %rcx = dst_cap) -> %rax = bytes_written
+# Lists non-hidden directory entries (files and subdirectories) separated by '\n' via FindFirstFileA/FindNextFileA.
+.global _fc_rt_fs_list_entries
+_fc_rt_fs_list_entries:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $4520, %rsp
+    movq    %rdx, %r12              # dst_ptr
+    movq    %rcx, %r13              # dst_cap
+    xorq    %r15, %r15              # written = 0
+    cmpq    $4080, %rsi
+    ja      .L_le_ret
+    leaq    384(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $'\\', (%rdi)
+    movb    $'*', 1(%rdi)
+    movb    $0, 2(%rdi)
+
+    movq    %rbx, %rcx
+    leaq    32(%rsp), %rdx          # WIN32_FIND_DATAA (cFileName at +44 -> 76(%rsp))
+    call    *__imp_FindFirstFileA(%rip)
+    cmpq    $INVALID_HANDLE, %rax
+    je      .L_le_ret
+    movq    %rax, %r14              # hFind
+.L_le_loop:
+    movzbl  76(%rsp), %eax
+    testb   %al, %al
+    jz      .L_le_next
+    cmpb    $'.', %al               # skip ".", "..", and dotfiles
+    je      .L_le_next
+    leaq    76(%rsp), %rdi
+    call    _fc_rt_strlen
+    movq    %rax, %rbx              # nameLen
+    movq    %r15, %rcx
+    addq    %rbx, %rcx
+    incq    %rcx                    # written + nameLen + 1 ('\n')
+    cmpq    %r13, %rcx
+    ja      .L_le_close
+    leaq    (%r12, %r15, 1), %rdi
+    leaq    76(%rsp), %rsi
+    movq    %rbx, %rcx
+    cld
+    rep movsb
+    movb    $'\n', (%rdi)
+    addq    %rbx, %r15
+    incq    %r15
+.L_le_next:
+    movq    %r14, %rcx
+    leaq    32(%rsp), %rdx
+    call    *__imp_FindNextFileA(%rip)
+    testl   %eax, %eax
+    jnz     .L_le_loop
+.L_le_close:
+    movq    %r14, %rcx
+    call    *__imp_FindClose(%rip)
+.L_le_ret:
+    movq    %r15, %rax
     addq    $4520, %rsp
     popq    %r15
     popq    %r14
