@@ -1,0 +1,1081 @@
+package codegen pure
+
+import (
+	"finc/pool"
+	"finc/types"
+)
+
+// Pure-FinCore static Linux x86_64 ELF64 linker (zero external `ld`).
+// Takes the assembled sections/symbols/relocations from `x64_asm.fc` and emits
+// a complete, page-aligned, NX-stack static ELF64 executable directly in memory.
+
+const (
+	ELFBaseVaddr  u64   = 0x400000
+	ELFPageSize   u64   = 0x1000
+	ELFMaxOut     usize = 12 * 1024 * 1024
+	ELFMaxNeeded  usize = 64
+	ELFMaxDynSyms usize = 2048
+	ELFMaxDynStr  usize = 65536
+)
+
+var (
+	ElfOutBuf [ELFMaxOut]byte
+	ElfOutLen usize
+
+	elfNeededBuf    [ELFMaxNeeded][128]byte
+	elfNeededLen    [ELFMaxNeeded]usize
+	elfNeededStrOff [ELFMaxNeeded]u32
+	elfNeededCount  usize
+
+	elfDynImpSym    [ELFMaxDynSyms]u32
+	elfDynImpStrOff [ELFMaxDynSyms]u32
+	elfDynImpCount  usize
+
+	elfDynStrBuf      [ELFMaxDynStr]byte
+	elfDynStrLen      usize
+	elfDynStrOverflow bool
+)
+
+func elfPutU16(off usize, v u16) {
+	ElfOutBuf[off] = u8(v)
+	ElfOutBuf[off+1] = u8(v >> 8)
+}
+
+func elfPutU32(off usize, v u32) {
+	ElfOutBuf[off] = u8(v)
+	ElfOutBuf[off+1] = u8(v >> 8)
+	ElfOutBuf[off+2] = u8(v >> 16)
+	ElfOutBuf[off+3] = u8(v >> 24)
+}
+
+func elfPutU64(off usize, v u64) {
+	elfPutU32(off, u32(v))
+	elfPutU32(off+4, u32(v>>32))
+}
+
+func xPatchSecU32(sec u8, off u64, v u32) {
+	o := usize(off)
+	if sec == XSecText {
+		XTextBuf[o] = u8(v)
+		XTextBuf[o+1] = u8(v >> 8)
+		XTextBuf[o+2] = u8(v >> 16)
+		XTextBuf[o+3] = u8(v >> 24)
+	} else if sec == XSecRodata {
+		XRodataBuf[o] = u8(v)
+		XRodataBuf[o+1] = u8(v >> 8)
+		XRodataBuf[o+2] = u8(v >> 16)
+		XRodataBuf[o+3] = u8(v >> 24)
+	} else if sec == XSecData {
+		xDataBuf[o] = u8(v)
+		xDataBuf[o+1] = u8(v >> 8)
+		xDataBuf[o+2] = u8(v >> 16)
+		xDataBuf[o+3] = u8(v >> 24)
+	}
+}
+
+func xPatchSecU64(sec u8, off u64, v u64) {
+	xPatchSecU32(sec, off, u32(v))
+	xPatchSecU32(sec, off+4, u32(v>>32))
+}
+
+func elfWritePhdr(off usize, pType u32, pFlags u32, pOff u64, pVaddr u64, pFileSz u64, pMemSz u64, pAlign u64) {
+	elfPutU32(off+0, pType)
+	elfPutU32(off+4, pFlags)
+	elfPutU64(off+8, pOff)
+	elfPutU64(off+16, pVaddr)
+	elfPutU64(off+24, pVaddr) // p_paddr
+	elfPutU64(off+32, pFileSz)
+	elfPutU64(off+40, pMemSz)
+	elfPutU64(off+48, pAlign)
+}
+
+func elfWriteShdr(off usize, name u32, shType u32, flags u64, addr u64, foff u64, size u64, align u64) {
+	if off+64 > ELFMaxOut {
+		return
+	}
+	for i := usize(0); i < 64; i++ {
+		ElfOutBuf[off+i] = 0
+	}
+	elfPutU32(off+0, name)
+	elfPutU32(off+4, shType)
+	elfPutU64(off+8, flags)
+	elfPutU64(off+16, addr)
+	elfPutU64(off+24, foff)
+	elfPutU64(off+32, size)
+	elfPutU64(off+48, align)
+}
+
+func elfDbgPut1(pos usize, b u8) usize {
+	if pos < ELFMaxOut {
+		ElfOutBuf[pos] = b
+		return pos + 1
+	}
+	return pos
+}
+
+func elfDbgPutUleb(pos usize, v u64) usize {
+	cur := v
+	for step := usize(0); step < 10; step++ {
+		b := u8(cur & 0x7F)
+		cur >>= 7
+		if cur != 0 {
+			b |= 0x80
+		}
+		pos = elfDbgPut1(pos, b)
+		if cur == 0 {
+			break
+		}
+	}
+	return pos
+}
+
+func elfDbgPutSleb(pos usize, v i64) usize {
+	cur := v
+	for step := usize(0); step < 10; step++ {
+		b := u8(cur & 0x7F)
+		cur >>= 7
+		done := (cur == 0 && (b&0x40) == 0) || (cur == -1 && (b&0x40) != 0)
+		if !done {
+			b |= 0x80
+		}
+		pos = elfDbgPut1(pos, b)
+		if done {
+			break
+		}
+	}
+	return pos
+}
+
+// elfAppendDebugLine appends a spec-compliant DWARF v4 `.debug_line` section,
+// `.shstrtab`, and ELF64 section header table directly in memory (zero `as`/`ld`).
+func elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u64, roVaddr u64, roFileOff u64, roFileSz u64, dataVaddr u64, dataFileOff u64) usize {
+	dbgOff := baseOff
+	pos := dbgOff
+
+	// Reserve unit_length (u32) + version=4 (u16) + header_length (u32)
+	unitLenPos := pos
+	pos += 4
+	if pos+6 <= ELFMaxOut {
+		elfPutU16(pos, 4) // DWARF v4
+	}
+	pos += 2
+	hdrLenPos := pos
+	pos += 4
+	hdrStart := pos
+
+	// Standard DWARF v4 line-number prologue
+	pos = elfDbgPut1(pos, 1)    // minimum_instruction_length = 1
+	pos = elfDbgPut1(pos, 1)    // maximum_operations_per_instruction = 1
+	pos = elfDbgPut1(pos, 1)    // default_is_stmt = 1
+	pos = elfDbgPut1(pos, 0xFB) // line_base = -5
+	pos = elfDbgPut1(pos, 14)   // line_range = 14
+	pos = elfDbgPut1(pos, 13)   // opcode_base = 13
+	stdLens := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
+	for i := usize(0); i < 12; i++ {
+		pos = elfDbgPut1(pos, stdLens[i])
+	}
+	// include_directories (empty -> NUL)
+	pos = elfDbgPut1(pos, 0)
+	// file_names table (1-based indices matching `.loc file line col`)
+	fc := pool.FileCount
+	for fi := u32(0); fi < fc; fi++ {
+		pb := pool.StrSlice(pool.Files[fi].PathID)
+		for k := usize(0); k < len(pb); k++ {
+			pos = elfDbgPut1(pos, pb[k])
+		}
+		pos = elfDbgPut1(pos, 0) // NUL path terminator
+		pos = elfDbgPut1(pos, 0) // dir index
+		pos = elfDbgPut1(pos, 0) // mtime
+		pos = elfDbgPut1(pos, 0) // size
+	}
+	pos = elfDbgPut1(pos, 0) // end of file_names
+
+	if hdrLenPos+4 <= ELFMaxOut {
+		elfPutU32(hdrLenPos, u32(pos-hdrStart))
+	}
+
+	// DWARF v4 line-number state machine program
+	var curFile u32 = 1
+	var curLine i64 = 1
+	var curAddr u64 = 0
+	addrSet := false
+	lc := xDbgLocCnt
+	for i := u32(0); i < lc; i++ {
+		addr := textVaddr + u64(xDbgLocOff[i])
+		if !addrSet || addr < curAddr {
+			// DW_LNE_set_address (extended opcode 2, 1+8=9 bytes)
+			pos = elfDbgPut1(pos, 0)
+			pos = elfDbgPut1(pos, 9)
+			pos = elfDbgPut1(pos, 2)
+			if pos+8 <= ELFMaxOut {
+				elfPutU64(pos, addr)
+			}
+			pos += 8
+			addrSet = true
+			curAddr = addr
+		} else if addr > curAddr {
+			// DW_LNS_advance_pc (opcode 2)
+			pos = elfDbgPut1(pos, 2)
+			pos = elfDbgPutUleb(pos, addr-curAddr)
+			curAddr = addr
+		}
+		f := u32(xDbgLocFile[i])
+		if f != curFile && f > 0 {
+			// DW_LNS_set_file (opcode 4)
+			pos = elfDbgPut1(pos, 4)
+			pos = elfDbgPutUleb(pos, u64(f))
+			curFile = f
+		}
+		ln := i64(xDbgLocLine[i])
+		if ln != curLine {
+			// DW_LNS_advance_line (opcode 3)
+			pos = elfDbgPut1(pos, 3)
+			pos = elfDbgPutSleb(pos, ln-curLine)
+			curLine = ln
+		}
+		col := u64(xDbgLocCol[i])
+		if col > 0 {
+			// DW_LNS_set_column (opcode 5)
+			pos = elfDbgPut1(pos, 5)
+			pos = elfDbgPutUleb(pos, col)
+		}
+		// DW_LNS_copy (opcode 1)
+		pos = elfDbgPut1(pos, 1)
+	}
+	endAddr := textVaddr + XTextLen
+	if !addrSet {
+		pos = elfDbgPut1(pos, 0)
+		pos = elfDbgPut1(pos, 9)
+		pos = elfDbgPut1(pos, 2)
+		if pos+8 <= ELFMaxOut {
+			elfPutU64(pos, endAddr)
+		}
+		pos += 8
+	} else if endAddr > curAddr {
+		pos = elfDbgPut1(pos, 2)
+		pos = elfDbgPutUleb(pos, endAddr-curAddr)
+	}
+	// DW_LNE_end_sequence (extended opcode 1)
+	pos = elfDbgPut1(pos, 0)
+	pos = elfDbgPut1(pos, 1)
+	pos = elfDbgPut1(pos, 1)
+
+	if unitLenPos+4 <= ELFMaxOut {
+		elfPutU32(unitLenPos, u32(pos-(unitLenPos+4)))
+	}
+	dbgLen := u64(pos - dbgOff)
+
+	// Append `.shstrtab`
+	shstrOff := pos
+	shNames := "\x00.text\x00.rodata\x00.data\x00.debug_line\x00.shstrtab\x00"
+	snb := strBytes(shNames)
+	for i := usize(0); i < len(snb); i++ {
+		pos = elfDbgPut1(pos, snb[i])
+	}
+	shstrLen := u64(pos - shstrOff)
+
+	// Align section header table to 8 bytes
+	for pad := usize(0); pad < 8; pad++ {
+		if (pos & 7) == 0 {
+			break
+		}
+		pos = elfDbgPut1(pos, 0)
+	}
+	shOff := pos
+	if shOff+6*64 > ELFMaxOut {
+		return baseOff
+	}
+	// 0: SHT_NULL
+	elfWriteShdr(shOff+0*64, 0, 0, 0, 0, 0, 0, 0)
+	// 1: .text (off 1)
+	elfWriteShdr(shOff+1*64, 1, 1, 6, textVaddr, textFileOff, XTextLen, 16)
+	// 2: .rodata (off 7)
+	elfWriteShdr(shOff+2*64, 7, 1, 2, roVaddr, roFileOff, roFileSz, 16)
+	// 3: .data (off 15)
+	elfWriteShdr(shOff+3*64, 15, 1, 3, dataVaddr, dataFileOff, xDataLen, 16)
+	// 4: .debug_line (off 21)
+	elfWriteShdr(shOff+4*64, 21, 1, 0, 0, u64(dbgOff), dbgLen, 1)
+	// 5: .shstrtab (off 33)
+	elfWriteShdr(shOff+5*64, 33, 3, 0, 0, u64(shstrOff), shstrLen, 1)
+	pos = shOff + 6*64
+
+	// Patch ELF64 header section-header fields
+	elfPutU64(40, u64(shOff))
+	elfPutU16(58, 64)
+	elfPutU16(60, 6)
+	elfPutU16(62, 5)
+	return pos
+}
+
+func ElfLinkStatic() bool {
+	// Layout (all PT_LOAD segments page-aligned with p_vaddr % 0x1000 == p_offset % 0x1000 == 0):
+	//   [0x0000 .. 0x1000)         ELF64 header + 4 program headers (inside RX segment)
+	//   [0x1000 .. textEndOff)     .text   (R-X)
+	//   [roFileOff .. roEndOff)    .rodata (R--)
+	//   [dataFileOff .. dataEnd)   .data + .bss (RW-)
+	textFileOff := ELFPageSize
+	textVaddr := ELFBaseVaddr + textFileOff
+	textEndOff := textFileOff + XTextLen
+
+	roFileOff := types.AlignUp64Safe(textEndOff, ELFPageSize)
+	roVaddr := ELFBaseVaddr + roFileOff
+	roFileSz := XRodataLen
+	if roFileSz == 0 {
+		roFileSz = 1
+	}
+	roEndOff := roFileOff + roFileSz
+
+	dataFileOff := types.AlignUp64Safe(roEndOff, ELFPageSize)
+	dataVaddr := ELFBaseVaddr + dataFileOff
+	bssRelOff := types.AlignUp64Safe(xDataLen, 16)
+	bssVaddr := dataVaddr + bssRelOff
+	dataMemSz := bssRelOff + xBssLen
+	if dataMemSz == 0 {
+		dataMemSz = 16
+	}
+	totalFileSz := dataFileOff + xDataLen
+	if usize(totalFileSz) > ELFMaxOut {
+		xSetErr("ELF64 output exceeds buffer limit", 0)
+		return false
+	}
+
+	var secVaddr [4]u64
+	secVaddr[XSecText] = textVaddr
+	secVaddr[XSecRodata] = roVaddr
+	secVaddr[XSecData] = dataVaddr
+	secVaddr[XSecBss] = bssVaddr
+
+	// Resolve all symbol virtual addresses
+	sc := XSymCnt
+	for i := u32(0); i < sc; i++ {
+		if xSyms[i].defined != 0 {
+			xSyms[i].vaddr = secVaddr[xSyms[i].sec] + xSyms[i].Off
+		} else if xSyms[i].isWeak != 0 {
+			xSyms[i].vaddr = 0
+		}
+	}
+
+	// Verify entry symbol `_start`
+	entrySym, ok := xFindGlobalSym("_start")
+	if !ok || xSyms[entrySym].defined == 0 {
+		xSetErr("ELF64 link: undefined entry symbol '_start'", 0)
+		return false
+	}
+	entryVaddr := xSyms[entrySym].vaddr
+
+	// Apply all relocations
+	rc := XRelocCnt
+	for i := u32(0); i < rc; i++ {
+		rel := xRelocs[i]
+		sym := xSyms[rel.symIdx]
+		if sym.defined == 0 && sym.isWeak == 0 {
+			xSetErrSlice("ELF64 link: undefined symbol", xSymName(rel.symIdx), 0)
+			return false
+		}
+		target := i64(sym.vaddr) + rel.addend
+		patchVaddr := i64(secVaddr[rel.sec] + rel.Off)
+		if rel.Kind == XRelPC32 {
+			disp := target - patchVaddr
+			xPatchSecU32(rel.sec, rel.Off, u32(i32(disp)))
+		} else if rel.Kind == XRelAbs64 {
+			xPatchSecU64(rel.sec, rel.Off, u64(target))
+		} else if rel.Kind == XRelAbs32 {
+			xPatchSecU32(rel.sec, rel.Off, u32(target))
+		}
+	}
+
+	// Zero output header & padding regions
+	for i := usize(0); i < usize(totalFileSz); i++ {
+		ElfOutBuf[i] = 0
+	}
+
+	// ELF64 Header (64 bytes at offset 0)
+	ElfOutBuf[0] = 0x7F
+	ElfOutBuf[1] = 'E'
+	ElfOutBuf[2] = 'L'
+	ElfOutBuf[3] = 'F'
+	ElfOutBuf[4] = 2 // ELFCLASS64
+	ElfOutBuf[5] = 1 // ELFDATA2LSB
+	ElfOutBuf[6] = 1 // EV_CURRENT
+	ElfOutBuf[7] = 0 // ELFOSABI_NONE
+	elfPutU16(16, 2)  // ET_EXEC
+	elfPutU16(18, 62) // EM_X86_64
+	elfPutU32(20, 1)  // EV_CURRENT
+	elfPutU64(24, entryVaddr)
+	elfPutU64(32, 64) // e_phoff
+	elfPutU64(40, 0)  // e_shoff
+	elfPutU32(48, 0)  // e_flags
+	elfPutU16(52, 64) // e_ehsize
+	elfPutU16(54, 56) // e_phentsize
+	elfPutU16(56, 4)  // e_phnum
+	elfPutU16(58, 0)
+	elfPutU16(60, 0)
+	elfPutU16(62, 0)
+
+	// Program Headers (4 * 56 bytes at offset 64):
+	// 0: PT_LOAD (PF_R | PF_X = 5) — headers + .text
+	elfWritePhdr(64+0*56, 1, 5, 0, ELFBaseVaddr, textEndOff, textEndOff, ELFPageSize)
+	// 1: PT_LOAD (PF_R = 4) — .rodata
+	elfWritePhdr(64+1*56, 1, 4, roFileOff, roVaddr, roFileSz, roFileSz, ELFPageSize)
+	// 2: PT_LOAD (PF_R | PF_W = 6) — .data + .bss
+	elfWritePhdr(64+2*56, 1, 6, dataFileOff, dataVaddr, xDataLen, dataMemSz, ELFPageSize)
+	// 3: PT_GNU_STACK (PF_R | PF_W = 6) — non-executable stack
+	elfWritePhdr(64+3*56, 0x6474e551, 6, 0, 0, 0, 0, 16)
+
+	// Copy .text, .rodata, .data payloads
+	for i := usize(0); i < usize(XTextLen); i++ {
+		ElfOutBuf[usize(textFileOff)+i] = XTextBuf[i]
+	}
+	for i := usize(0); i < usize(XRodataLen); i++ {
+		ElfOutBuf[usize(roFileOff)+i] = XRodataBuf[i]
+	}
+	for i := usize(0); i < usize(xDataLen); i++ {
+		ElfOutBuf[usize(dataFileOff)+i] = xDataBuf[i]
+	}
+
+	outLen := usize(totalFileSz)
+	if EmitDebugInfo {
+		outLen = elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff)
+	}
+	ElfOutLen = outLen
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Pure-FinCore dynamic Linux x86_64 ELF64 linker (zero external `gcc`/`ld`/`as`).
+// Synthesizes PT_PHDR, PT_INTERP (/lib64/ld-linux-x86-64.so.2), SysV .hash,
+// .dynsym, .dynstr, .rela.dyn (R_X86_64_GLOB_DAT eager binding), .plt stubs,
+// _fc_dyn_start (__libc_start_main entry stub), .dynamic (DT_NEEDED + metadata),
+// and .got directly in memory.
+
+func elfReadU16(buf []byte, off usize) u16 {
+	return u16(buf[off]) | (u16(buf[off+1]) << 8)
+}
+
+func elfReadU32(buf []byte, off usize) u32 {
+	return u32(buf[off]) | (u32(buf[off+1]) << 8) | (u32(buf[off+2]) << 16) | (u32(buf[off+3]) << 24)
+}
+
+func elfReadU64(buf []byte, off usize) u64 {
+	return u64(elfReadU32(buf, off)) | (u64(elfReadU32(buf, off+4)) << 32)
+}
+
+func ElfAddNeeded(soname []byte) {
+	if len(soname) == 0 || elfNeededCount >= ELFMaxNeeded {
+		return
+	}
+	for i := usize(0); i < elfNeededCount; i++ {
+		if xBytesEq(elfNeededBuf[i][:elfNeededLen[i]], soname) {
+			return
+		}
+	}
+	n := len(soname)
+	if n > 127 {
+		n = 127
+	}
+	for i := usize(0); i < n; i++ {
+		elfNeededBuf[elfNeededCount][i] = soname[i]
+	}
+	elfNeededLen[elfNeededCount] = n
+	elfNeededCount++
+}
+
+func elfDynStrAdd(s []byte) u32 {
+	off := u32(elfDynStrLen)
+	n := len(s)
+	if elfDynStrLen+n+1 <= ELFMaxDynStr {
+		for i := usize(0); i < n; i++ {
+			elfDynStrBuf[elfDynStrLen+i] = s[i]
+		}
+		elfDynStrBuf[elfDynStrLen+n] = 0
+		elfDynStrLen += n + 1
+	} else {
+		elfDynStrOverflow = true
+	}
+	return off
+}
+
+func ElfWellKnownSoname(lib []byte) (string, bool) {
+	if xBytesEqStr(lib, "c") {
+		return "libc.so.6", true
+	}
+	if xBytesEqStr(lib, "m") {
+		return "libm.so.6", true
+	}
+	if xBytesEqStr(lib, "dl") {
+		return "libdl.so.2", true
+	}
+	if xBytesEqStr(lib, "pthread") {
+		return "libpthread.so.0", true
+	}
+	if xBytesEqStr(lib, "rt") {
+		return "librt.so.1", true
+	}
+	if xBytesEqStr(lib, "vulkan") {
+		return "libvulkan.so.1", true
+	}
+	if xBytesEqStr(lib, "wayland-client") {
+		return "libwayland-client.so.0", true
+	}
+	if xBytesEqStr(lib, "wayland-egl") {
+		return "libwayland-egl.so.1", true
+	}
+	if xBytesEqStr(lib, "wayland-cursor") {
+		return "libwayland-cursor.so.0", true
+	}
+	if xBytesEqStr(lib, "xcb") {
+		return "libxcb.so.1", true
+	}
+	if xBytesEqStr(lib, "X11") {
+		return "libX11.so.6", true
+	}
+	if xBytesEqStr(lib, "Xrandr") {
+		return "libXrandr.so.2", true
+	}
+	if xBytesEqStr(lib, "Xcursor") {
+		return "libXcursor.so.1", true
+	}
+	if xBytesEqStr(lib, "Xi") {
+		return "libXi.so.6", true
+	}
+	if xBytesEqStr(lib, "GL") {
+		return "libGL.so.1", true
+	}
+	if xBytesEqStr(lib, "EGL") {
+		return "libEGL.so.1", true
+	}
+	if xBytesEqStr(lib, "SDL3") {
+		return "libSDL3.so.0", true
+	}
+	if xBytesEqStr(lib, "SDL2") {
+		return "libSDL2-2.0.so.0", true
+	}
+	if xBytesEqStr(lib, "z") {
+		return "libz.so.1", true
+	}
+	if xBytesEqStr(lib, "sqlite3") {
+		return "libsqlite3.so.0", true
+	}
+	if xBytesEqStr(lib, "ssl") {
+		return "libssl.so.3", true
+	}
+	if xBytesEqStr(lib, "crypto") {
+		return "libcrypto.so.3", true
+	}
+	if xBytesEqStr(lib, "curl") {
+		return "libcurl.so.4", true
+	}
+	if xBytesEqStr(lib, "asound") {
+		return "libasound.so.2", true
+	}
+	if xBytesEqStr(lib, "pulse") {
+		return "libpulse.so.0", true
+	}
+	if xBytesEqStr(lib, "xkbcommon") {
+		return "libxkbcommon.so.0", true
+	}
+	if xBytesEqStr(lib, "drm") {
+		return "libdrm.so.2", true
+	}
+	if xBytesEqStr(lib, "gbm") {
+		return "libgbm.so.1", true
+	}
+	if xBytesEqStr(lib, "udev") {
+		return "libudev.so.1", true
+	}
+	return "", false
+}
+
+// elfExtractSoname inspects an ELF64 shared object (or GNU ld script) in `buf`
+// and writes its SONAME into `out`, returning the byte length (0 if not found).
+func ElfExtractSoname(buf []byte, out []byte) usize {
+	n := len(buf)
+	if n >= 64 && buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F' && buf[4] == 2 && buf[5] == 1 {
+		phoff := elfReadU64(buf, 32)
+		phentsz := usize(elfReadU16(buf, 54))
+		phnum := usize(elfReadU16(buf, 56))
+		if phentsz >= 56 && phnum > 0 && phnum <= 64 {
+			var dynOff u64 = 0
+			var dynSz u64 = 0
+			for i := usize(0); i < phnum; i++ {
+				po := usize(phoff) + i*phentsz
+				if po+56 > n {
+					break
+				}
+				if elfReadU32(buf, po) == 2 { // PT_DYNAMIC
+					dynOff = elfReadU64(buf, po+8)
+					dynSz = elfReadU64(buf, po+32)
+					break
+				}
+			}
+			if dynOff > 0 && dynSz >= 16 && usize(dynOff+dynSz) <= n {
+				var strtabVaddr u64 = 0
+				var sonameOff u64 = 0
+				hasSoname := false
+				nEnt := usize(dynSz / 16)
+				for i := usize(0); i < nEnt; i++ {
+					do := usize(dynOff) + i*16
+					tag := elfReadU64(buf, do)
+					val := elfReadU64(buf, do+8)
+					if tag == 0 {
+						break
+					} else if tag == 5 { // DT_STRTAB
+						strtabVaddr = val
+					} else if tag == 14 { // DT_SONAME
+						sonameOff = val
+						hasSoname = true
+					}
+				}
+				if hasSoname && strtabVaddr > 0 {
+					// Translate strtabVaddr to file offset via PT_LOAD
+					var strtabFileOff u64 = 0
+					foundLoad := false
+					for i := usize(0); i < phnum; i++ {
+						po := usize(phoff) + i*phentsz
+						if po+56 > n {
+							break
+						}
+						if elfReadU32(buf, po) == 1 { // PT_LOAD
+							pOff := elfReadU64(buf, po+8)
+							pVaddr := elfReadU64(buf, po+16)
+							pFileSz := elfReadU64(buf, po+32)
+							if strtabVaddr >= pVaddr && strtabVaddr < pVaddr+pFileSz {
+								strtabFileOff = pOff + (strtabVaddr - pVaddr)
+								foundLoad = true
+								break
+							}
+						}
+					}
+					if foundLoad {
+						so := usize(strtabFileOff + sonameOff)
+						if so < n {
+							l := usize(0)
+							maxL := n - so
+							if maxL > len(out) {
+								maxL = len(out)
+							}
+							for k := usize(0); k < maxL; k++ {
+								if buf[so+k] == 0 {
+									break
+								}
+								out[k] = buf[so+k]
+								l++
+							}
+							return l
+						}
+					}
+				}
+			}
+		}
+		return 0
+	}
+	// Fallback: ASCII GNU ld script (`GROUP ( /usr/lib/libfoo.so.1 ... )`)
+	if n > 0 && n < 4096 {
+		i := usize(0)
+		for step := usize(0); step < n; step++ {
+			if i >= n {
+				break
+			}
+			for ; i < n; i++ {
+				c := buf[i]
+				if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '(' && c != ')' {
+					break
+				}
+			}
+			s := i
+			for ; i < n; i++ {
+				c := buf[i]
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')' {
+					break
+				}
+			}
+			tok := buf[s:i]
+			if pool.BytesContains(tok, strBytes(".so.")) {
+				// Strip leading directory path
+				base := usize(0)
+				for k := usize(0); k < len(tok); k++ {
+					if tok[k] == '/' {
+						base = k + 1
+					}
+				}
+				name := tok[base:]
+				if len(name) > 0 && len(name) <= len(out) {
+					return copy(out, name)
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func ElfResetNeeded() {
+	elfNeededCount = 0
+	ElfAddNeeded(strBytes("libc.so.6"))
+}
+
+func elfAddDynImport(symIdx u32) (usize, bool) {
+	for i := usize(0); i < elfDynImpCount; i++ {
+		if elfDynImpSym[i] == symIdx {
+			return i, true
+		}
+	}
+	if elfDynImpCount >= ELFMaxDynSyms {
+		return 0, false
+	}
+	idx := elfDynImpCount
+	elfDynImpSym[idx] = symIdx
+	elfDynImpCount++
+	return idx, true
+}
+
+func ElfLinkDynamic() bool {
+	// 1. Caller populates DT_NEEDED via elfResetNeeded() + elfAddNeeded(...)
+	if elfNeededCount == 0 {
+		ElfResetNeeded()
+	}
+
+	// 2. Verify C-ABI `main` entry point from `entry_dyn.s` is defined
+	mainSym, okMain := xFindGlobalSym("main")
+	if !okMain || xSyms[mainSym].defined == 0 {
+		xSetErr("ELF64 dynamic link: undefined symbol 'main' (missing entry_dyn.s)", 0)
+		return false
+	}
+
+	// 3. Collect all actually-referenced undefined external symbols (imp[0] = __libc_start_main)
+	elfDynImpCount = 0
+	lsmSym := xFindOrAddSym(strBytes("__libc_start_main"), 0)
+	_, _ = elfAddDynImport(lsmSym)
+
+	rc := XRelocCnt
+	for i := u32(0); i < rc; i++ {
+		rel := xRelocs[i]
+		sym := xSyms[rel.symIdx]
+		if sym.defined == 0 && sym.isWeak == 0 {
+			nm := xSymName(rel.symIdx)
+			if pool.BytesStartsWith(nm, "_fc_fn_") {
+				xSetErrSlice("ELF64 dynamic link: undefined internal symbol", nm, 0)
+				return false
+			}
+			if _, ok := elfAddDynImport(rel.symIdx); !ok {
+				xSetErr("ELF64 dynamic link: too many dynamic imports (exceeds ELFMaxDynSyms)", 0)
+				return false
+			}
+		}
+	}
+
+	// 4. Build .dynstr table
+	elfDynStrLen = 1
+	elfDynStrBuf[0] = 0
+	elfDynStrOverflow = false
+	for i := usize(0); i < elfNeededCount; i++ {
+		elfNeededStrOff[i] = elfDynStrAdd(elfNeededBuf[i][:elfNeededLen[i]])
+	}
+	for i := usize(0); i < elfDynImpCount; i++ {
+		elfDynImpStrOff[i] = elfDynStrAdd(xSymName(elfDynImpSym[i]))
+	}
+	if elfDynStrOverflow {
+		xSetErr("ELF64 dynamic link: .dynstr exceeds buffer limit", 0)
+		return false
+	}
+
+	// 5. Compute page-aligned ELF64 dynamic layout:
+	//    7 Program Headers:
+	//      0: PT_PHDR      (R--)
+	//      1: PT_INTERP    (R--)
+	//      2: PT_LOAD      (R-X) — headers + .interp + .hash + .dynsym + .dynstr + .rela.dyn + .text + .plt
+	//      3: PT_LOAD      (R--) — .rodata
+	//      4: PT_LOAD      (RW-) — .dynamic + .got + .data + .bss
+	//      5: PT_DYNAMIC   (RW-) — .dynamic
+	//      6: PT_GNU_STACK (RW-)
+	const phNum u16 = 7
+	phOff := u64(64)
+	phTotalSz := u64(phNum) * 56
+
+	interpStr := "/lib64/ld-linux-x86-64.so.2"
+	interpOff := phOff + phTotalSz
+	interpLen := u64(len(interpStr) + 1) // includes NUL
+
+	nDynSyms := u64(1 + elfDynImpCount)
+	hashOff := types.AlignUp64Safe(interpOff+interpLen, 4)
+	hashSz := (2 + 1 + nDynSyms) * 4
+
+	dynsymOff := types.AlignUp64Safe(hashOff+hashSz, 8)
+	dynsymSz := nDynSyms * 24
+
+	dynstrOff := dynsymOff + dynsymSz
+	dynstrSz := u64(elfDynStrLen)
+
+	relaOff := types.AlignUp64Safe(dynstrOff+dynstrSz, 8)
+	relaSz := u64(elfDynImpCount) * 24
+
+	textFileOff := types.AlignUp64Safe(relaOff+relaSz, 64)
+	if textFileOff < ELFPageSize {
+		textFileOff = ELFPageSize
+	}
+	textVaddr := ELFBaseVaddr + textFileOff
+
+	pltFileOff := types.AlignUp64Safe(textFileOff+XTextLen, 16)
+	pltVaddr := ELFBaseVaddr + pltFileOff
+	pltStubBase := pltVaddr + 32 // 32-byte _fc_dyn_start followed by 8-byte PLT stubs
+	pltSz := 32 + u64(elfDynImpCount)*8
+	rxEndOff := pltFileOff + pltSz
+
+	roFileOff := types.AlignUp64Safe(rxEndOff, ELFPageSize)
+	roVaddr := ELFBaseVaddr + roFileOff
+	roFileSz := XRodataLen
+	if roFileSz == 0 {
+		roFileSz = 1
+	}
+	roEndOff := roFileOff + roFileSz
+
+	rwFileOff := types.AlignUp64Safe(roEndOff, ELFPageSize)
+	rwVaddr := ELFBaseVaddr + rwFileOff
+
+	dynFileOff := rwFileOff
+	dynVaddr := rwVaddr
+	dynEntCnt := u64(elfNeededCount) + 10 // DT_NEEDED*N + HASH/STRTAB/SYMTAB/RELA/RELASZ/RELAENT/STRSZ/SYMENT/FLAGS/NULL
+	dynSz := dynEntCnt * 16
+
+	gotFileOff := types.AlignUp64Safe(dynFileOff+dynSz, 8)
+	gotVaddr := ELFBaseVaddr + gotFileOff
+	gotSz := u64(elfDynImpCount) * 8
+
+	dataFileOff := types.AlignUp64Safe(gotFileOff+gotSz, 16)
+	dataVaddr := ELFBaseVaddr + dataFileOff
+
+	rwDataRel := dataFileOff - rwFileOff
+	rwFileSz := rwDataRel + xDataLen
+	bssRelOff := types.AlignUp64Safe(rwFileSz, 16)
+	bssVaddr := rwVaddr + bssRelOff
+	rwMemSz := bssRelOff + xBssLen
+	if rwMemSz == 0 {
+		rwMemSz = 16
+	}
+
+	totalFileSz := rwFileOff + rwFileSz
+	if usize(totalFileSz) > ELFMaxOut {
+		xSetErr("ELF64 dynamic output exceeds buffer limit", 0)
+		return false
+	}
+
+	// 6. Resolve all symbol virtual addresses (internal + imported PLT stubs)
+	var secVaddr [4]u64
+	secVaddr[XSecText] = textVaddr
+	secVaddr[XSecRodata] = roVaddr
+	secVaddr[XSecData] = dataVaddr
+	secVaddr[XSecBss] = bssVaddr
+
+	sc := XSymCnt
+	for i := u32(0); i < sc; i++ {
+		if xSyms[i].defined != 0 {
+			xSyms[i].vaddr = secVaddr[xSyms[i].sec] + xSyms[i].Off
+		} else if xSyms[i].isWeak != 0 {
+			xSyms[i].vaddr = 0
+		}
+	}
+	for k := usize(0); k < elfDynImpCount; k++ {
+		xSyms[elfDynImpSym[k]].vaddr = pltStubBase + u64(k)*8
+	}
+
+	// 7. Apply all relocations in assembled sections
+	for i := u32(0); i < rc; i++ {
+		rel := xRelocs[i]
+		sym := xSyms[rel.symIdx]
+		if sym.defined == 0 && sym.isWeak == 0 && sym.vaddr == 0 {
+			xSetErrSlice("ELF64 dynamic link: undefined symbol", xSymName(rel.symIdx), 0)
+			return false
+		}
+		target := i64(sym.vaddr) + rel.addend
+		patchVaddr := i64(secVaddr[rel.sec] + rel.Off)
+		if rel.Kind == XRelPC32 {
+			disp := target - patchVaddr
+			xPatchSecU32(rel.sec, rel.Off, u32(i32(disp)))
+		} else if rel.Kind == XRelAbs64 {
+			xPatchSecU64(rel.sec, rel.Off, u64(target))
+		} else if rel.Kind == XRelAbs32 {
+			xPatchSecU32(rel.sec, rel.Off, u32(target))
+		}
+	}
+
+	// 8. Zero output buffer
+	for i := usize(0); i < usize(totalFileSz); i++ {
+		ElfOutBuf[i] = 0
+	}
+
+	// 9. ELF64 Header (entry point = _fc_dyn_start at pltVaddr)
+	ElfOutBuf[0] = 0x7F
+	ElfOutBuf[1] = 'E'
+	ElfOutBuf[2] = 'L'
+	ElfOutBuf[3] = 'F'
+	ElfOutBuf[4] = 2 // ELFCLASS64
+	ElfOutBuf[5] = 1 // ELFDATA2LSB
+	ElfOutBuf[6] = 1 // EV_CURRENT
+	ElfOutBuf[7] = 0 // ELFOSABI_NONE
+	elfPutU16(16, 2) // ET_EXEC
+	elfPutU16(18, 62) // EM_X86_64
+	elfPutU32(20, 1) // EV_CURRENT
+	elfPutU64(24, pltVaddr) // e_entry = _fc_dyn_start
+	elfPutU64(32, phOff) // e_phoff
+	elfPutU64(40, 0) // e_shoff
+	elfPutU32(48, 0) // e_flags
+	elfPutU16(52, 64) // e_ehsize
+	elfPutU16(54, 56) // e_phentsize
+	elfPutU16(56, phNum) // e_phnum
+	elfPutU16(58, 0)
+	elfPutU16(60, 0)
+	elfPutU16(62, 0)
+
+	// 10. Program Headers (7 * 56 bytes)
+	// 0: PT_PHDR (6, PF_R=4)
+	elfWritePhdr(64+0*56, 6, 4, phOff, ELFBaseVaddr+phOff, phTotalSz, phTotalSz, 8)
+	// 1: PT_INTERP (3, PF_R=4)
+	elfWritePhdr(64+1*56, 3, 4, interpOff, ELFBaseVaddr+interpOff, interpLen, interpLen, 1)
+	// 2: PT_LOAD (1, PF_R|PF_X=5)
+	elfWritePhdr(64+2*56, 1, 5, 0, ELFBaseVaddr, rxEndOff, rxEndOff, ELFPageSize)
+	// 3: PT_LOAD (1, PF_R=4) — .rodata
+	elfWritePhdr(64+3*56, 1, 4, roFileOff, roVaddr, roFileSz, roFileSz, ELFPageSize)
+	// 4: PT_LOAD (1, PF_R|PF_W=6) — .dynamic + .got + .data + .bss
+	elfWritePhdr(64+4*56, 1, 6, rwFileOff, rwVaddr, rwFileSz, rwMemSz, ELFPageSize)
+	// 5: PT_DYNAMIC (2, PF_R|PF_W=6)
+	elfWritePhdr(64+5*56, 2, 6, dynFileOff, dynVaddr, dynSz, dynSz, 8)
+	// 6: PT_GNU_STACK (0x6474e551, PF_R|PF_W=6)
+	elfWritePhdr(64+6*56, 0x6474e551, 6, 0, 0, 0, 0, 16)
+
+	// 11. Write .interp
+	ib := strBytes(interpStr)
+	for i := usize(0); i < len(ib); i++ {
+		ElfOutBuf[usize(interpOff)+i] = ib[i]
+	}
+	ElfOutBuf[usize(interpOff)+len(ib)] = 0
+
+	// 12. Write SysV .hash (nbucket=1, nchain=nDynSyms, buckets/chains=0)
+	elfPutU32(usize(hashOff)+0, 1)
+	elfPutU32(usize(hashOff)+4, u32(nDynSyms))
+
+	// 13. Write .dynsym (index 0 = STN_UNDEF, index 1.. = imported symbols)
+	for k := usize(0); k < elfDynImpCount; k++ {
+		so := usize(dynsymOff) + (k+1)*24
+		elfPutU32(so+0, elfDynImpStrOff[k]) // st_name
+		ElfOutBuf[so+4] = 0x12              // (STB_GLOBAL << 4) | STT_FUNC
+		ElfOutBuf[so+5] = 0                 // STV_DEFAULT
+		elfPutU16(so+6, 0)                  // SHN_UNDEF
+		elfPutU64(so+8, 0)                  // st_value = 0 (resolve from shared libs)
+		elfPutU64(so+16, 0)                 // st_size = 0
+	}
+
+	// 14. Write .dynstr
+	for i := usize(0); i < elfDynStrLen; i++ {
+		ElfOutBuf[usize(dynstrOff)+i] = elfDynStrBuf[i]
+	}
+
+	// 15. Write .rela.dyn (R_X86_64_GLOB_DAT = 6 for each imported symbol's GOT slot)
+	for k := usize(0); k < elfDynImpCount; k++ {
+		ro := usize(relaOff) + k*24
+		elfPutU64(ro+0, gotVaddr+u64(k)*8)         // r_offset = &GOT[k]
+		elfPutU64(ro+8, (u64(k+1)<<32)|u64(6))     // r_info = (symIdx << 32) | R_X86_64_GLOB_DAT
+		elfPutU64(ro+16, 0)                        // r_addend = 0
+	}
+
+	// 16. Copy .text
+	for i := usize(0); i < usize(XTextLen); i++ {
+		ElfOutBuf[usize(textFileOff)+i] = XTextBuf[i]
+	}
+
+	// 17. Emit _fc_dyn_start (32 bytes at pltFileOff) -> calls __libc_start_main(main, argc, argv, 0, 0, rtld_fini, stack_end)
+	mainVaddr := xSyms[mainSym].vaddr
+	po := usize(pltFileOff)
+	ElfOutBuf[po+0] = 0x31 // xorl %ebp, %ebp
+	ElfOutBuf[po+1] = 0xED
+	ElfOutBuf[po+2] = 0x49 // movq %rdx, %r9
+	ElfOutBuf[po+3] = 0x89
+	ElfOutBuf[po+4] = 0xD1
+	ElfOutBuf[po+5] = 0x5E // popq %rsi (argc)
+	ElfOutBuf[po+6] = 0x48 // movq %rsp, %rdx (argv)
+	ElfOutBuf[po+7] = 0x89
+	ElfOutBuf[po+8] = 0xE2
+	ElfOutBuf[po+9] = 0x48 // andq $-16, %rsp
+	ElfOutBuf[po+10] = 0x83
+	ElfOutBuf[po+11] = 0xE4
+	ElfOutBuf[po+12] = 0xF0
+	ElfOutBuf[po+13] = 0x50 // pushq %rax (align pad)
+	ElfOutBuf[po+14] = 0x54 // pushq %rsp (stack_end)
+	ElfOutBuf[po+15] = 0x45 // xorl %r8d, %r8d
+	ElfOutBuf[po+16] = 0x31
+	ElfOutBuf[po+17] = 0xC0
+	ElfOutBuf[po+18] = 0x31 // xorl %ecx, %ecx
+	ElfOutBuf[po+19] = 0xC9
+	ElfOutBuf[po+20] = 0xBF // movl $mainVaddr, %edi
+	elfPutU32(po+21, u32(mainVaddr))
+	ElfOutBuf[po+25] = 0xFF // call *got[0](%rip) (__libc_start_main)
+	ElfOutBuf[po+26] = 0x15
+	lsmDisp := i64(gotVaddr) - i64(pltVaddr+31)
+	elfPutU32(po+27, u32(i32(lsmDisp)))
+	ElfOutBuf[po+31] = 0xF4 // hlt
+
+	// 18. Emit 8-byte PLT stubs (`jmp *got[k](%rip); nop; nop`)
+	for k := usize(0); k < elfDynImpCount; k++ {
+		so := usize(pltFileOff) + 32 + k*8
+		stubVaddr := pltStubBase + u64(k)*8
+		slotVaddr := gotVaddr + u64(k)*8
+		disp := i64(slotVaddr) - i64(stubVaddr+6)
+		ElfOutBuf[so+0] = 0xFF
+		ElfOutBuf[so+1] = 0x25
+		elfPutU32(so+2, u32(i32(disp)))
+		ElfOutBuf[so+6] = 0x90
+		ElfOutBuf[so+7] = 0x90
+	}
+
+	// 19. Copy .rodata
+	for i := usize(0); i < usize(XRodataLen); i++ {
+		ElfOutBuf[usize(roFileOff)+i] = XRodataBuf[i]
+	}
+
+	// 20. Write .dynamic entries
+	dp := usize(dynFileOff)
+	for i := usize(0); i < elfNeededCount; i++ {
+		elfPutU64(dp, 1) // DT_NEEDED
+		elfPutU64(dp+8, u64(elfNeededStrOff[i]))
+		dp += 16
+	}
+	elfPutU64(dp, 4) // DT_HASH
+	elfPutU64(dp+8, ELFBaseVaddr+hashOff)
+	dp += 16
+	elfPutU64(dp, 5) // DT_STRTAB
+	elfPutU64(dp+8, ELFBaseVaddr+dynstrOff)
+	dp += 16
+	elfPutU64(dp, 6) // DT_SYMTAB
+	elfPutU64(dp+8, ELFBaseVaddr+dynsymOff)
+	dp += 16
+	elfPutU64(dp, 7) // DT_RELA
+	elfPutU64(dp+8, ELFBaseVaddr+relaOff)
+	dp += 16
+	elfPutU64(dp, 8) // DT_RELASZ
+	elfPutU64(dp+8, relaSz)
+	dp += 16
+	elfPutU64(dp, 9) // DT_RELAENT
+	elfPutU64(dp+8, 24)
+	dp += 16
+	elfPutU64(dp, 10) // DT_STRSZ
+	elfPutU64(dp+8, dynstrSz)
+	dp += 16
+	elfPutU64(dp, 11) // DT_SYMENT
+	elfPutU64(dp+8, 24)
+	dp += 16
+	elfPutU64(dp, 30) // DT_FLAGS
+	elfPutU64(dp+8, 8) // DF_BIND_NOW
+	dp += 16
+	elfPutU64(dp, 0) // DT_NULL
+	elfPutU64(dp+8, 0)
+
+	// 21. Copy .data
+	for i := usize(0); i < usize(xDataLen); i++ {
+		ElfOutBuf[usize(dataFileOff)+i] = xDataBuf[i]
+	}
+
+	outLen := usize(totalFileSz)
+	if EmitDebugInfo {
+		outLen = elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff)
+	}
+	ElfOutLen = outLen
+	return true
+}

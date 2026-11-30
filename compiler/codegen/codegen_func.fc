@@ -1,0 +1,1612 @@
+package codegen pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Per-function x86_64 frame layout, prologue/epilogue (with scope barrier
+// cleanup and LIFO defer execution), and statement code generation.
+
+const (
+	MaxFnVars   = 512
+	MaxFnDefers = 64
+	MaxFnScopes = 32
+	MaxFnLoops  = 32
+	MaxGoLits   = 32
+)
+
+type DeferSlot struct {
+	stmtNode  u32
+	callNode  u32
+	activeOff i64
+	recvOff   i64
+	RecvType  u32
+	argOffs   [16]i64
+	argTypes  [16]u32
+	nArgs     u32
+}
+
+type LoopCtx struct {
+	contLbl    u32
+	breakLbl   u32
+	scopeDepth u32
+}
+
+type FnGen struct {
+	monoIdx     u32
+	FuncSym     u32
+	LitNode     u32
+	isMain      bool
+	tpSyms      [16]u32
+	targs       [16]u32
+	nTP         u32
+
+	frameUsed   u64 // bytes below saved %rbx/%r12 (-16(%rbp))
+	abi         CallABI
+	RecvType    u32
+	params      [32]u32
+	nParams     u32
+	results     [16]u32
+	nResults    u32
+
+	// Variable frame offsets (positive = incoming arg +off(%rbp), negative = local off(%rbp))
+	varSyms     [MaxFnVars]u32
+	varOffs     [MaxFnVars]i64
+	nVars       u32
+
+	// Captured outer variables inside closure env (%r12)
+	capSyms     [64]u32
+	capOffs     [64]i64
+	nCaps       u32
+	capByValue  bool
+	hasHandle   bool
+	envSaveOff  i64
+
+	// Literals directly passed to Scope.Go (value-captured)
+	goLits      [MaxGoLits]u32
+	goLitEnvSz  [MaxGoLits]u64
+	nGoLits     u32
+
+	// Active scopes & all scopes in function (0=Scope, 1=Arena, 2=CancelScope)
+	activeScopes    [MaxFnScopes]i64
+	activeScopeKind [MaxFnScopes]u8
+	nActiveScope    u32
+	allScopes       [MaxFnScopes]i64
+	allScopeKind    [MaxFnScopes]u8
+	allScopeNode    [MaxFnScopes]u32
+	nAllScope       u32
+
+	// Defers
+	defers      [MaxFnDefers]DeferSlot
+	nDefers     u32
+
+	// Loops
+	loops       [MaxFnLoops]LoopCtx
+	nLoops      u32
+
+	// Algebraic effect handle helper context (v0.3)
+	parentCtxID     u32
+	isHandleArm     bool
+	isHandleBody    bool
+	isHandleDisp    bool
+	dispLabelNum    u32
+	dispContOff     i64
+	dispResOff      i64
+	dispEarlyRetOff i64
+
+	epilogueLbl u32
+	isExportC   bool
+	cRetOff     i64
+	lastDbgFile u32
+	lastDbgLine u32
+}
+
+func (f *FnGen) subst(ty u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	if f.nTP == 0 {
+		return ty
+	}
+	return types.SubstType(ty, f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)])
+}
+
+func (f *FnGen) typeOf(n u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	return f.subst(types.NodeType[n])
+}
+
+func (f *FnGen) symType(s u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	return f.subst(types.Syms[s].TypeID)
+}
+
+func (f *FnGen) allocLocal(size u64, align u64) i64 {
+	if size == 0 {
+		return -16
+	}
+	if align < 1 {
+		align = 1
+	}
+	top := types.AlignUp64Safe(16+f.frameUsed+size, align)
+	f.frameUsed = top - 16
+	return -i64(top)
+}
+
+var varOffMap [types.MaxSyms]i64
+var varOffGen [types.MaxSyms]u32
+var varOffCurGen u32
+
+func (f *FnGen) findVarOff(sym u32) (i64, bool) {
+	if usize(sym) < types.MaxSyms && varOffGen[sym] == varOffCurGen {
+		return varOffMap[sym], true
+	}
+	return 0, false
+}
+
+func (f *FnGen) setVarOff(sym u32, off i64) {
+	if usize(sym) < types.MaxSyms {
+		if varOffGen[sym] == varOffCurGen {
+			varOffMap[sym] = off
+			for i := u32(0); i < f.nVars; i++ {
+				if f.varSyms[i] == sym {
+					f.varOffs[i] = off
+					return
+				}
+			}
+			return
+		}
+		varOffMap[sym] = off
+		varOffGen[sym] = varOffCurGen
+	}
+	if f.nVars < MaxFnVars {
+		f.varSyms[f.nVars] = sym
+		f.varOffs[f.nVars] = off
+		f.nVars++
+	}
+}
+
+func (f *FnGen) ensureLocal(sym u32) i64 decreases(MaxCodegenDepth - codegenRecDepth) {
+	if off, ok := f.findVarOff(sym); ok {
+		return off
+	}
+	sz, al := types.LayoutOf(f.symType(sym))
+	off := f.allocLocal(sz, al)
+	f.setVarOff(sym, off)
+	return off
+}
+
+func (f *FnGen) findCapOff(sym u32) (i64, bool) {
+	for i := u32(0); i < f.nCaps; i++ {
+		if f.capSyms[i] == sym {
+			return f.capOffs[i], true
+		}
+	}
+	return 0, false
+}
+
+func (f *FnGen) isGoLitNode(litNode u32) bool {
+	for i := u32(0); i < f.nGoLits; i++ {
+		if f.goLits[i] == litNode {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *FnGen) setGoLitEnvSize(litNode u32, sz u64) {
+	for i := u32(0); i < f.nGoLits; i++ {
+		if f.goLits[i] == litNode {
+			f.goLitEnvSz[i] = sz
+			return
+		}
+	}
+}
+
+func (f *FnGen) getGoLitEnvSize(litNode u32) u64 {
+	for i := u32(0); i < f.nGoLits; i++ {
+		if f.goLits[i] == litNode {
+			return f.goLitEnvSz[i]
+		}
+	}
+	return 0
+}
+
+// isNodeGoLitGlobal checks whether litNode is passed directly to any Scope.Go / Scope.Spawn call in the AST.
+func isNodeGoLitGlobal(litNode u32) bool {
+	nc := syntax.NodeCount
+	for i := u32(1); i < nc; i++ {
+		if syntax.Nodes[i].Kind == syntax.NKCall && types.NodeCall[i] != 0 {
+			ci := types.Calls[types.NodeCall[i]]
+			if ci.Kind == types.CKBuiltinMeth && (ci.BuiltinID == types.BMScopeGo || ci.BuiltinID == types.BMScopeSpawn || ci.BuiltinID == types.BMParScopeGo) {
+				if syntax.Nodes[i].C == 2 && syntax.ListPool[syntax.Nodes[i].B+1] == litNode {
+					return true
+				}
+				if syntax.Nodes[i].C == 1 && syntax.ListPool[syntax.Nodes[i].B] == litNode {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isNodeParForEachLitGlobal checks whether litNode is passed directly to ParScope.ForEachMut (runs on fiber stack!).
+func isNodeParForEachLitGlobal(litNode u32) bool {
+	nc := syntax.NodeCount
+	for i := u32(1); i < nc; i++ {
+		if syntax.Nodes[i].Kind == syntax.NKCall && types.NodeCall[i] != 0 {
+			ci := types.Calls[types.NodeCall[i]]
+			if ci.Kind == types.CKBuiltinMeth && ci.BuiltinID == types.BMParScopeForEachMut {
+				if syntax.Nodes[i].C == 2 && syntax.ListPool[syntax.Nodes[i].B+1] == litNode {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func emitMonoFunc(monoIdx u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	varOffCurGen++
+	it := MonoItems[monoIdx]
+	var f FnGen
+	f.monoIdx = monoIdx
+	f.FuncSym = it.FuncSym
+	f.LitNode = it.LitNode
+	f.isMain = it.FuncSym == types.MainFuncSym && it.FuncSym != 0
+	f.nTP = it.TpCount
+	_lim_i := it.TpCount
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		f.tpSyms[i] = types.TypeList[it.TpStart+i]
+		f.targs[i] = types.TypeList[it.TaStart+i]
+	}
+	f.epilogueLbl = freshLabel()
+
+	// Determine signature, receiver, params, results, and body
+	var bodyNode u32 = 0
+	var sigNode u32 = 0
+	var recvNode u32 = 0
+	var sigTy u32 = 0
+	if it.LitNode != 0 {
+		ln := syntax.Nodes[it.LitNode]
+		sigNode = ln.A
+		bodyNode = ln.B
+		sigTy = f.typeOf(it.LitNode)
+	} else {
+		dn := types.Syms[it.FuncSym].DeclNode
+		recvNode = syntax.Nodes[dn].B
+		sigNode = syntax.Nodes[dn].C
+		bodyNode = syntax.Nodes[dn].D
+		sigTy = f.subst(types.Syms[it.FuncSym].TypeID)
+	}
+	if bodyNode == 0 || sigTy == 0 {
+		return
+	}
+	sig := types.Types[sigTy]
+	if recvNode != 0 {
+		f.RecvType = f.subst(types.NodeType[recvNode])
+	}
+	f.nParams = sig.B
+	_lim_i := sig.B
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		f.params[i] = f.subst(types.TypeList[sig.A+i])
+	}
+	// Append hidden effect capability evidence parameters (`with E1, E2`)
+	var evCount u32 = 0
+	var declN u32 = 0
+	if it.LitNode == 0 && it.FuncSym != 0 {
+		declN = types.Syms[it.FuncSym].DeclNode
+		evCount = types.FnEvCount[declN]
+		for i := u32(0); i < evCount; i++ {
+			if !(f.nParams < 32) {
+				break
+			}
+			f.params[f.nParams] = types.TYU64
+			f.nParams++
+		}
+	}
+	f.nResults = sig.D
+	_lim_i := sig.D
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		f.results[i] = f.subst(types.TypeList[sig.C+i])
+	}
+	f.abi = computeCallABI(f.RecvType, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+
+	if recvNode != 0 && types.NodeSym[recvNode] != 0 {
+		f.setVarOff(types.NodeSym[recvNode], 16+i64(f.abi.recvOff))
+	}
+	f.isExportC = declN != 0 && syntax.FnIsExportC[declN] != 0
+	var cParamOffs [6]i64
+	var cParamCnt u32 = 0
+	sn := syntax.Nodes[sigNode]
+	if f.isExportC {
+		var maxReg u32 = 6
+		if types.TargetArch == types.TargetWin64 {
+			maxReg = 4
+		}
+		_lim_i := sn.D
+		if 32 < _lim_i {
+			_lim_i = 32
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			psym := types.NodeSym[syntax.ListPool[sn.C+i]]
+			if i < maxReg {
+				off := f.allocLocal(8, 8)
+				cParamOffs[usize(i)] = off
+				cParamCnt = i + 1
+				if psym != 0 {
+					f.setVarOff(psym, off)
+				}
+			} else if psym != 0 {
+				var stackArgOff i64 = 16 + i64(i-maxReg)*8
+				if types.TargetArch == types.TargetWin64 {
+					stackArgOff = 48 + i64(i-maxReg)*8
+				}
+				f.setVarOff(psym, stackArgOff)
+			}
+		}
+		if f.nResults >= 1 {
+			f.cRetOff = f.allocLocal(8, 8)
+		}
+	} else {
+		_lim_i := sn.D
+		if 32 < _lim_i {
+			_lim_i = 32
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			psym := types.NodeSym[syntax.ListPool[sn.C+i]]
+			if psym != 0 {
+				f.setVarOff(psym, 16+i64(f.abi.argOffs[i]))
+			}
+		}
+	}
+	if evCount > 0 {
+		for i := u32(0); i < evCount; i++ {
+			if !(sig.B+i < 32) {
+				break
+			}
+			evSym := types.CallEvSyms[types.FnEvStart[declN]+i]
+			f.setVarOff(evSym, 16+i64(f.abi.argOffs[sig.B+i]))
+		}
+	}
+
+	// Closure capture env layout
+	if it.LitNode != 0 && types.LitCapCount[it.LitNode] > 0 {
+		f.envSaveOff = f.allocLocal(8, 8)
+		f.capByValue = isNodeGoLitGlobal(it.LitNode)
+		var off u64 = 0
+		cs := types.LitCapStart[it.LitNode]
+		cc := types.LitCapCount[it.LitNode]
+		_lim_i := cc
+		if 64 < _lim_i {
+			_lim_i = 64
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			csym := types.CapPool[cs+i]
+			var sz u64 = 8
+			var al u64 = 8
+			if f.capByValue && !types.IsCaptureByPtr(f.symType(csym)) {
+				sz, al = types.LayoutOf(f.symType(csym))
+			}
+			off = types.AlignUp64Safe(off, al)
+			f.capSyms[f.nCaps] = csym
+			f.capOffs[f.nCaps] = i64(off)
+			f.nCaps++
+			off += sz
+		}
+	}
+
+	// Pre-scan body (not entering nested FuncLits) for GoLits, local vars, scopes, and defers
+	isExprBody := it.LitNode != 0 && (syntax.Nodes[it.LitNode].Flags&2) != 0
+	if isExprBody {
+		f.prescanExpr(bodyNode)
+	} else {
+		f.prescanStmt(bodyNode)
+	}
+
+	// Emit body into MInst stream
+	mResetFunc()
+	if f.isExportC {
+		var cRegs [6]u8
+		if types.TargetArch == types.TargetWin64 {
+			cRegs[0] = MRcx
+			cRegs[1] = MRdx
+			cRegs[2] = MR8
+			cRegs[3] = MR9
+		} else {
+			cRegs[0] = MRdi
+			cRegs[1] = MRsi
+			cRegs[2] = MRdx
+			cRegs[3] = MRcx
+			cRegs[4] = MR8
+			cRegs[5] = MR9
+		}
+		_lim_ci := cParamCnt
+		if 6 < _lim_ci {
+			_lim_ci = 6
+		}
+		for ci := u32(0); ci < _lim_ci; ci++ {
+			miMovRF(8, cRegs[usize(ci)], cParamOffs[usize(ci)])
+		}
+		if f.nResults >= 1 {
+			miMovIF(8, 0, f.cRetOff)
+		}
+	}
+	if isExprBody {
+		if f.nResults == 1 {
+			f.emitExprTo(bodyNode, 16+i64(f.abi.retOffs[0]), f.results[0])
+		} else if f.nResults > 1 {
+			var dsts [16]i64
+			for ri := u32(0); ri < f.nResults; ri++ {
+				dsts[ri] = 16 + i64(f.abi.retOffs[ri])
+			}
+			f.emitMultiCallTo(bodyNode, dsts[:usize(f.nResults)], f.results[:usize(f.nResults)])
+		} else {
+			f.emitExprDiscard(bodyNode)
+		}
+	} else {
+		f.emitBlock(bodyNode)
+		if declN != 0 {
+			f.emitNodeDrops(declN)
+		}
+	}
+
+	// Flush prologue + fnBodyBuf + epilogue into textBuf!
+	f.emitFinishedFunc()
+}
+
+func (f *FnGen) prescanStmt(n u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if n == 0 {
+		return
+	}
+	nd := syntax.Nodes[n]
+	if nd.Kind == syntax.NKBlock {
+		for i := u32(0); i < nd.B; i++ {
+			f.prescanStmt(syntax.ListPool[nd.A+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[nd.A]
+		if d.Kind == syntax.NKVarDecl && types.NodeSym[nd.A] != 0 {
+			_ = f.ensureLocal(types.NodeSym[nd.A])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < nd.B; i++ {
+			ln := syntax.ListPool[nd.A+i]
+			if types.NodeSym[ln] != 0 {
+				_ = f.ensureLocal(types.NodeSym[ln])
+			}
+		}
+		for i := u32(0); i < nd.D; i++ {
+			f.prescanExpr(syntax.ListPool[nd.C+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKAssign {
+		for i := u32(0); i < nd.D; i++ {
+			f.prescanExpr(syntax.ListPool[nd.C+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKIf {
+		f.prescanStmt(nd.A)
+		f.prescanExpr(nd.B)
+		f.prescanStmt(nd.C)
+		f.prescanStmt(nd.D)
+		return
+	}
+	if nd.Kind == syntax.NKFor {
+		f.prescanStmt(nd.A)
+		f.prescanExpr(nd.B)
+		f.prescanStmt(nd.C)
+		f.prescanStmt(nd.D)
+		return
+	}
+	if nd.Kind == syntax.NKMatchStmt {
+		f.prescanExpr(nd.A)
+		for i := u32(0); i < nd.C; i++ {
+			arm := syntax.Nodes[syntax.ListPool[nd.B+i]]
+			f.prescanPat(arm.A)
+			f.prescanStmt(arm.B)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKHandleStmt {
+		f.hasHandle = true
+		if types.NodeHandle[n] != 0 {
+			hi := types.Handles[types.NodeHandle[n]]
+			_ = f.ensureLocal(hi.EvLocalSym)
+			if hi.IsTailResump {
+				if (nd.Flags & 1) != 0 {
+					f.prescanStmt(nd.A)
+				} else {
+					f.prescanExpr(nd.A)
+				}
+			}
+		}
+		return
+	}
+	if nd.Kind == syntax.NKUnsafeBlock {
+		f.prescanStmt(nd.A)
+		return
+	}
+	if nd.Kind == syntax.NKCancelScope {
+		f.prescanExpr(nd.A)
+		off := f.allocLocal(24, 8) // +0: active u64, +8: saved_state, +16: saved_deadline
+		if f.nAllScope < MaxFnScopes {
+			f.allScopes[f.nAllScope] = off
+			f.allScopeKind[f.nAllScope] = 2
+			f.allScopeNode[f.nAllScope] = n
+			f.nAllScope++
+		}
+		f.prescanStmt(nd.B)
+		return
+	}
+	if nd.Kind == syntax.NKScope {
+		if types.NodeSym[n] != 0 {
+			off := f.ensureLocal(types.NodeSym[n])
+			if f.nAllScope < MaxFnScopes {
+				f.allScopes[f.nAllScope] = off
+				if types.NodeType[n] == types.TYArena {
+					f.allScopeKind[f.nAllScope] = 1
+				} else {
+					f.allScopeKind[f.nAllScope] = 0
+				}
+				f.allScopeNode[f.nAllScope] = n
+				f.nAllScope++
+			}
+		}
+		f.prescanStmt(nd.C)
+		return
+	}
+	if nd.Kind == syntax.NKDefer {
+		f.allocDeferSlot(n)
+		return
+	}
+	if nd.Kind == syntax.NKExprStmt {
+		f.prescanExpr(nd.A)
+		return
+	}
+	if nd.Kind == syntax.NKReturn {
+		for i := u32(0); i < nd.B; i++ {
+			f.prescanExpr(syntax.ListPool[nd.A+i])
+		}
+		return
+	}
+}
+
+func (f *FnGen) prescanPat(pn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if pn == 0 {
+		return
+	}
+	p := syntax.Nodes[pn]
+	if p.Kind == syntax.NKPatCtor {
+		for i := u32(0); i < p.C; i++ {
+			bn := syntax.ListPool[p.B+i]
+			if types.NodeSym[bn] != 0 {
+				_ = f.ensureLocal(types.NodeSym[bn])
+			}
+		}
+	} else if p.Kind == syntax.NKPatOr {
+		for i := u32(0); i < p.B; i++ {
+			f.prescanPat(syntax.ListPool[p.A+i])
+		}
+	}
+}
+
+func (f *FnGen) prescanExpr(en u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if en == 0 {
+		return
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKFuncLit {
+		return // don't descend into nested literals
+	}
+	if n.Kind == syntax.NKTry {
+		f.prescanExpr(n.A)
+		return
+	}
+	if n.Kind == syntax.NKCall {
+		if types.NodeCall[en] != 0 {
+			ci := types.Calls[types.NodeCall[en]]
+			if ci.Kind == types.CKBuiltinMeth && (ci.BuiltinID == types.BMScopeGo || ci.BuiltinID == types.BMScopeSpawn || ci.BuiltinID == types.BMParScopeGo) {
+				var lit u32 = 0
+				if n.C == 2 {
+					lit = syntax.ListPool[n.B+1]
+				} else if n.C == 1 {
+					lit = syntax.ListPool[n.B]
+				}
+				if lit != 0 && syntax.Nodes[lit].Kind == syntax.NKFuncLit && f.nGoLits < MaxGoLits {
+					f.goLits[f.nGoLits] = lit
+					f.nGoLits++
+				}
+			}
+		}
+		f.prescanExpr(n.A)
+		for i := u32(0); i < n.C; i++ {
+			f.prescanExpr(syntax.ListPool[n.B+i])
+		}
+		return
+	}
+	if n.Kind == syntax.NKMatchExpr {
+		f.prescanExpr(n.A)
+		for i := u32(0); i < n.C; i++ {
+			arm := syntax.Nodes[syntax.ListPool[n.B+i]]
+			f.prescanPat(arm.A)
+			f.prescanExpr(arm.B)
+		}
+		return
+	}
+	if n.Kind == syntax.NKHandleExpr {
+		f.hasHandle = true
+		if types.NodeHandle[en] != 0 {
+			hi := types.Handles[types.NodeHandle[en]]
+			_ = f.ensureLocal(hi.EvLocalSym)
+			if hi.IsTailResump {
+				if (n.Flags & 1) != 0 {
+					f.prescanStmt(n.A)
+				} else {
+					f.prescanExpr(n.A)
+				}
+			}
+		}
+		return
+	}
+	if n.Kind == syntax.NKBinary {
+		f.prescanExpr(n.A)
+		f.prescanExpr(n.B)
+	} else if n.Kind == syntax.NKUnary || n.Kind == syntax.NKSelector {
+		f.prescanExpr(n.A)
+	}
+}
+
+func (f *FnGen) allocDeferSlot(deferStmt u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	callNode := syntax.Nodes[deferStmt].A
+	if callNode == 0 || syntax.Nodes[callNode].Kind != syntax.NKCall || types.NodeCall[callNode] == 0 {
+		return
+	}
+	if f.nDefers >= MaxFnDefers {
+		return
+	}
+	ci := types.Calls[types.NodeCall[callNode]]
+	var ds DeferSlot
+	ds.stmtNode = deferStmt
+	ds.callNode = callNode
+	ds.activeOff = f.allocLocal(1, 1)
+	if ci.Kind == types.CKMethod || ci.Kind == types.CKBuiltinMeth {
+		rt := f.subst(ci.RecvType)
+		ds.RecvType = rt
+		sz, al := types.LayoutOf(rt)
+		ds.recvOff = f.allocLocal(sz, al)
+	} else if ci.Kind == types.CKValue {
+		ft := f.typeOf(syntax.Nodes[callNode].A)
+		ds.RecvType = ft
+		sz, al := types.LayoutOf(ft)
+		ds.recvOff = f.allocLocal(sz, al)
+	}
+	cn := syntax.Nodes[callNode]
+	ds.nArgs = cn.C
+	_lim_i := cn.C
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		an := syntax.ListPool[cn.B+i]
+		at := f.typeOf(an)
+		if (types.NodeFlags[an] & types.NFImplicitBytes) != 0 {
+			at = types.MakeSliceType(types.TYU8)
+		}
+		sz, al := types.LayoutOf(at)
+		ds.argTypes[i] = at
+		ds.argOffs[i] = f.allocLocal(sz, al)
+	}
+	f.defers[f.nDefers] = ds
+	f.nDefers++
+}
+
+func (f *FnGen) findDeferIdx(stmtNode u32) (u32, bool) {
+	for i := u32(0); i < f.nDefers; i++ {
+		if f.defers[i].stmtNode == stmtNode {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (f *FnGen) emitFinishedFunc() decreases(MaxCodegenDepth - codegenRecDepth) {
+	frameBytes := types.AlignUp64Safe(f.frameUsed, 16)
+	var cands [32]i64
+	nc := usize(0)
+	if !f.hasHandle {
+		for i := u32(0); i < f.nVars; i++ {
+			if !(nc < 32) {
+				break
+			}
+			off := f.varOffs[i]
+			if off >= 0 {
+				continue
+			}
+			ty := f.symType(f.varSyms[i])
+			u := types.Under(ty)
+			if u == types.TYI64 || u == types.TYU64 || u == types.TYInt || u == types.TYUsize || types.Types[u].Kind == types.TKindPtr {
+				cands[nc] = off
+				nc++
+			}
+		}
+	}
+	it := MonoItems[f.monoIdx]
+	isFiber := it.LitNode != 0 && (isNodeGoLitGlobal(it.LitNode) || isNodeParForEachLitGlobal(it.LitNode))
+
+	if DirectBinMode {
+		bodyInstLen := mProgLen - mCurStart
+		miLbl(f.epilogueLbl)
+		if f.nAllScope > 0 {
+			i := f.nAllScope
+			for step := u32(0); step < MaxFnScopes; step++ {
+				if i == 0 {
+					break
+				}
+				i--
+				off := f.allScopes[i]
+				skip := freshLabel()
+				miMovFR(8, off, MRdi)
+				miTestRR(8, MRdi, MRdi)
+				miJcc(MCCE, skip)
+				miMovIF(8, 0, off)
+				if f.allScopeKind[i] == 2 {
+					miLeaF(off+8, MRdi)
+					miCallRt("_fc_rt_ambient_pop")
+				} else if f.allScopeKind[i] == 1 {
+					miCallRt("_fc_rt_arena_destroy")
+				} else {
+					miCallRt("_fc_rt_scope_destroy")
+				}
+				miLbl(skip)
+			}
+		}
+		if f.nDefers > 0 {
+			i := f.nDefers
+			for step := u32(0); step < MaxFnDefers; step++ {
+				if i == 0 {
+					break
+				}
+				i--
+				ds := f.defers[i]
+				skip := freshLabel()
+				miAluIF(7, 1, 0, ds.activeOff)
+				miJcc(MCCE, skip)
+				miMovIF(1, 0, ds.activeOff)
+				f.emitDeferredCall(i)
+				miLbl(skip)
+			}
+		}
+		if f.isExportC && f.nResults >= 1 {
+			miMovFR(8, f.cRetOff, MRax)
+		}
+		mParQueueJob(f.isMain, isFiber, f.hasHandle || f.isExportC, MSymMono, f.monoIdx, f.monoIdx, frameBytes, f.envSaveOff, bodyInstLen, cands[:nc])
+		return
+	}
+
+	var nPromoted u32 = 0
+	if !f.hasHandle && !f.isExportC && nc > 0 {
+		nPromoted = mOptPromoteSlots(cands[:nc])
+	}
+	regSaveBytes := u64(nPromoted) * 8
+	if (nPromoted & 1) == 1 {
+		regSaveBytes += 8
+	}
+	memRecordFuncFrame(f.monoIdx, frameBytes+32+regSaveBytes, f.isMain, isFiber)
+
+	// Append epilogue (scopes, defers, restore, ret) directly to mInsts[] so all
+	// jumps to f.epilogueLbl resolve in O(1) via local branch fixups!
+	miLbl(f.epilogueLbl)
+
+	if f.nAllScope > 0 {
+		i := f.nAllScope
+		for step := u32(0); step < MaxFnScopes; step++ {
+			if i == 0 {
+				break
+			}
+			i--
+			off := f.allScopes[i]
+			skip := freshLabel()
+			miMovFR(8, off, MRdi)
+			miTestRR(8, MRdi, MRdi)
+			miJcc(MCCE, skip)
+			miMovIF(8, 0, off)
+			if f.allScopeKind[i] == 2 {
+				miLeaF(off+8, MRdi)
+				miCallRt("_fc_rt_ambient_pop")
+			} else if f.allScopeKind[i] == 1 {
+				miCallRt("_fc_rt_arena_destroy")
+			} else {
+				miCallRt("_fc_rt_scope_destroy")
+			}
+			miLbl(skip)
+		}
+	}
+
+	if f.nDefers > 0 {
+		i := f.nDefers
+		for step := u32(0); step < MaxFnDefers; step++ {
+			if i == 0 {
+				break
+			}
+			i--
+			ds := f.defers[i]
+			skip := freshLabel()
+			miAluIF(7, 1, 0, ds.activeOff)
+			miJcc(MCCE, skip)
+			miMovIF(1, 0, ds.activeOff)
+			f.emitDeferredCall(i)
+			miLbl(skip)
+		}
+	}
+
+	if f.isExportC && f.nResults >= 1 {
+		miMovFR(8, f.cRetOff, MRax)
+	}
+
+	if (nPromoted & 1) == 1 {
+		miAluIR(0, 8, 8, MRsp)
+	}
+	if nPromoted >= 3 {
+		miPopR(MR15)
+	}
+	if nPromoted >= 2 {
+		miPopR(MR14)
+	}
+	if nPromoted >= 1 {
+		miPopR(MR13)
+	}
+	if frameBytes > 0 {
+		miAluIR(0, 8, i64(frameBytes), MRsp)
+	}
+	miPopR(MR12)
+	miPopR(MRbx)
+	miPopR(MRbp)
+	miRet()
+
+	mOptPeephole()
+	mEmitFnWithPrologue(f.isMain, MSymMono, f.monoIdx, frameBytes, f.envSaveOff, nPromoted)
+}
+
+// ---------------------------------------------------------------------------
+// Statement code generation
+
+func (f *FnGen) emitNodeDrops(nodeID u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if nodeID == 0 || types.NodeDropCount[nodeID] == 0 {
+		return
+	}
+	start := types.NodeDropStart[nodeID]
+	cnt := types.NodeDropCount[nodeID]
+	for i := u32(0); i < cnt; i++ {
+		sym := types.DropPool[start+i]
+		off, ok := f.findVarOff(sym)
+		if !ok {
+			continue
+		}
+		ty := f.symType(sym)
+		u := types.Under(ty)
+		if u == types.TYConn || u == types.TYListener {
+			skip := freshLabel()
+			miMovFR(8, off, MRdi)
+			miTestRR(8, MRdi, MRdi)
+			miJcc(MCCLE, skip)
+			miCallRt("_fc_rt_close_fd")
+			miLbl(skip)
+		} else if u == types.TYCancelFunc {
+			skip := freshLabel()
+			miMovFR(8, off, MRax)
+			miTestRR(8, MRax, MRax)
+			miJcc(MCCE, skip)
+			miMovFR(8, off+8, MR12)
+			miCallReg(MRax)
+			miLbl(skip)
+		} else if msym, hasDrop := types.LookupDropMethod(ty); hasDrop {
+			var targs [16]u32
+			var nt u32 = 0
+			dn := types.Syms[msym].DeclNode
+			if types.Types[ty].Kind == types.TKindNamed && types.Types[ty].D > 0 && dn != 0 && types.NodeInstCount[dn] > 0 {
+				nt = types.Types[ty].D
+				_lim_ti := nt
+				if 16 < _lim_ti {
+					_lim_ti = 16
+				}
+				for ti := u32(0); ti < _lim_ti; ti++ {
+					targs[ti] = types.TypeList[types.Types[ty].C+ti]
+				}
+			}
+			mi := requestFunc(msym, targs[:usize(nt)])
+			needPtr := (types.Syms[msym].Flags & 8) != 0
+			var recvTy u32 = ty
+			if needPtr {
+				recvTy = types.MakePtrType(ty)
+			}
+			var empty [1]u32
+			abi := computeCallABI(recvTy, empty[:0], empty[:0])
+			memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
+			if abi.totalSize > 0 {
+				miAluIR(5, 8, i64(abi.totalSize), MRsp)
+			}
+			if needPtr {
+				miLeaF(off, MRax)
+				miMovRS(8, MRax, i64(abi.recvOff))
+			} else {
+				rsz, _ := types.LayoutOf(ty)
+				f.emitCopyFrameToRSP(abi.recvOff, off, rsz)
+			}
+			miAluRR(6, 8, MR12, MR12)
+			miCallSym(MSymMono, mi, false)
+			if abi.totalSize > 0 {
+				miAluIR(0, 8, i64(abi.totalSize), MRsp)
+			}
+		}
+	}
+}
+
+func (f *FnGen) emitBlock(blkNode u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	b := syntax.Nodes[blkNode]
+	for i := u32(0); i < b.B; i++ {
+		f.emitStmt(syntax.ListPool[b.A+i])
+	}
+	f.emitNodeDrops(blkNode)
+}
+
+func (f *FnGen) emitScopeCleanupTo(targetDepth u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if f.nActiveScope <= targetDepth {
+		return
+	}
+	i := f.nActiveScope
+	for step := u32(0); step < MaxFnScopes; step++ {
+		if i <= targetDepth {
+			break
+		}
+		i--
+		off := f.activeScopes[i]
+		skip := freshLabel()
+		miMovFR(8, off, MRdi)
+		miTestRR(8, MRdi, MRdi)
+		miJcc(MCCE, skip)
+		miMovIF(8, 0, off)
+		if f.activeScopeKind[i] == 2 {
+			miLeaF(off+8, MRdi)
+			miCallRt("_fc_rt_ambient_pop")
+		} else if f.activeScopeKind[i] == 1 {
+			miCallRt("_fc_rt_arena_destroy")
+		} else {
+			miCallRt("_fc_rt_scope_destroy")
+		}
+		miLbl(skip)
+	}
+}
+
+func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if sn == 0 {
+		return
+	}
+	s := syntax.Nodes[sn]
+	if EmitDebugInfo && s.Kind != syntax.NKBlock && s.FileID < pool.FileCount {
+		ln, col := pool.OffsetToLineCol(s.FileID, s.Off)
+		if f.lastDbgFile != s.FileID+1 || f.lastDbgLine != ln {
+			f.lastDbgFile = s.FileID + 1
+			f.lastDbgLine = ln
+			miLoc(s.FileID+1, ln, col)
+		}
+	}
+	if s.Kind == syntax.NKBlock {
+		f.emitBlock(sn)
+		return
+	}
+	if s.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[s.A]
+		if d.Kind == syntax.NKVarDecl && types.NodeSym[s.A] != 0 {
+			sym := types.NodeSym[s.A]
+			off := f.ensureLocal(sym)
+			ty := f.symType(sym)
+			sz, _ := types.LayoutOf(ty)
+			if d.C != 0 {
+				f.emitExprTo(d.C, off, ty)
+			} else {
+				f.emitZero(off, sz)
+			}
+		}
+		return
+	}
+	if s.Kind == syntax.NKShortDecl {
+		f.emitShortDecl(sn)
+		return
+	}
+	if s.Kind == syntax.NKAssign {
+		f.emitAssign(sn)
+		return
+	}
+	if s.Kind == syntax.NKIncDec {
+		ty := f.typeOf(s.A)
+		if syntax.Nodes[s.A].Kind == syntax.NKIdent && types.NodeSym[s.A] != 0 {
+			u := types.Under(ty)
+			if u == types.TYI64 || u == types.TYU64 || u == types.TYInt || u == types.TYUsize {
+				if off, ok := f.findVarOff(types.NodeSym[s.A]); ok {
+					if s.Op == syntax.TKInc {
+						miUnaryF(0, 8, off)
+					} else {
+						miUnaryF(1, 8, off)
+					}
+					return
+				}
+			}
+		}
+		addrSlot := f.allocLocal(8, 8)
+		f.emitAddr(s.A)
+		miMovRF(8, MRax, addrSlot)
+		miMovRR(8, MRax, MRdx)
+		f.emitLoadScalarReg(MRdx, ty)
+		if s.Op == syntax.TKInc {
+			miAluIR(0, 8, 1, MRax)
+		} else {
+			miAluIR(5, 8, 1, MRax)
+		}
+		f.emitMaskScalar(ty)
+		miMovFR(8, addrSlot, MRdx)
+		f.emitStoreScalarReg(MRdx, ty)
+		return
+	}
+	if s.Kind == syntax.NKExprStmt {
+		f.emitExprDiscard(s.A)
+		return
+	}
+	if s.Kind == syntax.NKIf {
+		if s.A != 0 {
+			f.emitStmt(s.A)
+		}
+		elseLbl := freshLabel()
+		endLbl := freshLabel()
+		f.emitScalar(s.B, types.TYBool)
+		miTestRR(1, MRax, MRax)
+		if s.D != 0 {
+			miJcc(MCCE, elseLbl)
+		} else {
+			miJcc(MCCE, endLbl)
+		}
+		f.emitBlock(s.C)
+		if s.D != 0 {
+			miJmp(endLbl)
+			miLbl(elseLbl)
+			f.emitStmt(s.D)
+		}
+		miLbl(endLbl)
+		f.emitNodeDrops(sn)
+		return
+	}
+	if s.Kind == syntax.NKFor {
+		if s.A != 0 {
+			f.emitStmt(s.A)
+		}
+		condLbl := freshLabel()
+		postLbl := freshLabel()
+		endLbl := freshLabel()
+		if f.nLoops < MaxFnLoops {
+			f.loops[f.nLoops] = LoopCtx{contLbl: postLbl, breakLbl: endLbl, scopeDepth: f.nActiveScope}
+			f.nLoops++
+		}
+		miLblFlag(condLbl, 1)
+		if s.B != 0 {
+			f.emitScalar(s.B, types.TYBool)
+			miTestRR(1, MRax, MRax)
+			miJcc(MCCE, endLbl)
+		}
+		f.emitBlock(s.D)
+		miLbl(postLbl)
+		if s.C != 0 {
+			f.emitStmt(s.C)
+		}
+		miJmp(condLbl)
+		miLblFlag(endLbl, 2)
+		f.emitNodeDrops(sn)
+		if f.nLoops > 0 {
+			f.nLoops--
+		}
+		return
+	}
+	if s.Kind == syntax.NKBreak {
+		f.emitNodeDrops(sn)
+		if f.nLoops > 0 {
+			lp := f.loops[f.nLoops-1]
+			f.emitScopeCleanupTo(lp.scopeDepth)
+			miJmp(lp.breakLbl)
+		}
+		return
+	}
+	if s.Kind == syntax.NKContinue {
+		f.emitNodeDrops(sn)
+		if f.nLoops > 0 {
+			lp := f.loops[f.nLoops-1]
+			f.emitScopeCleanupTo(lp.scopeDepth)
+			miJmp(lp.contLbl)
+		}
+		return
+	}
+	if s.Kind == syntax.NKUnsafeBlock {
+		f.emitBlock(s.A)
+		f.emitNodeDrops(sn)
+		return
+	}
+	if s.Kind == syntax.NKCancelScope {
+		var saveOff i64 = 0
+		for i := u32(0); i < f.nAllScope; i++ {
+			if f.allScopeNode[i] == sn {
+				saveOff = f.allScopes[i]
+				break
+			}
+		}
+		if saveOff == 0 {
+			saveOff = f.allocLocal(24, 8)
+		}
+		f.emitScalar(s.A, types.TYU64)
+		miMovRR(8, MRax, MRdi)
+		miLeaF(saveOff+8, MRsi)
+		if s.Op == 1 {
+			miCallRt("_fc_rt_ambient_push_shield")
+		} else {
+			miCallRt("_fc_rt_ambient_push_timeout")
+		}
+		miMovIF(8, 1, saveOff)
+		savedDepth := f.nActiveScope
+		if f.nActiveScope < MaxFnScopes {
+			f.activeScopes[f.nActiveScope] = saveOff
+			f.activeScopeKind[f.nActiveScope] = 2
+			f.nActiveScope++
+		}
+		f.emitBlock(s.B)
+		f.emitNodeDrops(sn)
+		f.emitScopeCleanupTo(savedDepth)
+		f.nActiveScope = savedDepth
+		return
+	}
+	if s.Kind == syntax.NKScope {
+		sym := types.NodeSym[sn]
+		off := f.ensureLocal(sym)
+		st := types.NodeType[sn]
+		if st == 0 {
+			st = types.TYScope
+		}
+		f.emitExprTo(s.B, off, st)
+		savedDepth := f.nActiveScope
+		if f.nActiveScope < MaxFnScopes {
+			f.activeScopes[f.nActiveScope] = off
+			if st == types.TYArena {
+				f.activeScopeKind[f.nActiveScope] = 1
+			} else {
+				f.activeScopeKind[f.nActiveScope] = 0
+			}
+			f.nActiveScope++
+		}
+		f.emitBlock(s.C)
+		f.emitNodeDrops(sn)
+		f.emitScopeCleanupTo(savedDepth)
+		f.nActiveScope = savedDepth
+		return
+	}
+	if s.Kind == syntax.NKDefer {
+		idx, ok := f.findDeferIdx(sn)
+		if !ok {
+			return
+		}
+		ds := f.defers[idx]
+		ci := types.Calls[types.NodeCall[ds.callNode]]
+		if ci.Kind == types.CKMethod || ci.Kind == types.CKBuiltinMeth {
+			if ci.AutoAddr != 0 {
+				f.emitAddr(ci.RecvExpr)
+				miMovRF(8, MRax, ds.recvOff)
+			} else {
+				f.emitExprTo(ci.RecvExpr, ds.recvOff, ds.RecvType)
+			}
+		} else if ci.Kind == types.CKValue {
+			f.emitExprTo(syntax.Nodes[ds.callNode].A, ds.recvOff, ds.RecvType)
+		}
+		cn := syntax.Nodes[ds.callNode]
+		for i := u32(0); i < ds.nArgs; i++ {
+			f.emitExprTo(syntax.ListPool[cn.B+i], ds.argOffs[i], ds.argTypes[i])
+		}
+		miMovIF(1, 1, ds.activeOff)
+		return
+	}
+	if s.Kind == syntax.NKReturn {
+		if f.isHandleDisp {
+			f.emitHandleDispReturn(sn)
+			return
+		}
+		if s.B == 1 && f.nResults > 1 {
+			var dsts [16]i64
+			for i := u32(0); i < f.nResults; i++ {
+				dsts[i] = 16 + i64(f.abi.retOffs[i])
+			}
+			f.emitMultiCallTo(syntax.ListPool[s.A], dsts[:usize(f.nResults)], f.results[:usize(f.nResults)])
+		} else {
+			_lim_i := s.B
+			if f.nResults < _lim_i {
+				_lim_i = f.nResults
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				retOff := 16 + i64(f.abi.retOffs[i])
+				if f.isExportC && i == 0 {
+					retOff = f.cRetOff
+				}
+				f.emitExprTo(syntax.ListPool[s.A+i], retOff, f.results[i])
+			}
+		}
+		f.emitNodeDrops(sn)
+		miJmp(f.epilogueLbl)
+		return
+	}
+	if s.Kind == syntax.NKMatchStmt {
+		f.emitMatch(sn, false, 0, 0)
+		return
+	}
+	if s.Kind == syntax.NKHandleStmt {
+		f.emitHandle(sn, false, 0, 0)
+		return
+	}
+}
+
+func (f *FnGen) emitShortDecl(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	s := syntax.Nodes[sn]
+	if s.D == 1 && s.B > 1 {
+		var dsts [16]i64
+		var dts [16]u32
+		_lim_i := s.B
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ln := syntax.ListPool[s.A+i]
+			if syntax.Nodes[ln].A == syntax.KwBlank || types.NodeSym[ln] == 0 {
+				dsts[i] = 0
+				dts[i] = 0
+			} else {
+				dsts[i] = f.ensureLocal(types.NodeSym[ln])
+				dts[i] = f.symType(types.NodeSym[ln])
+			}
+		}
+		f.emitMultiCallTo(syntax.ListPool[s.C], dsts[:usize(s.B)], dts[:usize(s.B)])
+		return
+	}
+	if s.B == 1 && s.D == 1 {
+		ln := syntax.ListPool[s.A]
+		rn := syntax.ListPool[s.C]
+		if syntax.Nodes[ln].A != syntax.KwBlank && types.NodeSym[ln] != 0 {
+			ty := f.symType(types.NodeSym[ln])
+			off := f.ensureLocal(types.NodeSym[ln])
+			f.emitExprTo(rn, off, ty)
+			return
+		}
+	}
+	var tmps [16]i64
+	var tts [16]u32
+	_lim_i := s.D
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ln := syntax.ListPool[s.A+i]
+		rn := syntax.ListPool[s.C+i]
+		var ty u32 = 0
+		if syntax.Nodes[ln].A != syntax.KwBlank && types.NodeSym[ln] != 0 {
+			ty = f.symType(types.NodeSym[ln])
+		} else {
+			ty = f.typeOf(rn)
+			if (types.NodeFlags[rn] & types.NFImplicitBytes) != 0 {
+				ty = types.MakeSliceType(types.TYU8)
+			}
+		}
+		sz, al := types.LayoutOf(ty)
+		tmps[i] = f.allocLocal(sz, al)
+		tts[i] = ty
+		f.emitExprTo(rn, tmps[i], ty)
+	}
+	_lim_i := s.B
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ln := syntax.ListPool[s.A+i]
+		if syntax.Nodes[ln].A == syntax.KwBlank || types.NodeSym[ln] == 0 {
+			continue
+		}
+		off := f.ensureLocal(types.NodeSym[ln])
+		sz, _ := types.LayoutOf(tts[i])
+		f.emitCopyFrame(off, tmps[i], sz)
+	}
+}
+
+func (f *FnGen) emitAssign(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	s := syntax.Nodes[sn]
+	if s.Op != syntax.TKAssign {
+		f.emitCompoundAssign(sn)
+		return
+	}
+	if s.D == 1 && s.B > 1 {
+		callNode := syntax.ListPool[s.C]
+		tu := f.typeOf(callNode)
+		var tmps [16]i64
+		var dts [16]u32
+		_lim_i := s.B
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ty := f.subst(types.TypeList[types.Types[tu].A+i])
+			sz, al := types.LayoutOf(ty)
+			tmps[i] = f.allocLocal(sz, al)
+			dts[i] = ty
+		}
+		f.emitMultiCallTo(callNode, tmps[:usize(s.B)], dts[:usize(s.B)])
+		_lim_i := s.B
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ln := syntax.ListPool[s.A+i]
+			if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+				continue
+			}
+			f.emitAddr(ln)
+			miMovRR(8, MRax, MRdi)
+			sz, _ := types.LayoutOf(dts[i])
+			f.emitCopyFrameToReg(tmps[i], sz)
+		}
+		return
+	}
+	if s.B == 1 && s.D == 1 {
+		ln := syntax.ListPool[s.A]
+		rn := syntax.ListPool[s.C]
+		if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A != syntax.KwBlank && types.NodeSym[ln] != 0 {
+			ty := f.typeOf(ln)
+			if types.IsScalarType(ty) {
+				if off, ok := f.findVarOff(types.NodeSym[ln]); ok {
+					f.emitScalar(rn, ty)
+					f.emitStoreScalarToFrame(off, ty)
+					return
+				}
+			}
+		}
+	}
+	var addrs [16]i64
+	var tmps [16]i64
+	var tts [16]u32
+	_lim_i := s.B
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ln := syntax.ListPool[s.A+i]
+		if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+			continue
+		}
+		addrs[i] = f.allocLocal(8, 8)
+		f.emitAddr(ln)
+		miMovRF(8, MRax, addrs[i])
+	}
+	_lim_i := s.D
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ln := syntax.ListPool[s.A+i]
+		rn := syntax.ListPool[s.C+i]
+		var ty u32 = 0
+		if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+			ty = f.typeOf(rn)
+			if (types.NodeFlags[rn] & types.NFImplicitBytes) != 0 {
+				ty = types.MakeSliceType(types.TYU8)
+			}
+		} else {
+			ty = f.typeOf(ln)
+		}
+		sz, al := types.LayoutOf(ty)
+		tmps[i] = f.allocLocal(sz, al)
+		tts[i] = ty
+		f.emitExprTo(rn, tmps[i], ty)
+	}
+	_lim_i := s.B
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ln := syntax.ListPool[s.A+i]
+		if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+			continue
+		}
+		miMovFR(8, addrs[i], MRdi)
+		sz, _ := types.LayoutOf(tts[i])
+		f.emitCopyFrameToReg(tmps[i], sz)
+	}
+}
+
+func (f *FnGen) emitCompoundAssign(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	s := syntax.Nodes[sn]
+	ln := syntax.ListPool[s.A]
+	rn := syntax.ListPool[s.C]
+	lt := f.typeOf(ln)
+	var binOp u8 = syntax.TKAdd
+	if s.Op == syntax.TKSubAssign {
+		binOp = syntax.TKSub
+	} else if s.Op == syntax.TKMulAssign {
+		binOp = syntax.TKMul
+	} else if s.Op == syntax.TKQuoAssign {
+		binOp = syntax.TKQuo
+	} else if s.Op == syntax.TKRemAssign {
+		binOp = syntax.TKRem
+	} else if s.Op == syntax.TKAndAssign {
+		binOp = syntax.TKAnd
+	} else if s.Op == syntax.TKOrAssign {
+		binOp = syntax.TKOr
+	} else if s.Op == syntax.TKXorAssign {
+		binOp = syntax.TKXor
+	} else if s.Op == syntax.TKShlAssign {
+		binOp = syntax.TKShl
+	} else if s.Op == syntax.TKShrAssign {
+		binOp = syntax.TKShr
+	}
+	// Fast path: local/param scalar variable without taking its address!
+	if syntax.Nodes[ln].Kind == syntax.NKIdent && types.NodeSym[ln] != 0 && types.IsScalarType(lt) && !types.IsFloatType(lt) {
+		if off, ok := f.findVarOff(types.NodeSym[ln]); ok {
+			if s.Op == syntax.TKShlAssign || s.Op == syntax.TKShrAssign {
+				f.emitScalar(rn, f.typeOf(rn))
+			} else {
+				f.emitScalar(rn, lt)
+			}
+			miMovRR(8, MRax, MRcx)
+			f.emitLoadScalarFromFrame(off, lt)
+			f.emitIntBinOpRegs(binOp, lt)
+			f.emitStoreScalarToFrame(off, lt)
+			return
+		}
+	}
+	addrSlot := f.allocLocal(8, 8)
+	f.emitAddr(ln)
+	miMovRF(8, MRax, addrSlot)
+	rhsSlot := f.allocLocal(8, 8)
+	if s.Op == syntax.TKShlAssign || s.Op == syntax.TKShrAssign {
+		f.emitScalar(rn, f.typeOf(rn))
+	} else {
+		f.emitScalar(rn, lt)
+	}
+	miMovRF(8, MRax, rhsSlot)
+	miMovFR(8, addrSlot, MRdx)
+	f.emitLoadScalarReg(MRdx, lt)
+	miMovFR(8, rhsSlot, MRcx)
+	if types.IsFloatType(lt) {
+		f.emitFloatBinOpRegs(binOp, lt)
+	} else {
+		f.emitIntBinOpRegs(binOp, lt)
+	}
+	miMovFR(8, addrSlot, MRdx)
+	f.emitStoreScalarReg(MRdx, lt)
+}
+
+// ---------------------------------------------------------------------------
+// Flat Match Statement / Expression codegen
+
+func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[mn]
+	st := f.typeOf(n.A)
+	su := types.Under(st)
+	sz, al := types.LayoutOf(st)
+	scrutOff := f.allocLocal(sz, al)
+	f.emitExprTo(n.A, scrutOff, st)
+
+	endLbl := freshLabel()
+	for i := u32(0); i < n.C; i++ {
+		armNode := syntax.ListPool[n.B+i]
+		arm := syntax.Nodes[armNode]
+		bodyLbl := freshLabel()
+		nextLbl := freshLabel()
+		f.emitMatchPatCheck(arm.A, scrutOff, st, su, bodyLbl, nextLbl)
+		miLbl(bodyLbl)
+		f.emitMatchPatBinds(arm.A, scrutOff, su)
+		if isExpr {
+			f.emitExprTo(arm.B, dstOff, wantTy)
+		} else {
+			if syntax.Nodes[arm.B].Kind == syntax.NKBlock {
+				f.emitBlock(arm.B)
+			} else {
+				f.emitStmt(arm.B)
+			}
+		}
+		f.emitNodeDrops(armNode)
+		miJmp(endLbl)
+		miLbl(nextLbl)
+	}
+	miLbl(endLbl)
+}
+
+func (f *FnGen) emitMatchPatCheck(patNode u32, scrutOff i64, scrutTy u32, scrutUnder u32, hitLbl u32, missLbl u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	pn := syntax.Nodes[patNode]
+	if pn.Kind == syntax.NKPatWild {
+		miJmp(hitLbl)
+		return
+	}
+	if pn.Kind == syntax.NKPatOr {
+		for i := u32(0); i < pn.B; i++ {
+			altNext := freshLabel()
+			f.emitMatchPatCheck(syntax.ListPool[pn.A+i], scrutOff, scrutTy, scrutUnder, hitLbl, altNext)
+			miLbl(altNext)
+		}
+		miJmp(missLbl)
+		return
+	}
+	if pn.Kind == syntax.NKPatCtor && (types.NodeFlags[patNode]&types.NFVariantSel) != 0 {
+		// Compare enum tag against nodeSelIdx[patNode]
+		tagSize, _, _ := types.EnumLayout(scrutUnder)
+		vidx := types.NodeSelIdx[patNode]
+		if tagSize == 1 {
+			miMovZXFR(3, scrutOff, MRax)
+		} else if tagSize == 2 {
+			miMovZXFR(4, scrutOff, MRax)
+		} else {
+			miMovFR(4, scrutOff, MRax)
+		}
+		miAluIR(7, 4, i64(vidx), MRax)
+		miJcc(MCCE, hitLbl)
+		miJmp(missLbl)
+		return
+	}
+	// Literal or constant pattern
+	var valExpr u32 = pn.A
+	if types.IsStringType(scrutTy) {
+		sz, al := types.LayoutOf(types.TYString)
+		pSlot := f.allocLocal(sz, al)
+		f.emitExprTo(valExpr, pSlot, types.TYString)
+		miMovFR(8, scrutOff, MRdi)
+		miMovFR(8, scrutOff+8, MRsi)
+		miMovFR(8, pSlot, MRdx)
+		miMovFR(8, pSlot+8, MRcx)
+		miCallRt("_fc_rt_bytes_eq")
+		miTestRR(1, MRax, MRax)
+		miJcc(MCCNE, hitLbl)
+		miJmp(missLbl)
+		return
+	}
+	// Scalar comparison (int / bool / error)
+	f.emitScalar(valExpr, scrutTy)
+	miMovRR(8, MRax, MRcx)
+	f.emitLoadScalarFromFrame(scrutOff, scrutTy)
+	miAluRR(7, 8, MRcx, MRax)
+	miJcc(MCCE, hitLbl)
+	miJmp(missLbl)
+}
+
+func (f *FnGen) emitMatchPatBinds(patNode u32, scrutOff i64, scrutUnder u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	pn := syntax.Nodes[patNode]
+	if pn.Kind != syntax.NKPatCtor || (types.NodeFlags[patNode]&types.NFVariantSel) == 0 || pn.C == 0 {
+		return
+	}
+	vidx := types.NodeSelIdx[patNode]
+	vr := types.Variants[types.Types[scrutUnder].A+vidx]
+	_lim_i := pn.C
+	if vr.PayCount < _lim_i {
+		_lim_i = vr.PayCount
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		bn := syntax.ListPool[pn.B+i]
+		if syntax.Nodes[bn].Kind == syntax.NKIdent && syntax.Nodes[bn].A != syntax.KwBlank && types.NodeSym[bn] != 0 {
+			sym := types.NodeSym[bn]
+			dstOff := f.ensureLocal(sym)
+			pty := f.subst(types.TypeList[vr.PayStart+i])
+			poff := types.EnumPayloadOffset(scrutUnder, vidx, i)
+			sz, _ := types.LayoutOf(pty)
+			f.emitCopyFrame(dstOff, scrutOff+i64(poff), sz)
+		}
+	}
+}

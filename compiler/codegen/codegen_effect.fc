@@ -1,0 +1,866 @@
+package codegen pure
+
+import (
+	"finc/syntax"
+	"finc/types"
+)
+
+// Native x86_64 code generation for FinCore v0.3 Algebraic Effects &
+// Linear One-Shot Delimited Continuations (zero libc, zero GC, zero malloc).
+//
+// Two-tier lowering sharing a single stack-allocated Evidence struct:
+//   Evidence layout on handler's frame:
+//     +0:  cont_ptr  (0 = Tier 1 tail-resumptive; &fc_cont = Tier 2/3)
+//     +8:  env_ptr   (handler's %rbp)
+//     +16: op_fn[0]  (Tier 1 arm code ptr)
+//     +24: op_fn[1]  ...
+//
+//   Tier 1 (Tail-Resumptive): inline body + direct call through op_fn[k] (~3ns, 0 stack switch).
+//   Tier 2/3 (Abortive / Deep One-Shot Continuations): bounded 64 KiB stack via
+//     runtime/linux_amd64/effect.s (_fc_rt_cont_{start,yield,resume,abort})
+//     with automatic LIFO defer & scope unwinding on abort.
+
+const (
+	MaxHelperCtxs    = 256
+	MaxHandleHelpers = 512
+
+	HHKArm  u8 = 1 // Tier 1 tail-resumptive arm thunk (_fc_harm_<n>)
+	HHKBody u8 = 2 // Tier 2/3 handled body thunk (_fc_hbody_<n>)
+	HHKDisp u8 = 3 // Tier 2/3 dispatch function (_fc_hdisp_<n>)
+)
+
+type HelperCtx struct {
+	parentCtxID u32
+	envSaveOff  i64
+	capByValue  bool
+	isRealFunc  bool
+	nVars       u32
+	varSyms     [MaxFnVars]u32
+	varOffs     [MaxFnVars]i64
+	nCaps       u32
+	capSyms     [64]u32
+	capOffs     [64]i64
+	nResults    u32
+	results     [16]u32
+	retOffs     [16]u64
+	nTP         u32
+	tpSyms      [16]u32
+	targs       [16]u32
+	contOff     i64
+	resOff      i64
+	earlyRetOff i64
+}
+
+type HandleHelper struct {
+	Kind       u8
+	LabelNum   u32
+	dispLblNum u32
+	handleNode u32
+	armIdx     u32
+	ctxID      u32
+}
+
+var helperCtxs [MaxHelperCtxs]HelperCtx
+var helperCtxCount u32
+var handleHelpers [MaxHandleHelpers]HandleHelper
+var handleHelperCount u32
+
+func effectCodegenInit() {
+	helperCtxCount = 1 // 0 = none
+	handleHelperCount = 0
+}
+
+func snapshotFnCtx(f *FnGen, contOff i64, resOff i64, earlyRetOff i64) u32 {
+	if helperCtxCount >= MaxHelperCtxs {
+		return 0
+	}
+	id := helperCtxCount
+	helperCtxCount++
+	var c HelperCtx
+	c.parentCtxID = f.parentCtxID
+	c.envSaveOff = f.envSaveOff
+	c.capByValue = f.capByValue
+	c.isRealFunc = !f.isHandleArm && !f.isHandleBody && !f.isHandleDisp
+	c.nVars = f.nVars
+	for i := u32(0); i < f.nVars; i++ {
+		c.varSyms[i] = f.varSyms[i]
+		c.varOffs[i] = f.varOffs[i]
+	}
+	c.nCaps = f.nCaps
+	for i := u32(0); i < f.nCaps; i++ {
+		c.capSyms[i] = f.capSyms[i]
+		c.capOffs[i] = f.capOffs[i]
+	}
+	c.nResults = f.nResults
+	for i := u32(0); i < f.nResults; i++ {
+		c.results[i] = f.results[i]
+		c.retOffs[i] = f.abi.retOffs[i]
+	}
+	c.nTP = f.nTP
+	for i := u32(0); i < f.nTP; i++ {
+		c.tpSyms[i] = f.tpSyms[i]
+		c.targs[i] = f.targs[i]
+	}
+	c.contOff = contOff
+	c.resOff = resOff
+	c.earlyRetOff = earlyRetOff
+	helperCtxs[id] = c
+	return id
+}
+
+func queueHandleHelper(h HandleHelper) u32 {
+	if handleHelperCount >= MaxHandleHelpers {
+		return 0
+	}
+	id := handleHelperCount
+	handleHelperCount++
+	handleHelpers[id] = h
+	return id
+}
+
+// emitParentSymAddr walks the parentCtxID chain via %r12 (saved at envSaveOff(%rbp))
+// to compute the address of an enclosing function/handle variable into %rax.
+func (f *FnGen) emitParentSymAddr(sym u32) bool {
+	if f.parentCtxID == 0 {
+		return false
+	}
+	// First check whether sym exists anywhere in the parentCtx chain!
+	depth := u32(0)
+	found := false
+	foundIsCap := false
+	var foundOff i64 = 0
+	foundCapByVal := false
+	var foundCapEnvOff i64 = 0
+
+	cid := f.parentCtxID
+	for step := u32(0); step < 32; step++ {
+		if cid == 0 {
+			break
+		}
+		ctx := helperCtxs[cid]
+		for i := u32(0); i < ctx.nVars; i++ {
+			if ctx.varSyms[i] == sym {
+				found = true
+				foundOff = ctx.varOffs[i]
+				break
+			}
+		}
+		if found {
+			break
+		}
+		for i := u32(0); i < ctx.nCaps; i++ {
+			if ctx.capSyms[i] == sym {
+				found = true
+				foundIsCap = true
+				foundOff = ctx.capOffs[i]
+				foundCapByVal = ctx.capByValue
+				foundCapEnvOff = ctx.envSaveOff
+				break
+			}
+		}
+		if found {
+			break
+		}
+		cid = ctx.parentCtxID
+		depth++
+	}
+	if !found {
+		return false
+	}
+
+	// Walk `depth` hops up the parent %rbp chain into %rax
+	miMovFR(8, f.envSaveOff, MRax)
+	cur := f.parentCtxID
+	for hop := u32(0); hop < depth; hop++ {
+		miMovMR(8, MRax, helperCtxs[cur].envSaveOff, MRax)
+		cur = helperCtxs[cur].parentCtxID
+	}
+	if foundIsCap {
+		miMovMR(8, MRax, foundCapEnvOff, MRax)
+		if foundCapByVal {
+			miLeaM(MRax, foundOff, MRax)
+		} else {
+			miMovMR(8, MRax, foundOff, MRax)
+		}
+	} else {
+		miLeaM(MRax, foundOff, MRax)
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Emit `handle` statement / expression inside the enclosing function
+
+func (f *FnGen) emitHandle(hn u32, isExpr bool, dstOff i64, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	_ = wantTy
+	hid := types.NodeHandle[hn]
+	if hid == 0 {
+		return
+	}
+	hi := types.Handles[hid]
+	n := syntax.Nodes[hn]
+	effTy := f.subst(hi.EffType)
+	esym := types.Types[effTy].A
+	numOps := types.SymEffOpCount[esym]
+	evOff := f.ensureLocal(hi.EvLocalSym)
+
+	if hi.IsTailResump {
+		// TIER 1 FAST PATH: Stack-allocated Evidence table, inline body, 0 stack switches!
+		evBufSz := u64(16) + u64(numOps)*8
+		evBufOff := f.allocLocal(evBufSz, 8)
+		miMovIF(8, 0, evBufOff)
+		miMovRF(8, MRbp, evBufOff+8)
+
+		ctxID := snapshotFnCtx(f, 0, 0, 0)
+		for i := u32(0); i < n.C; i++ {
+			an := syntax.ListPool[n.B+i]
+			opIdx := types.HandleArmOpIdx[an]
+			lbl := freshLabel()
+			_ = queueHandleHelper(HandleHelper{
+				Kind:       HHKArm,
+				LabelNum:   lbl,
+				handleNode: hn,
+				armIdx:     i,
+				ctxID:      ctxID,
+			})
+			miLeaSym(MSymHelper, (u32(HHKArm)<<24)|lbl, MRax)
+			miMovRF(8, MRax, evBufOff+16+i64(opIdx)*8)
+		}
+		// evLocalSym = &evBuf
+		miLeaF(evBufOff, MRax)
+		miMovRF(8, MRax, evOff)
+
+		// Emit handled body INLINE!
+		if (n.Flags & 1) != 0 {
+			b := syntax.Nodes[n.A]
+			if isExpr && b.B > 0 {
+				for i := u32(0); i < b.B-1; i++ {
+					f.emitStmt(syntax.ListPool[b.A+i])
+				}
+				last := syntax.ListPool[b.A+b.B-1]
+				if syntax.Nodes[last].Kind == syntax.NKExprStmt && hi.ResType != 0 && dstOff != 0 {
+					f.emitExprTo(syntax.Nodes[last].A, dstOff, f.subst(hi.ResType))
+				} else {
+					f.emitStmt(last)
+				}
+				f.emitNodeDrops(n.A)
+			} else {
+				f.emitBlock(n.A)
+			}
+		} else {
+			if isExpr && hi.ResType != 0 && dstOff != 0 {
+				f.emitExprTo(n.A, dstOff, f.subst(hi.ResType))
+			} else {
+				f.emitExprDiscard(n.A)
+			}
+		}
+		f.emitNodeDrops(hn)
+		return
+	}
+
+	// TIER 2 / 3 GENERAL PATH: Bounded 64 KiB delimited stack via runtime/linux_amd64/effect.s
+	contOff := f.allocLocal(80, 8)
+	evBufOff := f.allocLocal(16, 8)
+	earlyRetOff := f.allocLocal(8, 8)
+	var resOff i64 = 0
+	resTy := f.subst(hi.ResType)
+	if isExpr && resTy != 0 {
+		rsz, ral := types.LayoutOf(resTy)
+		resOff = f.allocLocal(rsz, ral)
+	}
+	miMovIF(1, 0, earlyRetOff)
+	miLeaF(contOff, MRax)
+	miMovRF(8, MRax, evBufOff)
+	miMovRF(8, MRbp, evBufOff+8)
+	miLeaF(evBufOff, MRax)
+	miMovRF(8, MRax, evOff)
+
+	ctxID := snapshotFnCtx(f, contOff, resOff, earlyRetOff)
+	bodyLbl := freshLabel()
+	dispLbl := freshLabel()
+	_ = queueHandleHelper(HandleHelper{
+		Kind:       HHKBody,
+		LabelNum:   bodyLbl,
+		dispLblNum: dispLbl,
+		handleNode: hn,
+		ctxID:      ctxID,
+	})
+	_ = queueHandleHelper(HandleHelper{
+		Kind:       HHKDisp,
+		LabelNum:   dispLbl,
+		dispLblNum: dispLbl,
+		handleNode: hn,
+		ctxID:      ctxID,
+	})
+
+	// 1. op0 := _fc_rt_cont_start(&cont, &_fc_hbody_<bodyLbl>, %rbp)
+	op0Slot := f.allocLocal(8, 8)
+	miLeaF(contOff, MRdi)
+	miLeaSym(MSymHelper, (u32(HHKBody)<<24)|bodyLbl, MRsi)
+	miMovRR(8, MRbp, MRdx)
+	miCallRt("_fc_rt_cont_start")
+	miMovRF(8, MRax, op0Slot)
+
+	// 2. Call _fc_hdisp_<dispLbl>(op0) with %r12 = %rbp
+	var dParams [1]u32
+	dParams[0] = types.TYU64
+	var dRets [1]u32
+	var nDRets usize = 0
+	if isExpr && resTy != 0 {
+		dRets[0] = resTy
+		nDRets = 1
+	}
+	dAbi := computeCallABI(0, dParams[:], dRets[:nDRets])
+	miAluIR(5, 8, i64(dAbi.totalSize), MRsp)
+	miMovFR(8, op0Slot, MRax)
+	miMovRS(8, MRax, 0)
+	miMovRR(8, MRbp, MR12)
+	miCallSym(MSymHelper, (u32(HHKDisp)<<24)|dispLbl, false)
+	if isExpr && resTy != 0 && dstOff != 0 {
+		rsz, _ := types.LayoutOf(resTy)
+		f.emitCopyRSPToFrame(dstOff, dAbi.retOffs[0], rsz)
+	}
+	miAluIR(0, 8, i64(dAbi.totalSize), MRsp)
+
+	// 3. Safety-net abort (idempotent no-op if already CONT_DONE)
+	miLeaF(contOff, MRdi)
+	miCallRt("_fc_rt_cont_abort")
+
+	// 4. Check earlyRetFlag (if an arm returned from the enclosing function, e.g. firstMatch!)
+	noEarlyLbl := freshLabel()
+	miAluIF(7, 1, 0, earlyRetOff)
+	miJcc(MCCE, noEarlyLbl)
+	miJmp(f.epilogueLbl)
+	miLbl(noEarlyLbl)
+}
+
+// ---------------------------------------------------------------------------
+// Emit Effect Operation Call (`CKEffectOp`) and Continuation Resume (`CKResume`)
+
+func (f *FnGen) emitEffectOpCall(en u32, ci types.CallInfo, dsts []i64) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	sigTy := f.subst(ci.SigType)
+	sig := types.Types[sigTy]
+
+	var ptypes [32]u32
+	var argSlots [32]i64
+	_lim_i := sig.B
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ptypes[i] = f.subst(types.TypeList[sig.A+i])
+		sz, al := types.LayoutOf(ptypes[i])
+		argSlots[i] = f.allocLocal(sz, al)
+		f.emitExprTo(syntax.ListPool[n.B+i], argSlots[i], ptypes[i])
+	}
+	var rtypes [16]u32
+	_lim_i := sig.D
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		rtypes[i] = f.subst(types.TypeList[sig.C+i])
+	}
+
+	abi := computeCallABI(0, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+	var packSz u64 = abi.totalSize
+	if packSz < 16 {
+		packSz = 16
+	}
+	packOff := f.allocLocal(packSz, 16)
+	_lim_i := sig.B
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		psz, _ := types.LayoutOf(ptypes[i])
+		f.emitCopyFrame(packOff+i64(abi.argOffs[i]), argSlots[i], psz)
+	}
+
+	// Load evidence pointer (*Evidence) into evSlot
+	evSlot := f.allocLocal(8, 8)
+	f.emitSymAddr(ci.CalleeSym)
+	miMovMR(8, MRax, 0, MRax)
+	miMovRF(8, MRax, evSlot)
+
+	genLbl := freshLabel()
+	doneLbl := freshLabel()
+	// Check ev->cont_ptr: 0 => Tier 1 direct call; !=0 => Tier 2/3 yield!
+	miMovMR(8, MRax, 0, MRcx)
+	miTestRR(8, MRcx, MRcx)
+	miJcc(MCCNE, genLbl)
+
+	// TIER 1 FAST PATH: direct call to ev->op_fn[opIdx] with %r12 = ev->env_ptr!
+	if abi.totalSize > 0 {
+		miAluIR(5, 8, i64(abi.totalSize), MRsp)
+		_lim_i := sig.B
+		if 32 < _lim_i {
+			_lim_i = 32
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			psz, _ := types.LayoutOf(ptypes[i])
+			f.emitCopyFrameToRSP(abi.argOffs[i], argSlots[i], psz)
+		}
+	}
+	miMovFR(8, evSlot, MRax)
+	miMovMR(8, MRax, 8, MR12)
+	miMovMR(8, MRax, i64(16+u64(ci.VarIdx)*8), MRax)
+	miCallReg(MRax)
+	for i := u32(0); i < sig.D; i++ {
+		if !(usize(i) < len(dsts)) {
+			break
+		}
+		if dsts[i] != 0 {
+			rsz, _ := types.LayoutOf(rtypes[i])
+			f.emitCopyRSPToFrame(dsts[i], abi.retOffs[i], rsz)
+		}
+	}
+	if abi.totalSize > 0 {
+		miAluIR(0, 8, i64(abi.totalSize), MRsp)
+	}
+	miJmp(doneLbl)
+
+	// TIER 2 / 3 GENERAL PATH: _fc_rt_cont_yield(cont, opIdx+1, &pack, &pack.ret0)
+	miLbl(genLbl)
+	miMovRR(8, MRcx, MRdi)
+	miMovIR(8, i64(ci.VarIdx)+1, MRsi)
+	miLeaF(packOff, MRdx)
+	if sig.D > 0 {
+		miLeaF(packOff+i64(abi.retOffs[0]), MRcx)
+	} else {
+		miLeaF(packOff, MRcx)
+	}
+	miCallRt("_fc_rt_cont_yield")
+	miTestRR(8, MRax, MRax)
+	miJcc(MCCNE, f.epilogueLbl)
+	if sig.D > 0 && len(dsts) > 0 && dsts[0] != 0 {
+		rsz, _ := types.LayoutOf(rtypes[0])
+		f.emitCopyFrame(dsts[0], packOff+i64(abi.retOffs[0]), rsz)
+	}
+	miLbl(doneLbl)
+}
+
+func (f *FnGen) emitResumeCall(en u32, ci types.CallInfo, dsts []i64) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	opRetTy := f.subst(ci.SigType)
+	hResTy := f.subst(ci.ConvType)
+
+	if f.isHandleArm {
+		// TIER 1 TAIL-RESUMPTIVE: store resume arg into return slot and jump to epilogue!
+		if opRetTy != 0 && n.C >= 1 {
+			f.emitExprTo(syntax.ListPool[n.B], 16+i64(f.abi.retOffs[0]), opRetTy)
+		}
+		miJmp(f.epilogueLbl)
+		return
+	}
+
+	// TIER 2 / 3 GENERAL CONTINUATION:
+	// 1. Write resume value (if non-void) into *(cont.ret_ptr)
+	if opRetTy != 0 && n.C >= 1 {
+		sz, al := types.LayoutOf(opRetTy)
+		valSlot := f.allocLocal(sz, al)
+		f.emitExprTo(syntax.ListPool[n.B], valSlot, opRetTy)
+		miMovFR(8, f.envSaveOff, MRax)
+		miLeaM(MRax, f.dispContOff, MRcx)
+		miMovMR(8, MRcx, 40, MRdi)
+		f.emitCopyFrameToReg(valSlot, sz)
+	}
+	// 2. next_op := _fc_rt_cont_resume(&cont)
+	nextOpSlot := f.allocLocal(8, 8)
+	miMovFR(8, f.envSaveOff, MRax)
+	miLeaM(MRax, f.dispContOff, MRdi)
+	miCallRt("_fc_rt_cont_resume")
+	miMovRF(8, MRax, nextOpSlot)
+
+	// 3. Recursively dispatch next_op via _fc_hdisp_<dispLabelNum>(next_op) with %r12 = handler_rbp!
+	var dParams [1]u32
+	dParams[0] = types.TYU64
+	var dRets [1]u32
+	var nDRets usize = 0
+	if hResTy != 0 {
+		dRets[0] = hResTy
+		nDRets = 1
+	}
+	dAbi := computeCallABI(0, dParams[:], dRets[:nDRets])
+	miAluIR(5, 8, i64(dAbi.totalSize), MRsp)
+	miMovFR(8, nextOpSlot, MRax)
+	miMovRS(8, MRax, 0)
+	miMovFR(8, f.envSaveOff, MR12)
+	miCallSym(MSymHelper, (u32(HHKDisp)<<24)|f.dispLabelNum, false)
+	if hResTy != 0 && len(dsts) > 0 && dsts[0] != 0 {
+		rsz, _ := types.LayoutOf(hResTy)
+		f.emitCopyRSPToFrame(dsts[0], dAbi.retOffs[0], rsz)
+	}
+	miAluIR(0, 8, i64(dAbi.totalSize), MRsp)
+}
+
+// emitHandleDispReturn handles `return e0, e1` inside a Tier-2/3 handler arm
+// (aborts the suspended continuation, writes return values into the enclosing
+// real function's return slots, sets earlyRetFlag along the chain, and exits!).
+func (f *FnGen) emitHandleDispReturn(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	s := syntax.Nodes[sn]
+	// Find enclosing real function ctx and hop count
+	realCid := f.parentCtxID
+	hops := u32(0)
+	for step := u32(0); step < 32; step++ {
+		if realCid == 0 || helperCtxs[realCid].isRealFunc {
+			break
+		}
+		realCid = helperCtxs[realCid].parentCtxID
+		hops++
+	}
+	if realCid != 0 {
+		rctx := helperCtxs[realCid]
+		var tmps [16]i64
+		var rts [16]u32
+		if s.B == 1 && rctx.nResults > 1 {
+			for i := u32(0); i < rctx.nResults; i++ {
+				rts[i] = f.subst(rctx.results[i])
+				sz, al := types.LayoutOf(rts[i])
+				tmps[i] = f.allocLocal(sz, al)
+			}
+			f.emitMultiCallTo(syntax.ListPool[s.A], tmps[:usize(rctx.nResults)], rts[:usize(rctx.nResults)])
+		} else {
+			_lim_i := s.B
+			if rctx.nResults < _lim_i {
+				_lim_i = rctx.nResults
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				rts[i] = f.subst(rctx.results[i])
+				sz, al := types.LayoutOf(rts[i])
+				tmps[i] = f.allocLocal(sz, al)
+				f.emitExprTo(syntax.ListPool[s.A+i], tmps[i], rts[i])
+			}
+		}
+		// Copy evaluated return values into enclosing real function's return slots
+		realRbpSlot := f.allocLocal(8, 8)
+		miMovFR(8, f.envSaveOff, MRax)
+		cur := f.parentCtxID
+		for h := u32(0); h < hops; h++ {
+			miMovIM(1, 1, MRax, helperCtxs[cur].earlyRetOff)
+			miMovMR(8, MRax, helperCtxs[cur].envSaveOff, MRax)
+			cur = helperCtxs[cur].parentCtxID
+		}
+		miMovIM(1, 1, MRax, rctx.earlyRetOff)
+		miMovRF(8, MRax, realRbpSlot)
+
+		for i := u32(0); i < rctx.nResults; i++ {
+			sz, _ := types.LayoutOf(rts[i])
+			miMovFR(8, realRbpSlot, MRdi)
+			miAluIR(0, 8, i64(16+rctx.retOffs[i]), MRdi)
+			f.emitCopyFrameToReg(tmps[i], sz)
+		}
+	}
+	// Abort our suspended continuation so its defers & scopes run in LIFO order!
+	miMovFR(8, f.envSaveOff, MRax)
+	miLeaM(MRax, f.dispContOff, MRdi)
+	miCallRt("_fc_rt_cont_abort")
+	miJmp(f.epilogueLbl)
+}
+
+// ---------------------------------------------------------------------------
+// Drain Handle Helper Queue (emits _fc_harm_*, _fc_hbody_*, _fc_hdisp_*)
+
+func emitHandleHelper(idx u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	varOffCurGen++
+	hh := handleHelpers[idx]
+	ctx := helperCtxs[hh.ctxID]
+	hn := hh.handleNode
+	n := syntax.Nodes[hn]
+	hid := types.NodeHandle[hn]
+	hi := types.Handles[hid]
+
+	var f FnGen
+	f.parentCtxID = hh.ctxID
+	f.epilogueLbl = freshLabel()
+	f.nTP = ctx.nTP
+	for i := u32(0); i < ctx.nTP; i++ {
+		f.tpSyms[i] = ctx.tpSyms[i]
+		f.targs[i] = ctx.targs[i]
+	}
+	// Save %r12 (parent handler's %rbp) in our own frame!
+	f.envSaveOff = f.allocLocal(8, 8)
+	effTy := f.subst(hi.EffType)
+
+	if hh.Kind == HHKArm {
+		// TIER 1 TAIL-RESUMPTIVE ARM THUNK: signature matches op(params...) -> opRet
+		f.isHandleArm = true
+		an := syntax.ListPool[n.B+hh.armIdx]
+		arm := syntax.Nodes[an]
+		_, opSig, _ := types.FindEffectOp(effTy, arm.A)
+		sig := types.Types[opSig]
+		f.nParams = sig.B
+		_lim_i := sig.B
+		if 32 < _lim_i {
+			_lim_i = 32
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			f.params[i] = f.subst(types.TypeList[sig.A+i])
+		}
+		f.nResults = sig.D
+		_lim_i := sig.D
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			f.results[i] = f.subst(types.TypeList[sig.C+i])
+		}
+		f.abi = computeCallABI(0, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+		_lim_i := arm.C
+		if f.nParams < _lim_i {
+			_lim_i = f.nParams
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			bn := syntax.ListPool[arm.B+i]
+			if syntax.Nodes[bn].Kind == syntax.NKIdent && types.NodeSym[bn] != 0 {
+				f.setVarOff(types.NodeSym[bn], 16+i64(f.abi.argOffs[i]))
+			}
+		}
+		f.prescanStmt(arm.D)
+		mResetFunc()
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.emitBlock(arm.D)
+		} else {
+			f.emitStmt(arm.D)
+		}
+		f.emitFinishedHelper(HHKArm, hh.LabelNum)
+		return
+	}
+
+	if hh.Kind == HHKBody {
+		// TIER 2 / 3 BODY THUNK (0 args, 0 rets, %r12 = handler_rbp)
+		f.isHandleBody = true
+		if (n.Flags & 1) != 0 {
+			f.prescanStmt(n.A)
+		} else {
+			f.prescanExpr(n.A)
+		}
+		mResetFunc()
+		resTy := f.subst(hi.ResType)
+		if (n.Flags & 1) != 0 {
+			b := syntax.Nodes[n.A]
+			if hi.IsExpr && b.B > 0 {
+				for i := u32(0); i < b.B-1; i++ {
+					f.emitStmt(syntax.ListPool[b.A+i])
+				}
+				last := syntax.ListPool[b.A+b.B-1]
+				if syntax.Nodes[last].Kind == syntax.NKExprStmt && resTy != 0 {
+					sz, al := types.LayoutOf(resTy)
+					tmp := f.allocLocal(sz, al)
+					f.emitExprTo(syntax.Nodes[last].A, tmp, resTy)
+					miMovFR(8, f.envSaveOff, MRdi)
+					miAluIR(0, 8, ctx.resOff, MRdi)
+					f.emitCopyFrameToReg(tmp, sz)
+				} else {
+					f.emitStmt(last)
+				}
+			} else {
+				f.emitBlock(n.A)
+			}
+		} else {
+			if hi.IsExpr && resTy != 0 {
+				sz, al := types.LayoutOf(resTy)
+				tmp := f.allocLocal(sz, al)
+				f.emitExprTo(n.A, tmp, resTy)
+				miMovFR(8, f.envSaveOff, MRdi)
+				miAluIR(0, 8, ctx.resOff, MRdi)
+				f.emitCopyFrameToReg(tmp, sz)
+			} else {
+				f.emitExprDiscard(n.A)
+			}
+		}
+		f.emitFinishedHelper(HHKBody, hh.LabelNum)
+		return
+	}
+
+	// HHKDisp: TIER 2 / 3 DISPATCH FUNCTION: _fc_hdisp_<lbl>(op_idx u64) [resTy]
+	f.isHandleDisp = true
+	f.dispLabelNum = hh.dispLblNum
+	f.dispContOff = ctx.contOff
+	f.dispResOff = ctx.resOff
+	f.dispEarlyRetOff = ctx.earlyRetOff
+
+	resTy := f.subst(hi.ResType)
+	f.nParams = 1
+	f.params[0] = types.TYU64
+	if hi.IsExpr && resTy != 0 {
+		f.nResults = 1
+		f.results[0] = resTy
+	} else {
+		f.nResults = 0
+	}
+	f.abi = computeCallABI(0, f.params[:1], f.results[:usize(f.nResults)])
+
+	// Pre-scan all arm bodies
+	for i := u32(0); i < n.C; i++ {
+		an := syntax.ListPool[n.B+i]
+		arm := syntax.Nodes[an]
+		for j := u32(0); j < arm.C; j++ {
+			bn := syntax.ListPool[arm.B+j]
+			if syntax.Nodes[bn].Kind == syntax.NKIdent && types.NodeSym[bn] != 0 {
+				_ = f.ensureLocal(types.NodeSym[bn])
+			}
+		}
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.prescanStmt(arm.D)
+		} else {
+			f.prescanExpr(arm.D)
+		}
+	}
+
+	mResetFunc()
+	// Case op_idx == 0: body finished normally -> return resSlot from handler's frame!
+	notZeroLbl := freshLabel()
+	miMovFR(8, 16, MRax)
+	miTestRR(8, MRax, MRax)
+	miJcc(MCCNE, notZeroLbl)
+	if hi.IsExpr && resTy != 0 {
+		sz, _ := types.LayoutOf(resTy)
+		miMovFR(8, f.envSaveOff, MRax)
+		miLeaM(MRax, ctx.resOff, MRax)
+		f.emitCopyRegToFrame(16+i64(f.abi.retOffs[0]), sz)
+	}
+	miJmp(f.epilogueLbl)
+	miLbl(notZeroLbl)
+
+	// Dispatch each arm (op_idx == armOpIdx + 1)
+	for i := u32(0); i < n.C; i++ {
+		an := syntax.ListPool[n.B+i]
+		arm := syntax.Nodes[an]
+		opIdx := types.HandleArmOpIdx[an]
+		nextArmLbl := freshLabel()
+		miAluIF(7, 8, i64(opIdx)+1, 16)
+		miJcc(MCCNE, nextArmLbl)
+
+		// Unpack op arguments from *(cont.arg_ptr) using op's CallABI!
+		_, opSig, _ := types.FindEffectOp(effTy, arm.A)
+		sig := types.Types[opSig]
+		var optypes [32]u32
+		_lim_j := sig.B
+		if 32 < _lim_j {
+			_lim_j = 32
+		}
+		for j := u32(0); j < _lim_j; j++ {
+			optypes[j] = f.subst(types.TypeList[sig.A+j])
+		}
+		var ortypes [16]u32
+		_lim_j := sig.D
+		if 16 < _lim_j {
+			_lim_j = 16
+		}
+		for j := u32(0); j < _lim_j; j++ {
+			ortypes[j] = f.subst(types.TypeList[sig.C+j])
+		}
+		opAbi := computeCallABI(0, optypes[:usize(sig.B)], ortypes[:usize(sig.D)])
+		_lim_j := arm.C
+		if sig.B < _lim_j {
+			_lim_j = sig.B
+		}
+		for j := u32(0); j < _lim_j; j++ {
+			bn := syntax.ListPool[arm.B+j]
+			if syntax.Nodes[bn].Kind == syntax.NKIdent && types.NodeSym[bn] != 0 {
+				pOff := f.ensureLocal(types.NodeSym[bn])
+				psz, _ := types.LayoutOf(optypes[j])
+				miMovFR(8, f.envSaveOff, MRax)
+				miMovMR(8, MRax, ctx.contOff+32, MRax)
+				if opAbi.argOffs[j] != 0 {
+					miAluIR(0, 8, i64(opAbi.argOffs[j]), MRax)
+				}
+				f.emitCopyRegToFrame(pOff, psz)
+			}
+		}
+
+		// Emit arm body
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			ab := syntax.Nodes[arm.D]
+			if hi.IsExpr && ab.B > 0 {
+				for k := u32(0); k < ab.B-1; k++ {
+					f.emitStmt(syntax.ListPool[ab.A+k])
+				}
+				last := syntax.ListPool[ab.A+ab.B-1]
+				if syntax.Nodes[last].Kind == syntax.NKExprStmt && resTy != 0 {
+					f.emitExprTo(syntax.Nodes[last].A, 16+i64(f.abi.retOffs[0]), resTy)
+				} else {
+					f.emitStmt(last)
+				}
+			} else {
+				f.emitBlock(arm.D)
+			}
+		} else if hi.IsExpr && resTy != 0 {
+			f.emitExprTo(arm.D, 16+i64(f.abi.retOffs[0]), resTy)
+		} else {
+			f.emitStmt(arm.D)
+		}
+
+		// Abort continuation if still suspended (abortive arm didn't call resume!)
+		miMovFR(8, f.envSaveOff, MRax)
+		miLeaM(MRax, ctx.contOff, MRdi)
+		miCallRt("_fc_rt_cont_abort")
+		miJmp(f.epilogueLbl)
+		miLbl(nextArmLbl)
+	}
+
+	f.emitFinishedHelper(HHKDisp, hh.LabelNum)
+}
+
+func (f *FnGen) emitFinishedHelper(kind u8, labelNum u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	frameBytes := types.AlignUp64Safe(f.frameUsed, 16)
+	miLbl(f.epilogueLbl)
+
+	if f.nAllScope > 0 {
+		i := f.nAllScope
+		for step := u32(0); step < MaxFnScopes; step++ {
+			if i == 0 {
+				break
+			}
+			i--
+			off := f.allScopes[i]
+			skip := freshLabel()
+			miMovFR(8, off, MRdi)
+			miTestRR(8, MRdi, MRdi)
+			miJcc(MCCE, skip)
+			miMovIF(8, 0, off)
+			if f.allScopeKind[i] == 2 {
+				miLeaF(off+8, MRdi)
+				miCallRt("_fc_rt_ambient_pop")
+			} else if f.allScopeKind[i] == 1 {
+				miCallRt("_fc_rt_arena_destroy")
+			} else {
+				miCallRt("_fc_rt_scope_destroy")
+			}
+			miLbl(skip)
+		}
+	}
+	if f.nDefers > 0 {
+		i := f.nDefers
+		for step := u32(0); step < MaxFnDefers; step++ {
+			if i == 0 {
+				break
+			}
+			i--
+			ds := f.defers[i]
+			skip := freshLabel()
+			miAluIF(7, 1, 0, ds.activeOff)
+			miJcc(MCCE, skip)
+			miMovIF(1, 0, ds.activeOff)
+			f.emitDeferredCall(i)
+			miLbl(skip)
+		}
+	}
+	if DirectBinMode {
+		var noCands [0]i64
+		mParQueueJob(false, false, true, MSymHelper, (u32(kind)<<24)|labelNum, 0, frameBytes, f.envSaveOff, 0, noCands[:])
+		return
+	}
+	if frameBytes > 0 {
+		miAluIR(0, 8, i64(frameBytes), MRsp)
+	}
+	miPopR(MR12)
+	miPopR(MRbx)
+	miPopR(MRbp)
+	miRet()
+
+	mOptPeephole()
+	mEmitFnWithPrologue(false, MSymHelper, (u32(kind)<<24)|labelNum, frameBytes, f.envSaveOff, 0)
+}

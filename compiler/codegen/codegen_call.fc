@@ -1,0 +1,2009 @@
+package codegen pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"finc/sema"
+)
+
+// Call, Builtin, Capability/Resource Method, and Deferred Call code generation
+// for the FinCore Stage-1 Linux x86_64 backend.
+
+func (f *FnGen) emitSingleCallTo(en u32, dstOff i64, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	var dsts [1]i64
+	var dts [1]u32
+	dsts[0] = dstOff
+	dts[0] = wantTy
+	f.emitMultiCallTo(en, dsts[:], dts[:])
+}
+
+func (f *FnGen) emitMultiCallTo(en u32, dsts []i64, dts []u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if syntax.Nodes[en].Kind == syntax.NKTry {
+		f.emitTryMulti(en, dsts, dts)
+		return
+	}
+	if types.NodeCall[en] == 0 {
+		return
+	}
+	ci := types.Calls[types.NodeCall[en]]
+	if ci.Kind == types.CKConv {
+		f.emitConversion(en, dsts[0], f.subst(ci.ConvType))
+		return
+	}
+	if ci.Kind == types.CKVariant {
+		f.emitVariantCtor(en, ci, dsts[0])
+		return
+	}
+	if ci.Kind == types.CKBuiltin {
+		f.emitBuiltinCall(en, ci, dsts, dts)
+		return
+	}
+	if ci.Kind == types.CKBuiltinMeth {
+		f.emitBuiltinMethodCall(en, ci, dsts, dts)
+		return
+	}
+	if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKValue {
+		f.emitUserCall(en, ci, dsts, dts)
+		return
+	}
+	if ci.Kind == types.CKEffectOp {
+		f.emitEffectOpCall(en, ci, dsts)
+		return
+	}
+	if ci.Kind == types.CKResume {
+		f.emitResumeCall(en, ci, dsts)
+		return
+	}
+}
+
+func (f *FnGen) emitConversion(en u32, dstOff i64, target u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	src := syntax.ListPool[syntax.Nodes[en].B]
+	st := f.typeOf(src)
+	if types.IsStringType(target) {
+		f.emitExprTo(src, dstOff, target)
+		return
+	}
+	if types.Types[types.Under(target)].Kind == types.TKindPtr {
+		f.emitScalar(src, st)
+		miMovRF(8, MRax, dstOff)
+		return
+	}
+	if types.IsScalarType(target) {
+		tu := types.Under(target)
+		su := types.Under(st)
+		if types.IsFloatType(tu) {
+			if types.IsFloatType(su) {
+				f.emitScalar(src, st)
+				if su == types.TYF64 && tu == types.TYF32 {
+					miMovGPToXmm(8, MRax, 0)
+					miSseCvt(1, 0, true, 0, true)
+					miMovXmmToGP(4, 0, MRax)
+				} else if su == types.TYF32 && tu == types.TYF64 {
+					miMovGPToXmm(4, MRax, 0)
+					miSseCvt(0, 0, true, 0, true)
+					miMovXmmToGP(8, 0, MRax)
+				}
+				f.emitStoreScalarToFrame(dstOff, target)
+				return
+			}
+			// Integer (or untyped int) -> f32 / f64
+			if st == types.TYUntypedInt || st == types.TYUntypedFloat {
+				f.emitExprTo(src, dstOff, target)
+				return
+			}
+			f.emitScalar(src, st)
+			if tu == types.TYF32 {
+				miSseCvt(2, MRax, false, 0, true)
+				miMovXmmToGP(4, 0, MRax)
+			} else {
+				miSseCvt(3, MRax, false, 0, true)
+				miMovXmmToGP(8, 0, MRax)
+			}
+			f.emitStoreScalarToFrame(dstOff, target)
+			return
+		}
+		if types.IsFloatType(su) {
+			// f32 / f64 -> integer
+			f.emitScalar(src, st)
+			if su == types.TYF32 {
+				miMovGPToXmm(4, MRax, 0)
+				miSseCvt(4, 0, true, MRax, false)
+			} else {
+				miMovGPToXmm(8, MRax, 0)
+				miSseCvt(5, 0, true, MRax, false)
+			}
+			f.emitMaskScalar(target)
+			f.emitStoreScalarToFrame(dstOff, target)
+			return
+		}
+		f.emitScalar(src, st)
+		f.emitMaskScalar(target)
+		f.emitStoreScalarToFrame(dstOff, target)
+		return
+	}
+	f.emitExprTo(src, dstOff, target)
+}
+
+func (f *FnGen) emitVariantCtor(en u32, ci types.CallInfo, dstOff i64) decreases(MaxCodegenDepth - codegenRecDepth) {
+	et := types.Under(f.subst(ci.VarType))
+	tagSize, totalSize, _ := types.EnumLayout(et)
+	f.emitZero(dstOff, totalSize)
+	miMovIF(u8(tagSize), i64(ci.VarIdx), dstOff)
+	n := syntax.Nodes[en]
+	vr := types.Variants[types.Types[et].A+ci.VarIdx]
+	_lim_i := n.C
+	if vr.PayCount < _lim_i {
+		_lim_i = vr.PayCount
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		pt := f.subst(types.TypeList[vr.PayStart+i])
+		po := types.EnumPayloadOffset(et, ci.VarIdx, i)
+		f.emitExprTo(syntax.ListPool[n.B+i], dstOff+i64(po), pt)
+	}
+}
+
+func (f *FnGen) emitExternCall(en u32, ci types.CallInfo, dsts []i64) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sigTy := f.subst(ci.SigType)
+	sig := types.Types[sigTy]
+	dn := types.Syms[ci.CalleeSym].DeclNode
+	cSymStr := syntax.Nodes[dn].E
+	if cSymStr == 0 {
+		cSymStr = types.Syms[ci.CalleeSym].NameStr
+	}
+
+	var ptypes [16]u32
+	var argSlots [16]i64
+	var argIsFloat [16]bool
+	nArgs := sig.B
+	if nArgs > 16 {
+		nArgs = 16
+	}
+	n := syntax.Nodes[en]
+	for i := u32(0); i < nArgs; i++ {
+		ptypes[i] = f.subst(types.TypeList[sig.A+i])
+		sz, al := types.LayoutOf(ptypes[i])
+		argSlots[i] = f.allocLocal(sz, al)
+		argIsFloat[i] = types.IsFloatType(ptypes[i])
+		if i < n.C {
+			f.emitExprTo(syntax.ListPool[n.B+i], argSlots[i], ptypes[i])
+		}
+	}
+
+	// Microsoft x64 ABI for Windows DLL externs (non-_fc_rt_):
+	// Positional slots 0..3 -> %rcx/%xmm0, %rdx/%xmm1, %r8/%xmm2, %r9/%xmm3;
+	// args >= 4 at 32+(i-4)*8(%rsp); always >= 32B shadow space; call *__imp_<sym>(%rip).
+	if types.TargetArch == types.TargetWin64 && !pool.BytesStartsWith(pool.StrSlice(cSymStr), "_fc_rt_") {
+		var extraArgs u64 = 0
+		if nArgs > 4 {
+			extraArgs = u64(nArgs-4) * 8
+		}
+		stackBytes := types.AlignUp64Safe(32+extraArgs, 16)
+		miAluIR(5, 8, i64(stackBytes), MRsp)
+		for i := u32(4); i < nArgs; i++ {
+			f.emitLoadScalarFromFrame(argSlots[i], ptypes[i])
+			miMovRS(8, MRax, i64(32+u64(i-4)*8))
+		}
+		winRegs := [4]u8{MRcx, MRdx, MR8, MR9}
+		lim := nArgs
+		if lim > 4 {
+			lim = 4
+		}
+		for i := u32(0); i < lim; i++ {
+			if argIsFloat[i] {
+				var fsz u8 = 8
+				if types.Under(ptypes[i]) == types.TYF32 {
+					fsz = 4
+				}
+				miSseMovFX(fsz, argSlots[i], u8(i))
+			} else {
+				f.emitLoadScalarFromFrame(argSlots[i], ptypes[i])
+				miMovRR(8, MRax, winRegs[i])
+			}
+		}
+		miCallSym(MSymStrID, cSymStr, true)
+		miAluIR(0, 8, i64(stackBytes), MRsp)
+		if sig.D > 0 && len(dsts) > 0 && dsts[0] != 0 {
+			rt := f.subst(types.TypeList[sig.C])
+			ru := types.Under(rt)
+			if ru == types.TYF32 {
+				miSseMovXF(4, 0, dsts[0])
+			} else if ru == types.TYF64 {
+				miSseMovXF(8, 0, dsts[0])
+			} else {
+				f.emitStoreScalarToFrame(dsts[0], rt)
+			}
+		}
+		return
+	}
+
+	// Count stack-spilled args (int args >= 6, float args >= 8)
+	var intCnt u32 = 0
+	var fltCnt u32 = 0
+	var stackIdx [16]u32
+	var nStack u32 = 0
+	for i := u32(0); i < nArgs; i++ {
+		if argIsFloat[i] {
+			if fltCnt >= 8 {
+				stackIdx[nStack] = i
+				nStack++
+			}
+			fltCnt++
+		} else {
+			if intCnt >= 6 {
+				stackIdx[nStack] = i
+				nStack++
+			}
+			intCnt++
+		}
+	}
+
+	var stackBytes u64 = 0
+	if nStack > 0 {
+		stackBytes = types.AlignUp64Safe(u64(nStack)*8, 16)
+		miAluIR(5, 8, i64(stackBytes), MRsp)
+		for si := u32(0); si < nStack; si++ {
+			ai := stackIdx[si]
+			f.emitLoadScalarFromFrame(argSlots[ai], ptypes[ai])
+			miMovRS(8, MRax, i64(u64(si)*8))
+		}
+	}
+
+	// Load float args into %xmm0..%xmm7
+	var fi u32 = 0
+	for i := u32(0); i < nArgs; i++ {
+		if argIsFloat[i] {
+			if fi < 8 {
+				var fsz u8 = 8
+				if types.Under(ptypes[i]) == types.TYF32 {
+					fsz = 4
+				}
+				miSseMovFX(fsz, argSlots[i], u8(fi))
+			}
+			fi++
+		}
+	}
+
+	// Load integer/pointer args into System V AMD64 registers %rdi, %rsi, %rdx, %rcx, %r8, %r9
+	intRegs := [6]u8{MRdi, MRsi, MRdx, MRcx, MR8, MR9}
+	var ii u32 = 0
+	for i := u32(0); i < nArgs; i++ {
+		if !argIsFloat[i] {
+			if ii < 6 {
+				f.emitLoadScalarFromFrame(argSlots[i], ptypes[i])
+				miMovRR(8, MRax, intRegs[ii])
+			}
+			ii++
+		}
+	}
+
+	if fi > 0 {
+		miMovIR(4, i64(fi), MRax)
+	} else {
+		miAluRR(6, 4, MRax, MRax)
+	}
+	miCallSym(MSymStrID, cSymStr, false)
+
+	if stackBytes > 0 {
+		miAluIR(0, 8, i64(stackBytes), MRsp)
+	}
+
+	if sig.D > 0 && len(dsts) > 0 && dsts[0] != 0 {
+		rt := f.subst(types.TypeList[sig.C])
+		ru := types.Under(rt)
+		if ru == types.TYF32 {
+			miSseMovXF(4, 0, dsts[0])
+		} else if ru == types.TYF64 {
+			miSseMovXF(8, 0, dsts[0])
+		} else {
+			f.emitStoreScalarToFrame(dsts[0], rt)
+		}
+	}
+}
+
+func (f *FnGen) emitUserCall(en u32, ci types.CallInfo, dsts []i64, dts []u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if ci.Kind == types.CKFunc && ci.CalleeSym != 0 && (syntax.Nodes[types.Syms[ci.CalleeSym].DeclNode].Flags&1) != 0 {
+		f.emitExternCall(en, ci, dsts)
+		return
+	}
+	_ = dts
+	sigTy := f.subst(ci.SigType)
+	sig := types.Types[sigTy]
+	var recvTy u32 = 0
+	var recvSlot i64 = 0
+	if ci.Kind == types.CKMethod {
+		recvTy = f.subst(ci.RecvType)
+		rsz, ral := types.LayoutOf(recvTy)
+		recvSlot = f.allocLocal(rsz, ral)
+		if ci.AutoAddr != 0 {
+			f.emitAddr(ci.RecvExpr)
+			miMovRF(8, MRax, recvSlot)
+		} else {
+			f.emitExprTo(ci.RecvExpr, recvSlot, recvTy)
+		}
+	}
+	var fnValSlot i64 = 0
+	if ci.Kind == types.CKValue {
+		fnValSlot = f.allocLocal(16, 8)
+		f.emitExprTo(syntax.Nodes[en].A, fnValSlot, sigTy)
+	}
+
+	var ptypes [32]u32
+	var argSlots [32]i64
+	_lim_i := sig.B
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ptypes[i] = f.subst(types.TypeList[sig.A+i])
+		sz, al := types.LayoutOf(ptypes[i])
+		argSlots[i] = f.allocLocal(sz, al)
+	}
+	// Append hidden effect capability evidence arguments (`with E1, E2`)
+	evCount := types.CallEvCount[types.NodeCall[en]]
+	evStart := types.CallEvStart[types.NodeCall[en]]
+	totalParams := sig.B
+	if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
+		for i := u32(0); i < evCount; i++ {
+			if !(totalParams < 32) {
+				break
+			}
+			ptypes[totalParams] = types.TYU64
+			argSlots[totalParams] = f.allocLocal(8, 8)
+			totalParams++
+		}
+	}
+	var rtypes [16]u32
+	_lim_i := sig.D
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		rtypes[i] = f.subst(types.TypeList[sig.C+i])
+	}
+
+	n := syntax.Nodes[en]
+	if n.C == 1 && sig.B > 1 {
+		f.emitMultiCallTo(syntax.ListPool[n.B], argSlots[:usize(sig.B)], ptypes[:usize(sig.B)])
+	} else {
+		_lim_i := n.C
+		if sig.B < _lim_i {
+			_lim_i = sig.B
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			f.emitExprTo(syntax.ListPool[n.B+i], argSlots[i], ptypes[i])
+		}
+	}
+	if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && evCount > 0 {
+		for i := u32(0); i < evCount; i++ {
+			if !(sig.B+i < 32) {
+				break
+			}
+			evSym := types.CallEvSyms[evStart+i]
+			f.emitSymAddr(evSym)
+			miMovMR(8, MRax, 0, MRax)
+			miMovRF(8, MRax, argSlots[sig.B+i])
+		}
+	}
+
+	abi := computeCallABI(recvTy, ptypes[:usize(totalParams)], rtypes[:usize(sig.D)])
+	if abi.totalSize > 0 {
+		miAluIR(5, 8, i64(abi.totalSize), MRsp)
+	}
+	if recvTy != 0 {
+		rsz, _ := types.LayoutOf(recvTy)
+		f.emitCopyFrameToRSP(abi.recvOff, recvSlot, rsz)
+	}
+	_lim_i := totalParams
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		psz, _ := types.LayoutOf(ptypes[i])
+		f.emitCopyFrameToRSP(abi.argOffs[i], argSlots[i], psz)
+	}
+
+	if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
+		var targs [16]u32
+		nt := ci.TargCount
+		_lim_i := nt
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			targs[i] = f.subst(types.TypeList[ci.TargStart+i])
+		}
+		mi := requestFunc(ci.CalleeSym, targs[:usize(nt)])
+		memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
+		miAluRR(6, 8, MR12, MR12)
+		miCallSym(MSymMono, mi, false)
+	} else {
+		memRecordIndirect(f.monoIdx)
+		miMovFR(8, fnValSlot, MRax)
+		miMovFR(8, fnValSlot+8, MR12)
+		miCallReg(MRax)
+	}
+
+	for i := u32(0); i < sig.D; i++ {
+		if !(usize(i) < len(dsts)) {
+			break
+		}
+		if dsts[i] != 0 {
+			rsz, _ := types.LayoutOf(rtypes[i])
+			f.emitCopyRSPToFrame(dsts[i], abi.retOffs[i], rsz)
+		}
+	}
+	if abi.totalSize > 0 {
+		miAluIR(0, 8, i64(abi.totalSize), MRsp)
+	}
+	// Propagate abort/unwind from any passed Tier-2/3 effect capability so our own defers & scopes run in LIFO order!
+	if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && evCount > 0 {
+		for i := u32(0); i < evCount; i++ {
+			if !(sig.B+i < 32) {
+				break
+			}
+			okLbl := freshLabel()
+			miMovFR(8, argSlots[sig.B+i], MRax)
+			miMovMR(8, MRax, 0, MRcx)
+			miTestRR(8, MRcx, MRcx)
+			miJcc(MCCE, okLbl)
+			miAluIM(7, 8, 3, MRcx, 16)
+			miJcc(MCCE, f.epilogueLbl)
+			miLbl(okLbl)
+		}
+	}
+}
+
+func (f *FnGen) emitCopyFrameToRSP(rspOff u64, srcOff i64, size u64) {
+	if size == 0 {
+		return
+	}
+	if size <= 32 {
+		var p u64 = 0
+		for step := u64(0); step < 4; step++ {
+			if p+8 > size {
+				break
+			}
+			miMovFR(8, srcOff+i64(p), MRax)
+			miMovRS(8, MRax, i64(rspOff+p))
+			p += 8
+		}
+		if p+4 <= size {
+			miMovFR(4, srcOff+i64(p), MRax)
+			miMovRS(4, MRax, i64(rspOff+p))
+			p += 4
+		}
+		for step := u64(0); step < 4; step++ {
+			if p >= size {
+				break
+			}
+			miMovZXFR(3, srcOff+i64(p), MRax)
+			miMovRS(1, MRax, i64(rspOff+p))
+			p++
+		}
+		return
+	}
+	miLeaS(i64(rspOff), MRdi)
+	miLeaF(srcOff, MRsi)
+	miMovIR(8, i64(size), MRcx)
+	miCld()
+	miRepMovsb()
+}
+
+func (f *FnGen) emitCopyRSPToFrame(dstOff i64, rspOff u64, size u64) {
+	if size == 0 {
+		return
+	}
+	if size <= 32 {
+		var p u64 = 0
+		for step := u64(0); step < 4; step++ {
+			if p+8 > size {
+				break
+			}
+			miMovSR(8, i64(rspOff+p), MRax)
+			miMovRF(8, MRax, dstOff+i64(p))
+			p += 8
+		}
+		if p+4 <= size {
+			miMovSR(4, i64(rspOff+p), MRax)
+			miMovRF(4, MRax, dstOff+i64(p))
+			p += 4
+		}
+		for step := u64(0); step < 4; step++ {
+			if p >= size {
+				break
+			}
+			miMovZXSR(3, i64(rspOff+p), MRax)
+			miMovRF(1, MRax, dstOff+i64(p))
+			p++
+		}
+		return
+	}
+	miLeaF(dstOff, MRdi)
+	miLeaS(i64(rspOff), MRsi)
+	miMovIR(8, i64(size), MRcx)
+	miCld()
+	miRepMovsb()
+}
+
+// ---------------------------------------------------------------------------
+// Deferred call execution at function epilogue
+
+func (f *FnGen) emitDeferredCall(deferIdx u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	ds := f.defers[deferIdx]
+	ci := types.Calls[types.NodeCall[ds.callNode]]
+	if ci.Kind == types.CKFunc && ci.CalleeSym != 0 && (syntax.Nodes[types.Syms[ci.CalleeSym].DeclNode].Flags&1) != 0 {
+		sigTy := f.subst(ci.SigType)
+		sig := types.Types[sigTy]
+		dn := types.Syms[ci.CalleeSym].DeclNode
+		cSymStr := syntax.Nodes[dn].E
+		if cSymStr == 0 {
+			cSymStr = types.Syms[ci.CalleeSym].NameStr
+		}
+		nArgs := sig.B
+		if nArgs > ds.nArgs {
+			nArgs = ds.nArgs
+		}
+		if types.TargetArch == types.TargetWin64 && !pool.BytesStartsWith(pool.StrSlice(cSymStr), "_fc_rt_") {
+			var extraArgs u64 = 0
+			if nArgs > 4 {
+				extraArgs = u64(nArgs-4) * 8
+			}
+			stackBytes := types.AlignUp64Safe(32+extraArgs, 16)
+			miAluIR(5, 8, i64(stackBytes), MRsp)
+			for i := u32(4); i < nArgs; i++ {
+				f.emitLoadScalarFromFrame(ds.argOffs[i], ds.argTypes[i])
+				miMovRS(8, MRax, i64(32+u64(i-4)*8))
+			}
+			winRegs := [4]u8{MRcx, MRdx, MR8, MR9}
+			lim := nArgs
+			if lim > 4 {
+				lim = 4
+			}
+			for i := u32(0); i < lim; i++ {
+				pt := ds.argTypes[i]
+				if types.IsFloatType(pt) {
+					var fsz u8 = 8
+					if types.Under(pt) == types.TYF32 {
+						fsz = 4
+					}
+					miSseMovFX(fsz, ds.argOffs[i], u8(i))
+				} else {
+					f.emitLoadScalarFromFrame(ds.argOffs[i], pt)
+					miMovRR(8, MRax, winRegs[i])
+				}
+			}
+			miCallSym(MSymStrID, cSymStr, true)
+			miAluIR(0, 8, i64(stackBytes), MRsp)
+			return
+		}
+		intRegs := [6]u8{MRdi, MRsi, MRdx, MRcx, MR8, MR9}
+		var ii u32 = 0
+		var fi u32 = 0
+		for i := u32(0); i < nArgs; i++ {
+			pt := ds.argTypes[i]
+			if types.IsFloatType(pt) {
+				if fi < 8 {
+					var fsz u8 = 8
+					if types.Under(pt) == types.TYF32 {
+						fsz = 4
+					}
+					miSseMovFX(fsz, ds.argOffs[i], u8(fi))
+				}
+				fi++
+			} else {
+				if ii < 6 {
+					f.emitLoadScalarFromFrame(ds.argOffs[i], pt)
+					miMovRR(8, MRax, intRegs[ii])
+				}
+				ii++
+			}
+		}
+		if fi > 0 {
+			miMovIR(4, i64(fi), MRax)
+		} else {
+			miAluRR(6, 4, MRax, MRax)
+		}
+		miCallSym(MSymStrID, cSymStr, false)
+		return
+	}
+	if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKValue {
+		sigTy := f.subst(ci.SigType)
+		sig := types.Types[sigTy]
+		var recvTy u32 = 0
+		if ci.Kind == types.CKMethod {
+			recvTy = ds.RecvType
+		}
+		var ptypes [32]u32
+		_lim_i := sig.B
+		if 32 < _lim_i {
+			_lim_i = 32
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ptypes[i] = f.subst(types.TypeList[sig.A+i])
+		}
+		var rtypes [16]u32
+		_lim_i := sig.D
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			rtypes[i] = f.subst(types.TypeList[sig.C+i])
+		}
+		abi := computeCallABI(recvTy, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+		if abi.totalSize > 0 {
+			miAluIR(5, 8, i64(abi.totalSize), MRsp)
+		}
+		if recvTy != 0 {
+			rsz, _ := types.LayoutOf(recvTy)
+			f.emitCopyFrameToRSP(abi.recvOff, ds.recvOff, rsz)
+		}
+		_lim_i := ds.nArgs
+		if sig.B < _lim_i {
+			_lim_i = sig.B
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			psz, _ := types.LayoutOf(ptypes[i])
+			f.emitCopyFrameToRSP(abi.argOffs[i], ds.argOffs[i], psz)
+		}
+		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
+			var targs [16]u32
+			nt := ci.TargCount
+			_lim_i := nt
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				targs[i] = f.subst(types.TypeList[ci.TargStart+i])
+			}
+			mi := requestFunc(ci.CalleeSym, targs[:usize(nt)])
+			memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
+			miAluRR(6, 8, MR12, MR12)
+			miCallSym(MSymMono, mi, false)
+		} else {
+			memRecordIndirect(f.monoIdx)
+			miMovFR(8, ds.recvOff, MRax)
+			miMovFR(8, ds.recvOff+8, MR12)
+			miCallReg(MRax)
+		}
+		if abi.totalSize > 0 {
+			miAluIR(0, 8, i64(abi.totalSize), MRsp)
+		}
+		return
+	}
+	if ci.Kind == types.CKBuiltinMeth {
+		var noDst [0]i64
+		f.emitBuiltinMethodFromSlots(ci.BuiltinID, ds.recvOff, ds.argOffs[:usize(ds.nArgs)], noDst[:])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builtin functions
+
+func (f *FnGen) emitBuiltinCall(en u32, ci types.CallInfo, dsts []i64, dts []u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	_ = dts
+	n := syntax.Nodes[en]
+	bid := ci.BuiltinID
+	var dst0 i64 = 0
+	var dst1 i64 = 0
+	if len(dsts) > 0 {
+		dst0 = dsts[0]
+	}
+	if len(dsts) > 1 {
+		dst1 = dsts[1]
+	}
+
+	if bid == types.BFLen || bid == types.BFCap {
+		arg := syntax.ListPool[n.B]
+		at := f.typeOf(arg)
+		u := types.Under(at)
+		if types.Types[u].Kind == types.TKindArray {
+			miMovIF(8, i64(types.Types[u].LenVal), dst0)
+			return
+		}
+		if types.Types[u].Kind == types.TKindPtr && types.Types[types.Under(types.Types[u].A)].Kind == types.TKindArray {
+			miMovIF(8, i64(types.Types[types.Under(types.Types[u].A)].LenVal), dst0)
+			return
+		}
+		if u == types.TYString || u == types.TYUntypedStr {
+			if syntax.Nodes[arg].Kind == syntax.NKIdent && types.NodeVal[arg] == 0 && types.NodeSym[arg] != 0 {
+				if off, ok := f.findVarOff(types.NodeSym[arg]); ok {
+					miMovFR(8, off+8, MRax)
+					miMovRF(8, MRax, dst0)
+					return
+				}
+			}
+			sSlot := f.allocLocal(16, 8)
+			f.emitExprTo(arg, sSlot, at)
+			miMovFR(8, sSlot+8, MRax)
+			miMovRF(8, MRax, dst0)
+			return
+		}
+		if syntax.Nodes[arg].Kind == syntax.NKIdent && types.NodeVal[arg] == 0 && types.NodeSym[arg] != 0 {
+			if off, ok := f.findVarOff(types.NodeSym[arg]); ok {
+				if bid == types.BFLen {
+					miMovFR(8, off+8, MRax)
+				} else {
+					miMovFR(8, off+16, MRax)
+				}
+				miMovRF(8, MRax, dst0)
+				return
+			}
+		}
+		sSlot := f.allocLocal(24, 8)
+		f.emitExprTo(arg, sSlot, at)
+		if bid == types.BFLen {
+			miMovFR(8, sSlot+8, MRax)
+		} else {
+			miMovFR(8, sSlot+16, MRax)
+		}
+		miMovRF(8, MRax, dst0)
+		return
+	}
+
+	if bid == types.BFCopy {
+		dstArg := syntax.ListPool[n.B]
+		srcArg := syntax.ListPool[n.B+1]
+		dstTy := f.typeOf(dstArg)
+		dSlot := f.allocLocal(24, 8)
+		sSlot := f.allocLocal(24, 8)
+		f.emitExprTo(dstArg, dSlot, dstTy)
+		f.emitExprTo(srcArg, sSlot, f.typeOf(srcArg))
+		elemTy := types.Types[types.Under(dstTy)].A
+		es, ea := types.LayoutOf(elemTy)
+		stride := types.AlignUp64Safe(es, ea)
+		miMovFR(8, dSlot+8, MRax)
+		miMovFR(8, sSlot+8, MRcx)
+		miAluRR(7, 8, MRcx, MRax)
+		miCmovRR(MCCA, MRcx, MRax)
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		miImulIRR(i64(stride), MRax, MRdx)
+		miMovFR(8, dSlot, MRdi)
+		miMovFR(8, sSlot, MRsi)
+		miCallRt("_fc_rt_memmove")
+		return
+	}
+
+	if bid == types.BFBytesEqual {
+		aSlot := f.allocLocal(24, 8)
+		bSlot := f.allocLocal(24, 8)
+		f.emitExprTo(syntax.ListPool[n.B], aSlot, types.MakeSliceType(types.TYU8))
+		f.emitExprTo(syntax.ListPool[n.B+1], bSlot, types.MakeSliceType(types.TYU8))
+		miMovFR(8, aSlot, MRdi)
+		miMovFR(8, aSlot+8, MRsi)
+		miMovFR(8, bSlot, MRdx)
+		miMovFR(8, bSlot+8, MRcx)
+		miCallRt("_fc_rt_bytes_eq")
+		if dst0 != 0 {
+			miMovRF(1, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFStrBytes {
+		sSlot := f.allocLocal(16, 8)
+		f.emitExprTo(syntax.ListPool[n.B], sSlot, types.TYString)
+		miMovFR(8, sSlot, MRdi)
+		miMovFR(8, sSlot+8, MRsi)
+		miCallRt("_fc_rt_str_bytes")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+			miMovRF(8, MRdx, dst0+16)
+		}
+		return
+	}
+
+	if bid == types.BFBytesToStr {
+		bSlot := f.allocLocal(24, 8)
+		f.emitExprTo(syntax.ListPool[n.B], bSlot, types.MakeSliceType(types.TYU8))
+		miMovFR(8, bSlot, MRdi)
+		miMovFR(8, bSlot+8, MRsi)
+		miCallRt("_fc_rt_bytes_to_str")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+		}
+		return
+	}
+
+	if bid == types.BFFormatUint {
+		vSlot := f.allocLocal(8, 8)
+		bSlot := f.allocLocal(24, 8)
+		f.emitExprTo(syntax.ListPool[n.B], vSlot, types.TYU64)
+		f.emitExprTo(syntax.ListPool[n.B+1], bSlot, types.MakeSliceType(types.TYU8))
+		miMovFR(8, vSlot, MRdi)
+		miMovFR(8, bSlot, MRsi)
+		miMovFR(8, bSlot+8, MRdx)
+		miCallRt("_fc_rt_format_uint")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+
+	if bid == types.BFParseUint {
+		bSlot := f.allocLocal(24, 8)
+		f.emitExprTo(syntax.ListPool[n.B], bSlot, types.MakeSliceType(types.TYU8))
+		miMovFR(8, bSlot, MRdi)
+		miMovFR(8, bSlot+8, MRsi)
+		miCallRt("_fc_rt_parse_uint")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+
+	if bid == types.BFNewContext {
+		miCallRt("_fc_rt_new_ctx")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovIF(8, 0, dst0+8)
+			miMovIF(8, 0, dst0+16)
+		}
+		if dst1 != 0 {
+			miLeaRt("_fc_rt_cancel_fn", MRcx)
+			miMovRF(8, MRcx, dst1)
+			miMovRF(8, MRax, dst1+8)
+		}
+		return
+	}
+
+	if bid == types.BFNewScope {
+		f.emitScalar(syntax.ListPool[n.B], types.TYUsize)
+		miMovRR(8, MRax, MRdi)
+		miCallRt("_fc_rt_scope_new")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFNewFiberScope || bid == types.BFNewParScope {
+		wSlot := f.allocLocal(8, 8)
+		f.emitScalar(syntax.ListPool[n.B], types.TYUsize)
+		miMovRF(8, MRax, wSlot)
+		f.emitScalar(syntax.ListPool[n.B+1], types.TYUsize)
+		miMovRR(8, MRax, MRsi)
+		miMovFR(8, wSlot, MRdi)
+		miCallRt("_fc_rt_fscope_new")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFFiberYield {
+		miCallRt("_fc_rt_fiber_yield")
+		return
+	}
+
+	if bid == types.BFCancelled {
+		miCallRt("_fc_rt_ambient_err")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFNewArena {
+		f.emitScalar(syntax.ListPool[n.B], types.TYUsize)
+		miMovRR(8, MRax, MRdi)
+		miCallRt("_fc_rt_arena_new")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFStrView {
+		sSlot := f.allocLocal(16, 8)
+		f.emitExprTo(syntax.ListPool[n.B], sSlot, types.TYString)
+		if dst0 != 0 {
+			miMovFR(8, sSlot, MRax)
+			miMovRF(8, MRax, dst0)
+			miMovFR(8, sSlot+8, MRax)
+			miMovRF(8, MRax, dst0+8)
+			miMovRF(8, MRax, dst0+16)
+		}
+		return
+	}
+
+	if bid == types.BFCstr {
+		sSlot := f.allocLocal(16, 8)
+		f.emitExprTo(syntax.ListPool[n.B], sSlot, types.TYString)
+		if dst0 != 0 {
+			miMovFR(8, sSlot, MRax)
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFPtrAddr {
+		f.emitScalar(syntax.ListPool[n.B], f.typeOf(syntax.ListPool[n.B]))
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFSlicePtr {
+		slArg := syntax.ListPool[n.B]
+		slSlot := f.allocLocal(24, 8)
+		f.emitExprTo(slArg, slSlot, f.typeOf(slArg))
+		if dst0 != 0 {
+			miMovFR(8, slSlot, MRax)
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFEmbed || bid == types.BFEmbedBytes {
+		eid := sema.NodeEmbedID[en]
+		if eid > 0 && eid <= sema.EmbedCount && dst0 != 0 {
+			emLen := i64(sema.EmbedEntries[eid-1].Length)
+			emitEmbedRodata(eid)
+			miLeaSym(MSymEmb, eid, MRax)
+			miMovRF(8, MRax, dst0)
+			miMovIF(8, emLen, dst0+8)
+			if bid == types.BFEmbedBytes {
+				miMovIF(8, emLen, dst0+16)
+			}
+		}
+		return
+	}
+	if bid == types.BFSpirvBytes || bid == types.BFWgslSource {
+		arg := syntax.ListPool[n.B]
+		fsym := types.NodeSym[arg]
+		var eid u32 = 0
+		if bid == types.BFWgslSource {
+			eid = wgslEmbedForFunc(fsym)
+		} else {
+			eid = spirvEmbedForFunc(fsym)
+		}
+		if eid > 0 && eid <= sema.EmbedCount && dst0 != 0 {
+			emLen := i64(sema.EmbedEntries[eid-1].Length)
+			emitEmbedRodata(eid)
+			miLeaSym(MSymEmb, eid, MRax)
+			miMovRF(8, MRax, dst0)
+			miMovIF(8, emLen, dst0+8)
+			miMovIF(8, emLen, dst0+16)
+		}
+		return
+	}
+	if bid == types.BFCFuncPtr {
+		arg := syntax.ListPool[n.B]
+		fsym := types.NodeSym[arg]
+		var noTargs [0]u32
+		mi := requestFunc(fsym, noTargs[:])
+		if dst0 != 0 {
+			miLeaSym(MSymMono, mi, MRax)
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+
+	if bid == types.BFMMIORead32 {
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		miMovMR(4, MRax, 0, MRax)
+		if dst0 != 0 {
+			f.emitStoreScalarToFrame(dst0, types.TYU32)
+		}
+		return
+	}
+	if bid == types.BFMMIOWrite32 {
+		addrSlot := f.allocLocal(8, 8)
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		miMovRF(8, MRax, addrSlot)
+		f.emitScalar(syntax.ListPool[n.B+1], types.TYU32)
+		miMovFR(8, addrSlot, MRcx)
+		miMovRM(4, MRax, MRcx, 0)
+		return
+	}
+	if bid == types.BFMMIORead8 {
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		miMovZXMR(3, MRax, 0, MRax)
+		if dst0 != 0 {
+			f.emitStoreScalarToFrame(dst0, types.TYU8)
+		}
+		return
+	}
+	if bid == types.BFMMIOWrite8 {
+		addrSlot := f.allocLocal(8, 8)
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		miMovRF(8, MRax, addrSlot)
+		f.emitScalar(syntax.ListPool[n.B+1], types.TYU8)
+		miMovFR(8, addrSlot, MRcx)
+		miMovRM(1, MRax, MRcx, 0)
+		return
+	}
+
+	if bid == types.BFPanic {
+		sSlot := f.allocLocal(16, 8)
+		f.emitExprTo(syntax.ListPool[n.B], sSlot, types.TYString)
+		miMovFR(8, sSlot, MRdi)
+		miMovFR(8, sSlot+8, MRsi)
+		miCallRt("_fc_rt_panic")
+		return
+	}
+
+	if bid == types.BFFormatTo {
+		f.emitFormatToCall(en, ci, dst0)
+		return
+	}
+}
+
+func (f *FnGen) emitFormatToCall(en u32, ci types.CallInfo, dst0 i64) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	dstSlot := f.allocLocal(24, 8)
+	f.emitExprTo(syntax.ListPool[n.B], dstSlot, types.MakeSliceType(types.TYU8))
+
+	nArgs := n.C - 2
+	var argSlots [32]i64
+	var argTypes [32]u32
+	_lim_i := nArgs
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		an := syntax.ListPool[n.B+2+i]
+		at := f.typeOf(an)
+		if types.IsUntyped(at) {
+			if at == types.TYUntypedInt && types.NodeVal[an] != 0 && sema.Vals[types.NodeVal[an]].Kind == sema.VKInt && sema.Vals[types.NodeVal[an]].Flags != 0 {
+				at = types.TYI64
+			} else {
+				at = types.DefaultType(at)
+			}
+		}
+		sz, al := types.LayoutOf(at)
+		argSlots[i] = f.allocLocal(sz, al)
+		argTypes[i] = at
+		f.emitExprTo(an, argSlots[i], at)
+	}
+
+	// Allocate 88-byte fc_fmt state (includes 64-byte scratch buffer for width padding)
+	fwSlot := f.allocLocal(88, 8)
+	miLeaF(fwSlot, MRdi)
+	miMovFR(8, dstSlot, MRsi)
+	miMovFR(8, dstSlot+8, MRdx)
+	miCallRt("_fc_rt_fmt_init")
+
+	spec := types.FmtSpecs[ci.FmtSpecID]
+	for i := u32(0); i < spec.ItemCount; i++ {
+		it := types.FmtItems[spec.ItemStart+i]
+		var w i64 = i64(it.Width)
+		if it.LeftAlign != 0 {
+			w = -w
+		}
+		var z i64 = 0
+		if it.ZeroPad != 0 {
+			z = 1
+		}
+		if it.Kind == types.FmtLit {
+			sb := pool.StrSlice(it.LitStrID)
+			if len(sb) == 0 {
+				continue
+			}
+			lid := internRodataStrID(it.LitStrID)
+			miLeaF(fwSlot, MRdi)
+			miLeaSym(MSymRodStr, lid, MRsi)
+			miMovIR(8, i64(len(sb)), MRdx)
+			miCallRt("_fc_rt_fmt_lit")
+		} else if it.Kind == types.FmtInt || it.Kind == types.FmtUint || it.Kind == types.FmtHex || it.Kind == types.FmtHexInt {
+			f.emitLoadScalarFromFrame(argSlots[it.ArgIdx], argTypes[it.ArgIdx])
+			miMovRR(8, MRax, MRsi)
+			miLeaF(fwSlot, MRdi)
+			miMovIR(8, w, MRdx)
+			miMovIR(8, z, MRcx)
+			if it.Kind == types.FmtInt {
+				miCallRt("_fc_rt_fmt_int")
+			} else if it.Kind == types.FmtUint {
+				miCallRt("_fc_rt_fmt_uint")
+			} else if it.Kind == types.FmtHex {
+				miCallRt("_fc_rt_fmt_hex")
+			} else {
+				miCallRt("_fc_rt_fmt_hex_int")
+			}
+		} else if it.Kind == types.FmtFloat {
+			if types.Under(argTypes[it.ArgIdx]) == types.TYF32 {
+				miSseMovFX(4, argSlots[it.ArgIdx], 0)
+				miSseCvt(0, 0, true, 0, true)
+				miMovXmmToGP(8, 0, MRsi)
+			} else {
+				miMovFR(8, argSlots[it.ArgIdx], MRsi)
+			}
+			miLeaF(fwSlot, MRdi)
+			miMovIR(8, w, MRdx)
+			miCallRt("_fc_rt_fmt_f64")
+		} else if it.Kind == types.FmtStr || it.Kind == types.FmtBytes {
+			miLeaF(fwSlot, MRdi)
+			miMovFR(8, argSlots[it.ArgIdx], MRsi)
+			miMovFR(8, argSlots[it.ArgIdx]+8, MRdx)
+			miMovIR(8, w, MRcx)
+			miCallRt("_fc_rt_fmt_str")
+		} else if it.Kind == types.FmtQuote {
+			miLeaF(fwSlot, MRdi)
+			miMovFR(8, argSlots[it.ArgIdx], MRsi)
+			miMovFR(8, argSlots[it.ArgIdx]+8, MRdx)
+			miMovIR(8, w, MRcx)
+			miCallRt("_fc_rt_fmt_quote")
+		} else if it.Kind == types.FmtChar {
+			f.emitLoadScalarFromFrame(argSlots[it.ArgIdx], argTypes[it.ArgIdx])
+			miMovRR(8, MRax, MRsi)
+			miLeaF(fwSlot, MRdi)
+			miMovIR(8, w, MRdx)
+			miCallRt("_fc_rt_fmt_byte")
+		} else if it.Kind == types.FmtBool {
+			f.emitLoadScalarFromFrame(argSlots[it.ArgIdx], types.TYBool)
+			miMovRR(8, MRax, MRsi)
+			miLeaF(fwSlot, MRdi)
+			miMovIR(8, w, MRdx)
+			miCallRt("_fc_rt_fmt_bool")
+		} else if it.Kind == types.FmtMethod {
+			at := f.subst(it.ArgType)
+			var mTargs [16]u32
+			var mNT u32 = 0
+			if types.Types[at].Kind == types.TKindNamed && types.Types[at].D > 0 {
+				mNT = types.Types[at].D
+				_lim_k := mNT
+				if 16 < _lim_k {
+					_lim_k = 16
+				}
+				for k := u32(0); k < _lim_k; k++ {
+					mTargs[k] = f.subst(types.TypeList[types.Types[at].C+k])
+				}
+			}
+			mi := requestFunc(it.MethSym, mTargs[:usize(mNT)])
+			var mParams [1]u32
+			mParams[0] = types.MakeSliceType(types.TYU8)
+			var mRets [1]u32
+			mRets[0] = types.TYUsize
+			abi := computeCallABI(at, mParams[:], mRets[:])
+			inScSlot := f.allocLocal(8, 8)
+			remSlot := f.allocLocal(24, 8)
+			miLeaF(fwSlot, MRdi)
+			miMovIR(8, w, MRsi)
+			miCallRt("_fc_rt_fmt_dst")
+			miMovRF(8, MRax, remSlot)
+			miMovRF(8, MRdx, remSlot+8)
+			miMovRF(8, MRdx, remSlot+16)
+			miMovRF(8, MRcx, inScSlot)
+			if abi.totalSize > 0 {
+				miAluIR(5, 8, i64(abi.totalSize), MRsp)
+			}
+			asz, _ := types.LayoutOf(at)
+			f.emitCopyFrameToRSP(abi.recvOff, argSlots[it.ArgIdx], asz)
+			f.emitCopyFrameToRSP(abi.argOffs[0], remSlot, 24)
+			miAluRR(6, 8, MR12, MR12)
+			miCallSym(MSymMono, mi, false)
+			miMovSR(8, i64(abi.retOffs[0]), MRsi)
+			if abi.totalSize > 0 {
+				miAluIR(0, 8, i64(abi.totalSize), MRsp)
+			}
+			miLeaF(fwSlot, MRdi)
+			miMovIR(8, w, MRdx)
+			miMovFR(8, inScSlot, MRcx)
+			miCallRt("_fc_rt_fmt_advance")
+		}
+	}
+
+	if dst0 != 0 {
+		miLeaF(fwSlot, MRdi)
+		miCallRt("_fc_rt_fmt_n")
+		miMovRF(8, MRax, dst0)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builtin Capability & Resource Methods
+
+func (f *FnGen) emitBuiltinMethodCall(en u32, ci types.CallInfo, dsts []i64, dts []u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	_ = dts
+	bm := ci.BuiltinID
+	n := syntax.Nodes[en]
+
+	// Evaluate receiver (skip for Atomic[T] which takes pointer/address directly)
+	rty := f.subst(ci.RecvType)
+	rsz, ral := types.LayoutOf(rty)
+	var recvOff i64 = 0
+	if rsz > 0 && !(bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS) {
+		recvOff = f.allocLocal(rsz, ral)
+		f.emitExprTo(ci.RecvExpr, recvOff, rty)
+	}
+
+	// Special case: Signals.NotifyContext(sig1, sig2, ...) variadic -> bitmask in %rdi
+	if bm == types.BMSignalsNotifyCtx {
+		maskOff := f.allocLocal(8, 8)
+		miMovIF(8, 0, maskOff)
+		for i := u32(0); i < n.C; i++ {
+			f.emitScalar(syntax.ListPool[n.B+i], types.TYU64)
+			miMovRR(8, MRax, MRcx)
+			miMovIR(8, 1, MRdx)
+			miShiftClR(4, 8, MRdx)
+			miAluRF(1, 8, MRdx, maskOff)
+		}
+		miMovFR(8, maskOff, MRdi)
+		miCallRt("_fc_rt_sig_notify")
+		if len(dsts) > 0 && dsts[0] != 0 {
+			miMovRF(8, MRax, dsts[0])
+			miMovIF(8, 0, dsts[0]+8)
+			miMovIF(8, 0, dsts[0]+16)
+		}
+		if len(dsts) > 1 && dsts[1] != 0 {
+			miLeaRt("_fc_rt_cancel_fn", MRcx)
+			miMovRF(8, MRcx, dsts[1])
+			miMovRF(8, MRax, dsts[1]+8)
+		}
+		return
+	}
+
+	// Special case: Signals.CancelOn(scope, sig1, sig2, ...) -> wire signals directly to Scope.Cancel()
+	if bm == types.BMSignalsCancelOn {
+		scOff := f.allocLocal(8, 8)
+		f.emitExprTo(syntax.ListPool[n.B], scOff, types.TYScope)
+		maskOff := f.allocLocal(8, 8)
+		miMovIF(8, 0, maskOff)
+		for i := u32(1); i < n.C; i++ {
+			f.emitScalar(syntax.ListPool[n.B+i], types.TYU64)
+			miMovRR(8, MRax, MRcx)
+			miMovIR(8, 1, MRdx)
+			miShiftClR(4, 8, MRdx)
+			miAluRF(1, 8, MRdx, maskOff)
+		}
+		miMovFR(8, maskOff, MRdi)
+		miMovFR(8, scOff, MRsi)
+		miCallRt("_fc_rt_sig_cancel_scope")
+		return
+	}
+
+	// Special case: Scope.AcquireSlot(ctx, &pool)
+	if bm == types.BMScopeAcquireSlot {
+		ctxOff := f.allocLocal(24, 8)
+		poolPtrOff := f.allocLocal(8, 8)
+		f.emitExprTo(syntax.ListPool[n.B], ctxOff, types.TYContext)
+		poolArgTy := f.typeOf(syntax.ListPool[n.B+1])
+		f.emitExprTo(syntax.ListPool[n.B+1], poolPtrOff, poolArgTy)
+		var poolLen u64 = types.Types[f.subst(types.TypeList[ci.TargStart])].LenVal
+		if types.Types[types.Under(poolArgTy)].Kind == types.TKindPtr {
+			au := types.Under(types.Types[types.Under(poolArgTy)].A)
+			if types.Types[au].Kind == types.TKindArray {
+				poolLen = types.Types[au].LenVal
+			}
+		}
+		elemTy := f.subst(types.TypeList[ci.TargStart+1])
+		es, ea := types.LayoutOf(elemTy)
+		stride := types.AlignUp64Safe(es, ea)
+		miMovFR(8, recvOff, MRdi)
+		miMovFR(8, ctxOff, MRsi)
+		miMovFR(8, ctxOff+8, MRdx)
+		miMovFR(8, poolPtrOff, MRcx)
+		miMovIR(8, i64(poolLen), MR8)
+		miMovIR(8, i64(stride), MR9)
+		miCallRt("_fc_rt_scope_acquire")
+		if len(dsts) > 0 && dsts[0] != 0 {
+			miMovRF(8, MRax, dsts[0])
+			miMovRF(8, MRdx, dsts[0]+8)
+		}
+		if len(dsts) > 1 && dsts[1] != 0 {
+			miMovRF(8, MRcx, dsts[1])
+		}
+		return
+	}
+
+	// Deterministic pure ParScope.Go(fn): runs to completion with zero ambient cancellation
+	if bm == types.BMParScopeGo {
+		fnOff := f.allocLocal(16, 8)
+		fnArg := syntax.ListPool[n.B]
+		f.emitExprTo(fnArg, fnOff, f.typeOf(fnArg))
+		var envSz u64 = 0
+		if syntax.Nodes[fnArg].Kind == syntax.NKFuncLit {
+			envSz = f.getGoLitEnvSize(fnArg)
+		}
+		miMovFR(8, recvOff, MRdi)
+		miAluRR(6, 8, MRsi, MRsi)
+		miAluRR(6, 8, MRdx, MRdx)
+		miMovFR(8, fnOff, MRcx)
+		miMovFR(8, fnOff+8, MR8)
+		miMovIR(8, i64(envSz), MR9)
+		miCallRt("_fc_rt_scope_spawn")
+		return
+	}
+
+	// Deterministic pure ParScope.ForEachMut(dst []T, fn func(usize, *T))
+	if bm == types.BMParScopeForEachMut {
+		dstArg := syntax.ListPool[n.B]
+		fnArg := syntax.ListPool[n.B+1]
+		dstTy := f.typeOf(dstArg)
+		elemTy := types.Types[types.Under(dstTy)].A
+		elemSz, _ := types.LayoutOf(elemTy)
+		dstOff := f.allocLocal(24, 8)
+		fnOff := f.allocLocal(16, 8)
+		descOff := f.allocLocal(48, 8)
+		f.emitExprTo(dstArg, dstOff, dstTy)
+		f.emitExprTo(fnArg, fnOff, f.typeOf(fnArg))
+		// Populate 48-byte desc: {base_ptr, len, elem_size, fn_ptr, fn_env_ptr, remaining=0}
+		miMovFR(8, dstOff, MRax)
+		miMovRF(8, MRax, descOff)
+		miMovFR(8, dstOff+8, MRax)
+		miMovRF(8, MRax, descOff+8)
+		miMovIF(8, i64(elemSz), descOff+16)
+		miMovFR(8, fnOff, MRax)
+		miMovRF(8, MRax, descOff+24)
+		miMovFR(8, fnOff+8, MRax)
+		miMovRF(8, MRax, descOff+32)
+		miMovIF(8, 0, descOff+40)
+		miMovFR(8, recvOff, MRdi)
+		miLeaF(descOff, MRsi)
+		miCallRt("_fc_rt_fscope_foreach_mut")
+		return
+	}
+
+	// Special case: Scope.Go(fn) (structured ambient cancel!) or legacy Scope.Go(slot, fn)
+	if bm == types.BMScopeGo {
+		if n.C == 1 {
+			fnOff := f.allocLocal(16, 8)
+			fnArg := syntax.ListPool[n.B]
+			f.emitExprTo(fnArg, fnOff, f.typeOf(fnArg))
+			var envSz u64 = 0
+			if syntax.Nodes[fnArg].Kind == syntax.NKFuncLit {
+				envSz = f.getGoLitEnvSize(fnArg)
+			}
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovFR(8, recvOff, MRdi)
+			miAluRR(6, 8, MRsi, MRsi)
+			miMovFR(8, fnOff, MRcx)
+			miMovFR(8, fnOff+8, MR8)
+			miMovIR(8, i64(envSz), MR9)
+			miCallRt("_fc_rt_scope_spawn")
+			if len(dsts) > 0 && dsts[0] != 0 {
+				miMovRF(8, MRax, dsts[0])
+			}
+			return
+		}
+		slotOff := f.allocLocal(16, 8)
+		fnOff := f.allocLocal(16, 8)
+		f.emitExprTo(syntax.ListPool[n.B], slotOff, f.typeOf(syntax.ListPool[n.B]))
+		fnArg := syntax.ListPool[n.B+1]
+		f.emitExprTo(fnArg, fnOff, f.typeOf(fnArg))
+		var envSz u64 = 0
+		if syntax.Nodes[fnArg].Kind == syntax.NKFuncLit {
+			envSz = f.getGoLitEnvSize(fnArg)
+		}
+		miMovFR(8, recvOff, MRdi)
+		miMovFR(8, slotOff, MRsi)
+		miMovFR(8, slotOff+8, MRdx)
+		miMovFR(8, fnOff, MRcx)
+		miMovFR(8, fnOff+8, MR8)
+		miMovIR(8, i64(envSz), MR9)
+		miCallRt("_fc_rt_scope_go")
+		return
+	}
+
+	// Special case: Scope.Spawn(fn) or Scope.Spawn(ctx, fn) -> error
+	if bm == types.BMScopeSpawn {
+		fnOff := f.allocLocal(16, 8)
+		if n.C == 1 {
+			fnArg := syntax.ListPool[n.B]
+			f.emitExprTo(fnArg, fnOff, f.typeOf(fnArg))
+			var envSz u64 = 0
+			if syntax.Nodes[fnArg].Kind == syntax.NKFuncLit {
+				envSz = f.getGoLitEnvSize(fnArg)
+			}
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovFR(8, recvOff, MRdi)
+			miAluRR(6, 8, MRsi, MRsi)
+			miMovFR(8, fnOff, MRcx)
+			miMovFR(8, fnOff+8, MR8)
+			miMovIR(8, i64(envSz), MR9)
+			miCallRt("_fc_rt_scope_spawn")
+		} else {
+			ctxOff := f.allocLocal(24, 8)
+			f.emitExprTo(syntax.ListPool[n.B], ctxOff, types.TYContext)
+			fnArg := syntax.ListPool[n.B+1]
+			f.emitExprTo(fnArg, fnOff, f.typeOf(fnArg))
+			var envSz u64 = 0
+			if syntax.Nodes[fnArg].Kind == syntax.NKFuncLit {
+				envSz = f.getGoLitEnvSize(fnArg)
+			}
+			miMovFR(8, recvOff, MRdi)
+			miMovFR(8, ctxOff, MRsi)
+			miMovFR(8, ctxOff+8, MRdx)
+			miMovFR(8, fnOff, MRcx)
+			miMovFR(8, fnOff+8, MR8)
+			miMovIR(8, i64(envSz), MR9)
+			miCallRt("_fc_rt_scope_spawn")
+		}
+		if len(dsts) > 0 && dsts[0] != 0 {
+			miMovRF(8, MRax, dsts[0])
+		}
+		return
+	}
+
+	// Special case: Atomic[T] hardware lock-free operations (0 runtime calls!)
+	if bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS {
+		ptrOff := f.allocLocal(8, 8)
+		if ci.AutoAddr != 0 {
+			f.emitAddr(ci.RecvExpr)
+			miMovRF(8, MRax, ptrOff)
+		} else {
+			f.emitScalar(ci.RecvExpr, rty)
+			miMovRF(8, MRax, ptrOff)
+		}
+		elemTy := f.subst(types.TypeList[ci.TargStart])
+		esz, _ := types.LayoutOf(elemTy)
+		var dst0 i64 = 0
+		if len(dsts) > 0 {
+			dst0 = dsts[0]
+		}
+		if bm == types.BMAtomicLoad {
+			miMovFR(8, ptrOff, MRcx)
+			if esz == 8 {
+				miMovMR(8, MRcx, 0, MRax)
+			} else if esz == 4 {
+				miMovMR(4, MRcx, 0, MRax)
+			} else {
+				miMovZXMR(3, MRcx, 0, MRax)
+			}
+			if dst0 != 0 {
+				f.emitStoreScalarToFrame(dst0, elemTy)
+			}
+			return
+		}
+		if bm == types.BMAtomicStore || bm == types.BMAtomicSwap {
+			f.emitScalar(syntax.ListPool[n.B], elemTy)
+			miMovFR(8, ptrOff, MRcx)
+			if esz == 8 {
+				miXchgRM(8, MRax, MRcx, 0, false)
+			} else if esz == 4 {
+				miXchgRM(4, MRax, MRcx, 0, false)
+			} else {
+				miXchgRM(1, MRax, MRcx, 0, false)
+			}
+			if bm == types.BMAtomicSwap && dst0 != 0 {
+				f.emitStoreScalarToFrame(dst0, elemTy)
+			}
+			return
+		}
+		if bm == types.BMAtomicAdd {
+			f.emitScalar(syntax.ListPool[n.B], elemTy)
+			miMovRR(8, MRax, MRdx)
+			miMovFR(8, ptrOff, MRcx)
+			if esz == 8 {
+				miXaddRM(8, MRax, MRcx, 0, true)
+				miAluRR(0, 8, MRdx, MRax)
+			} else {
+				miXaddRM(4, MRax, MRcx, 0, true)
+				miAluRR(0, 4, MRdx, MRax)
+			}
+			if dst0 != 0 {
+				f.emitStoreScalarToFrame(dst0, elemTy)
+			}
+			return
+		}
+		if bm == types.BMAtomicCAS {
+			oldOff := f.allocLocal(8, 8)
+			newOff := f.allocLocal(8, 8)
+			f.emitScalar(syntax.ListPool[n.B], elemTy)
+			miMovRF(8, MRax, oldOff)
+			f.emitScalar(syntax.ListPool[n.B+1], elemTy)
+			miMovRF(8, MRax, newOff)
+			miMovFR(8, oldOff, MRax)
+			miMovFR(8, newOff, MRdx)
+			miMovFR(8, ptrOff, MRcx)
+			if esz == 8 {
+				miCmpxchgRM(8, MRdx, MRcx, 0, true)
+			} else if esz == 4 {
+				miCmpxchgRM(4, MRdx, MRcx, 0, true)
+			} else {
+				miCmpxchgRM(1, MRdx, MRcx, 0, true)
+			}
+			if dst0 != 0 {
+				miSetccF(MCCE, dst0)
+			}
+			return
+		}
+	}
+
+	// Standard capability / resource methods: evaluate args into slots
+	var argOffs [16]i64
+	_lim_i := n.C
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		an := syntax.ListPool[n.B+i]
+		at := f.typeOf(an)
+		if (types.NodeFlags[an] & types.NFImplicitBytes) != 0 {
+			at = types.MakeSliceType(types.TYU8)
+		}
+		if types.IsUntyped(at) {
+			at = types.DefaultType(at)
+		}
+		sz, al := types.LayoutOf(at)
+		argOffs[i] = f.allocLocal(sz, al)
+		f.emitExprTo(an, argOffs[i], at)
+	}
+	f.emitBuiltinMethodFromSlots(bm, recvOff, argOffs[:usize(n.C)], dsts)
+}
+
+func (f *FnGen) emitBuiltinMethodFromSlots(bm u16, recvOff i64, argOffs []i64, dsts []i64) decreases(MaxCodegenDepth - codegenRecDepth) {
+	var dst0 i64 = 0
+	var dst1 i64 = 0
+	var dst2 i64 = 0
+	if len(dsts) > 0 {
+		dst0 = dsts[0]
+	}
+	if len(dsts) > 1 {
+		dst1 = dsts[1]
+	}
+	if len(dsts) > 2 {
+		dst2 = dsts[2]
+	}
+
+	if bm == types.BMNetListenTCP {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miCallRt("_fc_rt_net_listen_tcp")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRcx, dst1)
+		}
+		return
+	}
+	if bm == types.BMNetDialTCP || bm == types.BMNetDialUDP {
+		if len(argOffs) == 1 {
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovRR(8, MRax, MRdi)
+			miMovRR(8, MRdx, MRsi)
+			miMovFR(8, argOffs[0], MRdx)
+			miMovFR(8, argOffs[0]+8, MRcx)
+		} else {
+			miMovFR(8, argOffs[0], MRdi)
+			miMovFR(8, argOffs[0]+8, MRsi)
+			miMovFR(8, argOffs[1], MRdx)
+			miMovFR(8, argOffs[1]+8, MRcx)
+		}
+		if bm == types.BMNetDialUDP {
+			miCallRt("_fc_rt_net_dial_udp")
+		} else {
+			miCallRt("_fc_rt_net_dial_tcp")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+	if bm == types.BMListenerAddr {
+		miMovFR(8, recvOff+8, MRdi)
+		miCallRt("_fc_rt_listener_addr")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+		}
+		return
+	}
+	if bm == types.BMListenerAccept {
+		if len(argOffs) == 0 {
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovFR(8, recvOff, MRdi)
+			miMovRR(8, MRax, MRsi)
+			miCallRt("_fc_rt_listener_accept")
+		} else {
+			miMovFR(8, recvOff, MRdi)
+			miMovFR(8, argOffs[0], MRsi)
+			miMovFR(8, argOffs[0]+8, MRdx)
+			miCallRt("_fc_rt_listener_accept")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+	if bm == types.BMListenerClose || bm == types.BMConnClose {
+		miMovFR(8, recvOff, MRdi)
+		miCallRt("_fc_rt_close_fd")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMConnCloseWrite {
+		miMovFR(8, recvOff, MRdi)
+		miCallRt("_fc_rt_conn_close_write")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMConnRead || bm == types.BMConnWrite {
+		if len(argOffs) == 1 {
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovFR(8, recvOff, MRdi)
+			miMovRR(8, MRax, MRsi)
+			miMovFR(8, argOffs[0], MRcx)
+			miMovFR(8, argOffs[0]+8, MR8)
+		} else {
+			miMovFR(8, recvOff, MRdi)
+			miMovFR(8, argOffs[0], MRsi)
+			miMovFR(8, argOffs[0]+8, MRdx)
+			miMovFR(8, argOffs[1], MRcx)
+			miMovFR(8, argOffs[1]+8, MR8)
+		}
+		if bm == types.BMConnRead {
+			miCallRt("_fc_rt_conn_read")
+		} else {
+			miCallRt("_fc_rt_conn_write")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+	if bm == types.BMClockNow || bm == types.BMClockUnixNs {
+		if bm == types.BMClockUnixNs {
+			miCallRt("_fc_rt_clock_unix_ns")
+		} else {
+			miCallRt("_fc_rt_clock_now")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMClockSleep {
+		if len(argOffs) == 1 {
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovRR(8, MRax, MRdi)
+			miMovRR(8, MRdx, MRsi)
+			miMovFR(8, argOffs[0], MRdx)
+			miCallRt("_fc_rt_clock_sleep")
+		} else {
+			miMovFR(8, argOffs[0], MRdi)
+			miMovFR(8, argOffs[0]+8, MRsi)
+			miMovFR(8, argOffs[1], MRdx)
+			miCallRt("_fc_rt_clock_sleep")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMCtxDone {
+		miMovFR(8, recvOff, MRdi)
+		miMovFR(8, recvOff+8, MRsi)
+		miCallRt("_fc_rt_ctx_done")
+		if dst0 != 0 {
+			miMovRF(1, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMCtxErr {
+		miMovFR(8, recvOff, MRdi)
+		miMovFR(8, recvOff+8, MRsi)
+		miCallRt("_fc_rt_ctx_err")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMCtxWithTimeout {
+		miMovFR(8, recvOff+8, MRdi)
+		miMovFR(8, argOffs[0], MRsi)
+		miCallRt("_fc_rt_ctx_with_timeout")
+		if dst0 != 0 {
+			miMovFR(8, recvOff, MRcx)
+			miMovRF(8, MRcx, dst0)
+			miMovRF(8, MRax, dst0+8)
+			miMovIF(8, 0, dst0+16)
+		}
+		return
+	}
+	if bm == types.BMScopeReleaseSlot {
+		miMovFR(8, recvOff, MRdi)
+		miMovFR(8, argOffs[0], MRsi)
+		miCallRt("_fc_rt_scope_release")
+		return
+	}
+	if bm == types.BMScopeWait {
+		miMovFR(8, recvOff, MRdi)
+		miCallRt("_fc_rt_scope_wait")
+		return
+	}
+	if bm == types.BMScopeWaitTimeout {
+		miMovFR(8, recvOff, MRdi)
+		miMovFR(8, argOffs[0], MRsi)
+		miCallRt("_fc_rt_scope_wait_timeout")
+		if dst0 != 0 {
+			miMovRF(1, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMFSReadFileInto {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miMovFR(8, argOffs[1], MRdx)
+		miMovFR(8, argOffs[1]+8, MRcx)
+		miCallRt("_fc_rt_fs_read_file_into")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+	if bm == types.BMFSWriteFile {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miMovFR(8, argOffs[1], MRdx)
+		miMovFR(8, argOffs[1]+8, MRcx)
+		miCallRt("_fc_rt_fs_write_file")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMFSIsDir {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miCallRt("_fc_rt_fs_is_dir")
+		if dst0 != 0 {
+			miMovRF(1, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMFSListSourceFiles {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miMovFR(8, argOffs[1], MRdx)
+		miMovFR(8, argOffs[1]+8, MRcx)
+		miCallRt("_fc_rt_fs_list_fc")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+	if bm == types.BMFSMkdirTemp {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miCallRt("_fc_rt_fs_mkdir_temp")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRcx, dst1)
+		}
+		return
+	}
+	if bm == types.BMFSRemoveAll {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miCallRt("_fc_rt_fs_remove_all")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMEnvArgsCount {
+		miCallRt("_fc_rt_args_count")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMEnvArg {
+		miMovFR(8, argOffs[0], MRdi)
+		miCallRt("_fc_rt_arg")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+		}
+		return
+	}
+	if bm == types.BMEnvGetenv {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miCallRt("_fc_rt_getenv")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+		}
+		if dst1 != 0 {
+			miMovRF(1, MRcx, dst1)
+		}
+		return
+	}
+	if bm == types.BMStdioWriteStdout || bm == types.BMStdioWriteStderr {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		if bm == types.BMStdioWriteStdout {
+			miCallRt("_fc_rt_write_stdout")
+		} else {
+			miCallRt("_fc_rt_write_stderr")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMStdioReadStdin {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miCallRt("_fc_rt_read_stdin")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+	if bm == types.BMStdioEnableRawMode || bm == types.BMStdioRestoreMode {
+		if bm == types.BMStdioEnableRawMode {
+			miCallRt("_fc_rt_term_raw")
+		} else {
+			miCallRt("_fc_rt_term_restore")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMStdioTermSize {
+		miCallRt("_fc_rt_term_size")
+		if dst0 != 0 {
+			miMovRF(4, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(4, MRdx, dst1)
+		}
+		if len(dsts) > 2 && dsts[2] != 0 {
+			miMovRF(1, MRcx, dsts[2])
+		}
+		return
+	}
+	if bm == types.BMStdioReadStdinTimeout {
+		miMovFR(8, argOffs[0], MRdi)
+		miMovFR(8, argOffs[0]+8, MRsi)
+		miMovFR(4, argOffs[1], MRdx)
+		miCallRt("_fc_rt_read_stdin_timeout")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		return
+	}
+	if bm == types.BMArenaAllocBytes {
+		miMovFR(8, recvOff, MRdi)
+		miMovFR(8, argOffs[0], MRsi)
+		miCallRt("_fc_rt_arena_alloc_bytes")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+			miMovRF(8, MRdx, dst0+8)
+			miMovRF(8, MRdx, dst0+16)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRcx, dst1)
+		}
+		return
+	}
+	if bm == types.BMArenaUsed {
+		miMovFR(8, recvOff, MRdi)
+		miCallRt("_fc_rt_arena_used")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMArenaCap {
+		miMovFR(8, recvOff, MRdi)
+		miCallRt("_fc_rt_arena_cap")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMArenaReset {
+		miMovFR(8, recvOff, MRdi)
+		miCallRt("_fc_rt_arena_reset")
+		return
+	}
+	if bm == types.BMScopeCancel {
+		miMovFR(8, recvOff, MRdi)
+		miCallRt("_fc_rt_scope_cancel")
+		return
+	}
+	if bm == types.BMScopeReady {
+		if len(argOffs) == 0 {
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovFR(8, recvOff, MRdi)
+			miAluRR(6, 8, MRsi, MRsi)
+			miCallRt("_fc_rt_scope_ready")
+		} else {
+			miMovFR(8, recvOff, MRdi)
+			miMovFR(8, argOffs[0], MRsi)
+			miMovFR(8, argOffs[0]+8, MRdx)
+			miCallRt("_fc_rt_scope_ready")
+		}
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMExecRun {
+		// Pack 96-byte struct on frame: ctx(16), bin(16), args(16), env(16), workdir(16), stderr(16)
+		stOff := f.allocLocal(96, 8)
+		var baseIdx usize = 0
+		if len(argOffs) == 5 {
+			// Ambient zero-ctx form: ex.Run(bin, args, env, wd, errBuf)
+			miCallRt("_fc_rt_ambient_ctx")
+			miMovRF(8, MRax, stOff)
+			miMovRF(8, MRdx, stOff+8)
+			baseIdx = 0
+		} else {
+			miMovFR(8, argOffs[0], MRax)
+			miMovRF(8, MRax, stOff)
+			miMovFR(8, argOffs[0]+8, MRax)
+			miMovRF(8, MRax, stOff+8)
+			baseIdx = 1
+		}
+		for k := usize(0); k < 5; k++ {
+			miMovFR(8, argOffs[baseIdx+k], MRax)
+			miMovRF(8, MRax, stOff+16+i64(k*16))
+			miMovFR(8, argOffs[baseIdx+k]+8, MRax)
+			miMovRF(8, MRax, stOff+24+i64(k*16))
+		}
+		miLeaF(stOff, MRdi)
+		miCallRt("_fc_rt_exec_run")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		if dst1 != 0 {
+			miMovRF(8, MRdx, dst1)
+		}
+		if dst2 != 0 {
+			miMovRF(8, MRcx, dst2)
+		}
+		return
+	}
+	if bm == types.BMSyscallRaw6 {
+		// Pack 7 u64 args (56 bytes) on frame and call _fc_rt_syscall6(&pack) -> i64 in %rax
+		packOff := f.allocLocal(56, 8)
+		for k := usize(0); k < 7; k++ {
+			miMovFR(8, argOffs[k], MRax)
+			miMovRF(8, MRax, packOff+i64(k*8))
+		}
+		miLeaF(packOff, MRdi)
+		miCallRt("_fc_rt_syscall6")
+		if dst0 != 0 {
+			miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+}

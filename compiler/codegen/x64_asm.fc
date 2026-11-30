@@ -1,0 +1,2535 @@
+package codegen pure
+
+// In-memory x86_64 GAS-syntax assembler for FinCore (zero external `as`).
+// Assembles FinCore-generated assembly (`prog.s`) and `runtime/{linux,windows}_amd64/*.s`
+// directly into unified `.text`, `.rodata`, `.data`, and `.bss` buffers with
+// symbol & relocation tables ready for `elf_link.fc` (Linux ELF64) or `pe_link.fc` (Windows PE32+).
+
+const (
+	XSecText   u8 = 0
+	XSecRodata u8 = 1
+	XSecData   u8 = 2
+	XSecBss    u8 = 3
+
+	XRelPC32  u8 = 1 // *(i32*)p = (sym + addend) - patchVaddr
+	XRelAbs64 u8 = 2 // *(u64*)p = sym + addend
+	XRelAbs32 u8 = 3 // *(u32*)p = u32(sym + addend)
+
+	XMaxText   usize = 6 * 1024 * 1024
+	XMaxRodata usize = 4 * 1024 * 1024
+	XMaxData   usize = 1 * 1024 * 1024
+	XMaxSyms   usize = 131072
+	XSymHashSz usize = 262144 // power of 2
+	XMaxRelocs usize = 524288
+	XMaxEqus   usize = 2048
+	XMaxNameB  usize = 4 * 1024 * 1024
+)
+
+type XSym struct {
+	nameOff   u32
+	nameLen   u32
+	unitScope u32 // 0 = global, unitID+1 = unit-local (.L*)
+	sec       u8
+	defined   u8
+	isWeak    u8
+	isGlob    u8
+	Off       u64 // offset within section
+	vaddr     u64 // final virtual address (filled by linker)
+}
+
+type XReloc struct {
+	sec    u8
+	Kind   u8
+	symIdx u32
+	Off    u64 // offset within section
+	addend i64
+}
+
+type XEqu struct {
+	nameOff u32
+	nameLen u32
+	Val     i64
+}
+
+var (
+	XTextBuf   [XMaxText]byte
+	XTextLen   u64
+	XRodataBuf [XMaxRodata]byte
+	XRodataLen u64
+	xDataBuf   [XMaxData]byte
+	xDataLen   u64
+	xBssLen    u64
+
+	xNameBuf [XMaxNameB]byte
+	xNameLen u32
+
+	xSyms    [XMaxSyms]XSym
+	XSymCnt  u32
+	xSymHash [XSymHashSz]u32 // symIdx + 1 (0 = empty)
+
+	xRelocs   [XMaxRelocs]XReloc
+	XRelocCnt u32
+
+	xEqus   [XMaxEqus]XEqu
+	xEquCnt u32
+
+	xDbgLocOff  [65536]u32
+	xDbgLocFile [65536]u16
+	xDbgLocLine [65536]u32
+	xDbgLocCol  [65536]u16
+	xDbgLocCnt  u32
+
+	xCurSec  u8
+	xCurUnit u32
+	XAsmErr  bool
+	XErrMsg  [512]byte
+	XErrLen  usize
+)
+
+func XAsmReset() {
+	XTextLen = 0
+	XRodataLen = 0
+	xDataLen = 0
+	xBssLen = 0
+	xNameLen = 0
+	XSymCnt = 0
+	XRelocCnt = 0
+	xEquCnt = 0
+	xDbgLocCnt = 0
+	xCurSec = XSecText
+	xCurUnit = 0
+	XAsmErr = false
+	XErrLen = 0
+	for i := usize(0); i < XSymHashSz; i++ {
+		xSymHash[i] = 0
+	}
+}
+
+func xSetErr(msg string, line u32) {
+	if XAsmErr {
+		return
+	}
+	XAsmErr = true
+	XErrLen = formatTo(XErrMsg[:], "x64_asm: line %d: %s\n", line, msg)
+}
+
+func xSetErrSlice(prefix string, tok []byte, line u32) {
+	if XAsmErr {
+		return
+	}
+	XAsmErr = true
+	XErrLen = formatTo(XErrMsg[:], "x64_asm: line %d: %s '%s'\n", line, prefix, tok)
+}
+
+func xHashBytes(b []byte, unitScope u32) u32 {
+	var h u32 = 2166136261 ^ (unitScope * 16777619)
+	for i := usize(0); i < len(b); i++ {
+		h ^= u32(b[i])
+		h *= 16777619
+	}
+	return h
+}
+
+func xBytesEq(a []byte, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func xBytesEqStr(a []byte, s string) bool {
+	if len(a) != len(s) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func xSymName(idx u32) []byte {
+	s := xSyms[idx]
+	return xNameBuf[s.nameOff : s.nameOff+s.nameLen]
+}
+
+func xFindOrAddSym(name []byte, unitID u32) u32 {
+	var uScope u32 = 0
+	if len(name) >= 2 && name[0] == '.' && name[1] == 'L' {
+		uScope = unitID + 1
+	}
+	mask := u32(XSymHashSz - 1)
+	slot := xHashBytes(name, uScope) & mask
+	for step := usize(0); step < XSymHashSz; step++ {
+		e := xSymHash[slot]
+		if e == 0 {
+			if usize(XSymCnt) >= XMaxSyms {
+				xSetErr("symbol table overflow", 0)
+				return 0
+			}
+			idx := XSymCnt
+			XSymCnt++
+			noff := xNameLen
+			nlen := u32(len(name))
+			if usize(noff)+usize(nlen) < XMaxNameB {
+				for i := u32(0); i < nlen; i++ {
+					xNameBuf[noff+i] = name[i]
+				}
+				xNameLen = noff + nlen
+			}
+			xSyms[idx] = XSym{nameOff: noff, nameLen: nlen, unitScope: uScope}
+			xSymHash[slot] = idx + 1
+			return idx
+		}
+		idx := e - 1
+		if xSyms[idx].unitScope == uScope && xBytesEq(xSymName(idx), name) {
+			return idx
+		}
+		slot = (slot + 1) & mask
+	}
+	return 0
+}
+
+func xFindGlobalSym(name string) (u32, bool) {
+	b := strBytes(name)
+	mask := u32(XSymHashSz - 1)
+	slot := xHashBytes(b, 0) & mask
+	for step := usize(0); step < XSymHashSz; step++ {
+		e := xSymHash[slot]
+		if e == 0 {
+			return 0, false
+		}
+		idx := e - 1
+		if xSyms[idx].unitScope == 0 && xBytesEq(xSymName(idx), b) {
+			return idx, true
+		}
+		slot = (slot + 1) & mask
+	}
+	return 0, false
+}
+
+func xAddEqu(name []byte, val i64) {
+	for i := u32(0); i < xEquCnt; i++ {
+		eq := xEqus[i]
+		if xBytesEq(xNameBuf[eq.nameOff:eq.nameOff+eq.nameLen], name) {
+			xEqus[i].Val = val
+			return
+		}
+	}
+	if usize(xEquCnt) >= XMaxEqus {
+		return
+	}
+	noff := xNameLen
+	nlen := u32(len(name))
+	if usize(noff)+usize(nlen) < XMaxNameB {
+		for i := u32(0); i < nlen; i++ {
+			xNameBuf[noff+i] = name[i]
+		}
+		xNameLen = noff + nlen
+	}
+	xEqus[xEquCnt] = XEqu{nameOff: noff, nameLen: nlen, Val: val}
+	xEquCnt++
+}
+
+func xLookupEqu(name []byte) (i64, bool) {
+	for i := u32(0); i < xEquCnt; i++ {
+		eq := xEqus[i]
+		if xBytesEq(xNameBuf[eq.nameOff:eq.nameOff+eq.nameLen], name) {
+			return eq.Val, true
+		}
+	}
+	return 0, false
+}
+
+// ---------------------------------------------------------------------------
+// Section emission helpers
+
+func xCurOff() u64 {
+	if xCurSec == XSecText {
+		return XTextLen
+	}
+	if xCurSec == XSecRodata {
+		return XRodataLen
+	}
+	if xCurSec == XSecData {
+		return xDataLen
+	}
+	return xBssLen
+}
+
+func xEmit1(b u8) {
+	if xCurSec == XSecText {
+		if usize(XTextLen) < XMaxText {
+			XTextBuf[XTextLen] = b
+			XTextLen++
+		} else {
+			xSetErr(".text buffer overflow", 0)
+		}
+		return
+	}
+	if xCurSec == XSecRodata {
+		if usize(XRodataLen) < XMaxRodata {
+			XRodataBuf[XRodataLen] = b
+			XRodataLen++
+		} else {
+			xSetErr(".rodata buffer overflow", 0)
+		}
+		return
+	}
+	if xCurSec == XSecData {
+		if usize(xDataLen) < XMaxData {
+			xDataBuf[xDataLen] = b
+			xDataLen++
+		} else {
+			xSetErr(".data buffer overflow", 0)
+		}
+		return
+	}
+	xBssLen++
+}
+
+func xEmit2(v u16) {
+	xEmit1(u8(v))
+	xEmit1(u8(v >> 8))
+}
+
+func xEmit4(v u32) {
+	xEmit1(u8(v))
+	xEmit1(u8(v >> 8))
+	xEmit1(u8(v >> 16))
+	xEmit1(u8(v >> 24))
+}
+
+func xEmit8(v u64) {
+	xEmit4(u32(v))
+	xEmit4(u32(v >> 32))
+}
+
+func xAlign(al u64) {
+	if al <= 1 {
+		return
+	}
+	off := xCurOff()
+	rem := off & (al - 1)
+	if rem == 0 {
+		return
+	}
+	pad := al - rem
+	if xCurSec == XSecBss {
+		xBssLen += pad
+		return
+	}
+	var fill u8 = 0
+	if xCurSec == XSecText {
+		fill = 0x90 // NOP
+	}
+	for i := u64(0); i < pad; i++ {
+		xEmit1(fill)
+	}
+}
+
+func xAddReloc(kind u8, symIdx u32, addend i64) {
+	if usize(XRelocCnt) >= XMaxRelocs {
+		xSetErr("relocation table overflow", 0)
+		return
+	}
+	xRelocs[XRelocCnt] = XReloc{
+		sec:    xCurSec,
+		Kind:   kind,
+		symIdx: symIdx,
+		Off:    xCurOff(),
+		addend: addend,
+	}
+	XRelocCnt++
+}
+
+// ---------------------------------------------------------------------------
+// Operand & Expression Parser
+
+const (
+	XOpNone u8 = 0
+	XOpReg  u8 = 1
+	XOpImm  u8 = 2
+	XOpMem  u8 = 3
+	XOpSym  u8 = 4 // bare label/symbol (branch/call target)
+)
+
+type XOp struct {
+	Kind     u8
+	reg      u8 // 0..15
+	regSize  u8 // 1, 2, 4, 8
+	isXmm    bool
+	isHigh8  bool
+	indirect bool // leading '*'
+	seg      u8   // 0=none, 0x64=%fs, 0x65=%gs
+	isRip    bool
+	hasBase  bool
+	baseReg  u8
+	hasIdx   bool
+	idxReg   u8
+	scaleLog u8 // 0, 1, 2, 3
+	hasSym   bool
+	symIdx   u32
+	imm      i64
+}
+
+func xIsSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r'
+}
+
+func xIsIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.'
+}
+
+func xIsIdentCont(c byte) bool {
+	return xIsIdentStart(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+func xTrim(b []byte) []byte {
+	s := usize(0)
+	e := len(b)
+	for step := usize(0); step < len(b); step++ {
+		if s < e && xIsSpace(b[s]) {
+			s++
+		} else {
+			break
+		}
+	}
+	for step := usize(0); step < len(b); step++ {
+		if e > s && xIsSpace(b[e-1]) {
+			e--
+		} else {
+			break
+		}
+	}
+	return b[s:e]
+}
+
+// Parse register name WITHOUT leading '%'. Returns (regNum, size, isXmm, isHigh8, ok).
+func xParseRegName(b []byte) (u8, u8, bool, bool, bool) {
+	n := len(b)
+	if n < 2 || n > 5 {
+		return 0, 0, false, false, false
+	}
+	// XMM registers: xmm0..xmm15
+	if n >= 4 && b[0] == 'x' && b[1] == 'm' && b[2] == 'm' {
+		if n == 4 && b[3] >= '0' && b[3] <= '9' {
+			return b[3] - '0', 16, true, false, true
+		}
+		if n == 5 && b[3] == '1' && b[4] >= '0' && b[4] <= '5' {
+			return 10 + (b[4] - '0'), 16, true, false, true
+		}
+		return 0, 0, false, false, false
+	}
+	// r8..r15 (+ d/w/b)
+	if b[0] == 'r' && b[1] >= '8' && b[1] <= '9' {
+		rn := b[1] - '0'
+		if n == 2 {
+			return rn, 8, false, false, true
+		}
+		if n == 3 {
+			if b[2] == 'd' {
+				return rn, 4, false, false, true
+			}
+			if b[2] == 'w' {
+				return rn, 2, false, false, true
+			}
+			if b[2] == 'b' {
+				return rn, 1, false, false, true
+			}
+		}
+		return 0, 0, false, false, false
+	}
+	if b[0] == 'r' && n >= 3 && b[1] == '1' && b[2] >= '0' && b[2] <= '5' {
+		rn := 10 + (b[2] - '0')
+		if n == 3 {
+			return rn, 8, false, false, true
+		}
+		if n == 4 {
+			if b[3] == 'd' {
+				return rn, 4, false, false, true
+			}
+			if b[3] == 'w' {
+				return rn, 2, false, false, true
+			}
+			if b[3] == 'b' {
+				return rn, 1, false, false, true
+			}
+		}
+		return 0, 0, false, false, false
+	}
+	// 64-bit r..
+	if n == 3 && b[0] == 'r' {
+		if b[1] == 'a' && b[2] == 'x' {
+			return 0, 8, false, false, true
+		}
+		if b[1] == 'c' && b[2] == 'x' {
+			return 1, 8, false, false, true
+		}
+		if b[1] == 'd' && b[2] == 'x' {
+			return 2, 8, false, false, true
+		}
+		if b[1] == 'b' && b[2] == 'x' {
+			return 3, 8, false, false, true
+		}
+		if b[1] == 's' && b[2] == 'p' {
+			return 4, 8, false, false, true
+		}
+		if b[1] == 'b' && b[2] == 'p' {
+			return 5, 8, false, false, true
+		}
+		if b[1] == 's' && b[2] == 'i' {
+			return 6, 8, false, false, true
+		}
+		if b[1] == 'd' && b[2] == 'i' {
+			return 7, 8, false, false, true
+		}
+	}
+	// 32-bit e..
+	if n == 3 && b[0] == 'e' {
+		if b[1] == 'a' && b[2] == 'x' {
+			return 0, 4, false, false, true
+		}
+		if b[1] == 'c' && b[2] == 'x' {
+			return 1, 4, false, false, true
+		}
+		if b[1] == 'd' && b[2] == 'x' {
+			return 2, 4, false, false, true
+		}
+		if b[1] == 'b' && b[2] == 'x' {
+			return 3, 4, false, false, true
+		}
+		if b[1] == 's' && b[2] == 'p' {
+			return 4, 4, false, false, true
+		}
+		if b[1] == 'b' && b[2] == 'p' {
+			return 5, 4, false, false, true
+		}
+		if b[1] == 's' && b[2] == 'i' {
+			return 6, 4, false, false, true
+		}
+		if b[1] == 'd' && b[2] == 'i' {
+			return 7, 4, false, false, true
+		}
+	}
+	// 8-bit spl/bpl/sil/dil
+	if n == 3 && b[2] == 'l' {
+		if b[0] == 's' && b[1] == 'p' {
+			return 4, 1, false, false, true
+		}
+		if b[0] == 'b' && b[1] == 'p' {
+			return 5, 1, false, false, true
+		}
+		if b[0] == 's' && b[1] == 'i' {
+			return 6, 1, false, false, true
+		}
+		if b[0] == 'd' && b[1] == 'i' {
+			return 7, 1, false, false, true
+		}
+	}
+	if n == 2 {
+		// 16-bit
+		if b[0] == 'a' && b[1] == 'x' {
+			return 0, 2, false, false, true
+		}
+		if b[0] == 'c' && b[1] == 'x' {
+			return 1, 2, false, false, true
+		}
+		if b[0] == 'd' && b[1] == 'x' {
+			return 2, 2, false, false, true
+		}
+		if b[0] == 'b' && b[1] == 'x' {
+			return 3, 2, false, false, true
+		}
+		if b[0] == 's' && b[1] == 'p' {
+			return 4, 2, false, false, true
+		}
+		if b[0] == 'b' && b[1] == 'p' {
+			return 5, 2, false, false, true
+		}
+		if b[0] == 's' && b[1] == 'i' {
+			return 6, 2, false, false, true
+		}
+		if b[0] == 'd' && b[1] == 'i' {
+			return 7, 2, false, false, true
+		}
+		// 8-bit low
+		if b[0] == 'a' && b[1] == 'l' {
+			return 0, 1, false, false, true
+		}
+		if b[0] == 'c' && b[1] == 'l' {
+			return 1, 1, false, false, true
+		}
+		if b[0] == 'd' && b[1] == 'l' {
+			return 2, 1, false, false, true
+		}
+		if b[0] == 'b' && b[1] == 'l' {
+			return 3, 1, false, false, true
+		}
+		// 8-bit high
+		if b[0] == 'a' && b[1] == 'h' {
+			return 4, 1, false, true, true
+		}
+		if b[0] == 'c' && b[1] == 'h' {
+			return 5, 1, false, true, true
+		}
+		if b[0] == 'd' && b[1] == 'h' {
+			return 6, 1, false, true, true
+		}
+		if b[0] == 'b' && b[1] == 'h' {
+			return 7, 1, false, true, true
+		}
+	}
+	return 0, 0, false, false, false
+}
+
+// Expression evaluator: supports integers (dec/hex), char literals ('a'),
+// .equ constants, at most one symbol, and operators: |, &, <<, >>, +, -, *, unary -, parens.
+type XExprState struct {
+	src    []byte
+	pos    usize
+	hasSym bool
+	symIdx u32
+	unitID u32
+}
+
+func (e *XExprState) skipSp() {
+	for ; e.pos < len(e.src); e.pos++ {
+		if !xIsSpace(e.src[e.pos]) {
+			break
+		}
+	}
+}
+
+func (e *XExprState) parseExpr() i64 decreases(len(e.src) - e.pos) {
+	return e.parseOr()
+}
+
+func (e *XExprState) parseOr() i64 decreases(len(e.src) - e.pos) {
+	v := e.parseAnd()
+	for _lim := len(e.src) - e.pos + 1; _lim > 0; _lim-- {
+		e.skipSp()
+		if e.pos < len(e.src) && e.src[e.pos] == '|' {
+			e.pos++
+			r := e.parseAnd()
+			v = v | r
+		} else {
+			break
+		}
+	}
+	return v
+}
+
+func (e *XExprState) parseAnd() i64 decreases(len(e.src) - e.pos) {
+	v := e.parseShift()
+	for _lim := len(e.src) - e.pos + 1; _lim > 0; _lim-- {
+		e.skipSp()
+		if e.pos < len(e.src) && e.src[e.pos] == '&' {
+			e.pos++
+			r := e.parseShift()
+			v = v & r
+		} else {
+			break
+		}
+	}
+	return v
+}
+
+func (e *XExprState) parseShift() i64 decreases(len(e.src) - e.pos) {
+	v := e.parseAdd()
+	for _lim := len(e.src) - e.pos + 1; _lim > 0; _lim-- {
+		e.skipSp()
+		if e.pos+1 < len(e.src) && e.src[e.pos] == '<' && e.src[e.pos+1] == '<' {
+			e.pos += 2
+			r := e.parseAdd()
+			v = i64(u64(v) << u64(r))
+		} else if e.pos+1 < len(e.src) && e.src[e.pos] == '>' && e.src[e.pos+1] == '>' {
+			e.pos += 2
+			r := e.parseAdd()
+			v = i64(u64(v) >> u64(r))
+		} else {
+			break
+		}
+	}
+	return v
+}
+
+func (e *XExprState) parseAdd() i64 decreases(len(e.src) - e.pos) {
+	v := e.parseMul()
+	for _lim := len(e.src) - e.pos + 1; _lim > 0; _lim-- {
+		e.skipSp()
+		if e.pos < len(e.src) && e.src[e.pos] == '+' {
+			e.pos++
+			v += e.parseMul()
+		} else if e.pos < len(e.src) && e.src[e.pos] == '-' {
+			e.pos++
+			v -= e.parseMul()
+		} else {
+			break
+		}
+	}
+	return v
+}
+
+func (e *XExprState) parseMul() i64 decreases(len(e.src) - e.pos) {
+	v := e.parseUnary()
+	for _lim := len(e.src) - e.pos + 1; _lim > 0; _lim-- {
+		e.skipSp()
+		if e.pos < len(e.src) && e.src[e.pos] == '*' {
+			e.pos++
+			v *= e.parseUnary()
+		} else if e.pos < len(e.src) && e.src[e.pos] == '/' {
+			e.pos++
+			r := e.parseUnary()
+			if r != 0 {
+				v /= r
+			}
+		} else {
+			break
+		}
+	}
+	return v
+}
+
+func (e *XExprState) parseUnary() i64 decreases(len(e.src) - e.pos) {
+	e.skipSp()
+	if e.pos < len(e.src) && e.src[e.pos] == '-' {
+		e.pos++
+		return -e.parseUnary()
+	}
+	if e.pos < len(e.src) && e.src[e.pos] == '+' {
+		e.pos++
+		return e.parseUnary()
+	}
+	if e.pos < len(e.src) && e.src[e.pos] == '~' {
+		e.pos++
+		return ^e.parseUnary()
+	}
+	return e.parseAtom()
+}
+
+func (e *XExprState) parseAtom() i64 decreases(len(e.src) - e.pos) {
+	e.skipSp()
+	if e.pos >= len(e.src) {
+		return 0
+	}
+	c := e.src[e.pos]
+	if c == '(' {
+		e.pos++
+		v := e.parseExpr()
+		e.skipSp()
+		if e.pos < len(e.src) && e.src[e.pos] == ')' {
+			e.pos++
+		}
+		return v
+	}
+	if c == '\'' {
+		e.pos++
+		var cv i64 = 0
+		if e.pos < len(e.src) {
+			if e.src[e.pos] == '\\' && e.pos+1 < len(e.src) {
+				e.pos++
+				nc := e.src[e.pos]
+				e.pos++
+				if nc == 'n' {
+					cv = 10
+				} else if nc == 'r' {
+					cv = 13
+				} else if nc == 't' {
+					cv = 9
+				} else if nc == '0' {
+					cv = 0
+				} else {
+					cv = i64(nc)
+				}
+			} else {
+				cv = i64(e.src[e.pos])
+				e.pos++
+			}
+		}
+		if e.pos < len(e.src) && e.src[e.pos] == '\'' {
+			e.pos++
+		}
+		return cv
+	}
+	if c >= '0' && c <= '9' {
+		if c == '0' && e.pos+1 < len(e.src) && (e.src[e.pos+1] == 'x' || e.src[e.pos+1] == 'X') {
+			e.pos += 2
+			var v u64 = 0
+			for ; e.pos < len(e.src); e.pos++ {
+				d := e.src[e.pos]
+				if d >= '0' && d <= '9' {
+					v = (v << 4) | u64(d-'0')
+				} else if d >= 'a' && d <= 'f' {
+					v = (v << 4) | u64(d-'a'+10)
+				} else if d >= 'A' && d <= 'F' {
+					v = (v << 4) | u64(d-'A'+10)
+				} else {
+					break
+				}
+			}
+			return i64(v)
+		}
+		if c == '0' && e.pos+1 < len(e.src) && e.src[e.pos+1] >= '0' && e.src[e.pos+1] <= '7' {
+			e.pos++
+			var v u64 = 0
+			for ; e.pos < len(e.src); e.pos++ {
+				d := e.src[e.pos]
+				if d < '0' || d > '7' {
+					break
+				}
+				v = (v << 3) | u64(d-'0')
+			}
+			return i64(v)
+		}
+		var v u64 = 0
+		for ; e.pos < len(e.src); e.pos++ {
+			d := e.src[e.pos]
+			if d < '0' || d > '9' {
+				break
+			}
+			v = v*10 + u64(d-'0')
+		}
+		return i64(v)
+	}
+	if xIsIdentStart(c) {
+		st := e.pos
+		for ; e.pos < len(e.src); e.pos++ {
+			if !xIsIdentCont(e.src[e.pos]) {
+				break
+			}
+		}
+		ident := e.src[st:e.pos]
+		if ev, ok := xLookupEqu(ident); ok {
+			return ev
+		}
+		e.hasSym = true
+		e.symIdx = xFindOrAddSym(ident, e.unitID)
+		return 0
+	}
+	return 0
+}
+
+func xEvalExpr(b []byte, unitID u32) (i64, bool, u32) {
+	var st XExprState
+	st.src = b
+	st.pos = 0
+	st.unitID = unitID
+	v := st.parseExpr()
+	return v, st.hasSym, st.symIdx
+}
+
+func xParseOperand(raw []byte, unitID u32) XOp {
+	var op XOp
+	b := xTrim(raw)
+	if len(b) == 0 {
+		return op
+	}
+	if b[0] == '*' {
+		op.indirect = true
+		b = xTrim(b[1:])
+		if len(b) == 0 {
+			return op
+		}
+	}
+	// Immediate: $expr
+	if b[0] == '$' {
+		op.Kind = XOpImm
+		v, hs, si := xEvalExpr(b[1:], unitID)
+		op.imm = v
+		op.hasSym = hs
+		op.symIdx = si
+		return op
+	}
+	// Segment prefix: %fs:expr or %gs:expr
+	if len(b) >= 4 && b[0] == '%' && (b[1] == 'f' || b[1] == 'g') && b[2] == 's' && b[3] == ':' {
+		if b[1] == 'f' {
+			op.seg = 0x64
+		} else {
+			op.seg = 0x65
+		}
+		b = xTrim(b[4:])
+		op.Kind = XOpMem
+		// May have (...) or just disp
+		lp := usize(len(b))
+		for i := usize(0); i < len(b); i++ {
+			if b[i] == '(' {
+				lp = i
+				break
+			}
+		}
+		if lp == len(b) {
+			v, hs, si := xEvalExpr(b, unitID)
+			op.imm = v
+			op.hasSym = hs
+			op.symIdx = si
+			return op
+		}
+		// Fall through to parse disp(...) with op.seg preserved
+	}
+	// Register: %reg
+	if b[0] == '%' && op.seg == 0 {
+		rn, rsz, isX, isH, ok := xParseRegName(b[1:])
+		if ok {
+			op.Kind = XOpReg
+			op.reg = rn
+			op.regSize = rsz
+			op.isXmm = isX
+			op.isHigh8 = isH
+			return op
+		}
+	}
+	// Check for memory operand containing top-level '(' ... ')' at the end
+	// (Note: disp itself could have parens like `(16+8)(%rbp)` -> find the LAST matching '('!)
+	if b[len(b)-1] == ')' {
+		depth := i32(0)
+		lp := usize(len(b))
+		for i := len(b); i > 0; i-- {
+			ch := b[i-1]
+			if ch == ')' {
+				depth++
+			} else if ch == '(' {
+				depth--
+				if depth == 0 {
+					lp = i - 1
+					break
+				}
+			}
+		}
+		if lp < len(b) {
+			inner := xTrim(b[lp+1 : len(b)-1])
+			// Confirm inner contains '%' (so `(1+2)` is an expression, whereas `(%rbp)` is memory!)
+			hasPct := false
+			for i := usize(0); i < len(inner); i++ {
+				if inner[i] == '%' {
+					hasPct = true
+					break
+				}
+			}
+			if hasPct {
+				op.Kind = XOpMem
+				if lp > 0 {
+					dispPart := xTrim(b[:lp])
+					if len(dispPart) > 0 {
+						v, hs, si := xEvalExpr(dispPart, unitID)
+						op.imm = v
+						op.hasSym = hs
+						op.symIdx = si
+					}
+				}
+				// Split inner by ',' into base, idx, scale
+				var parts [3][]byte
+				np := usize(0)
+				ps := usize(0)
+				for i := usize(0); i <= len(inner); i++ {
+					if i == len(inner) || inner[i] == ',' {
+						if np < 3 {
+							parts[np] = xTrim(inner[ps:i])
+							np++
+						}
+						ps = i + 1
+					}
+				}
+				if np >= 1 && len(parts[0]) > 0 {
+					p0 := parts[0]
+					if p0[0] == '%' {
+						if xBytesEqStr(p0[1:], "rip") {
+							op.isRip = true
+						} else if rn, _, _, _, ok := xParseRegName(p0[1:]); ok {
+							op.hasBase = true
+							op.baseReg = rn
+						}
+					}
+				}
+				if np >= 2 && len(parts[1]) > 0 {
+					p1 := parts[1]
+					if p1[0] == '%' {
+						if rn, _, _, _, ok := xParseRegName(p1[1:]); ok {
+							op.hasIdx = true
+							op.idxReg = rn
+						}
+					}
+				}
+				if np >= 3 && len(parts[2]) > 0 {
+					sc, _, _ := xEvalExpr(parts[2], unitID)
+					if sc == 2 {
+						op.scaleLog = 1
+					} else if sc == 4 {
+						op.scaleLog = 2
+					} else if sc == 8 {
+						op.scaleLog = 3
+					}
+				}
+				return op
+			}
+		}
+	}
+	// Bare symbol or expression (branch target or absolute memory)
+	v, hs, si := xEvalExpr(b, unitID)
+	op.Kind = XOpSym
+	op.imm = v
+	op.hasSym = hs
+	op.symIdx = si
+	return op
+}
+
+// ---------------------------------------------------------------------------
+// x86_64 Instruction Encoder
+
+func xEmitREX(w bool, r u8, x u8, b u8, force bool) {
+	var rex u8 = 0x40
+	if w {
+		rex |= 8
+	}
+	if r >= 8 {
+		rex |= 4
+	}
+	if x >= 8 {
+		rex |= 2
+	}
+	if b >= 8 {
+		rex |= 1
+	}
+	if rex != 0x40 || force {
+		xEmit1(rex)
+	}
+}
+
+func xNeedForceREX(op XOp) bool {
+	return op.Kind == XOpReg && op.regSize == 1 && !op.isHigh8 && op.reg >= 4 && op.reg <= 7
+}
+
+func xEmitPrefixesAndREX(lockPfx bool, seg u8, mandPfx u8, w bool, regField u8, rm XOp, forceREX bool) {
+	if lockPfx {
+		xEmit1(0xF0)
+	}
+	if seg != 0 {
+		xEmit1(seg)
+	}
+	if mandPfx != 0 {
+		xEmit1(mandPfx)
+	}
+	var xBit u8 = 0
+	var bBit u8 = 0
+	if rm.Kind == XOpReg {
+		bBit = rm.reg
+	} else if rm.Kind == XOpMem {
+		if rm.hasBase {
+			bBit = rm.baseReg
+		}
+		if rm.hasIdx {
+			xBit = rm.idxReg
+		}
+	}
+	xEmitREX(w, regField, xBit, bBit, forceREX || xNeedForceREX(rm))
+}
+
+func xEmitModRM(regField u8, rm XOp, ripExtra i64) {
+	rf := regField & 7
+	if rm.Kind == XOpReg {
+		xEmit1(0xC0 | (rf << 3) | (rm.reg & 7))
+		return
+	}
+	if rm.Kind == XOpMem {
+		if rm.isRip {
+			xEmit1((rf << 3) | 5)
+			if rm.hasSym {
+				xAddReloc(XRelPC32, rm.symIdx, rm.imm-4-ripExtra)
+				xEmit4(0)
+			} else {
+				xEmit4(u32(rm.imm))
+			}
+			return
+		}
+		if !rm.hasBase && !rm.hasIdx {
+			// Absolute [disp32] via SIB 0x25 (safe for %fs:disp too!)
+			xEmit1((rf << 3) | 4)
+			xEmit1(0x25)
+			if rm.hasSym {
+				xAddReloc(XRelAbs32, rm.symIdx, rm.imm)
+				xEmit4(0)
+			} else {
+				xEmit4(u32(rm.imm))
+			}
+			return
+		}
+		if !rm.hasBase && rm.hasIdx {
+			// disp(, idx, scale): mod=0, rm=4, SIB base=5 + disp32
+			xEmit1((rf << 3) | 4)
+			xEmit1((rm.scaleLog << 6) | ((rm.idxReg & 7) << 3) | 5)
+			if rm.hasSym {
+				xAddReloc(XRelAbs32, rm.symIdx, rm.imm)
+				xEmit4(0)
+			} else {
+				xEmit4(u32(rm.imm))
+			}
+			return
+		}
+		// Has base register
+		needSIB := rm.hasIdx || (rm.baseReg&7) == 4
+		var mod u8 = 0
+		if !rm.hasSym && rm.imm == 0 && (rm.baseReg&7) != 5 {
+			mod = 0
+		} else if !rm.hasSym && rm.imm >= -128 && rm.imm <= 127 {
+			mod = 1
+		} else {
+			mod = 2
+		}
+		var rmBits u8 = rm.baseReg & 7
+		if needSIB {
+			rmBits = 4
+		}
+		xEmit1((mod << 6) | (rf << 3) | rmBits)
+		if needSIB {
+			var idxBits u8 = 4
+			if rm.hasIdx {
+				idxBits = rm.idxReg & 7
+			}
+			xEmit1((rm.scaleLog << 6) | (idxBits << 3) | (rm.baseReg & 7))
+		}
+		if mod == 1 {
+			xEmit1(u8(rm.imm))
+		} else if mod == 2 {
+			if rm.hasSym {
+				xAddReloc(XRelAbs32, rm.symIdx, rm.imm)
+				xEmit4(0)
+			} else {
+				xEmit4(u32(rm.imm))
+			}
+		}
+		return
+	}
+}
+
+func xFitsI8(v i64) bool {
+	return v >= -128 && v <= 127
+}
+
+func xFitsI32(v i64) bool {
+	return v >= -2147483648 && v <= 2147483647
+}
+
+func xEmitALU(aluOp u8, sz u8, lockPfx bool, src XOp, dst XOp, line u32) {
+	w := sz == 8
+	var p16 u8 = 0
+	if sz == 2 {
+		p16 = 0x66
+	}
+	if src.Kind == XOpImm {
+		if sz == 1 {
+			xEmitPrefixesAndREX(lockPfx, dst.seg, 0, false, aluOp, dst, false)
+			xEmit1(0x80)
+			xEmitModRM(aluOp, dst, 1)
+			xEmit1(u8(src.imm))
+			return
+		}
+		if !src.hasSym && xFitsI8(src.imm) {
+			xEmitPrefixesAndREX(lockPfx, dst.seg, p16, w, aluOp, dst, false)
+			xEmit1(0x83)
+			xEmitModRM(aluOp, dst, 1)
+			xEmit1(u8(src.imm))
+			return
+		}
+		var immSz i64 = 4
+		if sz == 2 {
+			immSz = 2
+		}
+		xEmitPrefixesAndREX(lockPfx, dst.seg, p16, w, aluOp, dst, false)
+		xEmit1(0x81)
+		xEmitModRM(aluOp, dst, immSz)
+		if sz == 2 {
+			xEmit2(u16(src.imm))
+		} else if src.hasSym {
+			xAddReloc(XRelAbs32, src.symIdx, src.imm)
+			xEmit4(0)
+		} else {
+			xEmit4(u32(src.imm))
+		}
+		return
+	}
+	if src.Kind == XOpReg {
+		var opc u8 = (aluOp << 3) | 1
+		if sz == 1 {
+			opc = aluOp << 3
+		}
+		xEmitPrefixesAndREX(lockPfx, dst.seg, p16, w, src.reg, dst, xNeedForceREX(src))
+		xEmit1(opc)
+		xEmitModRM(src.reg, dst, 0)
+		return
+	}
+	if src.Kind == XOpMem && dst.Kind == XOpReg {
+		var opc u8 = (aluOp << 3) | 3
+		if sz == 1 {
+			opc = (aluOp << 3) | 2
+		}
+		xEmitPrefixesAndREX(lockPfx, src.seg, p16, w, dst.reg, src, xNeedForceREX(dst))
+		xEmit1(opc)
+		xEmitModRM(dst.reg, src, 0)
+		return
+	}
+	xSetErr("unsupported ALU operand combination", line)
+}
+
+func xEmitMov(sz u8, src XOp, dst XOp, line u32) {
+	// XMM <-> GP/Mem forms of movq / movd
+	if (src.Kind == XOpReg && src.isXmm) || (dst.Kind == XOpReg && dst.isXmm) {
+		if sz == 8 {
+			if src.Kind == XOpReg && !src.isXmm && dst.Kind == XOpReg && dst.isXmm {
+				xEmitPrefixesAndREX(false, 0, 0x66, true, dst.reg, src, false)
+				xEmit1(0x0F)
+				xEmit1(0x6E)
+				xEmitModRM(dst.reg, src, 0)
+				return
+			}
+			if src.Kind == XOpReg && src.isXmm && dst.Kind == XOpReg && !dst.isXmm {
+				xEmitPrefixesAndREX(false, 0, 0x66, true, src.reg, dst, false)
+				xEmit1(0x0F)
+				xEmit1(0x7E)
+				xEmitModRM(src.reg, dst, 0)
+				return
+			}
+			if src.Kind == XOpMem && dst.Kind == XOpReg && dst.isXmm {
+				xEmitPrefixesAndREX(false, src.seg, 0xF3, false, dst.reg, src, false)
+				xEmit1(0x0F)
+				xEmit1(0x7E)
+				xEmitModRM(dst.reg, src, 0)
+				return
+			}
+			if src.Kind == XOpReg && src.isXmm && dst.Kind == XOpMem {
+				xEmitPrefixesAndREX(false, dst.seg, 0x66, false, src.reg, dst, false)
+				xEmit1(0x0F)
+				xEmit1(0xD6)
+				xEmitModRM(src.reg, dst, 0)
+				return
+			}
+		}
+		if sz == 4 {
+			if dst.Kind == XOpReg && dst.isXmm {
+				xEmitPrefixesAndREX(false, src.seg, 0x66, false, dst.reg, src, false)
+				xEmit1(0x0F)
+				xEmit1(0x6E)
+				xEmitModRM(dst.reg, src, 0)
+				return
+			}
+			if src.Kind == XOpReg && src.isXmm {
+				xEmitPrefixesAndREX(false, dst.seg, 0x66, false, src.reg, dst, false)
+				xEmit1(0x0F)
+				xEmit1(0x7E)
+				xEmitModRM(src.reg, dst, 0)
+				return
+			}
+		}
+		xSetErr("unsupported XMM mov", line)
+		return
+	}
+
+	w := sz == 8
+	var p16 u8 = 0
+	if sz == 2 {
+		p16 = 0x66
+	}
+	if src.Kind == XOpImm {
+		if dst.Kind == XOpReg {
+			if sz == 1 {
+				xEmitREX(false, 0, 0, dst.reg, xNeedForceREX(dst))
+				xEmit1(0xB0 | (dst.reg & 7))
+				xEmit1(u8(src.imm))
+				return
+			}
+			if sz == 2 {
+				xEmit1(0x66)
+				xEmitREX(false, 0, 0, dst.reg, false)
+				xEmit1(0xB8 | (dst.reg & 7))
+				xEmit2(u16(src.imm))
+				return
+			}
+			if sz == 4 {
+				xEmitREX(false, 0, 0, dst.reg, false)
+				xEmit1(0xB8 | (dst.reg & 7))
+				if src.hasSym {
+					xAddReloc(XRelAbs32, src.symIdx, src.imm)
+					xEmit4(0)
+				} else {
+					xEmit4(u32(src.imm))
+				}
+				return
+			}
+			// sz == 8
+			if !src.hasSym && xFitsI32(src.imm) {
+				xEmitPrefixesAndREX(false, 0, 0, true, 0, dst, false)
+				xEmit1(0xC7)
+				xEmitModRM(0, dst, 4)
+				xEmit4(u32(src.imm))
+				return
+			}
+			xEmitREX(true, 0, 0, dst.reg, false)
+			xEmit1(0xB8 | (dst.reg & 7))
+			if src.hasSym {
+				xAddReloc(XRelAbs64, src.symIdx, src.imm)
+				xEmit8(0)
+			} else {
+				xEmit8(u64(src.imm))
+			}
+			return
+		}
+		// imm -> mem
+		var immSz i64 = 4
+		if sz == 1 {
+			immSz = 1
+		} else if sz == 2 {
+			immSz = 2
+		}
+		xEmitPrefixesAndREX(false, dst.seg, p16, w, 0, dst, false)
+		if sz == 1 {
+			xEmit1(0xC6)
+		} else {
+			xEmit1(0xC7)
+		}
+		xEmitModRM(0, dst, immSz)
+		if sz == 1 {
+			xEmit1(u8(src.imm))
+		} else if sz == 2 {
+			xEmit2(u16(src.imm))
+		} else if src.hasSym {
+			xAddReloc(XRelAbs32, src.symIdx, src.imm)
+			xEmit4(0)
+		} else {
+			xEmit4(u32(src.imm))
+		}
+		return
+	}
+	if src.Kind == XOpReg {
+		xEmitPrefixesAndREX(false, dst.seg, p16, w, src.reg, dst, xNeedForceREX(src))
+		if sz == 1 {
+			xEmit1(0x88)
+		} else {
+			xEmit1(0x89)
+		}
+		xEmitModRM(src.reg, dst, 0)
+		return
+	}
+	if src.Kind == XOpMem && dst.Kind == XOpReg {
+		xEmitPrefixesAndREX(false, src.seg, p16, w, dst.reg, src, xNeedForceREX(dst))
+		if sz == 1 {
+			xEmit1(0x8A)
+		} else {
+			xEmit1(0x8B)
+		}
+		xEmitModRM(dst.reg, src, 0)
+		return
+	}
+	xSetErr("unsupported mov operands", line)
+}
+
+func xEmitShift(shOp u8, sz u8, src XOp, dst XOp, line u32) {
+	w := sz == 8
+	var p16 u8 = 0
+	if sz == 2 {
+		p16 = 0x66
+	}
+	if src.Kind == XOpImm {
+		if src.imm == 1 {
+			xEmitPrefixesAndREX(false, dst.seg, p16, w, shOp, dst, false)
+			if sz == 1 {
+				xEmit1(0xD0)
+			} else {
+				xEmit1(0xD1)
+			}
+			xEmitModRM(shOp, dst, 0)
+			return
+		}
+		xEmitPrefixesAndREX(false, dst.seg, p16, w, shOp, dst, false)
+		if sz == 1 {
+			xEmit1(0xC0)
+		} else {
+			xEmit1(0xC1)
+		}
+		xEmitModRM(shOp, dst, 1)
+		xEmit1(u8(src.imm))
+		return
+	}
+	if src.Kind == XOpReg && src.reg == 1 { // %cl
+		xEmitPrefixesAndREX(false, dst.seg, p16, w, shOp, dst, false)
+		if sz == 1 {
+			xEmit1(0xD2)
+		} else {
+			xEmit1(0xD3)
+		}
+		xEmitModRM(shOp, dst, 0)
+		return
+	}
+	xSetErr("unsupported shift operands", line)
+}
+
+func xEmitTest(sz u8, src XOp, dst XOp, line u32) {
+	w := sz == 8
+	var p16 u8 = 0
+	if sz == 2 {
+		p16 = 0x66
+	}
+	if src.Kind == XOpImm {
+		var immSz i64 = 4
+		if sz == 1 {
+			immSz = 1
+		} else if sz == 2 {
+			immSz = 2
+		}
+		xEmitPrefixesAndREX(false, dst.seg, p16, w, 0, dst, false)
+		if sz == 1 {
+			xEmit1(0xF6)
+		} else {
+			xEmit1(0xF7)
+		}
+		xEmitModRM(0, dst, immSz)
+		if sz == 1 {
+			xEmit1(u8(src.imm))
+		} else if sz == 2 {
+			xEmit2(u16(src.imm))
+		} else {
+			xEmit4(u32(src.imm))
+		}
+		return
+	}
+	if src.Kind == XOpReg {
+		xEmitPrefixesAndREX(false, dst.seg, p16, w, src.reg, dst, xNeedForceREX(src))
+		if sz == 1 {
+			xEmit1(0x84)
+		} else {
+			xEmit1(0x85)
+		}
+		xEmitModRM(src.reg, dst, 0)
+		return
+	}
+	xSetErr("unsupported test operands", line)
+}
+
+func xParseCC(b []byte) (u8, bool) {
+	n := len(b)
+	if n == 1 {
+		if b[0] == 'o' {
+			return 0, true
+		}
+		if b[0] == 'b' || b[0] == 'c' {
+			return 2, true
+		}
+		if b[0] == 'e' || b[0] == 'z' {
+			return 4, true
+		}
+		if b[0] == 'a' {
+			return 7, true
+		}
+		if b[0] == 's' {
+			return 8, true
+		}
+		if b[0] == 'p' {
+			return 10, true
+		}
+		if b[0] == 'l' {
+			return 12, true
+		}
+		if b[0] == 'g' {
+			return 15, true
+		}
+	} else if n == 2 {
+		if b[0] == 'n' && b[1] == 'o' {
+			return 1, true
+		}
+		if (b[0] == 'a' && b[1] == 'e') || (b[0] == 'n' && (b[1] == 'b' || b[1] == 'c')) {
+			return 3, true
+		}
+		if b[0] == 'n' && (b[1] == 'e' || b[1] == 'z') {
+			return 5, true
+		}
+		if (b[0] == 'b' && b[1] == 'e') || (b[0] == 'n' && b[1] == 'a') {
+			return 6, true
+		}
+		if b[0] == 'n' && b[1] == 's' {
+			return 9, true
+		}
+		if b[0] == 'p' && b[1] == 'e' {
+			return 10, true
+		}
+		if (b[0] == 'n' && b[1] == 'p') || (b[0] == 'p' && b[1] == 'o') {
+			return 11, true
+		}
+		if (b[0] == 'g' && b[1] == 'e') || (b[0] == 'n' && b[1] == 'l') {
+			return 13, true
+		}
+		if (b[0] == 'l' && b[1] == 'e') || (b[0] == 'n' && b[1] == 'g') {
+			return 14, true
+		}
+	} else if n == 3 {
+		if b[0] == 'n' && b[1] == 'a' && b[2] == 'e' {
+			return 2, true
+		}
+		if b[0] == 'n' && b[1] == 'b' && b[2] == 'e' {
+			return 7, true
+		}
+		if b[0] == 'n' && b[1] == 'g' && b[2] == 'e' {
+			return 12, true
+		}
+		if b[0] == 'n' && b[1] == 'l' && b[2] == 'e' {
+			return 15, true
+		}
+	}
+	return 0, false
+}
+
+func xSuffixSize(c byte) u8 {
+	if c == 'b' {
+		return 1
+	}
+	if c == 'w' {
+		return 2
+	}
+	if c == 'l' {
+		return 4
+	}
+	if c == 'q' {
+		return 8
+	}
+	return 0
+}
+
+func xEmitInstruction(mnem []byte, lockPfx bool, repPfx bool, ops []XOp, line u32) {
+	nOps := len(ops)
+
+	// 0-operand instructions
+	if nOps == 0 {
+		if repPfx {
+			xEmit1(0xF3)
+		}
+		if xBytesEqStr(mnem, "ret") {
+			xEmit1(0xC3)
+			return
+		}
+		if xBytesEqStr(mnem, "nop") {
+			xEmit1(0x90)
+			return
+		}
+		if xBytesEqStr(mnem, "cld") {
+			xEmit1(0xFC)
+			return
+		}
+		if xBytesEqStr(mnem, "std") {
+			xEmit1(0xFD)
+			return
+		}
+		if xBytesEqStr(mnem, "cqto") {
+			xEmit1(0x48)
+			xEmit1(0x99)
+			return
+		}
+		if xBytesEqStr(mnem, "syscall") {
+			xEmit1(0x0F)
+			xEmit1(0x05)
+			return
+		}
+		if xBytesEqStr(mnem, "ud2") {
+			xEmit1(0x0F)
+			xEmit1(0x0B)
+			return
+		}
+		if xBytesEqStr(mnem, "pause") {
+			xEmit1(0xF3)
+			xEmit1(0x90)
+			return
+		}
+		if xBytesEqStr(mnem, "mfence") {
+			xEmit1(0x0F)
+			xEmit1(0xAE)
+			xEmit1(0xF0)
+			return
+		}
+		if xBytesEqStr(mnem, "movsb") {
+			xEmit1(0xA4)
+			return
+		}
+		if xBytesEqStr(mnem, "movsq") {
+			xEmit1(0x48)
+			xEmit1(0xA5)
+			return
+		}
+		if xBytesEqStr(mnem, "stosb") {
+			xEmit1(0xAA)
+			return
+		}
+		if xBytesEqStr(mnem, "stosq") {
+			xEmit1(0x48)
+			xEmit1(0xAB)
+			return
+		}
+		if xBytesEqStr(mnem, "int3") {
+			xEmit1(0xCC)
+			return
+		}
+		xSetErrSlice("unknown 0-op instruction", mnem, line)
+		return
+	}
+
+	// Control flow: call, jmp, j<cc>
+	if xBytesEqStr(mnem, "call") && nOps == 1 {
+		op0 := ops[0]
+		if op0.indirect {
+			xEmitPrefixesAndREX(false, op0.seg, 0, false, 2, op0, false)
+			xEmit1(0xFF)
+			xEmitModRM(2, op0, 0)
+			return
+		}
+		xEmit1(0xE8)
+		if op0.hasSym {
+			xAddReloc(XRelPC32, op0.symIdx, op0.imm-4)
+		}
+		xEmit4(0)
+		return
+	}
+	if xBytesEqStr(mnem, "jmp") && nOps == 1 {
+		op0 := ops[0]
+		if op0.indirect {
+			xEmitPrefixesAndREX(false, op0.seg, 0, false, 4, op0, false)
+			xEmit1(0xFF)
+			xEmitModRM(4, op0, 0)
+			return
+		}
+		xEmit1(0xE9)
+		if op0.hasSym {
+			xAddReloc(XRelPC32, op0.symIdx, op0.imm-4)
+		}
+		xEmit4(0)
+		return
+	}
+	if len(mnem) >= 2 && mnem[0] == 'j' && nOps == 1 {
+		if cc, ok := xParseCC(mnem[1:]); ok {
+			xEmit1(0x0F)
+			xEmit1(0x80 | cc)
+			if ops[0].hasSym {
+				xAddReloc(XRelPC32, ops[0].symIdx, ops[0].imm-4)
+			}
+			xEmit4(0)
+			return
+		}
+	}
+
+	// set<cc>
+	if len(mnem) >= 4 && mnem[0] == 's' && mnem[1] == 'e' && mnem[2] == 't' && nOps == 1 {
+		if cc, ok := xParseCC(mnem[3:]); ok {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0, false, 0, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0x90 | cc)
+			xEmitModRM(0, ops[0], 0)
+			return
+		}
+	}
+
+	// cmov<cc>
+	if len(mnem) >= 5 && mnem[0] == 'c' && mnem[1] == 'm' && mnem[2] == 'o' && mnem[3] == 'v' && nOps == 2 {
+		ccPart := mnem[4:]
+		sz := u8(8)
+		if len(ccPart) >= 2 {
+			last := ccPart[len(ccPart)-1]
+			if last == 'q' || last == 'l' || last == 'w' {
+				if _, ok2 := xParseCC(ccPart[:len(ccPart)-1]); ok2 {
+					sz = xSuffixSize(last)
+					ccPart = ccPart[:len(ccPart)-1]
+				}
+			}
+		}
+		if cc, ok := xParseCC(ccPart); ok {
+			if ops[1].Kind == XOpReg && ops[1].regSize == 4 {
+				sz = 4
+			}
+			var p16 u8 = 0
+			if sz == 2 {
+				p16 = 0x66
+			}
+			xEmitPrefixesAndREX(false, ops[0].seg, p16, sz == 8, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0x40 | cc)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+	}
+
+	// pushq / popq
+	if (xBytesEqStr(mnem, "pushq") || xBytesEqStr(mnem, "push")) && nOps == 1 {
+		op0 := ops[0]
+		if op0.Kind == XOpReg {
+			xEmitREX(false, 0, 0, op0.reg, false)
+			xEmit1(0x50 | (op0.reg & 7))
+			return
+		}
+		if op0.Kind == XOpImm {
+			if !op0.hasSym && xFitsI8(op0.imm) {
+				xEmit1(0x6A)
+				xEmit1(u8(op0.imm))
+				return
+			}
+			xEmit1(0x68)
+			if op0.hasSym {
+				xAddReloc(XRelAbs32, op0.symIdx, op0.imm)
+				xEmit4(0)
+			} else {
+				xEmit4(u32(op0.imm))
+			}
+			return
+		}
+		xEmitPrefixesAndREX(false, op0.seg, 0, false, 6, op0, false)
+		xEmit1(0xFF)
+		xEmitModRM(6, op0, 0)
+		return
+	}
+	if (xBytesEqStr(mnem, "popq") || xBytesEqStr(mnem, "pop")) && nOps == 1 {
+		op0 := ops[0]
+		if op0.Kind == XOpReg {
+			xEmitREX(false, 0, 0, op0.reg, false)
+			xEmit1(0x58 | (op0.reg & 7))
+			return
+		}
+		xEmitPrefixesAndREX(false, op0.seg, 0, false, 0, op0, false)
+		xEmit1(0x8F)
+		xEmitModRM(0, op0, 0)
+		return
+	}
+
+	// movabsq
+	if xBytesEqStr(mnem, "movabsq") && nOps == 2 && ops[0].Kind == XOpImm && ops[1].Kind == XOpReg {
+		xEmitREX(true, 0, 0, ops[1].reg, false)
+		xEmit1(0xB8 | (ops[1].reg & 7))
+		if ops[0].hasSym {
+			xAddReloc(XRelAbs64, ops[0].symIdx, ops[0].imm)
+			xEmit8(0)
+		} else {
+			xEmit8(u64(ops[0].imm))
+		}
+		return
+	}
+
+	// movb/w/l/q/d
+	if len(mnem) == 4 && mnem[0] == 'm' && mnem[1] == 'o' && mnem[2] == 'v' && nOps == 2 {
+		if mnem[3] == 'd' {
+			xEmitMov(4, ops[0], ops[1], line)
+			return
+		}
+		sz := xSuffixSize(mnem[3])
+		if sz != 0 {
+			xEmitMov(sz, ops[0], ops[1], line)
+			return
+		}
+	}
+
+	// movss / movsd
+	if xBytesEqStr(mnem, "movsd") && nOps == 2 {
+		if ops[1].Kind == XOpReg && ops[1].isXmm {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0xF2, false, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0x10)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+		if ops[0].Kind == XOpReg && ops[0].isXmm {
+			xEmitPrefixesAndREX(false, ops[1].seg, 0xF2, false, ops[0].reg, ops[1], false)
+			xEmit1(0x0F)
+			xEmit1(0x11)
+			xEmitModRM(ops[0].reg, ops[1], 0)
+			return
+		}
+	}
+	if xBytesEqStr(mnem, "movss") && nOps == 2 {
+		if ops[1].Kind == XOpReg && ops[1].isXmm {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0xF3, false, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0x10)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+		if ops[0].Kind == XOpReg && ops[0].isXmm {
+			xEmitPrefixesAndREX(false, ops[1].seg, 0xF3, false, ops[0].reg, ops[1], false)
+			xEmit1(0x0F)
+			xEmit1(0x11)
+			xEmitModRM(ops[0].reg, ops[1], 0)
+			return
+		}
+	}
+
+	// movz.. / movs..
+	if len(mnem) == 6 && mnem[0] == 'm' && mnem[1] == 'o' && mnem[2] == 'v' && nOps == 2 {
+		dstSz := xSuffixSize(mnem[5])
+		w := dstSz == 8
+		if mnem[3] == 'z' && mnem[4] == 'b' {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0, w, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0xB6)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+		if mnem[3] == 'z' && mnem[4] == 'w' {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0, w, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0xB7)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+		if mnem[3] == 's' && mnem[4] == 'b' {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0, w, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0xBE)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+		if mnem[3] == 's' && mnem[4] == 'w' {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0, w, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0xBF)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+		if mnem[3] == 's' && mnem[4] == 'l' && mnem[5] == 'q' {
+			xEmitPrefixesAndREX(false, ops[0].seg, 0, true, ops[1].reg, ops[0], false)
+			xEmit1(0x63)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+	}
+
+	// leal / leaq
+	if (xBytesEqStr(mnem, "leaq") || xBytesEqStr(mnem, "leal")) && nOps == 2 && ops[1].Kind == XOpReg {
+		w := mnem[3] == 'q'
+		xEmitPrefixesAndREX(false, ops[0].seg, 0, w, ops[1].reg, ops[0], false)
+		xEmit1(0x8D)
+		xEmitModRM(ops[1].reg, ops[0], 0)
+		return
+	}
+
+	// Standard ALU: add, or, adc, sbb, and, sub, xor, cmp
+	if nOps == 2 && len(mnem) >= 3 && len(mnem) <= 4 {
+		sz := xSuffixSize(mnem[len(mnem)-1])
+		stem := mnem[:len(mnem)-1]
+		if sz != 0 {
+			if xBytesEqStr(stem, "add") {
+				xEmitALU(0, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "or") {
+				xEmitALU(1, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "adc") {
+				xEmitALU(2, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "sbb") {
+				xEmitALU(3, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "and") {
+				xEmitALU(4, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "sub") {
+				xEmitALU(5, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "xor") {
+				xEmitALU(6, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "cmp") {
+				xEmitALU(7, sz, lockPfx, ops[0], ops[1], line)
+				return
+			}
+		}
+	}
+
+	// testb/w/l/q
+	if len(mnem) == 5 && mnem[0] == 't' && mnem[1] == 'e' && mnem[2] == 's' && mnem[3] == 't' && nOps == 2 {
+		sz := xSuffixSize(mnem[4])
+		if sz != 0 {
+			xEmitTest(sz, ops[0], ops[1], line)
+			return
+		}
+	}
+
+	// Shifts: shl/sal, shr, sar
+	if len(mnem) == 4 && nOps == 2 {
+		sz := xSuffixSize(mnem[3])
+		stem := mnem[:3]
+		if sz != 0 {
+			if xBytesEqStr(stem, "shl") || xBytesEqStr(stem, "sal") {
+				xEmitShift(4, sz, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "shr") {
+				xEmitShift(5, sz, ops[0], ops[1], line)
+				return
+			}
+			if xBytesEqStr(stem, "sar") {
+				xEmitShift(7, sz, ops[0], ops[1], line)
+				return
+			}
+		}
+	}
+
+	// Unary: inc, dec, not, neg, mul, div, idiv, 1-op imul
+	if nOps == 1 && len(mnem) >= 4 && len(mnem) <= 5 {
+		sz := xSuffixSize(mnem[len(mnem)-1])
+		stem := mnem[:len(mnem)-1]
+		if sz != 0 {
+			w := sz == 8
+			var p16 u8 = 0
+			if sz == 2 {
+				p16 = 0x66
+			}
+			if xBytesEqStr(stem, "inc") || xBytesEqStr(stem, "dec") {
+				var ext u8 = 0
+				if xBytesEqStr(stem, "dec") {
+					ext = 1
+				}
+				xEmitPrefixesAndREX(lockPfx, ops[0].seg, p16, w, ext, ops[0], false)
+				if sz == 1 {
+					xEmit1(0xFE)
+				} else {
+					xEmit1(0xFF)
+				}
+				xEmitModRM(ext, ops[0], 0)
+				return
+			}
+			var fext u8 = 255
+			if xBytesEqStr(stem, "not") {
+				fext = 2
+			} else if xBytesEqStr(stem, "neg") {
+				fext = 3
+			} else if xBytesEqStr(stem, "mul") {
+				fext = 4
+			} else if xBytesEqStr(stem, "imul") {
+				fext = 5
+			} else if xBytesEqStr(stem, "div") {
+				fext = 6
+			} else if xBytesEqStr(stem, "idiv") {
+				fext = 7
+			}
+			if fext != 255 {
+				xEmitPrefixesAndREX(lockPfx, ops[0].seg, p16, w, fext, ops[0], false)
+				if sz == 1 {
+					xEmit1(0xF6)
+				} else {
+					xEmit1(0xF7)
+				}
+				xEmitModRM(fext, ops[0], 0)
+				return
+			}
+		}
+	}
+
+	// imulq / imull (2-op and 3-op)
+	if (xBytesEqStr(mnem, "imulq") || xBytesEqStr(mnem, "imull")) && (nOps == 2 || nOps == 3) {
+		w := mnem[4] == 'q'
+		if nOps == 2 && ops[1].Kind == XOpReg {
+			if ops[0].Kind == XOpImm {
+				if xFitsI8(ops[0].imm) {
+					xEmitPrefixesAndREX(false, 0, 0, w, ops[1].reg, ops[1], false)
+					xEmit1(0x6B)
+					xEmitModRM(ops[1].reg, ops[1], 1)
+					xEmit1(u8(ops[0].imm))
+					return
+				}
+				xEmitPrefixesAndREX(false, 0, 0, w, ops[1].reg, ops[1], false)
+				xEmit1(0x69)
+				xEmitModRM(ops[1].reg, ops[1], 4)
+				xEmit4(u32(ops[0].imm))
+				return
+			}
+			xEmitPrefixesAndREX(false, ops[0].seg, 0, w, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(0xAF)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+		if nOps == 3 && ops[0].Kind == XOpImm && ops[2].Kind == XOpReg {
+			if xFitsI8(ops[0].imm) {
+				xEmitPrefixesAndREX(false, ops[1].seg, 0, w, ops[2].reg, ops[1], false)
+				xEmit1(0x6B)
+				xEmitModRM(ops[2].reg, ops[1], 1)
+				xEmit1(u8(ops[0].imm))
+				return
+			}
+			xEmitPrefixesAndREX(false, ops[1].seg, 0, w, ops[2].reg, ops[1], false)
+			xEmit1(0x69)
+			xEmitModRM(ops[2].reg, ops[1], 4)
+			xEmit4(u32(ops[0].imm))
+			return
+		}
+	}
+
+	// Bit ops: btq, btsq, btrq
+	if (xBytesEqStr(mnem, "btq") || xBytesEqStr(mnem, "btsq") || xBytesEqStr(mnem, "btrq")) && nOps == 2 {
+		var immExt u8 = 4
+		var regOpc u8 = 0xA3
+		if xBytesEqStr(mnem, "btsq") {
+			immExt = 5
+			regOpc = 0xAB
+		} else if xBytesEqStr(mnem, "btrq") {
+			immExt = 6
+			regOpc = 0xB3
+		}
+		if ops[0].Kind == XOpImm {
+			xEmitPrefixesAndREX(lockPfx, ops[1].seg, 0, true, immExt, ops[1], false)
+			xEmit1(0x0F)
+			xEmit1(0xBA)
+			xEmitModRM(immExt, ops[1], 1)
+			xEmit1(u8(ops[0].imm))
+			return
+		}
+		if ops[0].Kind == XOpReg {
+			xEmitPrefixesAndREX(lockPfx, ops[1].seg, 0, true, ops[0].reg, ops[1], false)
+			xEmit1(0x0F)
+			xEmit1(regOpc)
+			xEmitModRM(ops[0].reg, ops[1], 0)
+			return
+		}
+	}
+
+	// Atomic & exchange: xchg, cmpxchg, xadd
+	if nOps == 2 && len(mnem) >= 5 {
+		sz := xSuffixSize(mnem[len(mnem)-1])
+		stem := mnem[:len(mnem)-1]
+		if sz != 0 {
+			w := sz == 8
+			var p16 u8 = 0
+			if sz == 2 {
+				p16 = 0x66
+			}
+			if xBytesEqStr(stem, "xchg") {
+				regOp := ops[0]
+				rmOp := ops[1]
+				if rmOp.Kind == XOpReg && regOp.Kind != XOpReg {
+					regOp = ops[1]
+					rmOp = ops[0]
+				}
+				xEmitPrefixesAndREX(lockPfx, rmOp.seg, p16, w, regOp.reg, rmOp, xNeedForceREX(regOp))
+				if sz == 1 {
+					xEmit1(0x86)
+				} else {
+					xEmit1(0x87)
+				}
+				xEmitModRM(regOp.reg, rmOp, 0)
+				return
+			}
+			if xBytesEqStr(stem, "cmpxchg") {
+				xEmitPrefixesAndREX(lockPfx, ops[1].seg, p16, w, ops[0].reg, ops[1], xNeedForceREX(ops[0]))
+				xEmit1(0x0F)
+				if sz == 1 {
+					xEmit1(0xB0)
+				} else {
+					xEmit1(0xB1)
+				}
+				xEmitModRM(ops[0].reg, ops[1], 0)
+				return
+			}
+			if xBytesEqStr(stem, "xadd") {
+				xEmitPrefixesAndREX(lockPfx, ops[1].seg, p16, w, ops[0].reg, ops[1], xNeedForceREX(ops[0]))
+				xEmit1(0x0F)
+				if sz == 1 {
+					xEmit1(0xC0)
+				} else {
+					xEmit1(0xC1)
+				}
+				xEmitModRM(ops[0].reg, ops[1], 0)
+				return
+			}
+		}
+	}
+
+	// SSE2 scalar floating-point instructions
+	if nOps == 2 {
+		var ssePfx u8 = 0
+		var sseOpc u8 = 0
+		var sseW bool = false
+		if xBytesEqStr(mnem, "addsd") {
+			ssePfx = 0xF2
+			sseOpc = 0x58
+		} else if xBytesEqStr(mnem, "subsd") {
+			ssePfx = 0xF2
+			sseOpc = 0x5C
+		} else if xBytesEqStr(mnem, "mulsd") {
+			ssePfx = 0xF2
+			sseOpc = 0x59
+		} else if xBytesEqStr(mnem, "divsd") {
+			ssePfx = 0xF2
+			sseOpc = 0x5E
+		} else if xBytesEqStr(mnem, "addss") {
+			ssePfx = 0xF3
+			sseOpc = 0x58
+		} else if xBytesEqStr(mnem, "subss") {
+			ssePfx = 0xF3
+			sseOpc = 0x5C
+		} else if xBytesEqStr(mnem, "mulss") {
+			ssePfx = 0xF3
+			sseOpc = 0x59
+		} else if xBytesEqStr(mnem, "divss") {
+			ssePfx = 0xF3
+			sseOpc = 0x5E
+		} else if xBytesEqStr(mnem, "ucomisd") {
+			ssePfx = 0x66
+			sseOpc = 0x2E
+		} else if xBytesEqStr(mnem, "ucomiss") {
+			ssePfx = 0
+			sseOpc = 0x2E
+		} else if xBytesEqStr(mnem, "cvtss2sd") {
+			ssePfx = 0xF3
+			sseOpc = 0x5A
+		} else if xBytesEqStr(mnem, "cvtsd2ss") {
+			ssePfx = 0xF2
+			sseOpc = 0x5A
+		} else if xBytesEqStr(mnem, "cvtsi2sdq") {
+			ssePfx = 0xF2
+			sseOpc = 0x2A
+			sseW = true
+		} else if xBytesEqStr(mnem, "cvtsi2ssq") {
+			ssePfx = 0xF3
+			sseOpc = 0x2A
+			sseW = true
+		} else if xBytesEqStr(mnem, "cvttsd2siq") {
+			ssePfx = 0xF2
+			sseOpc = 0x2C
+			sseW = true
+		} else if xBytesEqStr(mnem, "cvttss2siq") {
+			ssePfx = 0xF3
+			sseOpc = 0x2C
+			sseW = true
+		} else if xBytesEqStr(mnem, "pxor") {
+			ssePfx = 0x66
+			sseOpc = 0xEF
+		} else if xBytesEqStr(mnem, "xorpd") {
+			ssePfx = 0x66
+			sseOpc = 0x57
+		} else if xBytesEqStr(mnem, "xorps") {
+			ssePfx = 0
+			sseOpc = 0x57
+		}
+		if sseOpc != 0 {
+			xEmitPrefixesAndREX(false, ops[0].seg, ssePfx, sseW, ops[1].reg, ops[0], false)
+			xEmit1(0x0F)
+			xEmit1(sseOpc)
+			xEmitModRM(ops[1].reg, ops[0], 0)
+			return
+		}
+	}
+
+	xSetErrSlice("unsupported instruction", mnem, line)
+}
+
+// ---------------------------------------------------------------------------
+// Line & Unit Assembler
+
+func xParseAsciiLiteral(rest []byte, line u32) {
+	b := xTrim(rest)
+	if len(b) < 2 || b[0] != '"' {
+		xSetErr("expected string literal after .ascii", line)
+		return
+	}
+	i := usize(1)
+	for step := usize(0); step < len(b); step++ {
+		if i >= len(b) || b[i] == '"' {
+			break
+		}
+		if b[i] == '\\' && i+1 < len(b) {
+			i++
+			c := b[i]
+			i++
+			if c == 'n' {
+				xEmit1(10)
+			} else if c == 'r' {
+				xEmit1(13)
+			} else if c == 't' {
+				xEmit1(9)
+			} else if c == '"' {
+				xEmit1('"')
+			} else if c == '\\' {
+				xEmit1('\\')
+			} else if c >= '0' && c <= '7' {
+				var ov u8 = c - '0'
+				if i < len(b) && b[i] >= '0' && b[i] <= '7' {
+					ov = ov*8 + (b[i] - '0')
+					i++
+					if i < len(b) && b[i] >= '0' && b[i] <= '7' {
+						ov = ov*8 + (b[i] - '0')
+						i++
+					}
+				}
+				xEmit1(ov)
+			} else {
+				xEmit1(c)
+			}
+		} else {
+			xEmit1(b[i])
+			i++
+		}
+	}
+}
+
+func xEmitDataList(sz u8, rest []byte, unitID u32) {
+	b := xTrim(rest)
+	ps := usize(0)
+	depth := i32(0)
+	for i := usize(0); i <= len(b); i++ {
+		if i < len(b) {
+			if b[i] == '(' {
+				depth++
+			} else if b[i] == ')' {
+				depth--
+			}
+		}
+		if i == len(b) || (b[i] == ',' && depth == 0) {
+			item := xTrim(b[ps:i])
+			if len(item) > 0 {
+				v, hs, si := xEvalExpr(item, unitID)
+				if sz == 1 {
+					xEmit1(u8(v))
+				} else if sz == 2 {
+					xEmit2(u16(v))
+				} else if sz == 4 {
+					if hs {
+						xAddReloc(XRelAbs32, si, v)
+						xEmit4(0)
+					} else {
+						xEmit4(u32(v))
+					}
+				} else if sz == 8 {
+					if hs {
+						xAddReloc(XRelAbs64, si, v)
+						xEmit8(0)
+					} else {
+						xEmit8(u64(v))
+					}
+				}
+			}
+			ps = i + 1
+		}
+	}
+}
+
+func xParseDecU32(s []byte) (u32, []byte, bool) {
+	n := len(s)
+	start := n
+	for i := usize(0); i < n; i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			start = i
+			break
+		}
+	}
+	if start >= n || s[start] < '0' || s[start] > '9' {
+		return 0, s[start:], false
+	}
+	var v u32 = 0
+	end := n
+	for i := start; i < n; i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			end = i
+			break
+		}
+		v = v*10 + u32(c-'0')
+	}
+	return v, s[end:], true
+}
+
+func xHandleDirective(dir []byte, rest []byte, unitID u32, line u32) {
+	if xBytesEqStr(dir, ".text") {
+		xCurSec = XSecText
+		return
+	}
+	if xBytesEqStr(dir, ".data") {
+		xCurSec = XSecData
+		return
+	}
+	if xBytesEqStr(dir, ".bss") {
+		xCurSec = XSecBss
+		return
+	}
+	if xBytesEqStr(dir, ".section") {
+		r := xTrim(rest)
+		// Take first token before comma or space
+		e := usize(0)
+		for ; e < len(r); e++ {
+			if xIsSpace(r[e]) || r[e] == ',' {
+				break
+			}
+		}
+		sec := r[:e]
+		if xBytesEqStr(sec, ".text") {
+			xCurSec = XSecText
+		} else if xBytesEqStr(sec, ".rodata") || xBytesEqStr(sec, ".rdata") {
+			xCurSec = XSecRodata
+		} else if xBytesEqStr(sec, ".data") {
+			xCurSec = XSecData
+		} else if xBytesEqStr(sec, ".bss") {
+			xCurSec = XSecBss
+		}
+		// Ignore `.note.GNU-stack`, `.debug_*`, etc.
+		return
+	}
+	if xBytesEqStr(dir, ".global") || xBytesEqStr(dir, ".globl") {
+		nm := xTrim(rest)
+		if len(nm) > 0 {
+			si := xFindOrAddSym(nm, unitID)
+			xSyms[si].isGlob = 1
+		}
+		return
+	}
+	if xBytesEqStr(dir, ".weak") {
+		nm := xTrim(rest)
+		if len(nm) > 0 {
+			si := xFindOrAddSym(nm, unitID)
+			xSyms[si].isWeak = 1
+		}
+		return
+	}
+	if xBytesEqStr(dir, ".balign") || xBytesEqStr(dir, ".p2align") {
+		v, _, _ := xEvalExpr(rest, unitID)
+		if v > 0 {
+			if xBytesEqStr(dir, ".p2align") {
+				xAlign(u64(1) << u64(v))
+			} else {
+				xAlign(u64(v))
+			}
+		}
+		return
+	}
+	if xBytesEqStr(dir, ".equ") || xBytesEqStr(dir, ".set") {
+		r := xTrim(rest)
+		comma := usize(len(r))
+		for i := usize(0); i < len(r); i++ {
+			if r[i] == ',' {
+				comma = i
+				break
+			}
+		}
+		if comma < len(r) {
+			nm := xTrim(r[:comma])
+			val, _, _ := xEvalExpr(r[comma+1:], unitID)
+			xAddEqu(nm, val)
+		}
+		return
+	}
+	if xBytesEqStr(dir, ".byte") {
+		xEmitDataList(1, rest, unitID)
+		return
+	}
+	if xBytesEqStr(dir, ".short") || xBytesEqStr(dir, ".word") || xBytesEqStr(dir, ".2byte") {
+		xEmitDataList(2, rest, unitID)
+		return
+	}
+	if xBytesEqStr(dir, ".long") || xBytesEqStr(dir, ".4byte") {
+		xEmitDataList(4, rest, unitID)
+		return
+	}
+	if xBytesEqStr(dir, ".quad") || xBytesEqStr(dir, ".8byte") {
+		xEmitDataList(8, rest, unitID)
+		return
+	}
+	if xBytesEqStr(dir, ".ascii") {
+		xParseAsciiLiteral(rest, line)
+		return
+	}
+	if xBytesEqStr(dir, ".asciz") || xBytesEqStr(dir, ".string") {
+		xParseAsciiLiteral(rest, line)
+		xEmit1(0)
+		return
+	}
+	if xBytesEqStr(dir, ".skip") || xBytesEqStr(dir, ".zero") || xBytesEqStr(dir, ".space") {
+		v, _, _ := xEvalExpr(rest, unitID)
+		if v > 0 {
+			if xCurSec == XSecBss {
+				xBssLen += u64(v)
+			} else {
+				for i := i64(0); i < v; i++ {
+					xEmit1(0)
+				}
+			}
+		}
+		return
+	}
+	// Handle DWARF debug directives: record `.loc file line [col]` for native `.debug_line` emission.
+	if xBytesEqStr(dir, ".file") {
+		return
+	}
+	if xBytesEqStr(dir, ".loc") {
+		if xCurSec == XSecText && xDbgLocCnt < 65536 {
+			fVal, rest1, ok1 := xParseDecU32(rest)
+			if ok1 {
+				lVal, rest2, ok2 := xParseDecU32(rest1)
+				if ok2 {
+					cVal, _, _ := xParseDecU32(rest2)
+					idx := xDbgLocCnt
+					xDbgLocOff[idx] = u32(XTextLen)
+					xDbgLocFile[idx] = u16(fVal)
+					xDbgLocLine[idx] = lVal
+					xDbgLocCol[idx] = u16(cVal)
+					xDbgLocCnt++
+				}
+			}
+		}
+		return
+	}
+	xSetErrSlice("unknown directive", dir, line)
+}
+
+func xStripComment(line []byte) []byte {
+	inStr := false
+	inChr := false
+	for i := usize(0); i < len(line); i++ {
+		c := line[i]
+		if inStr {
+			if c == '\\' && i+1 < len(line) {
+				i++
+			} else if c == '"' {
+				inStr = false
+			}
+		} else if inChr {
+			if c == '\\' && i+1 < len(line) {
+				i++
+			} else if c == '\'' {
+				inChr = false
+			}
+		} else {
+			if c == '"' {
+				inStr = true
+			} else if c == '\'' {
+				inChr = true
+			} else if c == '#' {
+				return line[:i]
+			}
+		}
+	}
+	return line
+}
+
+func xAssembleLine(raw []byte, unitID u32, lineNum u32) {
+	s := xTrim(xStripComment(raw))
+	if len(s) == 0 {
+		return
+	}
+	// Check for leading label `name:` (may have directive/instruction after it on same line!)
+	for _lim := len(s); _lim > 0; _lim-- {
+		// Find first ':' outside quotes/spaces
+		colon := usize(len(s))
+		for i := usize(0); i < len(s); i++ {
+			c := s[i]
+			if c == ':' {
+				colon = i
+				break
+			}
+			if !xIsIdentCont(c) {
+				break
+			}
+		}
+		if colon < len(s) && colon > 0 {
+			lbl := s[:colon]
+			si := xFindOrAddSym(lbl, unitID)
+			xSyms[si].sec = xCurSec
+			xSyms[si].Off = xCurOff()
+			xSyms[si].defined = 1
+			s = xTrim(s[colon+1:])
+			if len(s) == 0 {
+				return
+			}
+			continue
+		}
+		break
+	}
+	// Split first token (directive or mnemonic)
+	e := usize(0)
+	for ; e < len(s); e++ {
+		if xIsSpace(s[e]) {
+			break
+		}
+	}
+	tok := s[:e]
+	rest := xTrim(s[e:])
+	if tok[0] == '.' {
+		xHandleDirective(tok, rest, unitID, lineNum)
+		return
+	}
+	// Prefix handling: `lock` / `rep`
+	lockPfx := false
+	repPfx := false
+	if xBytesEqStr(tok, "lock") {
+		lockPfx = true
+		e2 := usize(0)
+		for ; e2 < len(rest); e2++ {
+			if xIsSpace(rest[e2]) {
+				break
+			}
+		}
+		tok = rest[:e2]
+		rest = xTrim(rest[e2:])
+	} else if xBytesEqStr(tok, "rep") {
+		repPfx = true
+		e2 := usize(0)
+		for ; e2 < len(rest); e2++ {
+			if xIsSpace(rest[e2]) {
+				break
+			}
+		}
+		tok = rest[:e2]
+		rest = xTrim(rest[e2:])
+	}
+	// Split operands by top-level ',' (ignoring commas inside parentheses)
+	var ops [4]XOp
+	nOps := usize(0)
+	if len(rest) > 0 {
+		ps := usize(0)
+		depth := i32(0)
+		for i := usize(0); i <= len(rest); i++ {
+			if i < len(rest) {
+				if rest[i] == '(' {
+					depth++
+				} else if rest[i] == ')' {
+					depth--
+				}
+			}
+			if i == len(rest) || (rest[i] == ',' && depth == 0) {
+				part := xTrim(rest[ps:i])
+				if len(part) > 0 && nOps < 4 {
+					ops[nOps] = xParseOperand(part, unitID)
+					nOps++
+				}
+				ps = i + 1
+			}
+		}
+	}
+	xEmitInstruction(tok, lockPfx, repPfx, ops[:nOps], lineNum)
+}
+
+func XAssembleUnit(src []byte, unitID u32) bool {
+	xCurUnit = unitID
+	xEquCnt = 0 // .equ constants are per-unit
+	// Align all sections to 16 bytes between units
+	xCurSec = XSecRodata
+	xAlign(16)
+	xCurSec = XSecData
+	xAlign(16)
+	xCurSec = XSecBss
+	xAlign(16)
+	xCurSec = XSecText
+	xAlign(16)
+	lineNum := u32(1)
+	ls := usize(0)
+	for i := usize(0); i <= len(src); i++ {
+		if i == len(src) || src[i] == '\n' {
+			xAssembleLine(src[ls:i], unitID, lineNum)
+			if XAsmErr {
+				return false
+			}
+			ls = i + 1
+			lineNum++
+		}
+	}
+	return !XAsmErr
+}

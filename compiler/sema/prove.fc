@@ -1,0 +1,770 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+const MaxProveDepth u32 = 128
+var proveDepth u32
+
+// Lightweight, deterministic linear fact prover for FinCore v0.4
+// indexed dependent types (`where i < n`) and zero-overhead bounds check
+// elimination (`NFBoundsProven`). Zero SMT solver, O(k) deterministic checks.
+
+const (
+	MaxFacts  = 128
+	AtomNone  u8 = 0
+	AtomConst u8 = 1 // val = u64
+	AtomVar   u8 = 2 // sym = SymLocal / SymParam
+	AtomLen   u8 = 3 // sym = SymLocal / SymParam (len(s))
+	AtomDim   u8 = 4 // sym = DimExpr ID
+	AtomField u8 = 5 // sym = base var SymLocal/SymParam, val = fieldNameStr
+)
+
+type FactAtom struct {
+	Kind u8
+	Pad  u8
+	Pad2 u16
+	sym  u32
+	Val  u64
+}
+
+type Fact struct {
+	Op  u8 // TKLss, TKLeq, TKGtr, TKGeq, TKEql, TKNeq
+	lhs FactAtom
+	rhs FactAtom
+}
+
+func atomEq(a FactAtom, b FactAtom) bool decreases(MaxProveDepth - proveDepth) {
+	if a.Kind == AtomNone || b.Kind == AtomNone {
+		return false
+	}
+	if a.Kind != b.Kind {
+		if a.Kind == AtomConst && b.Kind == AtomDim {
+			return types.DimExprs[b.sym].Kind == types.DimConst && types.DimExprs[b.sym].Val == a.Val
+		}
+		if a.Kind == AtomDim && b.Kind == AtomConst {
+			return types.DimExprs[a.sym].Kind == types.DimConst && types.DimExprs[a.sym].Val == b.Val
+		}
+		return false
+	}
+	if a.Kind == AtomConst {
+		return a.Val == b.Val
+	}
+	if a.Kind == AtomDim {
+		return types.DimCmp(a.sym, b.sym) == 0
+	}
+	if a.Kind == AtomField {
+		return a.sym == b.sym && a.Val == b.Val
+	}
+	return a.sym == b.sym
+}
+
+func isAtomUnsigned(a FactAtom) bool {
+	if a.Kind == AtomConst || a.Kind == AtomLen || a.Kind == AtomDim {
+		return true
+	}
+	if a.Kind == AtomVar && a.sym != 0 {
+		return types.IsUnsignedInt(types.Syms[a.sym].TypeID)
+	}
+	if a.Kind == AtomField && a.sym != 0 {
+		bt := types.Syms[a.sym].TypeID
+		if bt != 0 && types.Types[types.Under(bt)].Kind == types.TKindPtr {
+			bt = types.Types[types.Under(bt)].A
+		}
+		if _, fty, ok := types.FindStructField(bt, u32(a.Val)); ok {
+			return types.IsUnsignedInt(fty)
+		}
+	}
+	return false
+}
+
+func flipCmpOp(op u8) u8 {
+	if op == syntax.TKLss {
+		return syntax.TKGtr
+	}
+	if op == syntax.TKLeq {
+		return syntax.TKGeq
+	}
+	if op == syntax.TKGtr {
+		return syntax.TKLss
+	}
+	if op == syntax.TKGeq {
+		return syntax.TKLeq
+	}
+	return op
+}
+
+func negateCmpOp(op u8) u8 {
+	if op == syntax.TKLss {
+		return syntax.TKGeq
+	}
+	if op == syntax.TKLeq {
+		return syntax.TKGtr
+	}
+	if op == syntax.TKGtr {
+		return syntax.TKLeq
+	}
+	if op == syntax.TKGeq {
+		return syntax.TKLss
+	}
+	if op == syntax.TKEql {
+		return syntax.TKNeq
+	}
+	if op == syntax.TKNeq {
+		return syntax.TKEql
+	}
+	return 0
+}
+
+func (c *Checker) pushFact(lhs FactAtom, op u8, rhs FactAtom) {
+	if lhs.Kind == AtomNone || rhs.Kind == AtomNone || op == 0 {
+		return
+	}
+	// Normalize > and >= to < and <=
+	if op == syntax.TKGtr || op == syntax.TKGeq {
+		tmp := lhs
+		lhs = rhs
+		rhs = tmp
+		op = flipCmpOp(op)
+	}
+	if c.nFacts < MaxFacts {
+		c.facts[c.nFacts] = Fact{Op: op, lhs: lhs, rhs: rhs}
+		c.nFacts++
+	}
+}
+
+func factMentionsSym(a FactAtom, sym u32) bool {
+	return (a.Kind == AtomVar || a.Kind == AtomLen || a.Kind == AtomField) && a.sym == sym
+}
+
+func (c *Checker) invalidateFactsForSym(sym u32) {
+	if sym == 0 || c.nFacts == 0 {
+		return
+	}
+	w := u32(0)
+	nf := c.nFacts
+	for i := u32(0); i < nf; i++ {
+		f := c.facts[i]
+		if !factMentionsSym(f.lhs, sym) && !factMentionsSym(f.rhs, sym) {
+			c.facts[w] = f
+			w++
+		}
+	}
+	c.nFacts = w
+}
+
+func atomFromArrayType(arrTy u32) FactAtom decreases(MaxProveDepth - proveDepth) {
+	u := types.Under(arrTy)
+	if types.Types[u].Kind == types.TKindPtr {
+		u = types.Under(types.Types[u].A)
+	}
+	if types.Types[u].Kind != types.TKindArray {
+		return FactAtom{}
+	}
+	if types.Types[u].B != 0 {
+		return FactAtom{Kind: AtomDim, sym: types.Types[u].B}
+	}
+	return FactAtom{Kind: AtomConst, Val: types.Types[u].LenVal}
+}
+
+func (c *Checker) atomFromExpr(en u32) FactAtom decreases(MaxProveDepth - proveDepth) {
+	if en == 0 {
+		return FactAtom{}
+	}
+	if types.NodeVal[en] != 0 && Vals[types.NodeVal[en]].Kind == VKInt && Vals[types.NodeVal[en]].Flags == 0 {
+		return FactAtom{Kind: AtomConst, Val: Vals[types.NodeVal[en]].U64Val}
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return FactAtom{Kind: AtomConst, Val: syntax.U64Pool[n.B]}
+	}
+	if n.Kind == syntax.NKIdent {
+		sym := types.NodeSym[en]
+		if sym == 0 {
+			if idx, ok := c.lookupLocal(n.A); ok {
+				sym = c.locals[idx].symID
+			} else if tps := lookupActiveTP(n.A); tps != 0 {
+				sym = tps
+			}
+		}
+		if sym != 0 {
+			if types.Syms[sym].Kind == types.SymTypeParam && types.Syms[sym].Flags != 0 {
+				return FactAtom{Kind: AtomDim, sym: types.MakeDimParam(sym)}
+			}
+			if types.Syms[sym].Kind == types.SymConst && types.Syms[sym].ValID != 0 && Vals[types.Syms[sym].ValID].Kind == VKInt && Vals[types.Syms[sym].ValID].Flags == 0 {
+				return FactAtom{Kind: AtomConst, Val: Vals[types.Syms[sym].ValID].U64Val}
+			}
+			if types.Syms[sym].Kind == types.SymLocal || types.Syms[sym].Kind == types.SymParam {
+				return FactAtom{Kind: AtomVar, sym: sym}
+			}
+		}
+		return FactAtom{}
+	}
+	if n.Kind == syntax.NKSelector && syntax.Nodes[n.A].Kind == syntax.NKIdent {
+		bsym := types.NodeSym[n.A]
+		if bsym == 0 {
+			if idx, ok := c.lookupLocal(syntax.Nodes[n.A].A); ok {
+				bsym = c.locals[idx].symID
+			}
+		}
+		if bsym != 0 && (types.Syms[bsym].Kind == types.SymLocal || types.Syms[bsym].Kind == types.SymParam) {
+			return FactAtom{Kind: AtomField, sym: bsym, Val: u64(n.B)}
+		}
+	}
+	if n.Kind == syntax.NKCall && types.NodeCall[en] != 0 && types.Calls[types.NodeCall[en]].Kind == types.CKConv && n.C == 1 {
+		return c.atomFromExpr(syntax.ListPool[n.B])
+	}
+	if n.Kind == syntax.NKCall && types.NodeCall[en] != 0 && types.Calls[types.NodeCall[en]].Kind == types.CKBuiltin && types.Calls[types.NodeCall[en]].BuiltinID == types.BFLen && n.C == 1 {
+		arg := syntax.ListPool[n.B]
+		at := types.NodeType[arg]
+		if at != 0 {
+			au := types.Under(at)
+			if types.Types[au].Kind == types.TKindArray || (types.Types[au].Kind == types.TKindPtr && types.Types[types.Under(types.Types[au].A)].Kind == types.TKindArray) {
+				return atomFromArrayType(at)
+			}
+			if types.Types[au].Kind == types.TKindSlice && syntax.Nodes[arg].Kind == syntax.NKIdent && types.NodeSym[arg] != 0 {
+				return FactAtom{Kind: AtomLen, sym: types.NodeSym[arg]}
+			}
+		}
+	}
+	if n.Kind == syntax.NKBinary && (n.Op == syntax.TKAdd || n.Op == syntax.TKSub || n.Op == syntax.TKMul) {
+		dimID, dimVal, ok := resolveDimExpr(c.PkgID, en)
+		if ok {
+			if dimID == 0 {
+				return FactAtom{Kind: AtomConst, Val: dimVal}
+			}
+			return FactAtom{Kind: AtomDim, sym: dimID}
+		}
+	}
+	return FactAtom{}
+}
+
+func (c *Checker) pushFactFromCond(condNode u32, negate bool) decreases(MaxProveDepth - proveDepth) {
+	if condNode == 0 {
+		return
+	}
+	n := syntax.Nodes[condNode]
+	if n.Kind == syntax.NKUnary && n.Op == syntax.TKNot {
+		c.pushFactFromCond(n.A, !negate)
+		return
+	}
+	if n.Kind == syntax.NKBinary {
+		if !negate && n.Op == syntax.TKLAnd {
+			c.pushFactFromCond(n.A, false)
+			c.pushFactFromCond(n.B, false)
+			return
+		}
+		if negate && n.Op == syntax.TKLOr {
+			c.pushFactFromCond(n.A, true)
+			c.pushFactFromCond(n.B, true)
+			return
+		}
+		if n.Op == syntax.TKLss || n.Op == syntax.TKLeq || n.Op == syntax.TKGtr || n.Op == syntax.TKGeq || n.Op == syntax.TKEql || n.Op == syntax.TKNeq {
+			op := n.Op
+			if negate {
+				op = negateCmpOp(op)
+			}
+			la := c.atomFromExpr(n.A)
+			ra := c.atomFromExpr(n.B)
+			c.pushFact(la, op, ra)
+		}
+	}
+}
+
+func (c *Checker) proveDirect(lhs FactAtom, op u8, rhs FactAtom) bool decreases(MaxProveDepth - proveDepth) {
+	if lhs.Kind == AtomNone || rhs.Kind == AtomNone {
+		return false
+	}
+	if op == syntax.TKGtr || op == syntax.TKGeq {
+		tmp := lhs
+		lhs = rhs
+		rhs = tmp
+		op = flipCmpOp(op)
+	}
+	// Constant arithmetic check
+	if lhs.Kind == AtomConst && rhs.Kind == AtomConst {
+		if op == syntax.TKLss {
+			return lhs.Val < rhs.Val
+		}
+		if op == syntax.TKLeq {
+			return lhs.Val <= rhs.Val
+		}
+		if op == syntax.TKEql {
+			return lhs.Val == rhs.Val
+		}
+		if op == syntax.TKNeq {
+			return lhs.Val != rhs.Val
+		}
+	}
+	// Reflexivity
+	if atomEq(lhs, rhs) {
+		return op == syntax.TKLeq || op == syntax.TKEql
+	}
+	// Unsigned non-negativity: 0 <= u
+	if op == syntax.TKLeq && lhs.Kind == AtomConst && lhs.Val == 0 && isAtomUnsigned(rhs) {
+		return true
+	}
+	// Direct match in active fact set (with weakening: < implies <= and !=; == implies <= in both directions)
+	nf := c.nFacts
+	for i := u32(0); i < nf; i++ {
+		f := c.facts[i]
+		if atomEq(f.lhs, lhs) && atomEq(f.rhs, rhs) {
+			if f.Op == op {
+				return true
+			}
+			if f.Op == syntax.TKLss && (op == syntax.TKLeq || op == syntax.TKNeq) {
+				return true
+			}
+			if f.Op == syntax.TKEql && op == syntax.TKLeq {
+				return true
+			}
+		}
+		if f.Op == syntax.TKEql && atomEq(f.lhs, rhs) && atomEq(f.rhs, lhs) {
+			if op == syntax.TKEql || op == syntax.TKLeq {
+				return true
+			}
+		}
+		if f.Op == syntax.TKNeq && op == syntax.TKNeq && atomEq(f.lhs, rhs) && atomEq(f.rhs, lhs) {
+			return true
+		}
+		// 0 < x (or C <= x with C >= 1) implies x != 0 (and 0 != x)!
+		if op == syntax.TKNeq && ((lhs.Kind == AtomConst && lhs.Val == 0) || (rhs.Kind == AtomConst && rhs.Val == 0)) {
+			target := lhs
+			if lhs.Kind == AtomConst && lhs.Val == 0 {
+				target = rhs
+			}
+			if atomEq(f.rhs, target) && f.lhs.Kind == AtomConst {
+				if f.Op == syntax.TKLss && f.lhs.Val >= 0 {
+					return true
+				}
+				if (f.Op == syntax.TKLeq || f.Op == syntax.TKEql) && f.lhs.Val > 0 {
+					return true
+				}
+			}
+			if atomEq(f.lhs, target) && f.rhs.Kind == AtomConst {
+				if f.Op == syntax.TKEql && f.rhs.Val > 0 {
+					return true
+				}
+			}
+		}
+		// Constant tightening: lhs < C1 and C1 <= C2 => lhs < C2
+		if op == syntax.TKLss && rhs.Kind == AtomConst && f.rhs.Kind == AtomConst && atomEq(f.lhs, lhs) {
+			if f.Op == syntax.TKLss && f.rhs.Val <= rhs.Val {
+				return true
+			}
+			if (f.Op == syntax.TKLeq || f.Op == syntax.TKEql) && f.rhs.Val < rhs.Val {
+				return true
+			}
+		}
+		if op == syntax.TKLss && lhs.Kind == AtomConst && f.lhs.Kind == AtomConst && atomEq(f.rhs, rhs) {
+			if f.Op == syntax.TKLss && lhs.Val <= f.lhs.Val {
+				return true
+			}
+			if (f.Op == syntax.TKLeq || f.Op == syntax.TKEql) && lhs.Val < f.lhs.Val {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Checker) proveRel(lhs FactAtom, op u8, rhs FactAtom) bool decreases(MaxProveDepth - proveDepth) {
+	if op == syntax.TKGtr || op == syntax.TKGeq {
+		tmp := lhs
+		lhs = rhs
+		rhs = tmp
+		op = flipCmpOp(op)
+	}
+	if c.proveDirect(lhs, op, rhs) {
+		return true
+	}
+	// 1-hop transitivity over active facts:
+	//   lhs < m && m <= rhs  => lhs < rhs
+	//   lhs <= m && m < rhs  => lhs < rhs
+	//   lhs <= m && m <= rhs => lhs <= rhs
+	//   lhs == m && m op rhs => lhs op rhs
+	nf := c.nFacts
+	for i := u32(0); i < nf; i++ {
+		f := c.facts[i]
+		if op == syntax.TKLss {
+			if atomEq(f.lhs, lhs) && f.Op == syntax.TKLss && c.proveDirect(f.rhs, syntax.TKLeq, rhs) {
+				return true
+			}
+			if atomEq(f.lhs, lhs) && (f.Op == syntax.TKLeq || f.Op == syntax.TKEql) && c.proveDirect(f.rhs, syntax.TKLss, rhs) {
+				return true
+			}
+			if atomEq(f.rhs, rhs) && f.Op == syntax.TKLss && c.proveDirect(lhs, syntax.TKLeq, f.lhs) {
+				return true
+			}
+			if atomEq(f.rhs, rhs) && (f.Op == syntax.TKLeq || f.Op == syntax.TKEql) && c.proveDirect(lhs, syntax.TKLss, f.lhs) {
+				return true
+			}
+			if f.Op == syntax.TKEql && atomEq(f.rhs, lhs) && c.proveDirect(f.lhs, syntax.TKLss, rhs) {
+				return true
+			}
+			if f.Op == syntax.TKEql && atomEq(f.lhs, rhs) && c.proveDirect(lhs, syntax.TKLss, f.rhs) {
+				return true
+			}
+		} else if op == syntax.TKLeq {
+			if atomEq(f.lhs, lhs) && (f.Op == syntax.TKLss || f.Op == syntax.TKLeq || f.Op == syntax.TKEql) && c.proveDirect(f.rhs, syntax.TKLeq, rhs) {
+				return true
+			}
+			if f.Op == syntax.TKEql && atomEq(f.rhs, lhs) && c.proveDirect(f.lhs, syntax.TKLeq, rhs) {
+				return true
+			}
+		} else if op == syntax.TKEql {
+			if f.Op == syntax.TKEql && atomEq(f.lhs, lhs) && c.proveDirect(f.rhs, syntax.TKEql, rhs) {
+				return true
+			}
+			if f.Op == syntax.TKEql && atomEq(f.rhs, lhs) && c.proveDirect(f.lhs, syntax.TKEql, rhs) {
+				return true
+			}
+		} else if op == syntax.TKNeq {
+			if f.Op == syntax.TKEql && atomEq(f.lhs, lhs) && c.proveDirect(f.rhs, syntax.TKNeq, rhs) {
+				return true
+			}
+			if f.Op == syntax.TKEql && atomEq(f.rhs, lhs) && c.proveDirect(f.lhs, syntax.TKNeq, rhs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkDivisorNonZeroProven checks whether integer divisor `rhsExpr` is statically proven != 0!
+func (c *Checker) checkDivisorNonZeroProven(rhsExpr u32) bool decreases(MaxProveDepth - proveDepth) {
+	if rhsExpr == 0 {
+		return false
+	}
+	if types.NodeVal[rhsExpr] != 0 && Vals[types.NodeVal[rhsExpr]].Kind == VKInt {
+		return Vals[types.NodeVal[rhsExpr]].U64Val != 0
+	}
+	n := syntax.Nodes[rhsExpr]
+	if n.Kind == syntax.NKCall && types.NodeCall[rhsExpr] != 0 && types.Calls[types.NodeCall[rhsExpr]].Kind == types.CKConv && n.C == 1 {
+		return c.checkDivisorNonZeroProven(syntax.ListPool[n.B])
+	}
+	if n.Kind == syntax.NKBinary {
+		if n.Op == syntax.TKAdd {
+			if types.NodeVal[n.B] != 0 && Vals[types.NodeVal[n.B]].Kind == VKInt && Vals[types.NodeVal[n.B]].Flags == 0 && Vals[types.NodeVal[n.B]].U64Val > 0 && types.IsUnsignedInt(types.NodeType[n.A]) {
+				return true
+			}
+			if types.NodeVal[n.A] != 0 && Vals[types.NodeVal[n.A]].Kind == VKInt && Vals[types.NodeVal[n.A]].Flags == 0 && Vals[types.NodeVal[n.A]].U64Val > 0 && types.IsUnsignedInt(types.NodeType[n.B]) {
+				return true
+			}
+		}
+		if n.Op == syntax.TKOr {
+			if types.NodeVal[n.B] != 0 && Vals[types.NodeVal[n.B]].Kind == VKInt && Vals[types.NodeVal[n.B]].U64Val != 0 {
+				return true
+			}
+			if types.NodeVal[n.A] != 0 && Vals[types.NodeVal[n.A]].Kind == VKInt && Vals[types.NodeVal[n.A]].U64Val != 0 {
+				return true
+			}
+		}
+	}
+	ra := c.atomFromExpr(rhsExpr)
+	if ra.Kind == AtomConst {
+		return ra.Val != 0
+	}
+	if ra.Kind == AtomDim {
+		if types.DimExprs[ra.sym].Kind == types.DimConst {
+			return types.DimExprs[ra.sym].Val != 0
+		}
+		return true
+	}
+	if ra.Kind == AtomNone {
+		return false
+	}
+	zero := FactAtom{Kind: AtomConst, Val: 0}
+	return c.proveRel(ra, syntax.TKNeq, zero) || c.proveRel(zero, syntax.TKLss, ra)
+}
+
+// checkIndexBoundsProven checks whether `base[idx]` is statically proven in-bounds!
+func (c *Checker) checkIndexBoundsProven(baseExpr u32, baseTy u32, idxExpr u32) bool decreases(MaxProveDepth - proveDepth) {
+	idxAtom := c.atomFromExpr(idxExpr)
+	if idxAtom.Kind == AtomNone {
+		return false
+	}
+	if !c.proveRel(FactAtom{Kind: AtomConst, Val: 0}, syntax.TKLeq, idxAtom) {
+		return false
+	}
+	u := types.Under(baseTy)
+	var boundAtom FactAtom
+	if types.Types[u].Kind == types.TKindArray || (types.Types[u].Kind == types.TKindPtr && types.Types[types.Under(types.Types[u].A)].Kind == types.TKindArray) {
+		boundAtom = atomFromArrayType(baseTy)
+	} else if types.Types[u].Kind == types.TKindSlice && syntax.Nodes[baseExpr].Kind == syntax.NKIdent && types.NodeSym[baseExpr] != 0 {
+		boundAtom = FactAtom{Kind: AtomLen, sym: types.NodeSym[baseExpr]}
+	}
+	if boundAtom.Kind == AtomNone {
+		return false
+	}
+	return c.proveRel(idxAtom, syntax.TKLss, boundAtom)
+}
+
+// substWhereAtom evaluates a callee's `where` clause atom by substituting
+// callee parameter names with call arguments and callee const type params with targs!
+func (c *Checker) substWhereAtom(en u32, callNode u32, fnDecl u32, tpSyms []u32, targs []u32) FactAtom decreases(MaxProveDepth - proveDepth) {
+	if en == 0 {
+		return FactAtom{}
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return FactAtom{Kind: AtomConst, Val: syntax.U64Pool[n.B]}
+	}
+	if n.Kind == syntax.NKIdent {
+		// 1. Check callee's const type parameters
+		nTP := len(tpSyms)
+		if len(targs) < nTP {
+			nTP = len(targs)
+		}
+		for i := usize(0); i < nTP; i++ {
+			if types.Syms[tpSyms[i]].NameStr == n.A {
+				ta := types.Types[targs[i]]
+				if ta.Kind == types.TKindConstArg {
+					if ta.A != 0 {
+						return FactAtom{Kind: AtomDim, sym: ta.A}
+					}
+					return FactAtom{Kind: AtomConst, Val: ta.LenVal}
+				}
+				if ta.Kind == types.TKindTypeParam {
+					return FactAtom{Kind: AtomDim, sym: types.MakeDimParam(ta.A)}
+				}
+			}
+		}
+		// 2. Check callee's parameter names -> map to caller's argument expression!
+		sn := syntax.Nodes[syntax.Nodes[fnDecl].C]
+		cn := syntax.Nodes[callNode]
+		nP := sn.D
+		if cn.C < nP {
+			nP = cn.C
+		}
+		for i := u32(0); i < nP; i++ {
+			pn := syntax.ListPool[sn.C+i]
+			if syntax.Nodes[pn].A == n.A {
+				return c.atomFromExpr(syntax.ListPool[cn.B+i])
+			}
+		}
+		// 3. Package-level const
+		sym := lookupPkgOrUniverse(types.Syms[types.NodeSym[fnDecl]].PkgID, n.A)
+		if sym != 0 && types.Syms[sym].Kind == types.SymConst && types.Syms[sym].ValID != 0 && Vals[types.Syms[sym].ValID].Kind == VKInt {
+			return FactAtom{Kind: AtomConst, Val: Vals[types.Syms[sym].ValID].U64Val}
+		}
+		return FactAtom{}
+	}
+	if n.Kind == syntax.NKCall && syntax.Nodes[n.A].Kind == syntax.NKIdent && n.C == 1 {
+		if pool.SliceEq(pool.StrSlice(syntax.Nodes[n.A].A), strBytes("len")) {
+			inner := syntax.ListPool[n.B]
+			if syntax.Nodes[inner].Kind == syntax.NKIdent {
+				sn := syntax.Nodes[syntax.Nodes[fnDecl].C]
+				cn := syntax.Nodes[callNode]
+				nP := sn.D
+				if cn.C < nP {
+					nP = cn.C
+				}
+				for i := u32(0); i < nP; i++ {
+					pn := syntax.ListPool[sn.C+i]
+					if syntax.Nodes[pn].A == syntax.Nodes[inner].A {
+						arg := syntax.ListPool[cn.B+i]
+						at := types.NodeType[arg]
+						if at != 0 {
+							au := types.Under(at)
+							if types.Types[au].Kind == types.TKindArray || (types.Types[au].Kind == types.TKindPtr && types.Types[types.Under(types.Types[au].A)].Kind == types.TKindArray) {
+								return atomFromArrayType(at)
+							}
+							if types.Types[au].Kind == types.TKindSlice && syntax.Nodes[arg].Kind == syntax.NKIdent && types.NodeSym[arg] != 0 {
+								return FactAtom{Kind: AtomLen, sym: types.NodeSym[arg]}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if n.Kind == syntax.NKBinary && (n.Op == syntax.TKAdd || n.Op == syntax.TKSub || n.Op == syntax.TKMul) {
+		la := c.substWhereAtom(n.A, callNode, fnDecl, tpSyms, targs)
+		ra := c.substWhereAtom(n.B, callNode, fnDecl, tpSyms, targs)
+		if la.Kind == AtomConst && ra.Kind == AtomConst {
+			if n.Op == syntax.TKAdd {
+				return FactAtom{Kind: AtomConst, Val: la.Val + ra.Val}
+			}
+			if n.Op == syntax.TKSub && la.Val >= ra.Val {
+				return FactAtom{Kind: AtomConst, Val: la.Val - ra.Val}
+			}
+			if n.Op == syntax.TKMul {
+				return FactAtom{Kind: AtomConst, Val: la.Val * ra.Val}
+			}
+		}
+		var ld u32 = 0
+		if la.Kind == AtomConst {
+			ld = types.MakeDimConst(la.Val)
+		} else if la.Kind == AtomDim {
+			ld = la.sym
+		}
+		var rd u32 = 0
+		if ra.Kind == AtomConst {
+			rd = types.MakeDimConst(ra.Val)
+		} else if ra.Kind == AtomDim {
+			rd = ra.sym
+		}
+		if ld != 0 && rd != 0 {
+			var res u32 = 0
+			if n.Op == syntax.TKAdd {
+				res = types.MakeDimAdd(ld, rd)
+			} else if n.Op == syntax.TKSub {
+				res = types.MakeDimSub(ld, rd)
+			} else {
+				res = types.MakeDimMul(ld, rd)
+			}
+			if types.DimExprs[res].Kind == types.DimConst {
+				return FactAtom{Kind: AtomConst, Val: types.DimExprs[res].Val}
+			}
+			return FactAtom{Kind: AtomDim, sym: res}
+		}
+	}
+	return FactAtom{}
+}
+
+func (c *Checker) proveWhereClauseAtCall(whNode u32, callNode u32, fnDecl u32, tpSyms []u32, targs []u32) bool decreases(MaxProveDepth - proveDepth) {
+	if whNode == 0 {
+		return true
+	}
+	n := syntax.Nodes[whNode]
+	if n.Kind == syntax.NKBinary && n.Op == syntax.TKLAnd {
+		return c.proveWhereClauseAtCall(n.A, callNode, fnDecl, tpSyms, targs) &&
+		c.proveWhereClauseAtCall(n.B, callNode, fnDecl, tpSyms, targs)
+	}
+	if n.Kind == syntax.NKBinary && (n.Op == syntax.TKLss || n.Op == syntax.TKLeq || n.Op == syntax.TKGtr || n.Op == syntax.TKGeq || n.Op == syntax.TKEql || n.Op == syntax.TKNeq) {
+		la := c.substWhereAtom(n.A, callNode, fnDecl, tpSyms, targs)
+		ra := c.substWhereAtom(n.B, callNode, fnDecl, tpSyms, targs)
+		return c.proveRel(la, n.Op, ra)
+	}
+	return false
+}
+
+// isConstLValue reports whether assigning to lvalue `en` would mutate through a `const []T` or `const *T` view.
+func isConstLValue(en u32) bool decreases(MaxProveDepth - proveDepth) {
+	if en == 0 {
+		return false
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIndex {
+		if types.IsConstView(types.NodeType[n.A]) {
+			return true
+		}
+		return isConstLValue(n.A)
+	}
+	if n.Kind == syntax.NKUnary && n.Op == syntax.TKMul {
+		return types.IsConstView(types.NodeType[n.A])
+	}
+	if n.Kind == syntax.NKSelector {
+		if (types.NodeFlags[en] & types.NFIndirect) != 0 {
+			return types.IsConstView(types.NodeType[n.A])
+		}
+		return isConstLValue(n.A)
+	}
+	return false
+}
+
+// proveStaticUpperBound proves a compile-time constant upper bound `K` for `en`
+// (`en <= K`) from either a compile-time constant or active linear flow facts
+// (e.g. `if n > Max { n = Max }`, `if n > Max { return }`, `if n <= Max { ... }`,
+// `where n <= Max`). Used to enforce bounded scope capacities (E3014) and feed
+// exact worst-case bounds into `finc mem`.
+func (c *Checker) proveStaticUpperBound(en u32) (u64, bool) decreases(MaxProveDepth - proveDepth) {
+	if en == 0 {
+		return 0, false
+	}
+	if v, ok := MemConstU64(en); ok {
+		return v, true
+	}
+	atom := c.atomFromExpr(en)
+	if atom.Kind == AtomNone {
+		return 0, false
+	}
+	if atom.Kind == AtomConst {
+		return atom.Val, true
+	}
+	found := false
+	var best u64 = 0
+	nf := c.nFacts
+	for i := u32(0); i < nf; i++ {
+		f := c.facts[i]
+		var cand u64 = 0
+		ok := false
+		if atomEq(f.lhs, atom) && f.rhs.Kind == AtomConst {
+			if f.Op == syntax.TKLeq || f.Op == syntax.TKEql {
+				cand = f.rhs.Val
+				ok = true
+			} else if f.Op == syntax.TKLss {
+				if f.rhs.Val > 0 {
+					cand = f.rhs.Val - 1
+				} else {
+					cand = 0
+				}
+				ok = true
+			}
+		} else if atomEq(f.rhs, atom) && f.lhs.Kind == AtomConst {
+			if f.Op == syntax.TKEql {
+				cand = f.lhs.Val
+				ok = true
+			}
+		}
+		if ok && (!found || cand < best) {
+			best = cand
+			found = true
+		}
+	}
+	return best, found
+}
+
+// pushClampFact recognizes the Go/FinCore clamp idiom:
+//   `if x > C { x = C }` or `if x >= C { x = C }` (with no else)
+// and records `x <= C` in the active fact set after the `if` statement.
+func (c *Checker) pushClampFact(condNode u32, blockNode u32) decreases(MaxProveDepth - proveDepth) {
+	if condNode == 0 || blockNode == 0 {
+		return
+	}
+	cn := syntax.Nodes[condNode]
+	if cn.Kind != syntax.NKBinary || (cn.Op != syntax.TKGtr && cn.Op != syntax.TKGeq) {
+		return
+	}
+	la := c.atomFromExpr(cn.A)
+	ra := c.atomFromExpr(cn.B)
+	if la.Kind != AtomVar || ra.Kind != AtomConst {
+		return
+	}
+	bn := syntax.Nodes[blockNode]
+	if bn.Kind != syntax.NKBlock || bn.B != 1 {
+		return
+	}
+	st := syntax.Nodes[syntax.ListPool[bn.A]]
+	if st.Kind != syntax.NKAssign || st.Op != syntax.TKAssign || st.B != 1 || st.D != 1 {
+		return
+	}
+	lhsNode := syntax.ListPool[st.A]
+	rhsNode := syntax.ListPool[st.C]
+	if syntax.Nodes[lhsNode].Kind != syntax.NKIdent || types.NodeSym[lhsNode] != la.sym {
+		return
+	}
+	if rv, ok := MemConstU64(rhsNode); ok && rv <= ra.Val {
+		c.pushFact(la, syntax.TKLeq, ra)
+	}
+}
+
+func MemConstU64(en u32) (u64, bool) {
+	if en == 0 {
+		return 0, false
+	}
+	if types.NodeVal[en] != 0 && Vals[types.NodeVal[en]].Kind == VKInt && Vals[types.NodeVal[en]].Flags == 0 {
+		return Vals[types.NodeVal[en]].U64Val, true
+	}
+	if syntax.Nodes[en].Kind == syntax.NKIntLit {
+		return syntax.U64Pool[syntax.Nodes[en].B], true
+	}
+	if syntax.NodeBoundCap[en] > 0 {
+		return syntax.NodeBoundCap[en], true
+	}
+	return 0, false
+}

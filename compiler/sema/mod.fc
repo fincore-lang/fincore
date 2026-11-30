@@ -1,0 +1,723 @@
+package sema with FS, Env
+
+import (
+	"std/crypto/sha256"
+	"std/encoding/hex"
+	"finc/pool"
+)
+
+// FinCore module manifest (`finc.mod`), lockfile (`finc.lock` SHA-256),
+// import resolver, `finc init`, and `finc get`.
+// Uses FinCore's own std/crypto/sha256 and std/encoding/hex (zero libc, zero GC).
+
+const (
+	MaxModDeps     = 64
+	MaxModLinks    = 32
+	MaxModFileSize = 32 * 1024
+)
+
+type ModDep struct {
+	PrefixStr u32 // import prefix, e.g. "shared" or "github.com/rosenk/finc-vulkan"
+	DirStr    u32 // local directory path OR remote version/ref (e.g. "v0.1.0", "main")
+	IsReplace bool
+	IsRemote  bool
+}
+
+var modLoaded bool
+var modNameStr u32
+var modRootBuf [512]byte
+var modRootLen usize
+var modCacheBuf [512]byte
+var modCacheLen usize
+var modLastResolveRemote bool
+var ModDeps [MaxModDeps]ModDep
+var ModDepCount u32
+var ModLinks [MaxModLinks]u32
+var ModLinkCount u32
+var CliLinkBuf [MaxModLinks][64]byte
+var CliLinkLen [MaxModLinks]usize
+var CliLinkCount u32
+var ModFileBuf [MaxModFileSize]byte
+var DepModFileBuf [MaxModFileSize]byte
+var ModOutBuf [MaxModFileSize]byte
+var LockFileBuf [MaxModFileSize]byte
+var lockHashBuf [262144]byte
+var modLockErr bool
+var modLockErrMsg [256]byte
+var modLockErrLen usize
+
+func ModInit() {
+	modLoaded = false
+	modNameStr = 0
+	modRootLen = 0
+	modLastResolveRemote = false
+	ModDepCount = 0
+	ModLinkCount = 0
+	modLockErr = false
+	modLockErrLen = 0
+}
+
+func ModInitCache(env Env) {
+	modCacheLen = 0
+	if mc, ok := env.GetEnv("FINC_MOD_CACHE"); ok && len(mc) > 0 && len(mc) < len(modCacheBuf) {
+		modCacheLen = copy(modCacheBuf[:], strBytes(mc))
+		return
+	}
+	if home, ok := env.GetEnv("HOME"); ok && len(home) > 0 && len(home)+16 < len(modCacheBuf) {
+		p := pool.BufAppendStr(modCacheBuf[:], 0, home)
+		if p > 0 && modCacheBuf[p-1] != '/' {
+			p = pool.BufAppendByte(modCacheBuf[:], p, '/')
+		}
+		modCacheLen = pool.BufAppendStr(modCacheBuf[:], p, ".finc/pkg/mod")
+		return
+	}
+	modCacheLen = pool.BufAppendStr(modCacheBuf[:], 0, "/tmp/.finc/pkg/mod")
+}
+
+func isLocalModTarget(target []byte) bool {
+	if len(target) == 0 {
+		return false
+	}
+	return target[0] == '.' || target[0] == '/'
+}
+
+func HasModDepPrefix(prefix u32, isReplace bool) bool {
+	dc := ModDepCount
+	for i := u32(0); i < dc; i++ {
+		if ModDeps[i].PrefixStr == prefix && ModDeps[i].IsReplace == isReplace {
+			return true
+		}
+	}
+	return false
+}
+
+func addModLink(lib []byte) {
+	if ModLinkCount >= MaxModLinks || len(lib) == 0 {
+		return
+	}
+	sid := pool.InternBytes(lib)
+	lc := ModLinkCount
+	for i := u32(0); i < lc; i++ {
+		if ModLinks[i] == sid {
+			return
+		}
+	}
+	ModLinks[ModLinkCount] = sid
+	ModLinkCount++
+}
+
+func isModSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r'
+}
+
+func TrimModLine(b []byte) []byte {
+	// Strip // or # comments
+	end := len(b)
+	for i := usize(0); i < len(b); i++ {
+		if b[i] == '#' {
+			end = i
+			break
+		}
+		if b[i] == '/' && i+1 < len(b) && b[i+1] == '/' {
+			end = i
+			break
+		}
+	}
+	lo := usize(0)
+	hi := end
+	for step := usize(0); step < end; step++ {
+		if lo < hi && isModSpace(b[lo]) {
+			lo++
+		} else {
+			break
+		}
+	}
+	for step := usize(0); step < end; step++ {
+		if hi > lo && isModSpace(b[hi-1]) {
+			hi--
+		} else {
+			break
+		}
+	}
+	return b[lo:hi]
+}
+
+// nextModToken splits the first whitespace-delimited token from s.
+// Returns (tokStart, tokEnd, nextPos).
+func NextModToken(s []byte, start usize) (usize, usize, usize) {
+	n := len(s)
+	p := start
+	for step := usize(0); step < n; step++ {
+		if p < n && isModSpace(s[p]) {
+			p++
+		} else {
+			break
+		}
+	}
+	ts := p
+	for step := usize(0); step < n; step++ {
+		if p < n && !isModSpace(s[p]) {
+			p++
+		} else {
+			break
+		}
+	}
+	return ts, p, p
+}
+
+func AddModDep(prefix []byte, dir []byte, isReplace bool) {
+	if ModDepCount >= MaxModDeps || len(prefix) == 0 || len(dir) == 0 {
+		return
+	}
+	pid := pool.InternBytes(prefix)
+	if HasModDepPrefix(pid, isReplace) {
+		return
+	}
+	remote := false
+	if !isReplace && !isLocalModTarget(dir) {
+		remote = true
+	}
+	ModDeps[ModDepCount] = ModDep{
+		PrefixStr: pid,
+		DirStr:    pool.InternBytes(dir),
+		IsReplace: isReplace,
+		IsRemote:  remote,
+	}
+	ModDepCount++
+}
+
+func parseModFileInner(data []byte, isRoot bool) {
+	inRequire := false
+	inReplace := false
+	pos := usize(0)
+	n := len(data)
+	for step := usize(0); step < n+1; step++ {
+		if pos >= n {
+			break
+		}
+		lineEnd := n
+		for j := pos; j < n; j++ {
+			if data[j] == '\n' {
+				lineEnd = j
+				break
+			}
+		}
+		line := TrimModLine(data[pos:lineEnd])
+		pos = lineEnd + 1
+		if len(line) == 0 {
+			continue
+		}
+		if len(line) == 1 && line[0] == ')' {
+			inRequire = false
+			inReplace = false
+			continue
+		}
+		t0s, t0e, p1 := NextModToken(line, 0)
+		tok0 := line[t0s:t0e]
+		t1s, t1e, p2 := NextModToken(line, p1)
+		tok1 := line[t1s:t1e]
+		t2s, t2e, _ := NextModToken(line, p2)
+		tok2 := line[t2s:t2e]
+
+		if inRequire {
+			if len(tok0) > 0 && len(tok1) > 0 {
+				if isRoot || !isLocalModTarget(tok1) {
+					AddModDep(tok0, tok1, false)
+				}
+			}
+			continue
+		}
+		if inReplace {
+			if isRoot {
+				if len(tok0) > 0 && pool.SliceEq(tok1, strBytes("=>")) && len(tok2) > 0 {
+					AddModDep(tok0, tok2, true)
+				} else if len(tok0) > 0 && len(tok1) > 0 {
+					AddModDep(tok0, tok1, true)
+				}
+			}
+			continue
+		}
+
+		if pool.SliceEq(tok0, strBytes("module")) {
+			if isRoot && len(tok1) > 0 {
+				modNameStr = pool.InternBytes(tok1)
+			}
+		} else if pool.SliceEq(tok0, strBytes("link")) {
+			if len(tok1) > 0 {
+				addModLink(tok1)
+			}
+		} else if pool.SliceEq(tok0, strBytes("require")) {
+			if len(tok1) == 1 && tok1[0] == '(' {
+				inRequire = true
+			} else if len(tok1) > 0 && len(tok2) > 0 {
+				if isRoot || !isLocalModTarget(tok2) {
+					AddModDep(tok1, tok2, false)
+				}
+			}
+		} else if pool.SliceEq(tok0, strBytes("replace")) {
+			if len(tok1) == 1 && tok1[0] == '(' {
+				inReplace = true
+			} else if isRoot && len(tok1) > 0 {
+				t3s, t3e, _ := NextModToken(line, t2e)
+				tok3 := line[t3s:t3e]
+				if pool.SliceEq(tok2, strBytes("=>")) && len(tok3) > 0 {
+					AddModDep(tok1, tok3, true)
+				} else if len(tok2) > 0 {
+					AddModDep(tok1, tok2, true)
+				}
+			}
+		}
+	}
+}
+
+func ParseModFile(data []byte) {
+	parseModFileInner(data, true)
+}
+
+func ParseDepModFile(data []byte) {
+	parseModFileInner(data, false)
+}
+
+func BuildRemoteModDir(dst []byte, modPath []byte, ver []byte, suffix []byte) usize {
+	pos := pool.BufAppend(dst, 0, modCacheBuf[:modCacheLen])
+	if pos > 0 && dst[pos-1] != '/' {
+		pos = pool.BufAppendByte(dst, pos, '/')
+	}
+	pos = pool.BufAppend(dst, pos, modPath)
+	pos = pool.BufAppendByte(dst, pos, '@')
+	pos = pool.BufAppend(dst, pos, ver)
+	if len(suffix) > 0 {
+		pos = pool.BufAppendByte(dst, pos, '/')
+		pos = pool.BufAppend(dst, pos, suffix)
+	}
+	return pos
+}
+
+func ResolveDepRootDir(dst []byte, dep ModDep) usize {
+	var empty [0]byte
+	if dep.IsRemote {
+		return BuildRemoteModDir(dst, pool.StrSlice(dep.PrefixStr), pool.StrSlice(dep.DirStr), empty[:])
+	}
+	return joinModPath(dst, modRootBuf[:modRootLen], pool.StrSlice(dep.DirStr), empty[:])
+}
+
+// hashModuleDir computes a deterministic SHA-256 digest of a module's finc.mod
+// and sorted .fc source files, formatted as "sha256:<64 hex chars>".
+func HashModuleDir(fs FS, dir []byte, out []byte) (usize, bool) {
+	if len(out) < 71 {
+		return 0, false
+	}
+	h := sha256.New()
+	var fp [512]byte
+
+	// Hash finc.mod if present
+	p := pool.BufAppend(fp[:], 0, dir)
+	if p > 0 && fp[p-1] != '/' {
+		p = pool.BufAppendByte(fp[:], p, '/')
+	}
+	p = pool.BufAppendStr(fp[:], p, "finc.mod")
+	if !fs.IsDir(bytesToStr(fp[:p])) {
+		if n, err := fs.ReadFileInto(bytesToStr(fp[:p]), lockHashBuf[:]); err == nil {
+			h.Write(strView("finc.mod\n"))
+			h.Write(lockHashBuf[:n])
+			h.Write(strView("\x00"))
+		}
+	}
+
+	// Hash sorted .fc source files in module root
+	var names [64]string
+	nf, lerr := fs.ListSourceFiles(bytesToStr(dir), names[:])
+	if lerr != nil {
+		return 0, false
+	}
+	for i := usize(0); i < nf; i++ {
+		p2 := pool.BufAppend(fp[:], 0, dir)
+		if p2 > 0 && fp[p2-1] != '/' {
+			p2 = pool.BufAppendByte(fp[:], p2, '/')
+		}
+		p2 = pool.BufAppendStr(fp[:], p2, names[i])
+		n, rerr := fs.ReadFileInto(bytesToStr(fp[:p2]), lockHashBuf[:])
+		if rerr != nil {
+			return 0, false
+		}
+		h.Write(strView(names[i]))
+		h.Write(strView("\n"))
+		h.Write(lockHashBuf[:n])
+		h.Write(strView("\x00"))
+	}
+
+	sum := h.Sum()
+	pos := pool.BufAppendStr(out, 0, "sha256:")
+	hn, herr := hex.Encode(out[pos:], sum[:])
+	if herr != nil {
+		return 0, false
+	}
+	return pos + hn, true
+}
+
+// forEachModLine invokes fn(rawLine, hasNewline) for each line in data (zero-heap scoped closure).
+func forEachModLine(data []byte, fn func([]byte, bool)) {
+	pos := usize(0)
+	n := len(data)
+	for step := usize(0); step < n+1; step++ {
+		if pos >= n {
+			break
+		}
+		lineEnd := n
+		for j := pos; j < n; j++ {
+			if data[j] == '\n' {
+				lineEnd = j
+				break
+			}
+		}
+		fn(data[pos:lineEnd], lineEnd < n)
+		pos = lineEnd + 1
+	}
+}
+
+func LookupLockHash(lockData []byte, modPath []byte, ver []byte, dst []byte) (usize, bool) {
+	var outLen usize = 0
+	found := false
+	forEachModLine(lockData, |raw, _| {
+		if found {
+			return
+		}
+		line := TrimModLine(raw)
+		if len(line) == 0 {
+			return
+		}
+		t0s, t0e, p1 := NextModToken(line, 0)
+		tok0 := line[t0s:t0e]
+		t1s, t1e, p2 := NextModToken(line, p1)
+		tok1 := line[t1s:t1e]
+		t2s, t2e, _ := NextModToken(line, p2)
+		tok2 := line[t2s:t2e]
+		if pool.SliceEq(tok0, modPath) && pool.SliceEq(tok1, ver) && len(tok2) > 0 && len(tok2) <= len(dst) {
+			outLen = copy(dst, tok2)
+			found = true
+		}
+	})
+	return outLen, found
+}
+
+func UpsertLockEntry(fs FS, modPath []byte, ver []byte, hashStr []byte) error {
+	var data []byte
+	n, err := fs.ReadFileInto("finc.lock", LockFileBuf[:])
+	if err == nil {
+		data = LockFileBuf[:n]
+	}
+	outPos := usize(0)
+	if len(data) == 0 {
+		outPos = pool.BufAppendStr(ModOutBuf[:], outPos, "# FinCore module lockfile (SHA-256) — generated by finc get\n")
+	}
+	pos := usize(0)
+	dn := len(data)
+	updated := false
+	for step := usize(0); step < dn; step++ {
+		if pos >= dn {
+			break
+		}
+		lineEnd := dn
+		for j := pos; j < dn; j++ {
+			if data[j] == '\n' {
+				lineEnd = j
+				break
+			}
+		}
+		rawLine := data[pos:lineEnd]
+		hasNL := lineEnd < dn
+		pos = lineEnd + 1
+		trimmed := TrimModLine(rawLine)
+		t0s, t0e, _ := NextModToken(trimmed, 0)
+		tok0 := trimmed[t0s:t0e]
+		if len(tok0) > 0 && pool.SliceEq(tok0, modPath) {
+			outPos = pool.BufAppend(ModOutBuf[:], outPos, modPath)
+			outPos = pool.BufAppendByte(ModOutBuf[:], outPos, ' ')
+			outPos = pool.BufAppend(ModOutBuf[:], outPos, ver)
+			outPos = pool.BufAppendByte(ModOutBuf[:], outPos, ' ')
+			outPos = pool.BufAppend(ModOutBuf[:], outPos, hashStr)
+			outPos = pool.BufAppendByte(ModOutBuf[:], outPos, '\n')
+			updated = true
+			continue
+		}
+		outPos = pool.BufAppend(ModOutBuf[:], outPos, rawLine)
+		if hasNL {
+			outPos = pool.BufAppendByte(ModOutBuf[:], outPos, '\n')
+		}
+	}
+	if !updated {
+		if outPos > 0 && ModOutBuf[outPos-1] != '\n' {
+			outPos = pool.BufAppendByte(ModOutBuf[:], outPos, '\n')
+		}
+		outPos = pool.BufAppend(ModOutBuf[:], outPos, modPath)
+		outPos = pool.BufAppendByte(ModOutBuf[:], outPos, ' ')
+		outPos = pool.BufAppend(ModOutBuf[:], outPos, ver)
+		outPos = pool.BufAppendByte(ModOutBuf[:], outPos, ' ')
+		outPos = pool.BufAppend(ModOutBuf[:], outPos, hashStr)
+		outPos = pool.BufAppendByte(ModOutBuf[:], outPos, '\n')
+	}
+	return fs.WriteFile("finc.lock", ModOutBuf[:outPos])
+}
+
+// loadDepModFiles loads `<depDir>/finc.mod` for every active dependency so
+// transitive `link` flags and remote `require`s are picked up automatically,
+// and verifies cached remote modules against `finc.lock` if present.
+func loadDepModFiles(fs FS) {
+	// Load finc.lock from module root if present
+	hasLock := false
+	lockLen := usize(0)
+	var lockPath [512]byte
+	lp := usize(0)
+	if modRootLen > 0 {
+		lp = pool.BufAppend(lockPath[:], 0, modRootBuf[:modRootLen])
+		if lp > 0 && lockPath[lp-1] != '/' {
+			lp = pool.BufAppendByte(lockPath[:], lp, '/')
+		}
+	}
+	lp = pool.BufAppendStr(lockPath[:], lp, "finc.lock")
+	if !fs.IsDir(bytesToStr(lockPath[:lp])) {
+		if ln, lerr := fs.ReadFileInto(bytesToStr(lockPath[:lp]), LockFileBuf[:]); lerr == nil {
+			hasLock = true
+			lockLen = ln
+		}
+	}
+
+	var depDir [512]byte
+	var cand [512]byte
+	var wantHash [96]byte
+	var gotHash [96]byte
+	for i := u32(0); i < MaxModDeps; i++ {
+		if i >= ModDepCount {
+			break
+		}
+		dep := ModDeps[i]
+		if !dep.IsReplace && HasModDepPrefix(dep.PrefixStr, true) {
+			continue
+		}
+		dl := ResolveDepRootDir(depDir[:], dep)
+		if dl == 0 {
+			continue
+		}
+		if hasLock && dep.IsRemote && fs.IsDir(bytesToStr(depDir[:dl])) {
+			mp := pool.StrSlice(dep.PrefixStr)
+			ver := pool.StrSlice(dep.DirStr)
+			if wl, ok := LookupLockHash(LockFileBuf[:lockLen], mp, ver, wantHash[:]); ok {
+				if gl, gok := HashModuleDir(fs, depDir[:dl], gotHash[:]); gok {
+					if !pool.SliceEq(wantHash[:wl], gotHash[:gl]) {
+						modLockErr = true
+						modLockErrLen = formatTo(modLockErrMsg[:], "finc.lock checksum mismatch for %s@%s", mp, ver)
+					}
+				}
+			}
+		}
+		cl := pool.BufAppend(cand[:], 0, depDir[:dl])
+		if cl > 0 && cand[cl-1] != '/' {
+			cl = pool.BufAppendByte(cand[:], cl, '/')
+		}
+		cl = pool.BufAppendStr(cand[:], cl, "finc.mod")
+		if !fs.IsDir(bytesToStr(cand[:cl])) {
+			n, err := fs.ReadFileInto(bytesToStr(cand[:cl]), DepModFileBuf[:])
+			if err == nil {
+				ParseDepModFile(DepModFileBuf[:n])
+			}
+		}
+	}
+}
+
+func ParentDirLen(p []byte, curLen usize) usize {
+	if curLen == 0 {
+		return 0
+	}
+	end := curLen
+	// Strip trailing '/'
+	for step := usize(0); step < curLen; step++ {
+		if end > 1 && p[end-1] == '/' {
+			end--
+		} else {
+			break
+		}
+	}
+	lastSlash := usize(0)
+	found := false
+	for i := usize(0); i < end; i++ {
+		if p[i] == '/' {
+			lastSlash = i
+			found = true
+		}
+	}
+	if !found {
+		return 0
+	}
+	if lastSlash == 0 {
+		return 1 // root "/"
+	}
+	return lastSlash
+}
+
+// loadModuleForTarget walks upward from target's directory looking for `finc.mod`.
+func loadModuleForTarget(fs FS, target []byte) {
+	ModInit()
+	var dir [512]byte
+	dirLen := copy(dir[:], target)
+	if !fs.IsDir(bytesToStr(dir[:dirLen])) {
+		dirLen = ParentDirLen(dir[:], dirLen)
+	} else {
+		// Strip trailing '/'
+		lim := dirLen
+		for step := usize(0); step < lim; step++ {
+			if dirLen > 1 && dir[dirLen-1] == '/' {
+				dirLen--
+			} else {
+				break
+			}
+		}
+	}
+
+	var cand [512]byte
+	for depth := usize(0); depth < 16; depth++ {
+		cl := usize(0)
+		if dirLen > 0 {
+			cl = pool.BufAppend(cand[:], 0, dir[:dirLen])
+			if cand[cl-1] != '/' {
+				cl = pool.BufAppendByte(cand[:], cl, '/')
+			}
+		}
+		cl = pool.BufAppendStr(cand[:], cl, "finc.mod")
+		if !fs.IsDir(bytesToStr(cand[:cl])) {
+			n, err := fs.ReadFileInto(bytesToStr(cand[:cl]), ModFileBuf[:])
+			if err == nil {
+				modLoaded = true
+				modRootLen = copy(modRootBuf[:], dir[:dirLen])
+				ParseModFile(ModFileBuf[:n])
+				loadDepModFiles(fs)
+				return
+			}
+		}
+		if dirLen == 0 || (dirLen == 1 && dir[0] == '/') {
+			return
+		}
+		nextLen := ParentDirLen(dir[:], dirLen)
+		if nextLen == dirLen {
+			return
+		}
+		dirLen = nextLen
+	}
+}
+
+func matchImportPrefix(imp []byte, prefix []byte) (usize, bool) {
+	if len(prefix) == 0 || len(imp) < len(prefix) {
+		return 0, false
+	}
+	for i := usize(0); i < len(prefix); i++ {
+		if imp[i] != prefix[i] {
+			return 0, false
+		}
+	}
+	if len(imp) == len(prefix) {
+		return len(prefix), true
+	}
+	if imp[len(prefix)] == '/' {
+		return len(prefix) + 1, true
+	}
+	return 0, false
+}
+
+func joinModPath(dst []byte, base []byte, sub []byte, suffix []byte) usize {
+	pos := usize(0)
+	if len(sub) > 0 && sub[0] == '/' {
+		pos = pool.BufAppend(dst, pos, sub)
+	} else {
+		if len(base) > 0 {
+			pos = pool.BufAppend(dst, pos, base)
+			if pos > 0 && dst[pos-1] != '/' {
+				pos = pool.BufAppendByte(dst, pos, '/')
+			}
+		}
+		if len(sub) > 0 {
+			// Skip leading "./"
+			s := sub
+			if len(s) >= 2 && s[0] == '.' && s[1] == '/' {
+				s = s[2:]
+			}
+			pos = pool.BufAppend(dst, pos, s)
+		}
+	}
+	if len(suffix) > 0 {
+		if pos > 0 && dst[pos-1] != '/' {
+			pos = pool.BufAppendByte(dst, pos, '/')
+		}
+		pos = pool.BufAppend(dst, pos, suffix)
+	}
+	return pos
+}
+
+// resolveModuleImport resolves an import path using the active `finc.mod`.
+// Returns (outLen, matched).
+func resolveModuleImport(dst []byte, impPath []byte) (usize, bool) {
+	if !modLoaded {
+		return 0, false
+	}
+	// 1. Check replace rules first, then require rules (longest prefix wins).
+	var bestIdx u32 = 0
+	var bestLen usize = 0
+	var bestSuffOff usize = 0
+	foundDep := false
+	dc := ModDepCount
+	for pass := u32(0); pass < 2; pass++ {
+		wantReplace := pass == 0
+		for i := u32(0); i < dc; i++ {
+			if ModDeps[i].IsReplace != wantReplace {
+				continue
+			}
+			pref := pool.StrSlice(ModDeps[i].PrefixStr)
+			if suffOff, ok := matchImportPrefix(impPath, pref); ok {
+				if !foundDep || len(pref) > bestLen {
+					foundDep = true
+					bestIdx = i
+					bestLen = len(pref)
+					bestSuffOff = suffOff
+				}
+			}
+		}
+		if foundDep {
+			break
+		}
+	}
+	if foundDep {
+		dir := pool.StrSlice(ModDeps[bestIdx].DirStr)
+		suff := impPath[bestSuffOff:]
+		if ModDeps[bestIdx].IsRemote {
+			modLastResolveRemote = true
+			return BuildRemoteModDir(dst, pool.StrSlice(ModDeps[bestIdx].PrefixStr), dir, suff), true
+		}
+		modLastResolveRemote = false
+		return joinModPath(dst, modRootBuf[:modRootLen], dir, suff), true
+	}
+
+	// 2. Check current module's own `module <name>` prefix.
+	if modNameStr != 0 {
+		mn := pool.StrSlice(modNameStr)
+		if suffOff, ok := matchImportPrefix(impPath, mn); ok {
+			var empty [0]byte
+			return joinModPath(dst, modRootBuf[:modRootLen], empty[:], impPath[suffOff:]), true
+		}
+	}
+	return 0, false
+}
+
+
+func IsSafeModPath(s []byte) bool {
+	if len(s) == 0 || s[0] == '/' || s[0] == '.' {
+		return false
+	}
+	for i := usize(0); i < len(s); i++ {
+		c := s[i]
+		if c == '\\' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return false
+		}
+		if c == '.' && i+1 < len(s) && s[i+1] == '.' {
+			return false
+		}
+	}
+	return true
+}

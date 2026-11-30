@@ -1,0 +1,349 @@
+package flash with FS, Clock, Env, Stdio, Div
+
+import (
+	"finc/pool"
+	"finc/types"
+	"finc/cmd/build"
+)
+
+// Built-in Zero-Dependency AVR109 / Caterina USB Flasher (`finc flash`).
+// Flashes ATmega32U4 boards (Arduino Micro, RobotDyn Micro, Leonardo) directly
+// over `/dev/ttyACM*` using raw Linux syscalls — ZERO `avrdude`, ZERO `avr-gcc`!
+
+extern "_fc_rt_serial_open" func rtSerialOpen(pathPtr u64, pathLen usize, baudFlag u64) i64
+extern "_fc_rt_serial_touch1200" func rtSerialTouch1200(pathPtr u64, pathLen usize) i64
+extern "_fc_rt_serial_read_ms" func rtSerialReadMs(fd i64, bufPtr u64, count usize, timeoutMs i64) i64
+extern "_fc_rt_serial_write" func rtSerialWrite(fd i64, bufPtr u64, count usize) i64
+extern "_fc_rt_serial_close" func rtSerialClose(fd i64) i64
+
+const (
+	avrBaud57600 u64   = 0x1001
+	avrPageSize  usize = 128 // ATmega32U4 Flash page size = 128 bytes (64 words)
+)
+
+var (
+	flashImgBuf   [32768]byte
+	flashHexInBuf [98304]byte
+	flashReadBuf  [256]byte
+)
+
+func hexNib(c byte) (u8, bool) {
+	if c >= '0' && c <= '9' {
+		return c - '0', true
+	}
+	if c >= 'A' && c <= 'F' {
+		return c - 'A' + 10, true
+	}
+	if c >= 'a' && c <= 'f' {
+		return c - 'a' + 10, true
+	}
+	return 0, false
+}
+
+func hexByteAt(b const []byte, off usize) (u8, bool) {
+	if off+1 >= len(b) {
+		return 0, false
+	}
+	hi, ok1 := hexNib(b[off])
+	lo, ok2 := hexNib(b[off+1])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return (hi << 4) | lo, true
+}
+
+// parseIntelHex decodes standard Intel HEX into flashImgBuf (0xFF filled) and
+// returns the highest written byte offset (rounded up to 128-byte page size).
+func parseIntelHex(hex const []byte) (usize, bool) {
+	for i := usize(0); i < len(flashImgBuf); i++ {
+		flashImgBuf[i] = 0xFF
+	}
+	var maxAddr usize = 0
+	i := usize(0)
+	n := len(hex)
+	for step := usize(0); step < n; step++ {
+		if i >= n {
+			break
+		}
+		if hex[i] != ':' {
+			i++
+			continue
+		}
+		i++
+		if i+10 > n {
+			return 0, false
+		}
+		recLen, okL := hexByteAt(hex, i)
+		addrHi, okH := hexByteAt(hex, i+2)
+		addrLo, okA := hexByteAt(hex, i+4)
+		recType, okT := hexByteAt(hex, i+6)
+		if !okL || !okH || !okA || !okT {
+			return 0, false
+		}
+		addr := (usize(addrHi) << 8) | usize(addrLo)
+		i += 8
+		var sum u8 = recLen + addrHi + addrLo + recType
+		for k := usize(0); k < usize(recLen); k++ {
+			db, okD := hexByteAt(hex, i)
+			if !okD {
+				return 0, false
+			}
+			sum += db
+			if recType == 0x00 && addr+k < len(flashImgBuf) {
+				flashImgBuf[addr+k] = db
+				if addr+k+1 > maxAddr {
+					maxAddr = addr + k + 1
+				}
+			}
+			i += 2
+		}
+		csum, okC := hexByteAt(hex, i)
+		if !okC || u8(sum+csum) != 0 {
+			return 0, false
+		}
+		i += 2
+		if recType == 0x01 {
+			break
+		}
+	}
+	if maxAddr == 0 {
+		return 0, false
+	}
+	// Round up to 128-byte ATmega32U4 page boundary
+	rem := maxAddr % avrPageSize
+	if rem != 0 {
+		maxAddr += avrPageSize - rem
+	}
+	return maxAddr, true
+}
+
+func serialWriteAll(fd i64, data const []byte) bool with Div {
+	off := usize(0)
+	for off < len(data) {
+		var w i64 = 0
+		unsafe {
+			w = rtSerialWrite(fd, slicePtr(data[off:]), len(data)-off)
+		}
+		if w <= 0 {
+			return false
+		}
+		off += usize(w)
+	}
+	return true
+}
+
+func serialReadExact(fd i64, dst []byte, timeoutMs i64) bool with Div {
+	got := usize(0)
+	for got < len(dst) {
+		var r i64 = 0
+		unsafe {
+			r = rtSerialReadMs(fd, slicePtr(dst[got:]), len(dst)-got, timeoutMs)
+		}
+		if r <= 0 {
+			return false
+		}
+		got += usize(r)
+	}
+	return true
+}
+
+func serialExpectCR(fd i64) bool with Div {
+	var b [1]byte
+	if !serialReadExact(fd, b[:], 1500) {
+		return false
+	}
+	return b[0] == 0x0D
+}
+
+func probeCaterina(fd i64, outID []byte) bool with Div {
+	var cmd [1]byte
+	cmd[0] = 'S'
+	if !serialWriteAll(fd, cmd[:]) {
+		return false
+	}
+	if !serialReadExact(fd, outID[:7], 400) {
+		return false
+	}
+	// Caterina responds with "CATERIN" (or "LUFACDC" / "ARDUBOT")
+	return outID[0] >= 'A' && outID[0] <= 'Z'
+}
+
+func CmdFlash(io Stdio, env Env, fs FS, clock Clock) error with Div {
+	argc := env.ArgsCount()
+	var portBuf [256]byte
+	portLen := copy(portBuf[:], strBytes("/dev/ttyACM0"))
+	var targetBuf [512]byte
+	var targetLen usize = 0
+
+	i := usize(2)
+	for i < argc {
+		arg := strBytes(env.Arg(i))
+		if len(arg) > 7 && pool.SliceEq(arg[:7], strBytes("--port=")) {
+			portLen = copy(portBuf[:], arg[7:])
+		} else if pool.SliceEq(arg, strBytes("-p")) && i+1 < argc {
+			i++
+			portLen = copy(portBuf[:], strBytes(env.Arg(i)))
+		} else {
+			targetLen = copy(targetBuf[:], arg)
+		}
+		i++
+	}
+	if targetLen == 0 {
+		_ = io.WriteStderr(strBytes("usage: finc flash [--port=/dev/ttyACM0] <firmware.hex | file.fc | dir>\n"))
+		return ErrIO
+	}
+
+	// 1. If target is not a `.hex` file, compile it with `--target=atmega32u4` first!
+	var hexPathBuf [512]byte
+	var hexPathLen usize = 0
+	if targetLen > 4 && pool.SliceEq(targetBuf[targetLen-4:targetLen], strBytes(".hex")) {
+		hexPathLen = copy(hexPathBuf[:], targetBuf[:targetLen])
+	} else {
+		types.SetTargetArch(types.TargetAVR)
+		hexPathLen = copy(hexPathBuf[:], strBytes("/tmp/finc_avr_flash.hex"))
+		if err := build.BuildNativeBinary(io, env, fs, targetBuf[:targetLen], hexPathBuf[:hexPathLen], hexPathBuf[:0]); err != nil {
+			return err
+		}
+	}
+
+	hexN, rerr := fs.ReadFileInto(bytesToStr(hexPathBuf[:hexPathLen]), flashHexInBuf[:])
+	if rerr != nil {
+		_ = io.WriteStderr(strBytes("finc flash: failed to read Intel HEX file\n"))
+		return rerr
+	}
+	imgLen, hok := parseIntelHex(flashHexInBuf[:hexN])
+	if !hok {
+		_ = io.WriteStderr(strBytes("finc flash: invalid Intel HEX file\n"))
+		return ErrIO
+	}
+
+	// 2. Connect to Caterina bootloader (probe directly first, then 1200-bps touch reset if needed)
+	var fd i64 = -1
+	var idBuf [8]byte
+	unsafe {
+		fd = rtSerialOpen(slicePtr(portBuf[:portLen]), portLen, avrBaud57600)
+	}
+	inBootloader := false
+	if fd >= 0 {
+		if probeCaterina(fd, idBuf[:]) {
+			inBootloader = true
+		} else {
+			unsafe {
+				_ = rtSerialClose(fd)
+			}
+			fd = -1
+			_ = io.WriteStdout(strBytes("finc flash: triggering 1200-bps Caterina bootloader reset...\n"))
+			unsafe {
+				_ = rtSerialTouch1200(slicePtr(portBuf[:portLen]), portLen)
+			}
+			clock.Sleep(1400 * Millisecond)
+		}
+	} else {
+		_ = io.WriteStdout(strBytes("finc flash: waiting for ATmega32U4 Caterina bootloader (tap RESET if needed)...\n"))
+	}
+
+	if !inBootloader {
+		// Retry opening port for up to 6 seconds (handles USB re-enumeration after reset)
+		for attempt := u32(0); attempt < 24; attempt++ {
+			unsafe {
+				fd = rtSerialOpen(slicePtr(portBuf[:portLen]), portLen, avrBaud57600)
+			}
+			if fd >= 0 {
+				if probeCaterina(fd, idBuf[:]) {
+					inBootloader = true
+					break
+				}
+				unsafe {
+					_ = rtSerialClose(fd)
+				}
+				fd = -1
+			}
+			clock.Sleep(250 * Millisecond)
+		}
+	}
+
+	if !inBootloader || fd < 0 {
+		_ = io.WriteStderr(strBytes("finc flash: could not connect to Caterina bootloader (check permissions on /dev/ttyACM0 or tap RESET)\n"))
+		return ErrIO
+	}
+
+	var msg [160]byte
+	mn := formatTo(msg[:], "finc flash: connected to bootloader '%s' on %s — writing %d bytes (%d pages)...\n",
+		bytesToStr(idBuf[:7]), bytesToStr(portBuf[:portLen]), imgLen, imgLen/avrPageSize)
+	_ = io.WriteStdout(msg[:mn])
+
+	// 3. Enter Programming Mode ('P')
+	var cmd1 [1]byte
+	cmd1[0] = 'P'
+	if !serialWriteAll(fd, cmd1[:]) || !serialExpectCR(fd) {
+		unsafe { _ = rtSerialClose(fd) }
+		_ = io.WriteStderr(strBytes("finc flash: failed to enter programming mode\n"))
+		return ErrIO
+	}
+
+	// 4. Write all 128-byte Flash pages ('A' + 'B')
+	var hdr [4]byte
+	var addrCmd [3]byte
+	for off := usize(0); off < imgLen; off += avrPageSize {
+		wordAddr := off >> 1
+		addrCmd[0] = 'A'
+		addrCmd[1] = byte((wordAddr >> 8) & 0xFF)
+		addrCmd[2] = byte(wordAddr & 0xFF)
+		if !serialWriteAll(fd, addrCmd[:]) || !serialExpectCR(fd) {
+			unsafe { _ = rtSerialClose(fd) }
+			_ = io.WriteStderr(strBytes("finc flash: address command failed\n"))
+			return ErrIO
+		}
+		hdr[0] = 'B'
+		hdr[1] = byte((avrPageSize >> 8) & 0xFF)
+		hdr[2] = byte(avrPageSize & 0xFF)
+		hdr[3] = 'F'
+		if !serialWriteAll(fd, hdr[:]) || !serialWriteAll(fd, flashImgBuf[off:off+avrPageSize]) || !serialExpectCR(fd) {
+			unsafe { _ = rtSerialClose(fd) }
+			_ = io.WriteStderr(strBytes("finc flash: flash page write failed\n"))
+			return ErrIO
+		}
+	}
+
+	// 5. Read-back verify every written page ('A' + 'g')
+	for off := usize(0); off < imgLen; off += avrPageSize {
+		wordAddr := off >> 1
+		addrCmd[0] = 'A'
+		addrCmd[1] = byte((wordAddr >> 8) & 0xFF)
+		addrCmd[2] = byte(wordAddr & 0xFF)
+		if !serialWriteAll(fd, addrCmd[:]) || !serialExpectCR(fd) {
+			unsafe { _ = rtSerialClose(fd) }
+			_ = io.WriteStderr(strBytes("finc flash: verify address failed\n"))
+			return ErrIO
+		}
+		hdr[0] = 'g'
+		hdr[1] = byte((avrPageSize >> 8) & 0xFF)
+		hdr[2] = byte(avrPageSize & 0xFF)
+		hdr[3] = 'F'
+		if !serialWriteAll(fd, hdr[:]) || !serialReadExact(fd, flashReadBuf[:avrPageSize], 1500) {
+			unsafe { _ = rtSerialClose(fd) }
+			_ = io.WriteStderr(strBytes("finc flash: verify read failed\n"))
+			return ErrIO
+		}
+		for k := usize(0); k < avrPageSize; k++ {
+			if flashReadBuf[k] != flashImgBuf[off+k] {
+				unsafe { _ = rtSerialClose(fd) }
+				_ = io.WriteStderr(strBytes("finc flash: verify mismatch!\n"))
+				return ErrIO
+			}
+		}
+	}
+
+	// 6. Leave Programming Mode ('L') & Exit Bootloader ('E') -> boots user firmware immediately!
+	cmd1[0] = 'L'
+	_ = serialWriteAll(fd, cmd1[:])
+	_ = serialExpectCR(fd)
+	cmd1[0] = 'E'
+	_ = serialWriteAll(fd, cmd1[:])
+	_ = serialExpectCR(fd)
+	unsafe {
+		_ = rtSerialClose(fd)
+	}
+	_ = io.WriteStdout(strBytes("finc flash: verified 100% OK — ATmega32U4 booted into FinCore firmware!\n"))
+	return nil
+}

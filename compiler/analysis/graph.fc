@@ -1,0 +1,347 @@
+package analysis pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+const MaxGraphWalkDepth u32 = 256
+var GraphWalkDepth u32
+
+// Semantic Graph, Capability/Invariant Export (`finc graph`), and Structured
+// Diagnostics (`finc check --json`).
+//
+// Exposes the compiler's checked program model (packages, functions, layers,
+// algebraic effects, OS capabilities, `where` refinements, bounds proofs,
+// call graph, handled effects, type resource classes, and optional WCSE memory
+// certificate) as either:
+//   - `--format=json`    : machine-readable living-artifact & proof-diff model
+//   - `--format=datalog` : facts directly queryable by `std/datalog` rules
+//
+// Zero heap allocation: all scratch buffers live in `.bss` and stream to stdout.
+
+const (
+	MaxGraphFns      = 4096
+	MaxGraphEdges    = 16384
+	MaxGraphHandled  = 2048
+)
+
+var (
+
+	GraphFnSyms      [MaxGraphFns]u32
+	GraphFnWhereCnt  [MaxGraphFns]u32
+	GraphFnBoundsCnt [MaxGraphFns]u32
+	GraphFnCount     u32
+
+	GraphEdgeFrom  [MaxGraphEdges]u32
+	GraphEdgeTo    [MaxGraphEdges]u32
+	GraphEdgeCount u32
+
+	GraphHandleFn    [MaxGraphHandled]u32
+	GraphHandleEff   [MaxGraphHandled]u32
+	GraphHandleCount u32
+
+	graphCurFnIdx u32
+	graphCurFnSym u32
+)
+
+func graphAddEdge(callerSym u32, calleeSym u32) {
+	if callerSym == 0 || calleeSym == 0 {
+		return
+	}
+	for i := u32(0); i < GraphEdgeCount; i++ {
+		if GraphEdgeFrom[i] == callerSym && GraphEdgeTo[i] == calleeSym {
+			return
+		}
+	}
+	if GraphEdgeCount < MaxGraphEdges {
+		GraphEdgeFrom[GraphEdgeCount] = callerSym
+		GraphEdgeTo[GraphEdgeCount] = calleeSym
+		GraphEdgeCount++
+	}
+}
+
+func graphAddHandled(fnSym u32, effTy u32) {
+	if fnSym == 0 || effTy == 0 {
+		return
+	}
+	for i := u32(0); i < GraphHandleCount; i++ {
+		if GraphHandleFn[i] == fnSym && GraphHandleEff[i] == effTy {
+			return
+		}
+	}
+	if GraphHandleCount < MaxGraphHandled {
+		GraphHandleFn[GraphHandleCount] = fnSym
+		GraphHandleEff[GraphHandleCount] = effTy
+		GraphHandleCount++
+	}
+}
+
+func graphWalkNode(nid u32) decreases(MaxGraphWalkDepth - GraphWalkDepth) {
+	if nid == 0 || nid >= syntax.NodeCount {
+		return
+	}
+	n := syntax.Nodes[nid]
+	if n.Kind == syntax.NKIndex {
+		if (types.NodeFlags[nid] & types.NFBoundsProven) != 0 {
+			GraphFnBoundsCnt[graphCurFnIdx]++
+		}
+		graphWalkNode(n.A)
+		for i := u32(0); i < n.C; i++ {
+			graphWalkNode(syntax.ListPool[n.B+i])
+		}
+		return
+	}
+	if n.Kind == syntax.NKCall {
+		cid := types.NodeCall[nid]
+		if cid != 0 && cid < types.CallCount {
+			ci := types.Calls[cid]
+			if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && ci.CalleeSym != 0 {
+				graphAddEdge(graphCurFnSym, ci.CalleeSym)
+			}
+			if ci.RecvExpr != 0 {
+				graphWalkNode(ci.RecvExpr)
+			}
+		}
+		graphWalkNode(n.A)
+		for i := u32(0); i < n.C; i++ {
+			graphWalkNode(syntax.ListPool[n.B+i])
+		}
+		return
+	}
+	if n.Kind == syntax.NKHandleStmt || n.Kind == syntax.NKHandleExpr {
+		hid := types.NodeHandle[nid]
+		if hid != 0 && hid <= types.HandleCount {
+			graphAddHandled(graphCurFnSym, types.Handles[hid-1].EffType)
+		}
+		graphWalkNode(n.A)
+		for i := u32(0); i < n.C; i++ {
+			arm := syntax.ListPool[n.B+i]
+			graphWalkNode(syntax.Nodes[arm].D)
+		}
+		return
+	}
+	if n.Kind == syntax.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			graphWalkNode(syntax.ListPool[n.A+i])
+		}
+		return
+	}
+	if n.Kind == syntax.NKIdent {
+		s := types.NodeSym[nid]
+		if s != 0 && s < types.SymCount && types.Syms[s].Kind == types.SymFunc {
+			graphAddEdge(graphCurFnSym, s)
+		}
+		return
+	}
+	if n.Kind == syntax.NKSelector {
+		s := types.NodeSym[nid]
+		if s != 0 && s < types.SymCount && (types.Syms[s].Kind == types.SymFunc || types.Syms[s].Kind == types.SymMethod) {
+			graphAddEdge(graphCurFnSym, s)
+		}
+		graphWalkNode(n.A)
+		return
+	}
+	if n.Kind == syntax.NKExprStmt || n.Kind == syntax.NKDefer || n.Kind == syntax.NKIncDec || n.Kind == syntax.NKUnary || n.Kind == syntax.NKTry {
+		graphWalkNode(n.A)
+		return
+	}
+	if n.Kind == syntax.NKUnsafeBlock {
+		graphWalkNode(n.A)
+		return
+	}
+	if n.Kind == syntax.NKCancelScope {
+		graphWalkNode(n.A)
+		graphWalkNode(n.B)
+		return
+	}
+	if n.Kind == syntax.NKScope {
+		graphWalkNode(n.B)
+		graphWalkNode(n.C)
+		return
+	}
+	if n.Kind == syntax.NKIf || n.Kind == syntax.NKFor {
+		graphWalkNode(n.A)
+		graphWalkNode(n.B)
+		graphWalkNode(n.C)
+		graphWalkNode(n.D)
+		return
+	}
+	if n.Kind == syntax.NKAssign || n.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < n.B; i++ {
+			graphWalkNode(syntax.ListPool[n.A+i])
+		}
+		for i := u32(0); i < n.D; i++ {
+			graphWalkNode(syntax.ListPool[n.C+i])
+		}
+		return
+	}
+	if n.Kind == syntax.NKReturn {
+		for i := u32(0); i < n.B; i++ {
+			graphWalkNode(syntax.ListPool[n.A+i])
+		}
+		return
+	}
+	if n.Kind == syntax.NKDeclStmt {
+		dn := n.A
+		if dn != 0 && syntax.Nodes[dn].Kind == syntax.NKVarDecl {
+			graphWalkNode(syntax.Nodes[dn].C)
+		}
+		return
+	}
+	if n.Kind == syntax.NKMatchStmt || n.Kind == syntax.NKMatchExpr {
+		graphWalkNode(n.A)
+		for i := u32(0); i < n.C; i++ {
+			arm := syntax.ListPool[n.B+i]
+			graphWalkNode(syntax.Nodes[arm].B)
+		}
+		return
+	}
+	if n.Kind == syntax.NKBinary {
+		graphWalkNode(n.A)
+		graphWalkNode(n.B)
+		return
+	}
+	if n.Kind == syntax.NKSlice {
+		graphWalkNode(n.A)
+		graphWalkNode(n.B)
+		graphWalkNode(n.C)
+		graphWalkNode(n.D)
+		return
+	}
+	if n.Kind == syntax.NKStructLit {
+		for i := u32(0); i < n.C; i++ {
+			fi := syntax.ListPool[n.B+i]
+			graphWalkNode(syntax.Nodes[fi].B)
+		}
+		return
+	}
+	if n.Kind == syntax.NKArrayLit {
+		for i := u32(0); i < n.C; i++ {
+			graphWalkNode(syntax.ListPool[n.B+i])
+		}
+		return
+	}
+	if n.Kind == syntax.NKFuncLit {
+		graphWalkNode(n.B)
+		return
+	}
+}
+
+func GraphCollectProgram() decreases(MaxGraphWalkDepth - GraphWalkDepth) {
+	GraphFnCount = 0
+	GraphEdgeCount = 0
+	GraphHandleCount = 0
+	for po := u32(0); po < types.PkgOrderCount; po++ {
+		pid := types.PkgOrder[po]
+		p := types.Pkgs[pid]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			fid := types.PkgFiles[p.FileStart+fi]
+			if fid >= pool.FileCount {
+				continue
+			}
+			fnode := pool.Files[fid].AstNode
+			if fnode == 0 || syntax.Nodes[fnode].Kind != syntax.NKFile {
+				continue
+			}
+			fn := syntax.Nodes[fnode]
+			for di := u32(0); di < fn.E; di++ {
+				dn := syntax.ListPool[fn.D+di]
+				if dn == 0 || syntax.Nodes[dn].Kind != syntax.NKFuncDecl {
+					continue
+				}
+				sym := types.NodeSym[dn]
+				if sym == 0 || sym >= types.SymCount {
+					continue
+				}
+				s := types.Syms[sym]
+				if s.Kind != types.SymFunc && s.Kind != types.SymMethod {
+					continue
+				}
+				if GraphFnCount >= MaxGraphFns {
+					break
+				}
+				idx := GraphFnCount
+				GraphFnCount++
+				GraphFnSyms[idx] = sym
+				GraphFnWhereCnt[idx] = 0
+				GraphFnBoundsCnt[idx] = 0
+				sigNode := syntax.Nodes[dn].C
+				if sigNode != 0 && syntax.Nodes[sigNode].Kind == syntax.NKFuncSig {
+					ps := syntax.Nodes[sigNode].C
+					pc := syntax.Nodes[sigNode].D
+					for pi := u32(0); pi < pc; pi++ {
+						pn := syntax.ListPool[ps+pi]
+						if syntax.ParamWhere[pn] != 0 {
+							GraphFnWhereCnt[idx]++
+						}
+					}
+				}
+				if syntax.Nodes[dn].D != 0 {
+					graphCurFnIdx = idx
+					graphCurFnSym = sym
+					graphWalkNode(syntax.Nodes[dn].D)
+				}
+			}
+		}
+	}
+}
+
+func GraphQualFnName(dst []byte, sym u32) usize {
+	s := types.Syms[sym]
+	pos := usize(0)
+	if s.PkgID < types.PkgCount {
+		pn := pool.StrSlice(types.Pkgs[s.PkgID].NameStr)
+		if len(pn) > 0 {
+			pos = pool.BufAppend(dst, pos, pn)
+			pos = pool.BufAppendByte(dst, pos, '.')
+		}
+	}
+	if s.Kind == types.SymMethod && s.Extra != 0 && s.Extra < types.SymCount {
+		pos = pool.BufAppend(dst, pos, pool.StrSlice(types.Syms[s.Extra].NameStr))
+		pos = pool.BufAppendByte(dst, pos, '.')
+	}
+	pos = pool.BufAppend(dst, pos, pool.StrSlice(s.NameStr))
+	return pos
+}
+
+func GraphLayerName(op u8) string {
+	if op == syntax.EffTotal {
+		return "total"
+	}
+	if op == syntax.EffComptime {
+		return "comptime"
+	}
+	if op == syntax.EffDriver {
+		return "div"
+	}
+	if op == syntax.EffPoly {
+		return "poly"
+	}
+	return "total"
+}
+
+func GraphShaderName(st u8) string {
+	if st == syntax.ShaderVertex {
+		return "vertex"
+	}
+	if st == syntax.ShaderFragment {
+		return "fragment"
+	}
+	if st == syntax.ShaderCompute {
+		return "compute"
+	}
+	return "none"
+}
+
+func GraphClassName(cls u8) string {
+	if cls == types.ClsLinear {
+		return "linear"
+	}
+	if cls == types.ClsScoped {
+		return "scoped"
+	}
+	return "value"
+}
+

@@ -1,0 +1,5345 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Unified Type Checker, Scope/Linearity Checker (S1-S5), and Effect/Totality Checker (T1-T4).
+
+const (
+	MaxCheckDepth u32 = 256
+	MaxLocals   = 512
+	MaxCallGraph = 16384
+)
+
+type LocalVar struct {
+	NameStr  u32
+	symID    u32
+	depth    u32 // lexical block depth
+	valDepth u32 // scope depth of stored value (for S2/S3 escape checking)
+	errSym   u32 // paired error variable if bound from `(res, err) := ...`
+	moved    bool
+	deferred bool
+	isLinear bool
+	isScoped bool
+	used     bool
+}
+
+type Checker struct {
+	PkgID         u32
+	FileID        u32
+	fnSym         u32
+	fnDecl        u32
+	fnEff         u8
+	retStart      u32
+	retCount      u32
+	locals        [MaxLocals]LocalVar
+	nLocals       u32
+	blockDepth    u32
+	loopBase      u32 // nLocals at entry of innermost for loop
+	inErrGuardSym u32 // error sym currently proven != nil in enclosing `if err != nil`
+	inLit         bool
+	LitNode       u32
+	outerBase     u32 // index in locals where current FuncLit starts
+	litCaps        [64]u32
+	nLitCaps       u32
+	hasBreak       bool
+	// Active lexical algebraic effect evidence stack (v0.3)
+	activeEffType  [32]u32
+	activeEffSym   [32]u32
+	activeEffCount u32
+	curHandleNode  u32
+	curHandleArm   u32
+	curResumeSym   u32
+	// Active linear facts for dependent `where` proofs & bounds check elimination (v0.4)
+	facts          [MaxFacts]Fact
+	nFacts         u32
+	inUnsafe       bool
+	inParTask      bool
+	usedDiv        bool
+	fnPolyEffSym   u32
+}
+
+// Call graph edges for totality recursion check (callerSym -> calleeSym).
+var cgCaller [MaxCallGraph]u32
+var cgCallee [MaxCallGraph]u32
+var cgFile [MaxCallGraph]u32
+var cgOff [MaxCallGraph]u32
+var cgCount u32
+var checkRecDepth u32
+
+// Static scratch arrays for O(V+E) Kosaraju SCC cycle verification on G \ D.
+var cgHead [types.MaxSyms]u32
+var cgNext [MaxCallGraph]u32
+var cgRHead [types.MaxSyms]u32
+var cgRNext [MaxCallGraph]u32
+var cgHasSelf [types.MaxSyms]bool
+var cgInVerts [types.MaxSyms]bool
+var cgVis1 [types.MaxSyms]bool
+var cgVis2 [types.MaxSyms]bool
+var cgVerts [4096]u32
+var cgOrder [4096]u32
+var cgStkSym [4096]u32
+var cgStkEdge [4096]u32
+
+// Transitive deterministic-parallelism observation tracker (E3012).
+var symParObserves [types.MaxSyms]bool
+var parCallCallee [512]u32
+var parCallFile [512]u32
+var parCallOff [512]u32
+var parCallCount u32
+
+// Unused `with Div` (E5005) & unused private function (E2016) trackers.
+var symUsedDiv [types.MaxSyms]bool
+var symFnRef [types.MaxSyms]bool
+var symFnTakenAsVal [types.MaxSyms]bool
+var unusedCapSyms [128]u32
+var unusedCapCount u32
+
+func (c *Checker) pushLocal(nameStr u32, symID u32, ty u32, valDepth u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	if c.nLocals >= MaxLocals {
+		return 0
+	}
+	cls := types.ClassOf(ty)
+	idx := c.nLocals
+	c.nLocals++
+	c.locals[idx] = LocalVar{
+		NameStr:  nameStr,
+		symID:    symID,
+		depth:    c.blockDepth,
+		valDepth: valDepth,
+		moved:    false,
+		deferred: false,
+		isLinear: cls == types.ClsLinear,
+		isScoped: cls >= types.ClsScoped,
+	}
+	return idx
+}
+
+func (c *Checker) lookupLocal(nameStr u32) (u32, bool) {
+	if c.nLocals == 0 {
+		return 0, false
+	}
+	i := c.nLocals
+	for step := u32(0); step < MaxLocals; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		if c.locals[i].NameStr == nameStr {
+			c.locals[i].used = true
+			if c.inLit && i < c.outerBase {
+				c.recordCapture(c.locals[i].symID)
+			}
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (c *Checker) lookupLocalBySym(symID u32) (u32, bool) {
+	if c.nLocals == 0 {
+		return 0, false
+	}
+	i := c.nLocals
+	for step := u32(0); step < MaxLocals; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		if c.locals[i].symID == symID {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (c *Checker) recordCapture(symID u32) {
+	for i := u32(0); i < c.nLitCaps; i++ {
+		if c.litCaps[i] == symID {
+			return
+		}
+	}
+	if c.nLitCaps < 64 {
+		c.litCaps[c.nLitCaps] = symID
+		c.nLitCaps++
+	}
+}
+
+func (c *Checker) findActiveEffect(effTy u32) (u32, bool) decreases(MaxCheckDepth - checkRecDepth) {
+	if c.activeEffCount == 0 {
+		return 0, false
+	}
+	i := c.activeEffCount
+	for step := u32(0); step < 32; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		if types.TypeEqual(c.activeEffType[i], effTy) {
+			evSym := c.activeEffSym[i]
+			if c.inLit {
+				if idx, ok := c.lookupLocalBySym(evSym); ok && idx < c.outerBase {
+					c.recordCapture(evSym)
+				}
+			}
+			return evSym, true
+		}
+	}
+	return 0, false
+}
+
+func (c *Checker) findActiveEffectOp(opNameStr u32) (u32, u32, u32, u32, bool) decreases(MaxCheckDepth - checkRecDepth) {
+	if c.activeEffCount == 0 {
+		return 0, 0, 0, 0, false
+	}
+	i := c.activeEffCount
+	for step := u32(0); step < 32; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		et := c.activeEffType[i]
+		if opIdx, opSig, ok := types.FindEffectOp(et, opNameStr); ok {
+			evSym := c.activeEffSym[i]
+			if c.inLit {
+				if idx, ok2 := c.lookupLocalBySym(evSym); ok2 && idx < c.outerBase {
+					c.recordCapture(evSym)
+				}
+			}
+			return evSym, et, opIdx, opSig, true
+		}
+	}
+	return 0, 0, 0, 0, false
+}
+
+func (c *Checker) recordDropsAndCheckLeaks(nodeID u32, fromIdx u32) {
+	nl := c.nLocals
+	start := types.DropPoolUsed
+	var cnt u32 = 0
+	if nl > fromIdx {
+		i := nl
+		for step := u32(0); step < MaxLocals; step++ {
+			if i <= fromIdx {
+				break
+			}
+			i--
+			lv := c.locals[i]
+			if lv.isLinear && !lv.moved && !lv.deferred {
+				if lv.errSym != 0 && lv.errSym == c.inErrGuardSym {
+					continue
+				}
+				s := types.Syms[lv.symID]
+				if types.HasAutoDrop(s.TypeID) {
+					if msym, hasDrop := types.LookupDropMethod(s.TypeID); hasDrop {
+						if msym < types.MaxSyms {
+							symFnRef[msym] = true
+						}
+						msig := types.Syms[msym].TypeID
+						if msig != 0 && types.Types[msig].Op == syntax.EffDriver {
+							c.usedDiv = true
+							if c.fnEff != syntax.EffDriver {
+								pool.AddDiagStr(pool.E5001, s.FileID, s.Off, "automatic Drop() with Div effect cannot run inside total function")
+							}
+						}
+						if msig != 0 && (types.Syms[msym].Flags&32) != 0 && !c.inUnsafe {
+							pool.AddDiagStr(pool.E3011, s.FileID, s.Off, "automatic Drop() with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
+						}
+					}
+					if nodeID != 0 && types.DropPoolUsed < types.MaxDropPool {
+						types.DropPool[types.DropPoolUsed] = lv.symID
+						types.DropPoolUsed++
+						cnt++
+					}
+				} else {
+					pool.AddDiagStr(pool.E3005, s.FileID, s.Off, "linear resource is never closed or released")
+				}
+			}
+		}
+	}
+	if nodeID != 0 && cnt > 0 {
+		types.NodeDropStart[nodeID] = start
+		types.NodeDropCount[nodeID] = cnt
+	}
+}
+
+// checkProgram runs type, scope/linearity, and totality checking over all packages.
+func CheckProgram() decreases(MaxCheckDepth - checkRecDepth) {
+	cgCount = 0
+	parCallCount = 0
+	unusedCapCount = 0
+	_lim_si := types.SymCount
+	if types.MaxSyms < _lim_si {
+		_lim_si = types.MaxSyms
+	}
+	for si := u32(0); si < _lim_si; si++ {
+		symParObserves[si] = false
+		symUsedDiv[si] = false
+		symFnTakenAsVal[si] = false
+	}
+	poc := types.PkgOrderCount
+	// Check for recursive value types (enum/struct direct value cycles)
+	for i := u32(0); i < poc; i++ {
+		pid := types.PkgOrder[i]
+		p := types.Pkgs[pid]
+		for si := u32(0); si < p.SymCount; si++ {
+			s := types.PkgSyms[p.SymStart+si]
+			if types.Syms[s].Kind == types.SymType && types.Syms[s].TypeID != 0 {
+				if types.Types[types.Syms[s].TypeID].Kind == types.TKindNamed {
+					var vis [32]u32
+					if hasValueCycle(types.Syms[s].TypeID, vis[:], 0) {
+						pool.AddDiagStr(pool.E2002, types.Syms[s].FileID, types.Syms[s].Off, "recursive value type has infinite size")
+					}
+				}
+			}
+		}
+	}
+	// Check all function & method bodies in topological package order
+	for i := u32(0); i < poc; i++ {
+		pid := types.PkgOrder[i]
+		p := types.Pkgs[pid]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			fid := types.PkgFiles[p.FileStart+fi]
+			fn := syntax.Nodes[pool.Files[fid].AstNode]
+			for di := u32(0); di < fn.E; di++ {
+				dn := syntax.ListPool[fn.D+di]
+				if syntax.Nodes[dn].Kind == syntax.NKFuncDecl && (syntax.Nodes[dn].Flags&1) == 0 {
+					checkFuncDecl(pid, dn)
+				}
+			}
+		}
+	}
+	// Check recursion / mutual recursion totality (E4004)
+	checkTotalityCallGraph()
+	// Check transitive non-observable nondeterminism in deterministic ParScope tasks (E3012)
+	checkParDeterminismCallGraph()
+	// Check unused explicit `with Div` (E5005) & unused private functions (E2016) when type-check is otherwise clean
+	if pool.DiagCount == 0 {
+		checkUnusedDivAndPrivateFns()
+	}
+}
+
+func hasValueCycle(ty u32, vis []u32, depth usize) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if ty == 0 || depth >= len(vis) {
+		return false
+	}
+	t := types.Types[ty]
+	if t.Kind == types.TKindPtr || t.Kind == types.TKindSlice || t.Kind == types.TKindSig || t.Kind == types.TKindBasic || t.Kind == types.TKindBuiltin {
+		return false
+	}
+	if t.Kind == types.TKindNamed {
+		origSym := types.TypeOriginSym(ty)
+		for i := usize(0); i < depth; i++ {
+			if vis[i] == origSym {
+				return true
+			}
+		}
+		vis[depth] = origSym
+		return hasValueCycle(t.B, vis, depth+1)
+	}
+	if t.Kind == types.TKindArray {
+		return hasValueCycle(t.A, vis, depth)
+	}
+	if t.Kind == types.TKindStruct {
+		for i := u32(0); i < t.B; i++ {
+			if hasValueCycle(types.Fields[t.A+i].TypeID, vis, depth) {
+				return true
+			}
+		}
+		return false
+	}
+	if t.Kind == types.TKindEnum {
+		for i := u32(0); i < t.B; i++ {
+			v := types.Variants[t.A+i]
+			for j := u32(0); j < v.PayCount; j++ {
+				if hasValueCycle(types.TypeList[v.PayStart+j], vis, depth) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func pkgAllowListHas(fid u32, name const []byte) bool {
+	if fid >= pool.MaxFiles {
+		return false
+	}
+	s := syntax.FilePkgAllowStart[fid]
+	cnt := syntax.FilePkgAllowCount[fid]
+	for i := u32(0); i < cnt; i++ {
+		av := pool.StrSlice(syntax.ListPool[s+i])
+		if len(av) == len(name) {
+			eq := true
+			for k := usize(0); k < len(av); k++ {
+				if av[k] != name[k] {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkPkgCeiling enforces language-level package capability ceilings:
+//   - `package foo pure`          (no Div/driver, no Unsafe, no OS caps, no effects)
+//   - `package foo with C1, C2`   (only listed capabilities/effects permitted)
+func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
+	d := syntax.Nodes[dn]
+	if d.FileID >= pool.FileCount || d.FileID >= pool.MaxFiles {
+		return
+	}
+	// Do not restrict synthetic test harness / *_test.fc files when package declares a ceiling.
+	fp := pool.StrSlice(pool.Files[d.FileID].PathID)
+	if isTestSourceName(bytesToStr(fp)) || pool.SliceEq(fp, strBytes("_finc_testmain.fc")) {
+		if syntax.FilePkgCeilMode[d.FileID] == 0 {
+			return
+		}
+	}
+	// Find active ceiling: prefer file's own ceiling, else any ceiling declared in the same package.
+	var ceilFid u32 = d.FileID
+	mode := syntax.FilePkgCeilMode[d.FileID]
+	if mode == 0 && pkgID < types.PkgCount {
+		p := types.Pkgs[pkgID]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			other := types.PkgFiles[p.FileStart+fi]
+			if other < pool.MaxFiles && syntax.FilePkgCeilMode[other] != 0 {
+				ceilFid = other
+				mode = syntax.FilePkgCeilMode[other]
+				break
+			}
+		}
+	}
+	if mode == 0 {
+		return
+	}
+	sig := types.Types[sigTy]
+	if mode == 1 {
+		if d.Op == syntax.EffDriver {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Div function is forbidden in 'pure' package")
+		}
+		if (types.Syms[sym].Flags & 32) != 0 {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Unsafe effect is forbidden in 'pure' package")
+		}
+		for i := u32(0); i < sig.B; i++ {
+			cn := types.GraphCapParamName(types.TypeList[sig.A+i])
+			if len(cn) > 0 {
+				pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "OS capability parameter is forbidden in 'pure' package")
+				break
+			}
+		}
+		ec := types.SigTypeEffCount[sigTy]
+		es := types.SigTypeEffStart[sigTy]
+		for ei := u32(0); ei < ec; ei++ {
+			et := types.TypeList[es+ei]
+			if et != types.TYEffPure {
+				pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "effect is forbidden in 'pure' package")
+				break
+			}
+		}
+		return
+	}
+	// mode == 2: explicit `package foo with C1, C2, ...` ceiling
+	if d.Op == syntax.EffDriver && !pkgAllowListHas(ceilFid, strView("Div")) {
+		pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Div function exceeds package capability ceiling")
+	}
+	if (types.Syms[sym].Flags&32) != 0 && !pkgAllowListHas(ceilFid, strView("Unsafe")) {
+		pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Unsafe effect exceeds package capability ceiling")
+	}
+	for i := u32(0); i < sig.B; i++ {
+		cn := types.GraphCapParamName(types.TypeList[sig.A+i])
+		if len(cn) > 0 && !pkgAllowListHas(ceilFid, strView(cn)) {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "OS capability parameter exceeds package capability ceiling")
+		}
+	}
+	ec := types.SigTypeEffCount[sigTy]
+	es := types.SigTypeEffStart[sigTy]
+	var eb [128]byte
+	for ei := u32(0); ei < ec; ei++ {
+		et := types.TypeList[es+ei]
+		if et == types.TYEffPure {
+			continue
+		}
+		el := types.GraphEffectName(eb[:], et)
+		if !pkgAllowListHas(ceilFid, eb[:el]) {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "effect exceeds package capability ceiling")
+		}
+	}
+}
+
+func checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - checkRecDepth) {
+	d := syntax.Nodes[dn]
+	sym := types.NodeSym[dn]
+	sigTy := types.Syms[sym].TypeID
+	if sigTy == 0 || types.Types[sigTy].Kind != types.TKindSig {
+		return
+	}
+	sig := types.Types[sigTy]
+
+	// Validate main signature (E5002): main may be total (Layer 2) or declare 'with Div'/'with Unsafe' as needed;
+	// its parameters must be OS capabilities.
+	if sym == types.MainFuncSym {
+		for i := u32(0); i < sig.B; i++ {
+			if !types.IsCapabilityType(types.TypeList[sig.A+i]) {
+				pool.AddDiagStr(pool.E5002, d.FileID, d.Off, "main parameters must be OS capabilities")
+			}
+		}
+	}
+
+	// Enforce language-level package capability ceiling (E5004)
+	checkPkgCeiling(pkgID, dn, sym, sigTy)
+
+	// Push active type parameters for this function/method
+	savedTP := activeTPCount
+	nic := types.NodeInstCount[dn]
+	for i := u32(0); i < nic; i++ {
+		if activeTPCount < 32 {
+			activeTPSyms[activeTPCount] = types.TypeList[types.NodeInstStart[dn]+i]
+			activeTPCount++
+		}
+	}
+
+	var c Checker
+	c.PkgID = pkgID
+	c.FileID = d.FileID
+	c.fnSym = sym
+	c.fnDecl = dn
+	c.fnEff = d.Op
+	if sig.Op == syntax.EffPoly {
+		c.fnEff = syntax.EffTotal
+		c.fnPolyEffSym = sig.Origin
+	}
+	c.inUnsafe = (types.Syms[sym].Flags & 32) != 0
+	if syntax.FnShaderStage[dn] != syntax.ShaderNone {
+		if d.Op == syntax.EffDriver || c.inUnsafe {
+			pool.AddDiagStr(pool.E5001, d.FileID, d.Off, "shader function must be total (cannot use Div or Unsafe effect)")
+		}
+	}
+	c.retStart = sig.C
+	c.retCount = sig.D
+	c.blockDepth = 1
+
+	// Bind receiver (pointer receiver points to caller/global storage: valDepth = 0; value/slice param: valDepth = 1)
+	if d.B != 0 {
+		rn := syntax.Nodes[d.B]
+		rty := types.NodeType[d.B]
+		rsym := addSym(types.Sym{Kind: types.SymParam, NameStr: rn.A, PkgID: pkgID, FileID: rn.FileID, Off: rn.Off, DeclNode: d.B, TypeID: rty})
+		types.NodeSym[d.B] = rsym
+		if rn.A != syntax.KwBlank {
+			var rvd u32 = 1
+			if types.Types[types.Under(rty)].Kind == types.TKindPtr {
+				rvd = 0
+			}
+			idx := c.pushLocal(rn.A, rsym, rty, rvd)
+			// Value-receiver method on a Drop or strict linear type (e.g. `func (t Tx[Open]) Commit()`)
+			// is a consuming state transition/finalizer: it consumes `t` itself rather than leaking on exit!
+			if _, hasDrop := types.LookupDropMethod(rty); hasDrop || types.IsStrictLinearType(rty) {
+				c.locals[idx].isLinear = false
+			}
+		}
+	}
+	// Bind parameters (valDepth = 1 for caller-owned scoped values, 0 for pointers)
+	sn := syntax.Nodes[d.C]
+	for i := u32(0); i < sn.D; i++ {
+		pn := syntax.ListPool[sn.C+i]
+		p := syntax.Nodes[pn]
+		pty := types.NodeType[pn]
+		psym := addSym(types.Sym{Kind: types.SymParam, NameStr: p.A, PkgID: pkgID, FileID: p.FileID, Off: p.Off, DeclNode: pn, TypeID: pty})
+		types.NodeSym[pn] = psym
+		if p.A != 0 && p.A != syntax.KwBlank {
+			var pvd u32 = 1
+			if types.Types[types.Under(pty)].Kind == types.TKindPtr {
+				pvd = 0
+			}
+			idx := c.pushLocal(p.A, psym, pty, pvd)
+			// In pure Layer-2 functions, builtin OS handles (Conn/Listener/CancelFunc) are borrowed, not owned!
+			pu := types.Under(pty)
+			if d.Op != syntax.EffDriver && (pu == types.TYConn || pu == types.TYListener || pu == types.TYCancelFunc) {
+				c.locals[idx].isLinear = false
+			}
+		}
+	}
+
+	// Type-check optional `decreases(expr)` well-founded termination measure (must be integer type)
+	if d.E != 0 {
+		mt := c.checkExpr(d.E, 0)
+		if mt != types.TYInvalid && !types.IsIntType(mt) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[d.E].FileID, syntax.Nodes[d.E].Off, "decreases(...) measure must have an integer type")
+		}
+	}
+
+	// Bind hidden effect capability evidence parameters from `with E1, E2`
+	ec := types.SigTypeEffCount[sigTy]
+	if ec > 0 {
+		if d.Op == syntax.EffComptime {
+			pool.AddDiagStr(pool.E5001, d.FileID, d.Off, "comptime function cannot declare effects")
+		}
+		var evSyms [16]u32
+		nev := usize(0)
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			et := types.TypeList[types.SigTypeEffStart[sigTy]+i]
+			evSym := addSym(types.Sym{Kind: types.SymParam, NameStr: 0, PkgID: pkgID, FileID: d.FileID, Off: d.Off, DeclNode: dn, TypeID: et})
+			c.pushLocal(0, evSym, et, 1)
+			if c.activeEffCount < 32 {
+				c.activeEffType[c.activeEffCount] = et
+				c.activeEffSym[c.activeEffCount] = evSym
+				c.activeEffCount++
+			}
+			evSyms[nev] = evSym
+			nev++
+		}
+		es, ec2 := types.PushEvSyms(evSyms[:nev])
+		types.FnEvStart[dn] = es
+		types.FnEvCount[dn] = ec2
+	}
+
+	// Check parameter `where` refinement constraints and push them as active facts!
+	for i := u32(0); i < sn.D; i++ {
+		pn := syntax.ListPool[sn.C+i]
+		wh := syntax.ParamWhere[pn]
+		if wh != 0 {
+			wt := c.checkExpr(wh, types.TYBool)
+			if wt != 0 && !types.IsBoolType(wt) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[wh].FileID, syntax.Nodes[wh].Off, "where constraint must be a boolean expression")
+			}
+			c.pushFactFromCond(wh, false)
+		}
+	}
+
+	if d.D != 0 {
+		c.checkBlock(d.D)
+	}
+	if sym < types.MaxSyms {
+		symUsedDiv[sym] = c.usedDiv
+	}
+	// Record unused OS capability parameters (emitted as E5005 in checkUnusedDivAndPrivateFns when diagCount == 0)
+	if d.D != 0 && d.FileID < pool.FileCount {
+		fp := pool.StrSlice(pool.Files[d.FileID].PathID)
+		if !isTestSourceName(bytesToStr(fp)) && !pool.SliceEq(fp, strBytes("_finc_testmain.fc")) {
+			for li := u32(0); li < c.nLocals; li++ {
+				lv := c.locals[li]
+				if lv.NameStr == 0 || lv.NameStr == syntax.KwBlank || lv.used {
+					continue
+				}
+				ps := types.Syms[lv.symID]
+				if ps.Kind == types.SymParam && types.IsCapabilityType(ps.TypeID) && unusedCapCount < 128 {
+					unusedCapSyms[unusedCapCount] = lv.symID
+					unusedCapCount++
+				}
+			}
+		}
+	}
+	c.recordDropsAndCheckLeaks(dn, 0)
+	activeTPCount = savedTP
+}
+
+func (c *Checker) checkBlock(blkNode u32) decreases(MaxCheckDepth - checkRecDepth) {
+	b := syntax.Nodes[blkNode]
+	savedLocals := c.nLocals
+	savedFacts := c.nFacts
+	c.blockDepth++
+	for i := u32(0); i < b.B; i++ {
+		c.checkStmt(syntax.ListPool[b.A+i])
+	}
+	c.recordDropsAndCheckLeaks(blkNode, savedLocals)
+	c.nLocals = savedLocals
+	c.nFacts = savedFacts
+	c.blockDepth--
+}
+
+func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - checkRecDepth) {
+	if sn == 0 {
+		return
+	}
+	s := syntax.Nodes[sn]
+	if s.Kind == syntax.NKBlock {
+		c.checkBlock(sn)
+		return
+	}
+	if s.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[s.A]
+		if d.Kind == syntax.NKVarDecl {
+			var ty u32 = 0
+			if d.B != 0 {
+				ty = resolveTypeNode(c.PkgID, d.B)
+			}
+			var valDepth u32 = c.blockDepth
+			if d.C != 0 {
+				vt := c.checkExpr(d.C, ty)
+				if ty == 0 {
+					ty = types.DefaultType(vt)
+				} else if syntax.Nodes[d.C].Kind == syntax.NKNilLit && isUninitForbidden(ty) {
+					pool.AddDiagStr(pool.E2004, d.FileID, d.Off, "nil is not valid for resource type")
+				} else if !c.checkAssignable(d.C, vt, ty) {
+					pool.AddDiagStr(pool.E2002, d.FileID, d.Off, "type mismatch in var declaration")
+				}
+				if types.ClassOf(ty) == types.ClsLinear {
+					c.consumeLinear(d.C)
+				}
+				valDepth = c.exprDepth(d.C)
+			} else if ty != 0 {
+				// Uninitialized Scoped/Linear resource (E2005) or non-null pointer (E2015)
+				if isUninitForbidden(ty) {
+					pool.AddDiagStr(pool.E2005, d.FileID, d.Off, "uninitialized scoped or linear resource")
+				} else if types.Types[types.Under(ty)].Kind == types.TKindPtr {
+					pool.AddDiagStr(pool.E2015, d.FileID, d.Off, "pointer variable must be initialized (use core.Option[*T] for nullable pointers)")
+				}
+			}
+			vsym := addSym(types.Sym{Kind: types.SymLocal, NameStr: d.A, PkgID: c.PkgID, FileID: d.FileID, Off: d.Off, DeclNode: s.A, TypeID: ty})
+			types.NodeSym[s.A] = vsym
+			types.NodeType[s.A] = ty
+			if d.A != syntax.KwBlank {
+				c.pushLocal(d.A, vsym, ty, valDepth)
+			}
+		} else if d.Kind == syntax.NKConstDecl {
+			csym := addSym(types.Sym{Kind: types.SymConst, NameStr: d.A, PkgID: c.PkgID, FileID: d.FileID, Off: d.Off, DeclNode: s.A})
+			types.NodeSym[s.A] = csym
+			evalConstSym(csym)
+			if d.A != syntax.KwBlank {
+				c.pushLocal(d.A, csym, types.Syms[csym].TypeID, 0)
+			}
+		}
+		return
+	}
+	if s.Kind == syntax.NKShortDecl {
+		// Multi-result call on RHS?
+		if s.D == 1 && s.B > 1 {
+			rhs := syntax.ListPool[s.C]
+			rt := c.checkExpr(rhs, 0)
+			if rt != 0 && types.Types[rt].Kind == types.TKindTuple {
+				if types.Types[rt].B != s.B {
+					pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment count mismatch")
+				}
+				lim := s.B
+				if types.Types[rt].B < lim {
+					lim = types.Types[rt].B
+				}
+				var boundIdxs [8]u32
+				var errSymBound u32 = 0
+				for i := u32(0); i < lim; i++ {
+					ln := syntax.ListPool[s.A+i]
+					et := types.DefaultType(types.TypeList[types.Types[rt].A+i])
+					if syntax.Nodes[ln].A == syntax.KwBlank && types.IsStrictLinearType(et) {
+						pool.AddDiagStr(pool.E3004, syntax.Nodes[ln].FileID, syntax.Nodes[ln].Off, "cannot discard linear resource")
+					}
+					c.bindShortVar(ln, et, c.blockDepth)
+					if i < 8 && syntax.Nodes[ln].A != syntax.KwBlank {
+						if li, ok := c.lookupLocal(syntax.Nodes[ln].A); ok {
+							boundIdxs[i] = li + 1
+							if types.IsErrorType(et) {
+								errSymBound = c.locals[li].symID
+							}
+						}
+					}
+				}
+				if errSymBound != 0 {
+					// Clear old bindings paired with this reused `err` symbol (they already passed their check!)
+					nl := c.nLocals
+					for k := u32(0); k < nl; k++ {
+						if c.locals[k].errSym == errSymBound {
+							c.locals[k].errSym = 0
+						}
+					}
+					lim8 := lim
+					if lim8 > 8 {
+						lim8 = 8
+					}
+					for i := u32(0); i < lim8; i++ {
+						if boundIdxs[i] != 0 {
+							c.locals[boundIdxs[i]-1].errSym = errSymBound
+						}
+					}
+				}
+			} else {
+				pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment mismatch: single value for multiple variables")
+			}
+			return
+		}
+		if s.B != s.D {
+			pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment count mismatch")
+			return
+		}
+		for i := u32(0); i < s.B; i++ {
+			ln := syntax.ListPool[s.A+i]
+			rn := syntax.ListPool[s.C+i]
+			rt := c.checkExpr(rn, 0)
+			// Check nil assigned to linear/scoped non-slice/non-ptr
+			if syntax.Nodes[rn].Kind == syntax.NKNilLit {
+				pool.AddDiagStr(pool.E2004, syntax.Nodes[rn].FileID, syntax.Nodes[rn].Off, "cannot infer type from untyped nil")
+			}
+			et := types.DefaultType(rt)
+			if syntax.Nodes[ln].A == syntax.KwBlank && types.IsStrictLinearType(et) {
+				pool.AddDiagStr(pool.E3004, syntax.Nodes[rn].FileID, syntax.Nodes[rn].Off, "cannot discard linear resource")
+			} else if types.ClassOf(et) == types.ClsLinear {
+				c.consumeLinear(rn)
+			}
+			c.bindShortVar(ln, et, c.exprDepth(rn))
+			if types.NodeSym[ln] != 0 {
+				rhsA := c.atomFromExpr(rn)
+				if rhsA.Kind != AtomNone {
+					c.pushFact(FactAtom{Kind: AtomVar, sym: types.NodeSym[ln]}, syntax.TKEql, rhsA)
+				}
+			}
+		}
+		return
+	}
+	if s.Kind == syntax.NKAssign {
+		if s.Op != syntax.TKAssign {
+			// Compound assignment `lhs op= rhs`
+			ln := syntax.ListPool[s.A]
+			rn := syntax.ListPool[s.C]
+			lt := c.checkExpr(ln, 0)
+			if isConstLValue(ln) {
+				pool.AddDiagStr(pool.E2014, syntax.Nodes[ln].FileID, syntax.Nodes[ln].Off, "cannot mutate through const view")
+			}
+			rt := c.checkExpr(rn, lt)
+			if s.Op == syntax.TKShlAssign || s.Op == syntax.TKShrAssign {
+				if !types.IsIntType(lt) || !types.IsNumericOrUntyped(rt) {
+					pool.AddDiagStr(pool.E2002, s.FileID, s.Off, "invalid shift assignment types")
+				}
+			} else if !types.Assignable(rt, lt) {
+				pool.AddDiagStr(pool.E2002, s.FileID, s.Off, "type mismatch in compound assignment")
+			}
+			if syntax.Nodes[ln].Kind == syntax.NKIdent && types.NodeSym[ln] != 0 {
+				c.invalidateFactsForSym(types.NodeSym[ln])
+			}
+			return
+		}
+		// Multi-result call on RHS?
+		if s.D == 1 && s.B > 1 {
+			rhs := syntax.ListPool[s.C]
+			rt := c.checkExpr(rhs, 0)
+			if rt != 0 && types.Types[rt].Kind == types.TKindTuple {
+				if types.Types[rt].B != s.B {
+					pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment count mismatch")
+				}
+				lim := s.B
+				if types.Types[rt].B < lim {
+					lim = types.Types[rt].B
+				}
+				for i := u32(0); i < lim; i++ {
+					ln := syntax.ListPool[s.A+i]
+					et := types.TypeList[types.Types[rt].A+i]
+					if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+						if types.IsStrictLinearType(et) {
+							pool.AddDiagStr(pool.E3004, syntax.Nodes[ln].FileID, syntax.Nodes[ln].Off, "cannot discard linear resource")
+						}
+						continue
+					}
+					lt := c.checkExpr(ln, 0)
+					if !types.Assignable(et, lt) {
+						pool.AddDiagStr(pool.E2002, syntax.Nodes[ln].FileID, syntax.Nodes[ln].Off, "type mismatch in assignment")
+					}
+				}
+			} else {
+				pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment mismatch")
+			}
+			return
+		}
+		if s.B != s.D {
+			pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment count mismatch")
+			return
+		}
+		for i := u32(0); i < s.B; i++ {
+			ln := syntax.ListPool[s.A+i]
+			rn := syntax.ListPool[s.C+i]
+			if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+				rt := c.checkExpr(rn, 0)
+				if types.ClassOf(rt) == types.ClsLinear {
+					pool.AddDiagStr(pool.E3004, syntax.Nodes[rn].FileID, syntax.Nodes[rn].Off, "cannot discard linear resource")
+				}
+				continue
+			}
+			// Check if overwriting a strict linear local variable (must be consumed before/by RHS)
+			var linTargetIdx u32 = 0
+			var hasLinTarget bool = false
+			var linWasMoved bool = false
+			if syntax.Nodes[ln].Kind == syntax.NKIdent {
+				if lidx, ok := c.lookupLocal(syntax.Nodes[ln].A); ok {
+					if c.locals[lidx].isLinear && types.IsStrictLinearType(types.Syms[c.locals[lidx].symID].TypeID) {
+						linTargetIdx = lidx
+						hasLinTarget = true
+						linWasMoved = c.locals[lidx].moved
+						// Temporarily clear moved so checkExpr(ln, 0) does not report E3003 on LHS
+						c.locals[lidx].moved = false
+					}
+				}
+			}
+			lt := c.checkExpr(ln, 0)
+			if hasLinTarget {
+				c.locals[linTargetIdx].moved = linWasMoved
+			}
+			if isConstLValue(ln) {
+				pool.AddDiagStr(pool.E2014, syntax.Nodes[ln].FileID, syntax.Nodes[ln].Off, "cannot mutate through const view")
+			}
+			rt := c.checkExpr(rn, lt)
+			if types.ClassOf(rt) == types.ClsLinear {
+				c.consumeLinear(rn)
+			}
+			if hasLinTarget {
+				if !c.locals[linTargetIdx].moved && !c.locals[linTargetIdx].deferred {
+					pool.AddDiagStr(pool.E3005, syntax.Nodes[ln].FileID, syntax.Nodes[ln].Off, "cannot overwrite unconsumed linear resource")
+				}
+				c.locals[linTargetIdx].moved = false
+			}
+			if syntax.Nodes[rn].Kind == syntax.NKNilLit && isUninitForbidden(lt) {
+				pool.AddDiagStr(pool.E2004, syntax.Nodes[rn].FileID, syntax.Nodes[rn].Off, "nil is not valid for resource type")
+			} else if rt != 0 && types.Types[rt].Kind == types.TKindResume {
+				// Handled cleanly by the scope-escape check (E3002) below without cascading E2002
+			} else if !c.checkAssignable(rn, rt, lt) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[ln].FileID, syntax.Nodes[ln].Off, "type mismatch in assignment")
+			}
+			// Scope escape check (S2): cannot store a deeper Scoped value into a shallower target
+			if types.ClassOf(lt) >= types.ClsScoped || (rt != 0 && types.Types[rt].Kind == types.TKindResume) {
+				ld := c.lvalueTargetDepth(ln)
+				rd := c.exprDepth(rn)
+				if rd > ld {
+					pool.AddDiagStr(pool.E3002, s.FileID, s.Off, "scoped value escapes its lexical scope")
+				}
+			}
+		}
+		return
+	}
+	if s.Kind == syntax.NKIncDec {
+		t := c.checkExpr(s.A, 0)
+		if isConstLValue(s.A) {
+			pool.AddDiagStr(pool.E2014, s.FileID, s.Off, "cannot mutate through const view")
+		}
+		if !types.IsIntType(t) {
+			pool.AddDiagStr(pool.E2002, s.FileID, s.Off, "++/-- requires integer operand")
+		}
+		return
+	}
+	if s.Kind == syntax.NKIf {
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		c.blockDepth++
+		if s.A != 0 {
+			c.checkStmt(s.A)
+		}
+		ct := c.checkExpr(s.B, types.TYBool)
+		if ct != 0 && !types.IsBoolType(ct) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[s.B].FileID, syntax.Nodes[s.B].Off, "if condition must be bool")
+		}
+		var preMoved [MaxLocals]bool
+		nPre := c.nLocals
+		for i := u32(0); i < nPre; i++ {
+			preMoved[i] = c.locals[i].moved
+		}
+		savedGuard := c.inErrGuardSym
+		var eqNilErrSym u32 = 0
+		if syntax.Nodes[s.B].Kind == syntax.NKBinary && syntax.Nodes[s.B].Op == syntax.TKNeq && syntax.Nodes[syntax.Nodes[s.B].B].Kind == syntax.NKNilLit && syntax.Nodes[syntax.Nodes[s.B].A].Kind == syntax.NKIdent {
+			if types.NodeSym[syntax.Nodes[s.B].A] != 0 {
+				c.inErrGuardSym = types.NodeSym[syntax.Nodes[s.B].A]
+			}
+		} else if syntax.Nodes[s.B].Kind == syntax.NKBinary && syntax.Nodes[s.B].Op == syntax.TKEql && syntax.Nodes[syntax.Nodes[s.B].B].Kind == syntax.NKNilLit && syntax.Nodes[syntax.Nodes[s.B].A].Kind == syntax.NKIdent {
+			if types.NodeSym[syntax.Nodes[s.B].A] != 0 {
+				eqNilErrSym = types.NodeSym[syntax.Nodes[s.B].A]
+			}
+		}
+		thenFacts := c.nFacts
+		c.pushFactFromCond(s.B, false)
+		c.checkBlock(s.C)
+		c.nFacts = thenFacts
+		c.inErrGuardSym = savedGuard
+		thenTerm := stmtTerminates(s.C)
+		if s.D != 0 {
+			var thenMoved [MaxLocals]bool
+			for i := u32(0); i < nPre; i++ {
+				thenMoved[i] = c.locals[i].moved
+				c.locals[i].moved = preMoved[i]
+			}
+			if eqNilErrSym != 0 {
+				c.inErrGuardSym = eqNilErrSym
+			}
+			c.pushFactFromCond(s.B, true)
+			c.checkStmt(s.D)
+			c.inErrGuardSym = savedGuard
+			c.nFacts = thenFacts
+			elseTerm := stmtTerminates(s.D)
+			for i := u32(0); i < nPre; i++ {
+				if thenTerm && !elseTerm {
+					// keep else state
+				} else if elseTerm && !thenTerm {
+					c.locals[i].moved = thenMoved[i]
+				} else if !thenTerm && !elseTerm {
+					lty := types.Syms[c.locals[i].symID].TypeID
+					if c.locals[i].isLinear && !c.locals[i].deferred && (types.HasAutoDrop(lty) || types.IsStrictLinearType(lty)) && thenMoved[i] != c.locals[i].moved {
+						if eqNilErrSym == 0 || c.locals[i].errSym != eqNilErrSym {
+							pool.AddDiagStr(pool.E3003, s.FileID, s.Off, "linear resource conditionally moved in only one branch (must be moved in both or neither)")
+						}
+					}
+					if thenMoved[i] {
+						c.locals[i].moved = true
+					}
+				} else if thenMoved[i] {
+					c.locals[i].moved = true
+				}
+			}
+		} else if thenTerm {
+			for i := u32(0); i < nPre; i++ {
+				c.locals[i].moved = preMoved[i]
+			}
+		} else {
+			for i := u32(0); i < nPre; i++ {
+				lty := types.Syms[c.locals[i].symID].TypeID
+				if c.locals[i].isLinear && !c.locals[i].deferred && (types.HasAutoDrop(lty) || types.IsStrictLinearType(lty)) && c.locals[i].moved != preMoved[i] {
+					if eqNilErrSym == 0 || c.locals[i].errSym != eqNilErrSym {
+						pool.AddDiagStr(pool.E3003, s.FileID, s.Off, "linear resource conditionally moved without matching else branch")
+					}
+				}
+			}
+		}
+		c.recordDropsAndCheckLeaks(sn, saved)
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+		// Flow refinement: after `if cond { return ... }` (no else), `!cond` holds in remainder of block!
+		if s.D == 0 && thenTerm && s.A == 0 {
+			c.pushFactFromCond(s.B, true)
+		} else if s.D == 0 && s.A == 0 {
+			c.pushClampFact(s.B, s.C)
+		}
+		return
+	}
+	if s.Kind == syntax.NKFor {
+		if s.Flags != 0 && c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, s.FileID, s.Off, "unbounded 'for' loop requires 'with Div'")
+		}
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		c.blockDepth++
+		if s.A != 0 {
+			c.checkStmt(s.A)
+		}
+		if s.B != 0 {
+			ct := c.checkExpr(s.B, types.TYBool)
+			if ct != 0 && !types.IsBoolType(ct) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[s.B].FileID, syntax.Nodes[s.B].Off, "for condition must be bool")
+			}
+		}
+		if s.C != 0 {
+			c.checkStmt(s.C)
+		}
+		if s.E != 0 {
+			_ = c.checkExpr(s.E, 0)
+		}
+		var preMoved [MaxLocals]bool
+		nPre := c.nLocals
+		for i := u32(0); i < nPre; i++ {
+			preMoved[i] = c.locals[i].moved
+		}
+		savedLoopBase := c.loopBase
+		c.loopBase = c.nLocals
+		if s.B != 0 {
+			c.pushFactFromCond(s.B, false)
+		}
+		c.checkBlock(s.D)
+		c.loopBase = savedLoopBase
+		for i := u32(0); i < nPre; i++ {
+			lty := types.Syms[c.locals[i].symID].TypeID
+			if c.locals[i].isLinear && (types.HasAutoDrop(lty) || types.IsStrictLinearType(lty)) && c.locals[i].moved != preMoved[i] {
+				pool.AddDiagStr(pool.E3003, s.FileID, s.Off, "linear resource declared outside loop cannot be moved inside loop body")
+			}
+		}
+		// Type-check optional `decreases(expr)` measure on loop
+		if s.E != 0 {
+			mt := c.checkExpr(s.E, 0)
+			if mt != types.TYInvalid && !types.IsIntType(mt) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[s.E].FileID, syntax.Nodes[s.E].Off, "decreases(...) measure must have an integer type")
+			}
+		}
+		// Totality check for non-driver loops in total functions (T1/T2/decreases)
+		if s.Flags != 0 || !c.isForProvablyTotal(sn) {
+			c.usedDiv = true
+		}
+		if c.fnEff == syntax.EffTotal && s.Flags == 0 {
+			c.checkForTotality(sn)
+		}
+		c.recordDropsAndCheckLeaks(sn, saved)
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+		return
+	}
+	if s.Kind == syntax.NKUnsafeBlock {
+		if (types.Syms[c.fnSym].Flags & 32) == 0 {
+			c.usedDiv = true
+		}
+		if c.fnEff != syntax.EffDriver && (types.Syms[c.fnSym].Flags&32) == 0 {
+			pool.AddDiagStr(pool.E5001, s.FileID, s.Off, "unsafe block requires 'with Unsafe' or 'with Div'")
+		}
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		savedUnsafe := c.inUnsafe
+		c.inUnsafe = true
+		c.blockDepth++
+		c.checkBlock(s.A)
+		c.recordDropsAndCheckLeaks(sn, saved)
+		c.inUnsafe = savedUnsafe
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+		return
+	}
+	if s.Kind == syntax.NKCancelScope {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, s.FileID, s.Off, "timeout/shield blocks require 'with Div'")
+		}
+		dt := c.checkExpr(s.A, types.TYU64)
+		if dt != types.TYInvalid && !types.Assignable(dt, types.TYU64) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[s.A].FileID, syntax.Nodes[s.A].Off, "timeout/shield duration must be u64")
+		}
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		c.blockDepth++
+		c.checkBlock(s.B)
+		c.recordDropsAndCheckLeaks(sn, saved)
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+		return
+	}
+	if s.Kind == syntax.NKScope {
+		vt := c.checkExpr(s.B, 0)
+		vu := types.Under(vt)
+		if vt != 0 && vu != types.TYScope && vu != types.TYParScope && vu != types.TYArena {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[s.B].FileID, syntax.Nodes[s.B].Off, "scope expression must have type Scope, ParScope, or Arena")
+		}
+		var stTy u32 = types.TYScope
+		if vu == types.TYArena {
+			stTy = types.TYArena
+		} else if vu == types.TYParScope {
+			stTy = types.TYParScope
+		}
+		saved := c.nLocals
+		c.blockDepth++
+		ssym := addSym(types.Sym{Kind: types.SymLocal, NameStr: s.A, PkgID: c.PkgID, FileID: s.FileID, Off: s.Off, DeclNode: sn, TypeID: stTy})
+		types.NodeSym[sn] = ssym
+		types.NodeType[sn] = stTy
+		c.pushLocal(s.A, ssym, stTy, c.blockDepth)
+		savedGuard := c.inErrGuardSym
+		if syntax.Nodes[s.B].Kind == syntax.NKBinary && syntax.Nodes[s.B].Op == syntax.TKNeq && syntax.Nodes[syntax.Nodes[s.B].B].Kind == syntax.NKNilLit && syntax.Nodes[syntax.Nodes[s.B].A].Kind == syntax.NKIdent {
+			if types.NodeSym[syntax.Nodes[s.B].A] != 0 {
+				c.inErrGuardSym = types.NodeSym[syntax.Nodes[s.B].A]
+			}
+		}
+		c.checkBlock(s.C)
+		c.inErrGuardSym = savedGuard
+		c.recordDropsAndCheckLeaks(sn, saved)
+		c.nLocals = saved
+		c.blockDepth--
+		return
+	}
+	if s.Kind == syntax.NKDefer {
+		_ = c.checkExpr(s.A, 0)
+		// Mark deferred linear resource as deferred so exit check knows it will be closed!
+		if syntax.Nodes[s.A].Kind == syntax.NKCall && types.NodeCall[s.A] != 0 {
+			ci := types.Calls[types.NodeCall[s.A]]
+			if ci.Kind == types.CKBuiltinMeth && (ci.BuiltinID == types.BMConnClose || ci.BuiltinID == types.BMListenerClose) {
+				c.markDeferred(ci.RecvExpr)
+			} else if ci.Kind == types.CKValue && types.Under(types.NodeType[syntax.Nodes[s.A].A]) == types.TYCancelFunc {
+				c.markDeferred(syntax.Nodes[s.A].A)
+			} else if ci.Kind == types.CKBuiltinMeth && ci.BuiltinID == types.BMScopeReleaseSlot && syntax.Nodes[s.A].C == 1 {
+				c.markDeferred(syntax.ListPool[syntax.Nodes[s.A].B])
+			}
+		}
+		return
+	}
+	if s.Kind == syntax.NKReturn {
+		if s.B == 1 && c.retCount > 1 {
+			en := syntax.ListPool[s.A]
+			got := c.checkExpr(en, 0)
+			if got != 0 && types.Types[got].Kind == types.TKindTuple && types.Types[got].B == c.retCount {
+				rc := c.retCount
+				for i := u32(0); i < rc; i++ {
+					want := types.TypeList[c.retStart+i]
+					et := types.TypeList[types.Types[got].A+i]
+					if !types.Assignable(et, want) {
+						pool.AddDiagStr(pool.E2002, syntax.Nodes[en].FileID, syntax.Nodes[en].Off, "return value type mismatch")
+					}
+				}
+				c.recordDropsAndCheckLeaks(sn, 0)
+				return
+			}
+		}
+		if s.B != c.retCount {
+			pool.AddDiagStr(pool.E2003, s.FileID, s.Off, "wrong number of return values")
+			return
+		}
+		for i := u32(0); i < s.B; i++ {
+			en := syntax.ListPool[s.A+i]
+			want := types.TypeList[c.retStart+i]
+			got := c.checkExpr(en, want)
+			if syntax.Nodes[en].Kind == syntax.NKNilLit && isUninitForbidden(want) {
+				pool.AddDiagStr(pool.E2004, syntax.Nodes[en].FileID, syntax.Nodes[en].Off, "cannot return nil for resource type")
+			} else if got != 0 && want != 0 && types.Types[got].Kind == types.TKindCode && types.Types[want].Kind == types.TKindCode && types.Types[got].A != types.Types[want].A {
+				pool.AddDiagStr(pool.E2010, syntax.Nodes[en].FileID, syntax.Nodes[en].Off, "universe level mismatch in Code return")
+			} else if !c.checkAssignable(en, got, want) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[en].FileID, syntax.Nodes[en].Off, "return value type mismatch")
+			}
+			// Returning a Linear resource moves ownership to the caller (suppressing automatic Drop!)
+			if types.ClassOf(want) == types.ClsLinear {
+				c.consumeLinear(en)
+			}
+			// Scope escape (S3): cannot return a locally created Scoped value or continuation (depth >= 2)
+			if (types.ClassOf(want) == types.ClsScoped || types.Types[types.Under(want)].Kind == types.TKindResume) && c.exprDepth(en) > 1 {
+				pool.AddDiagStr(pool.E3002, syntax.Nodes[en].FileID, syntax.Nodes[en].Off, "scoped value cannot escape function via return")
+			}
+		}
+		c.recordDropsAndCheckLeaks(sn, 0)
+		return
+	}
+	if s.Kind == syntax.NKBreak || s.Kind == syntax.NKContinue {
+		c.recordDropsAndCheckLeaks(sn, c.loopBase)
+		return
+	}
+	if s.Kind == syntax.NKMatchStmt {
+		c.checkMatch(sn, false, 0)
+		return
+	}
+	if s.Kind == syntax.NKHandleStmt {
+		_ = c.checkHandle(sn, false, 0)
+		return
+	}
+	if s.Kind == syntax.NKExprStmt {
+		et := c.checkExpr(s.A, 0)
+		if types.HasStrictLinearInTuple(et) {
+			pool.AddDiagStr(pool.E3004, syntax.Nodes[s.A].FileID, syntax.Nodes[s.A].Off, "cannot discard linear resource")
+		}
+		return
+	}
+}
+
+func stmtTerminates(sn u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if sn == 0 {
+		return false
+	}
+	s := syntax.Nodes[sn]
+	if s.Kind == syntax.NKReturn || s.Kind == syntax.NKBreak || s.Kind == syntax.NKContinue {
+		return true
+	}
+	if s.Kind == syntax.NKBlock {
+		for i := u32(0); i < s.B; i++ {
+			if stmtTerminates(syntax.ListPool[s.A+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if s.Kind == syntax.NKIf {
+		return s.D != 0 && stmtTerminates(s.C) && stmtTerminates(s.D)
+	}
+	return false
+}
+
+func isUninitForbidden(ty u32) bool {
+	if types.IsSlotType(ty) || types.IsStrictLinearType(ty) || types.IsUserScopedType(ty) {
+		return true
+	}
+	u := types.Under(ty)
+	return u == types.TYConn || u == types.TYListener || u == types.TYCancelFunc || u == types.TYScope || u == types.TYParScope || u == types.TYArena || u == types.TYContext || types.IsCapabilityType(u)
+}
+
+func (c *Checker) bindShortVar(idNode u32, ty u32, valDepth u32) decreases(MaxCheckDepth - checkRecDepth) {
+	nd := syntax.Nodes[idNode]
+	if nd.A == syntax.KwBlank {
+		return
+	}
+	// Check if already declared in the current block (Go-style redeclaration `x, err := ...`)
+	if idx, ok := c.lookupLocal(nd.A); ok && c.locals[idx].depth == c.blockDepth {
+		sym := c.locals[idx].symID
+		types.NodeSym[idNode] = sym
+		types.NodeType[idNode] = types.Syms[sym].TypeID
+		c.locals[idx].valDepth = valDepth
+		return
+	}
+	sym := addSym(types.Sym{Kind: types.SymLocal, NameStr: nd.A, PkgID: c.PkgID, FileID: nd.FileID, Off: nd.Off, DeclNode: idNode, TypeID: ty})
+	types.NodeSym[idNode] = sym
+	types.NodeType[idNode] = ty
+	c.pushLocal(nd.A, sym, ty, valDepth)
+}
+
+func (c *Checker) markDeferred(en u32) {
+	if en != 0 && syntax.Nodes[en].Kind == syntax.NKIdent {
+		if idx, ok := c.lookupLocal(syntax.Nodes[en].A); ok {
+			c.locals[idx].deferred = true
+			c.locals[idx].moved = false // deferred call consumes at exit, not now
+		}
+	}
+}
+
+func (c *Checker) consumeLinear(en u32) {
+	if en == 0 || syntax.Nodes[en].Kind != syntax.NKIdent {
+		return
+	}
+	if idx, ok := c.lookupLocal(syntax.Nodes[en].A); ok {
+		if c.locals[idx].isLinear {
+			if c.locals[idx].moved {
+				pool.AddDiagStr(pool.E3003, syntax.Nodes[en].FileID, syntax.Nodes[en].Off, "linear resource already moved or closed")
+			}
+			c.locals[idx].moved = true
+		}
+	}
+}
+
+// exprDepth returns the lexical scope depth of the storage referenced by en (0 = caller/global/value).
+func (c *Checker) exprDepth(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	if en == 0 {
+		return 0
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIdent {
+		if idx, ok := c.lookupLocal(n.A); ok {
+			return c.locals[idx].valDepth
+		}
+		return 0
+	}
+	if n.Kind == syntax.NKUnary && n.Op == syntax.TKAnd {
+		// Address of a local variable has its declaring block depth!
+		return c.lvalueDeclDepth(n.A)
+	}
+	if n.Kind == syntax.NKSlice {
+		if syntax.Nodes[n.A].Kind == syntax.NKIdent {
+			if idx, ok := c.lookupLocal(syntax.Nodes[n.A].A); ok {
+				if types.Types[types.Under(types.Syms[c.locals[idx].symID].TypeID)].Kind == types.TKindArray {
+					return c.locals[idx].depth
+				}
+				return c.locals[idx].valDepth
+			}
+		}
+		return c.exprDepth(n.A)
+	}
+	if n.Kind == syntax.NKSelector {
+		return c.exprDepth(n.A)
+	}
+	if n.Kind == syntax.NKIndex {
+		return c.exprDepth(n.A)
+	}
+	if n.Kind == syntax.NKTry {
+		return c.exprDepth(n.A)
+	}
+	if n.Kind == syntax.NKCall && types.NodeCall[en] != 0 {
+		ci := types.Calls[types.NodeCall[en]]
+		var mx u32 = 0
+		if ci.Kind == types.CKMethod {
+			var rd u32 = 0
+			if ci.AutoAddr != 0 {
+				rd = c.lvalueDeclDepth(ci.RecvExpr)
+			} else {
+				rd = c.exprDepth(ci.RecvExpr)
+			}
+			if rd > mx {
+				mx = rd
+			}
+		}
+		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKValue {
+			for i := u32(0); i < n.C; i++ {
+				ad := c.exprDepth(syntax.ListPool[n.B+i])
+				if ad > mx {
+					mx = ad
+				}
+			}
+		}
+		return mx
+	}
+	return 0
+}
+
+func (c *Checker) lvalueDeclDepth(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	if en == 0 {
+		return 0
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIdent {
+		if idx, ok := c.lookupLocal(n.A); ok {
+			return c.locals[idx].depth
+		}
+		return 0
+	}
+	if n.Kind == syntax.NKSelector {
+		if (types.NodeFlags[en] & types.NFIndirect) != 0 {
+			return c.exprDepth(n.A)
+		}
+		return c.lvalueDeclDepth(n.A)
+	}
+	if n.Kind == syntax.NKIndex {
+		return c.lvalueDeclDepth(n.A)
+	}
+	return 0
+}
+
+func (c *Checker) lvalueTargetDepth(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	if en == 0 {
+		return 0
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIdent {
+		if idx, ok := c.lookupLocal(n.A); ok {
+			return c.locals[idx].depth
+		}
+		return 0
+	}
+	if n.Kind == syntax.NKSelector {
+		if (types.NodeFlags[en] & types.NFIndirect) != 0 {
+			// Field through pointer `*T`: target depth is the pointer's value depth!
+			return c.exprDepth(n.A)
+		}
+		return c.lvalueTargetDepth(n.A)
+	}
+	if n.Kind == syntax.NKUnary && n.Op == syntax.TKMul {
+		return c.exprDepth(n.A)
+	}
+	if n.Kind == syntax.NKIndex {
+		return c.lvalueTargetDepth(n.A)
+	}
+	return 0
+}
+
+// checkAssignable handles normal assignability PLUS FinCore implicit string const -> []byte.
+func (c *Checker) checkAssignable(en u32, src u32, dst u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if types.Assignable(src, dst) {
+		// Propagate target type onto untyped expressions (like match exprs or untyped consts)
+		if types.IsUntyped(src) && dst != 0 && !types.IsUntyped(dst) {
+			types.NodeType[en] = dst
+		}
+		return true
+	}
+	// Constant string expression implicitly converts to fresh []byte!
+	if types.IsByteSlice(dst) && types.IsStringType(src) && types.NodeVal[en] != 0 && Vals[types.NodeVal[en]].Kind == VKStr {
+		types.NodeFlags[en] |= types.NFImplicitBytes
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Expression type checking
+
+func (c *Checker) checkExpr(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	if en == 0 {
+		return types.TYInvalid
+	}
+	n := syntax.Nodes[en]
+	var res u32 = types.TYInvalid
+
+	if n.Kind == syntax.NKIntLit {
+		res = types.TYUntypedInt
+		types.NodeVal[en] = makeIntVal(syntax.U64Pool[n.B], false, types.TYUntypedInt)
+	} else if n.Kind == syntax.NKFloatLit {
+		res = types.TYUntypedFloat
+		types.NodeVal[en] = makeFloatVal(syntax.U64Pool[n.B], types.TYUntypedFloat)
+	} else if n.Kind == syntax.NKCharLit {
+		res = types.TYUntypedInt
+		types.NodeVal[en] = makeIntVal(u64(n.A), false, types.TYUntypedInt)
+	} else if n.Kind == syntax.NKBoolLit {
+		res = types.TYUntypedBool
+		types.NodeVal[en] = makeBoolVal(n.A != 0)
+	} else if n.Kind == syntax.NKStrLit {
+		res = types.TYUntypedStr
+		types.NodeVal[en] = makeStrVal(n.A)
+	} else if n.Kind == syntax.NKNilLit {
+		res = types.TYUntypedNil
+		types.NodeVal[en] = makeErrVal(0)
+	} else if n.Kind == syntax.NKIdent {
+		res = c.checkIdent(en)
+	} else if n.Kind == syntax.NKUnary {
+		res = c.checkUnary(en, hint)
+	} else if n.Kind == syntax.NKBinary {
+		res = c.checkBinary(en, hint)
+	} else if n.Kind == syntax.NKSelector {
+		res = c.checkSelector(en, hint)
+	} else if n.Kind == syntax.NKIndex {
+		res = c.checkIndex(en, hint)
+	} else if n.Kind == syntax.NKSlice {
+		res = c.checkSlice(en)
+	} else if n.Kind == syntax.NKStructLit {
+		res = c.checkStructLit(en)
+	} else if n.Kind == syntax.NKArrayLit {
+		res = c.checkArrayLit(en)
+	} else if n.Kind == syntax.NKMatchExpr {
+		res = c.checkMatch(en, true, hint)
+	} else if n.Kind == syntax.NKHandleExpr {
+		res = c.checkHandle(en, true, hint)
+	} else if n.Kind == syntax.NKFuncLit {
+		res = c.checkFuncLit(en, hint)
+	} else if n.Kind == syntax.NKTry {
+		res = c.checkTry(en)
+	} else if n.Kind == syntax.NKCall {
+		res = c.checkCall(en, hint)
+	} else if n.Kind == syntax.NKTypeExpr {
+		res = resolveTypeNode(c.PkgID, n.A)
+	}
+
+	types.NodeType[en] = res
+	return res
+}
+
+func (c *Checker) checkTry(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	it := c.checkExpr(n.A, 0)
+	if it == types.TYInvalid || it == 0 {
+		return types.TYInvalid
+	}
+	// 1. Algebraic Option[T] (`None` | `Some(T)`)
+	if valTy, isOpt := types.IsOptionEnum(it); isOpt {
+		if c.retCount == 1 {
+			if _, retIsOpt := types.IsOptionEnum(types.TypeList[c.retStart]); retIsOpt {
+				c.recordDropsAndCheckLeaks(en, 0)
+				return valTy
+			}
+		}
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "operator '?' on Option requires enclosing function to return Option")
+		return types.TYInvalid
+	}
+	// 2. Algebraic Result[T, E] (`Ok(T)` | `Err(E)`)
+	if okTy, errTy, isRes := types.IsResultEnum(it); isRes {
+		if c.retCount == 1 {
+			if _, retErrTy, retIsRes := types.IsResultEnum(types.TypeList[c.retStart]); retIsRes && types.TypeEqual(errTy, retErrTy) {
+				c.recordDropsAndCheckLeaks(en, 0)
+				return okTy
+			}
+		}
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "operator '?' on Result requires enclosing function to return Result with matching error type")
+		return types.TYInvalid
+	}
+	// 3. Classic `error` or `(T..., error)` tuple
+	if c.retCount == 0 || types.TypeList[c.retStart+c.retCount-1] != types.TYError {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "operator '?' requires enclosing function to return error")
+		return types.TYInvalid
+	}
+	c.recordDropsAndCheckLeaks(en, 0)
+	if it == types.TYError {
+		return 0
+	}
+	if types.Types[it].Kind == types.TKindTuple && types.Types[it].B >= 2 {
+		tc := types.Types[it].B
+		if types.TypeList[types.Types[it].A+tc-1] == types.TYError {
+			if tc == 2 {
+				return types.TypeList[types.Types[it].A]
+			}
+			return types.NewType(types.Type{Kind: types.TKindTuple, A: types.Types[it].A, B: tc - 1})
+		}
+	}
+	pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "operator '?' requires operand of type Result, Option, or returning error")
+	return types.TYInvalid
+}
+
+func (c *Checker) checkIdent(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	// 1. Local variable / parameter
+	if idx, ok := c.lookupLocal(n.A); ok {
+		sym := c.locals[idx].symID
+		types.NodeSym[en] = sym
+		if c.locals[idx].isLinear && c.locals[idx].moved {
+			pool.AddDiagStr(pool.E3003, n.FileID, n.Off, "use of moved or closed linear resource")
+		}
+		if types.Syms[sym].Kind == types.SymConst {
+			types.NodeVal[en] = types.Syms[sym].ValID
+			if (types.Syms[sym].Flags & 1) != 0 {
+				return Vals[types.Syms[sym].ValID].TypeID
+			}
+			return types.Syms[sym].TypeID
+		}
+		types.NodeFlags[en] |= types.NFAddressable
+		return types.Syms[sym].TypeID
+	}
+	// 2. Active const type parameter (e.g. `N` inside `Vec[N, T]`)
+	if tps := lookupActiveTP(n.A); tps != 0 {
+		types.NodeSym[en] = tps
+		if (types.Syms[tps].Flags & 1) != 0 {
+			return types.Types[types.Syms[tps].TypeID].B
+		}
+		return types.Syms[tps].TypeID
+	}
+	// 3. Package-level or Universe symbol
+	sym := lookupPkgOrUniverse(c.PkgID, n.A)
+	if sym == 0 {
+		pool.AddDiagStr(pool.E2001, n.FileID, n.Off, "undefined identifier")
+		return types.TYInvalid
+	}
+	types.NodeSym[en] = sym
+	s := types.Syms[sym]
+	if s.Kind == types.SymConst {
+		if s.ValID == 0 {
+			evalConstSym(sym)
+			s = types.Syms[sym]
+		}
+		types.NodeVal[en] = s.ValID
+		if (s.Flags & 1) != 0 && s.ValID != 0 {
+			return Vals[s.ValID].TypeID
+		}
+		return s.TypeID
+	}
+	if s.Kind == types.SymVar {
+		types.NodeFlags[en] |= types.NFAddressable
+		return s.TypeID
+	}
+	if s.Kind == types.SymFunc {
+		if sym < types.MaxSyms {
+			symFnRef[sym] = true
+			symFnTakenAsVal[sym] = true
+		}
+		return s.TypeID
+	}
+	if s.Kind == types.SymType {
+		return s.TypeID
+	}
+	return types.TYInvalid
+}
+
+func (c *Checker) checkUnary(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	if n.Op == syntax.TKAnd {
+		xt := c.checkExpr(n.A, 0)
+		if (types.NodeFlags[n.A] & types.NFAddressable) == 0 {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot take address of non-addressable expression")
+		}
+		return types.MakePtrType(xt)
+	}
+	if n.Op == syntax.TKMul {
+		xt := c.checkExpr(n.A, 0)
+		u := types.Under(xt)
+		if types.Types[u].Kind != types.TKindPtr {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot dereference non-pointer type")
+			return types.TYInvalid
+		}
+		types.NodeFlags[en] |= types.NFAddressable
+		return types.Types[u].A
+	}
+	xt := c.checkExpr(n.A, hint)
+	if n.Op == syntax.TKNot {
+		if !types.IsBoolType(xt) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "operator ! requires bool")
+		}
+		if types.NodeVal[n.A] != 0 && Vals[types.NodeVal[n.A]].Kind == VKBool {
+			types.NodeVal[en] = makeBoolVal(Vals[types.NodeVal[n.A]].A == 0)
+		}
+		return xt
+	}
+	if n.Op == syntax.TKSub || n.Op == syntax.TKAdd || n.Op == syntax.TKXor {
+		if !types.IsNumericOrUntyped(xt) || (n.Op == syntax.TKXor && (types.IsFloatType(xt) || xt == types.TYUntypedFloat)) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "unary arithmetic/bitwise operator requires numeric/integer operand")
+		}
+		if types.NodeVal[n.A] != 0 && Vals[types.NodeVal[n.A]].Kind == VKInt {
+			v := Vals[types.NodeVal[n.A]].U64Val
+			if n.Op == syntax.TKSub {
+				types.NodeVal[en] = makeIntVal(0-v, true, xt)
+			} else if n.Op == syntax.TKXor {
+				types.NodeVal[en] = makeIntVal(valMaskInt(^v, xt), types.IsSignedInt(xt), xt)
+			} else {
+				types.NodeVal[en] = types.NodeVal[n.A]
+			}
+		} else if types.NodeVal[n.A] != 0 && Vals[types.NodeVal[n.A]].Kind == VKFloat {
+			v := Vals[types.NodeVal[n.A]].U64Val
+			if n.Op == syntax.TKSub {
+				types.NodeVal[en] = makeFloatVal(pool.F64NegBits(v), xt)
+			} else {
+				types.NodeVal[en] = types.NodeVal[n.A]
+			}
+		}
+		return xt
+	}
+	return xt
+}
+
+func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	op := n.Op
+	if op == syntax.TKLAnd || op == syntax.TKLOr {
+		lt := c.checkExpr(n.A, types.TYBool)
+		savedF := c.nFacts
+		c.pushFactFromCond(n.A, op == syntax.TKLOr)
+		rt := c.checkExpr(n.B, types.TYBool)
+		c.nFacts = savedF
+		if !types.IsBoolType(lt) || !types.IsBoolType(rt) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "logical operator requires bool operands")
+		}
+		if types.NodeVal[n.A] != 0 && types.NodeVal[n.B] != 0 {
+			if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+				types.NodeVal[en] = v
+			}
+		}
+		return types.TYBool
+	}
+	if op == syntax.TKShl || op == syntax.TKShr {
+		lh := hint
+		if lh == 0 || !types.IsIntType(lh) {
+			lh = 0
+		}
+		lt := c.checkExpr(n.A, lh)
+		rt := c.checkExpr(n.B, 0)
+		if !types.IsNumericOrUntyped(lt) || !types.IsNumericOrUntyped(rt) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "shift requires integer operands")
+		}
+		res := lt
+		if res == types.TYUntypedInt && lh != 0 {
+			res = lh
+			types.NodeType[n.A] = res
+		}
+		if types.NodeVal[n.A] != 0 && types.NodeVal[n.B] != 0 {
+			if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+				types.NodeVal[en] = v
+			}
+		}
+		return res
+	}
+	lt := c.checkExpr(n.A, 0)
+	rt := c.checkExpr(n.B, lt)
+	if types.IsUntyped(lt) && !types.IsUntyped(rt) && rt != 0 {
+		if types.Assignable(lt, rt) {
+			lt = rt
+			types.NodeType[n.A] = rt
+		}
+	} else if types.IsUntyped(rt) && !types.IsUntyped(lt) && lt != 0 {
+		if types.Assignable(rt, lt) {
+			rt = lt
+			types.NodeType[n.B] = lt
+		}
+	}
+
+	if op == syntax.TKEql || op == syntax.TKNeq {
+		if lt != 0 && rt != 0 && !types.Assignable(lt, rt) && !types.Assignable(rt, lt) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "mismatched types in equality comparison")
+		}
+		if lt != 0 && types.Types[lt].Kind == types.TKindTypeParam && (types.Types[lt].Flags&1) == 0 && types.TpConstraint(lt) < syntax.ConstrEqual {
+			pool.AddDiagStr(pool.E2011, n.FileID, n.Off, "cannot compare unconstrained type parameter; use Equal, Ordered, or Numeric constraint")
+		}
+		if types.NodeVal[n.A] != 0 && types.NodeVal[n.B] != 0 {
+			if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+				types.NodeVal[en] = v
+			}
+		}
+		return types.TYBool
+	}
+	if op == syntax.TKLss || op == syntax.TKLeq || op == syntax.TKGtr || op == syntax.TKGeq {
+		if lt != 0 && types.Types[lt].Kind == types.TKindTypeParam && (types.Types[lt].Flags&1) == 0 {
+			if types.TpConstraint(lt) < syntax.ConstrOrdered {
+				pool.AddDiagStr(pool.E2011, n.FileID, n.Off, "ordered comparison requires Ordered or Numeric constraint")
+			} else if !types.TypeEqual(lt, rt) {
+				pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "mismatched types in ordered comparison")
+			}
+			return types.TYBool
+		}
+		if (!types.IsNumericOrUntyped(lt) && !types.IsStringType(lt)) || !types.TypeEqual(lt, rt) {
+			if !(types.IsNumericOrUntyped(lt) && types.IsNumericOrUntyped(rt)) {
+				pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "invalid types for ordered comparison")
+			}
+		}
+		if types.NodeVal[n.A] != 0 && types.NodeVal[n.B] != 0 {
+			if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+				types.NodeVal[en] = v
+			}
+		}
+		return types.TYBool
+	}
+	// String concatenation: allowed ONLY on compile-time constants!
+	if op == syntax.TKAdd && types.IsStringType(lt) && types.IsStringType(rt) {
+		if types.NodeVal[n.A] == 0 || types.NodeVal[n.B] == 0 {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "string concatenation is only allowed on compile-time constants")
+			return types.TYString
+		}
+		if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+			types.NodeVal[en] = v
+		}
+		if lt == types.TYUntypedStr && rt == types.TYUntypedStr {
+			return types.TYUntypedStr
+		}
+		return types.TYString
+	}
+	// Arithmetic & bitwise binary operators
+	if !types.IsNumericOrUntyped(lt) || !types.IsNumericOrUntyped(rt) {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "mismatched or non-numeric operands")
+		return lt
+	}
+	res := lt
+	if types.IsUntyped(lt) && types.IsUntyped(rt) {
+		if lt == types.TYUntypedFloat || rt == types.TYUntypedFloat {
+			res = types.TYUntypedFloat
+		} else {
+			res = types.TYUntypedInt
+		}
+	} else if types.IsUntyped(lt) {
+		if !types.Assignable(lt, rt) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "mismatched numeric operands")
+		}
+		res = rt
+	} else if types.IsUntyped(rt) {
+		if !types.Assignable(rt, lt) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "mismatched numeric operands")
+		}
+		res = lt
+	} else if !types.TypeEqual(lt, rt) {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "mismatched numeric operands")
+	}
+	if res == types.TYUntypedInt && hint != 0 && (types.IsIntType(hint) || types.IsFloatType(hint)) {
+		res = hint
+	} else if res == types.TYUntypedFloat && hint != 0 && types.IsFloatType(hint) {
+		res = hint
+	}
+	if (types.IsFloatType(res) || res == types.TYUntypedFloat) && (op == syntax.TKRem || op == syntax.TKAnd || op == syntax.TKOr || op == syntax.TKXor) {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "bitwise/remainder operator not allowed on floating-point operands")
+	}
+	if (op == syntax.TKQuo || op == syntax.TKRem) && !types.IsFloatType(res) && res != types.TYUntypedFloat {
+		if types.NodeVal[n.B] != 0 && Vals[types.NodeVal[n.B]].Kind == VKInt && Vals[types.NodeVal[n.B]].U64Val == 0 {
+			pool.AddDiagStr(pool.E4005, n.FileID, n.Off, "division or remainder by zero")
+		} else if c.fnEff == syntax.EffTotal && !c.checkDivisorNonZeroProven(n.B) {
+			pool.AddDiagStr(pool.E4005, n.FileID, n.Off, "cannot prove integer divisor is non-zero in total function (guard with if d != 0 or where d != 0)")
+		}
+	}
+	if types.NodeVal[n.A] != 0 && types.NodeVal[n.B] != 0 && !types.IsFloatType(res) && res != types.TYUntypedFloat {
+		types.NodeType[en] = res
+		if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+			types.NodeVal[en] = v
+		}
+	}
+	return res
+}
+
+func (c *Checker) checkSelector(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	_ = hint
+	n := syntax.Nodes[en]
+	// 1. Package-qualified symbol `pkg.Name`
+	if syntax.Nodes[n.A].Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(syntax.Nodes[n.A].A); !isLoc {
+			if targetPkg, ok := lookupFileImport(n.FileID, syntax.Nodes[n.A].A); ok {
+				sym := LookupPkgSym(targetPkg, n.B)
+				if sym == 0 {
+					pool.AddDiagStr(pool.E2001, n.FileID, n.Off, "undefined symbol in imported package")
+					return types.TYInvalid
+				}
+				if targetPkg != c.PkgID && !types.IsExportedName(n.B) {
+					pool.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot reference unexported symbol from another package")
+					return types.TYInvalid
+				}
+				types.NodeSym[en] = sym
+				s := types.Syms[sym]
+				if s.Kind == types.SymConst {
+					if s.ValID == 0 {
+						evalConstSym(sym)
+						s = types.Syms[sym]
+					}
+					types.NodeVal[en] = s.ValID
+					if (s.Flags & 1) != 0 && s.ValID != 0 {
+						return Vals[s.ValID].TypeID
+					}
+					return s.TypeID
+				}
+				if s.Kind == types.SymVar {
+					types.NodeFlags[en] |= types.NFAddressable
+					return s.TypeID
+				}
+				if s.Kind == types.SymFunc && sym < types.MaxSyms {
+					symFnRef[sym] = true
+					symFnTakenAsVal[sym] = true
+				}
+				return s.TypeID
+			}
+		}
+	}
+	// 2. Enum variant selection `EnumType.Variant` (e.g. `Color.Red`, `Option[u32].None`, `pkg.Shape.Empty`)
+	et := resolveExprAsType(c.PkgID, n.A)
+	if et != 0 && types.Types[types.Under(et)].Kind == types.TKindEnum {
+		vidx, ok := types.FindEnumVariant(et, n.B)
+		if !ok {
+			pool.AddDiagStr(pool.E2001, n.FileID, n.Off, "unknown enum variant")
+			return types.TYInvalid
+		}
+		types.NodeFlags[en] |= types.NFVariantSel
+		types.NodeSelIdx[en] = vidx
+		types.NodeType[n.A] = et
+		v := types.Variants[types.Types[types.Under(et)].A+vidx]
+		if v.PayCount == 0 {
+			types.NodeVal[en] = newVal(Val{Kind: VKEnum, TypeID: et, A: vidx, B: 0, C: 0})
+		}
+		return et
+	}
+	// 3. Struct field selection `x.field` (with auto-deref through `*T`)
+	xt := c.checkExpr(n.A, 0)
+	if xt == 0 {
+		return types.TYInvalid
+	}
+	base := xt
+	indirect := false
+	if types.Types[types.Under(base)].Kind == types.TKindPtr {
+		base = types.Types[types.Under(base)].A
+		indirect = true
+		types.NodeFlags[en] |= types.NFIndirect
+	}
+	fidx, fty, ok := types.FindStructField(base, n.B)
+	if !ok {
+		pool.AddDiagStr(pool.E2001, n.FileID, n.Off, "undefined field on type")
+		return types.TYInvalid
+	}
+	if declPkg, hasPkg := types.StructDeclPkg(base); hasPkg && declPkg != c.PkgID && !types.IsExportedName(n.B) {
+		pool.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot access unexported struct field from another package")
+		return types.TYInvalid
+	}
+	types.NodeSelIdx[en] = fidx
+	if indirect || (types.NodeFlags[n.A]&types.NFAddressable) != 0 {
+		types.NodeFlags[en] |= types.NFAddressable
+	}
+	return fty
+}
+
+func (c *Checker) checkIndex(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	_ = hint
+	n := syntax.Nodes[en]
+	// Check if base is a generic function instantiation `fn[T, ...]`
+	if syntax.Nodes[n.A].Kind == syntax.NKIdent || syntax.Nodes[n.A].Kind == syntax.NKSelector {
+		var sym u32 = 0
+		if syntax.Nodes[n.A].Kind == syntax.NKIdent {
+			if _, isLoc := c.lookupLocal(syntax.Nodes[n.A].A); !isLoc {
+				sym = lookupPkgOrUniverse(c.PkgID, syntax.Nodes[n.A].A)
+			}
+		} else if syntax.Nodes[syntax.Nodes[n.A].A].Kind == syntax.NKIdent {
+			if targetPkg, ok := lookupFileImport(n.FileID, syntax.Nodes[syntax.Nodes[n.A].A].A); ok {
+				sym = LookupPkgSym(targetPkg, syntax.Nodes[n.A].B)
+				if sym != 0 && targetPkg != c.PkgID && !types.IsExportedName(syntax.Nodes[n.A].B) {
+					pool.AddDiagStr(pool.E2017, syntax.Nodes[n.A].FileID, syntax.Nodes[n.A].Off, "cannot reference unexported symbol from another package")
+					return types.TYInvalid
+				}
+			}
+		}
+		if sym != 0 && types.Syms[sym].Kind == types.SymFunc {
+			dn := types.Syms[sym].DeclNode
+			if types.NodeInstCount[dn] > 0 {
+				var targs [16]u32
+				var tpsyms [16]u32
+				ntp := usize(types.NodeInstCount[dn])
+				for i := usize(0); i < ntp; i++ {
+					tpsyms[i] = types.TypeList[usize(types.NodeInstStart[dn])+i]
+				}
+				for i := u32(0); i < n.C; i++ {
+					targs[i] = resolveGenericArg(c.PkgID, syntax.ListPool[n.B+i], sym, i)
+				}
+				ts, tc := types.PushTypeList(targs[:usize(n.C)])
+				types.NodeSym[en] = sym
+				types.NodeInstStart[en] = ts
+				types.NodeInstCount[en] = tc
+				types.NodeFlags[en] |= types.NFGenericInst
+				return types.SubstType(types.Syms[sym].TypeID, tpsyms[:ntp], targs[:usize(n.C)])
+			}
+		}
+		if sym != 0 && types.Syms[sym].Kind == types.SymType {
+			return resolveExprAsType(c.PkgID, en)
+		}
+	}
+
+	// Regular array / slice / string / *array indexing `x[i]`
+	xt := c.checkExpr(n.A, 0)
+	idxExpr := syntax.ListPool[n.B]
+	it := c.checkExpr(idxExpr, types.TYUsize)
+	if !types.IsNumericOrUntyped(it) {
+		pool.AddDiagStr(pool.E2002, syntax.Nodes[idxExpr].FileID, syntax.Nodes[idxExpr].Off, "index must be integer")
+	}
+	u := types.Under(xt)
+	if u == types.TYString || u == types.TYUntypedStr {
+		return types.TYU8
+	}
+	if types.Types[u].Kind == types.TKindArray {
+		if (types.NodeFlags[n.A] & types.NFAddressable) != 0 {
+			types.NodeFlags[en] |= types.NFAddressable
+		}
+		if types.Types[u].B == 0 && types.NodeVal[idxExpr] != 0 && Vals[types.NodeVal[idxExpr]].Kind == VKInt {
+			if Vals[types.NodeVal[idxExpr]].Flags != 0 || Vals[types.NodeVal[idxExpr]].U64Val >= types.Types[u].LenVal {
+				pool.AddDiagStr(pool.E4003, n.FileID, n.Off, "array index out of bounds")
+			}
+		}
+		if c.checkIndexBoundsProven(n.A, xt, idxExpr) {
+			types.NodeFlags[en] |= types.NFBoundsProven
+		}
+		return types.Types[u].A
+	}
+	if types.Types[u].Kind == types.TKindPtr && types.Types[types.Under(types.Types[u].A)].Kind == types.TKindArray {
+		types.NodeFlags[en] |= types.NFAddressable
+		au := types.Under(types.Types[u].A)
+		if types.Types[au].B == 0 && types.NodeVal[idxExpr] != 0 && Vals[types.NodeVal[idxExpr]].Kind == VKInt {
+			if Vals[types.NodeVal[idxExpr]].Flags != 0 || Vals[types.NodeVal[idxExpr]].U64Val >= types.Types[au].LenVal {
+				pool.AddDiagStr(pool.E4003, n.FileID, n.Off, "array index out of bounds")
+			}
+		}
+		if c.checkIndexBoundsProven(n.A, xt, idxExpr) {
+			types.NodeFlags[en] |= types.NFBoundsProven
+		}
+		return types.Types[types.Under(types.Types[u].A)].A
+	}
+	if types.Types[u].Kind == types.TKindSlice {
+		types.NodeFlags[en] |= types.NFAddressable
+		if c.checkIndexBoundsProven(n.A, xt, idxExpr) {
+			types.NodeFlags[en] |= types.NFBoundsProven
+		}
+		return types.Types[u].A
+	}
+	pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot index value of this type")
+	return types.TYInvalid
+}
+
+func (c *Checker) checkSlice(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	xt := c.checkExpr(n.A, 0)
+	if n.B != 0 {
+		_ = c.checkExpr(n.B, types.TYUsize)
+	}
+	if n.C != 0 {
+		_ = c.checkExpr(n.C, types.TYUsize)
+	}
+	if n.D != 0 {
+		_ = c.checkExpr(n.D, types.TYUsize)
+	}
+	u := types.Under(xt)
+	if types.Types[u].Kind == types.TKindSlice {
+		return xt
+	}
+	if types.Types[u].Kind == types.TKindArray {
+		return types.MakeSliceType(types.Types[u].A)
+	}
+	if types.Types[u].Kind == types.TKindPtr && types.Types[types.Under(types.Types[u].A)].Kind == types.TKindArray {
+		if types.Types[u].Flags != 0 {
+			return types.MakeConstSliceType(types.Types[types.Under(types.Types[u].A)].A)
+		}
+		return types.MakeSliceType(types.Types[types.Under(types.Types[u].A)].A)
+	}
+	if u == types.TYString {
+		return types.TYString
+	}
+	pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot slice value of this type")
+	return types.TYInvalid
+}
+
+func (c *Checker) checkStructLit(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	stTy := resolveExprAsType(c.PkgID, n.A)
+	if stTy == 0 || types.Types[types.Under(stTy)].Kind != types.TKindStruct {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "invalid struct type in literal")
+		return types.TYInvalid
+	}
+	types.NodeType[n.A] = stTy
+	declPkg, hasPkg := types.StructDeclPkg(stTy)
+	allConst := true
+	for i := u32(0); i < n.C; i++ {
+		fi := syntax.Nodes[syntax.ListPool[n.B+i]]
+		_, fty, ok := types.FindStructField(stTy, fi.A)
+		if !ok {
+			pool.AddDiagStr(pool.E2001, fi.FileID, fi.Off, "unknown struct field")
+			allConst = false
+			continue
+		}
+		if hasPkg && declPkg != c.PkgID && !types.IsExportedName(fi.A) {
+			pool.AddDiagStr(pool.E2017, fi.FileID, fi.Off, "cannot access unexported struct field from another package")
+		}
+		vt := c.checkExpr(fi.B, fty)
+		if !c.checkAssignable(fi.B, vt, fty) {
+			pool.AddDiagStr(pool.E2002, fi.FileID, fi.Off, "field initializer type mismatch")
+		}
+		if types.ClassOf(fty) == types.ClsLinear {
+			c.consumeLinear(fi.B)
+		}
+		if types.NodeVal[fi.B] == 0 {
+			allConst = false
+		}
+	}
+	if allConst && types.ClassOf(stTy) == types.ClsValue {
+		types.NodeType[en] = stTy
+		if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+			types.NodeVal[en] = v
+		}
+	}
+	return stTy
+}
+
+func (c *Checker) checkArrayLit(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	arrTy := resolveTypeNode(c.PkgID, n.A)
+	u := types.Under(arrTy)
+	if types.Types[u].Kind != types.TKindArray {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "expected array type in array literal")
+		return types.TYInvalid
+	}
+	if u64(n.C) > types.Types[u].LenVal {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "too many elements in array literal")
+	}
+	elemTy := types.Types[u].A
+	for i := u32(0); i < n.C; i++ {
+		el := syntax.ListPool[n.B+i]
+		vt := c.checkExpr(el, elemTy)
+		if !c.checkAssignable(el, vt, elemTy) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[el].FileID, syntax.Nodes[el].Off, "array element type mismatch")
+		}
+	}
+	return arrTy
+}
+
+func (c *Checker) checkFuncLit(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	sn := syntax.Nodes[n.A]
+	var hu u32 = 0
+	if hint != 0 && types.Types[types.Under(hint)].Kind == types.TKindSig {
+		hu = types.Under(hint)
+	}
+	eff := n.Op
+	var effOrig u32 = 0
+	litUnsafe := false
+	ecLit := syntax.SigEffCount[n.A]
+	if ecLit > 0 {
+		for i := u32(0); i < ecLit; i++ {
+			et := resolveTypeNode(c.PkgID, syntax.ListPool[syntax.SigEffStart[n.A]+i])
+			if et == types.TYEffDiv {
+				eff = syntax.EffDriver
+				syntax.Nodes[en].Op = syntax.EffDriver
+			} else if et == types.TYEffUnsafe {
+				litUnsafe = true
+			} else if et != 0 && types.Types[et].Kind == types.TKindTypeParam && (types.Types[et].Flags&syntax.TPFlagEffect) != 0 {
+				eff = syntax.EffPoly
+				effOrig = types.Types[et].A
+			}
+		}
+	}
+	if (n.Flags&1) != 0 && eff == syntax.EffTotal && hu != 0 {
+		eff = types.Types[hu].Op
+		effOrig = types.Types[hu].Origin
+		syntax.Nodes[en].Op = eff
+	}
+
+	var ptypes [32]u32
+	for i := u32(0); i < sn.D; i++ {
+		pn := syntax.ListPool[sn.C+i]
+		var pt u32 = types.TYInvalid
+		if syntax.Nodes[pn].B != 0 {
+			pt = resolveTypeNode(c.PkgID, syntax.Nodes[pn].B)
+		} else if hu != 0 && i < types.Types[hu].B {
+			pt = types.TypeList[types.Types[hu].A+i]
+		} else {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[pn].FileID, syntax.Nodes[pn].Off, "cannot infer closure parameter type without context")
+		}
+		types.NodeType[pn] = pt
+		ptypes[i] = pt
+	}
+	var rtypes [16]u32
+	nr := u32(0)
+	if sn.E != 0 {
+		rl := syntax.Nodes[sn.E]
+		nr = rl.B
+		for i := u32(0); i < nr; i++ {
+			rtypes[i] = resolveTypeNode(c.PkgID, syntax.ListPool[rl.A+i])
+		}
+	} else if (n.Flags&1) != 0 && hu != 0 {
+		nr = types.Types[hu].D
+		_lim_i := nr
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			rtypes[i] = types.TypeList[types.Types[hu].C+i]
+		}
+	}
+	ps, pc := types.PushTypeList(ptypes[:usize(sn.D)])
+	rs, rc := types.PushTypeList(rtypes[:usize(nr)])
+
+	// Check body in nested closure context
+	savedInLit := c.inLit
+	savedLitNode := c.LitNode
+	savedOuterBase := c.outerBase
+	savedEff := c.fnEff
+	savedPolyEff := c.fnPolyEffSym
+	savedUnsafe := c.inUnsafe
+	savedRetStart := c.retStart
+	savedRetCount := c.retCount
+	savedLocals := c.nLocals
+	savedCaps := c.nLitCaps
+	var oldCaps [64]u32
+	for i := u32(0); i < savedCaps; i++ {
+		oldCaps[i] = c.litCaps[i]
+	}
+
+	c.inLit = true
+	c.LitNode = en
+	c.outerBase = savedLocals
+	if eff == syntax.EffPoly {
+		c.fnEff = syntax.EffTotal
+		c.fnPolyEffSym = effOrig
+	} else {
+		c.fnEff = eff
+		c.fnPolyEffSym = 0
+	}
+	if litUnsafe {
+		c.inUnsafe = true
+	}
+	c.retStart = rs
+	c.retCount = rc
+	c.nLitCaps = 0
+	c.blockDepth++
+
+	for i := u32(0); i < sn.D; i++ {
+		pn := syntax.ListPool[sn.C+i]
+		p := syntax.Nodes[pn]
+		psym := addSym(types.Sym{Kind: types.SymParam, NameStr: p.A, PkgID: c.PkgID, FileID: p.FileID, Off: p.Off, DeclNode: pn, TypeID: ptypes[i]})
+		types.NodeSym[pn] = psym
+		if p.A != 0 && p.A != syntax.KwBlank {
+			c.pushLocal(p.A, psym, ptypes[i], c.blockDepth)
+		}
+	}
+	if (n.Flags & 2) != 0 {
+		var retHint u32 = 0
+		if rc == 1 {
+			retHint = rtypes[0]
+		}
+		bt := c.checkExpr(n.B, retHint)
+		if sn.E == 0 && hu == 0 && bt != 0 && bt != types.TYInvalid {
+			// Infer return type from expression body when no hint was given
+			if types.Types[bt].Kind == types.TKindTuple {
+				nr = types.Types[bt].B
+				_lim_i := nr
+				if 16 < _lim_i {
+					_lim_i = 16
+				}
+				for i := u32(0); i < _lim_i; i++ {
+					rtypes[i] = types.DefaultType(types.TypeList[types.Types[bt].A+i])
+				}
+			} else {
+				nr = 1
+				rtypes[0] = types.DefaultType(bt)
+			}
+			rs, rc = types.PushTypeList(rtypes[:usize(nr)])
+		} else if rc == 1 && bt != types.TYInvalid && !c.checkAssignable(n.B, bt, rtypes[0]) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[n.B].FileID, syntax.Nodes[n.B].Off, "closure body type does not match expected return type")
+		}
+	} else {
+		c.checkBlock(n.B)
+	}
+	sigTy := types.NewType(types.Type{Kind: types.TKindSig, Op: eff, A: ps, B: pc, C: rs, D: rc, Origin: effOrig})
+
+	// Persist captured symbols for codegen, and mark captured linear outer locals as moved!
+	capStart := types.CapPoolUsed
+	for i := u32(0); i < c.nLitCaps; i++ {
+		csym := c.litCaps[i]
+		if types.CapPoolUsed < types.MaxCaptures {
+			types.CapPool[types.CapPoolUsed] = csym
+			types.CapPoolUsed++
+		}
+		for li := u32(0); li < savedLocals; li++ {
+			if c.locals[li].symID == csym && c.locals[li].isLinear {
+				c.locals[li].moved = true
+			}
+		}
+	}
+	types.LitCapStart[en] = capStart
+	types.LitCapCount[en] = c.nLitCaps
+
+	c.blockDepth--
+	c.nLocals = savedLocals
+	c.retCount = savedRetCount
+	c.retStart = savedRetStart
+	c.fnEff = savedEff
+	c.fnPolyEffSym = savedPolyEff
+	c.inUnsafe = savedUnsafe
+	c.outerBase = savedOuterBase
+	c.LitNode = savedLitNode
+	c.inLit = savedInLit
+	c.nLitCaps = savedCaps
+	for i := u32(0); i < savedCaps; i++ {
+		c.litCaps[i] = oldCaps[i]
+	}
+	// If nested inside an outer closure, forward any captures that live outside the outer closure!
+	if c.inLit {
+		cc := types.LitCapCount[en]
+		for i := u32(0); i < cc; i++ {
+			csym := types.CapPool[capStart+i]
+			if idx, ok := c.lookupLocalBySym(csym); ok && idx < c.outerBase {
+				c.recordCapture(csym)
+			}
+		}
+	}
+	return sigTy
+}
+
+// ---------------------------------------------------------------------------
+// Data-Race Freedom Analysis for Spawned Fibers (E3010)
+
+// isSyncType reports whether `*T` is safe to share mutably across concurrent fibers
+// (i.e. Atomic[U] or a synchronized struct guarded by an Atomic field).
+func isSyncType(ty u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if ty == 0 || ty == types.TYInvalid {
+		return true
+	}
+	u := types.Under(ty)
+	if types.IsAtomicType(u) {
+		return true
+	}
+	t := types.Types[u]
+	if t.Kind == types.TKindArray {
+		return isSyncType(t.A)
+	}
+	if t.Kind == types.TKindStruct && t.B > 0 {
+		for i := u32(0); i < t.B; i++ {
+			if types.IsAtomicType(types.Under(types.Fields[t.A+i].TypeID)) {
+				return true
+			}
+		}
+		allSync := true
+		for i := u32(0); i < t.B; i++ {
+			if !isSyncType(types.Fields[t.A+i].TypeID) {
+				allSync = false
+				break
+			}
+		}
+		return allSync
+	}
+	return false
+}
+
+// isSendSafeType reports whether capturing a value of type `ty` across a fiber boundary
+// is free of unsynchronized shared mutable aliasing.
+func isSendSafeType(ty u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if ty == 0 || ty == types.TYInvalid {
+		return true
+	}
+	u := types.Under(ty)
+	t := types.Types[u]
+	if t.Kind == types.TKindBasic || t.Kind == types.TKindBuiltin || t.Kind == types.TKindSig {
+		return true
+	}
+	if t.Kind == types.TKindPtr {
+		if t.Flags != 0 {
+			return true // const *T is read-only shared
+		}
+		return isSyncType(t.A)
+	}
+	if t.Kind == types.TKindSlice {
+		if t.Flags != 0 {
+			return true // const []T is read-only shared
+		}
+		return false // mutable []T cannot be shared unsynchronized across fibers
+	}
+	if t.Kind == types.TKindArray {
+		return isSendSafeType(t.A)
+	}
+	if t.Kind == types.TKindStruct {
+		for i := u32(0); i < t.B; i++ {
+			if !isSendSafeType(types.Fields[t.A+i].TypeID) {
+				return false
+			}
+		}
+		return true
+	}
+	if t.Kind == types.TKindEnum {
+		for i := u32(0); i < t.B; i++ {
+			vr := types.Variants[t.A+i]
+			for j := u32(0); j < vr.PayCount; j++ {
+				if !isSendSafeType(types.TypeList[vr.PayStart+j]) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// checkSpawnGlobalRaces rejects unsynchronized package-level mutable variables inside a fiber body.
+func checkSpawnGlobalRaces(n u32) decreases(MaxCheckDepth - checkRecDepth) {
+	if n == 0 {
+		return
+	}
+	nd := syntax.Nodes[n]
+	if nd.Kind == syntax.NKIdent || nd.Kind == syntax.NKSelector {
+		sym := types.NodeSym[n]
+		if sym != 0 && types.Syms[sym].Kind == types.SymVar && !isSyncType(types.Syms[sym].TypeID) {
+			pool.AddDiagStr(pool.E3010, nd.FileID, nd.Off, "data race: spawned fiber accesses unsynchronized package variable (use Atomic)")
+			return
+		}
+		if nd.Kind == syntax.NKSelector {
+			checkSpawnGlobalRaces(nd.A)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKBlock {
+		for i := u32(0); i < nd.B; i++ {
+			checkSpawnGlobalRaces(syntax.ListPool[nd.A+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKUnsafeBlock {
+		return // explicit unsafe boundary opts out of automatic race check
+	}
+	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKUnary || nd.Kind == syntax.NKDefer || nd.Kind == syntax.NKIncDec || nd.Kind == syntax.NKTry {
+		checkSpawnGlobalRaces(nd.A)
+		return
+	}
+	if nd.Kind == syntax.NKBinary || nd.Kind == syntax.NKCancelScope {
+		checkSpawnGlobalRaces(nd.A)
+		checkSpawnGlobalRaces(nd.B)
+		return
+	}
+	if nd.Kind == syntax.NKIf || nd.Kind == syntax.NKFor {
+		checkSpawnGlobalRaces(nd.A)
+		checkSpawnGlobalRaces(nd.B)
+		checkSpawnGlobalRaces(nd.C)
+		checkSpawnGlobalRaces(nd.D)
+		return
+	}
+	if nd.Kind == syntax.NKScope {
+		checkSpawnGlobalRaces(nd.B)
+		checkSpawnGlobalRaces(nd.C)
+		return
+	}
+	if nd.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[nd.A]
+		if d.Kind == syntax.NKVarDecl {
+			checkSpawnGlobalRaces(d.C)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKAssign || nd.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < nd.B; i++ {
+			checkSpawnGlobalRaces(syntax.ListPool[nd.A+i])
+		}
+		for i := u32(0); i < nd.D; i++ {
+			checkSpawnGlobalRaces(syntax.ListPool[nd.C+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKReturn {
+		for i := u32(0); i < nd.B; i++ {
+			checkSpawnGlobalRaces(syntax.ListPool[nd.A+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKCall || nd.Kind == syntax.NKIndex {
+		checkSpawnGlobalRaces(nd.A)
+		for i := u32(0); i < nd.C; i++ {
+			checkSpawnGlobalRaces(syntax.ListPool[nd.B+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKSlice {
+		checkSpawnGlobalRaces(nd.A)
+		checkSpawnGlobalRaces(nd.B)
+		checkSpawnGlobalRaces(nd.C)
+		checkSpawnGlobalRaces(nd.D)
+		return
+	}
+	if nd.Kind == syntax.NKStructLit {
+		for i := u32(0); i < nd.C; i++ {
+			checkSpawnGlobalRaces(syntax.Nodes[syntax.ListPool[nd.B+i]].B)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKArrayLit {
+		for i := u32(0); i < nd.C; i++ {
+			checkSpawnGlobalRaces(syntax.ListPool[nd.B+i])
+		}
+		return
+	}
+	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
+		checkSpawnGlobalRaces(nd.A)
+		for i := u32(0); i < nd.C; i++ {
+			checkSpawnGlobalRaces(syntax.Nodes[syntax.ListPool[nd.B+i]].B)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKHandleStmt || nd.Kind == syntax.NKHandleExpr {
+		checkSpawnGlobalRaces(nd.A)
+		for i := u32(0); i < nd.C; i++ {
+			checkSpawnGlobalRaces(syntax.Nodes[syntax.ListPool[nd.B+i]].D)
+		}
+		return
+	}
+}
+
+func extractExprRootSym(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	if en == 0 {
+		return 0
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIdent {
+		return types.NodeSym[en]
+	}
+	if n.Kind == syntax.NKSlice || n.Kind == syntax.NKIndex || n.Kind == syntax.NKSelector || n.Kind == syntax.NKUnary {
+		return extractExprRootSym(n.A)
+	}
+	return 0
+}
+
+func isCapturedNonSync(sym u32, fnNode u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if sym == 0 || fnNode == 0 || syntax.Nodes[fnNode].Kind != syntax.NKFuncLit {
+		return false
+	}
+	cs := types.LitCapStart[fnNode]
+	cc := types.LitCapCount[fnNode]
+	for i := u32(0); i < cc; i++ {
+		if types.CapPool[cs+i] == sym {
+			return !isSyncType(types.Syms[sym].TypeID)
+		}
+	}
+	return false
+}
+
+func checkForEachMutCapturedWrites(n u32, fnNode u32) decreases(MaxCheckDepth - checkRecDepth) {
+	if n == 0 {
+		return
+	}
+	nd := syntax.Nodes[n]
+	if nd.Kind == syntax.NKBlock {
+		for i := u32(0); i < nd.B; i++ {
+			checkForEachMutCapturedWrites(syntax.ListPool[nd.A+i], fnNode)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKAssign {
+		for i := u32(0); i < nd.B; i++ {
+			lhs := syntax.ListPool[nd.A+i]
+			rsym := extractExprRootSym(lhs)
+			if isCapturedNonSync(rsym, fnNode) {
+				pool.AddDiagStr(pool.E3010, syntax.Nodes[lhs].FileID, syntax.Nodes[lhs].Off, "data race: ParScope.ForEachMut closure cannot mutate captured outer variable")
+			}
+			checkForEachMutCapturedWrites(lhs, fnNode)
+		}
+		for i := u32(0); i < nd.D; i++ {
+			checkForEachMutCapturedWrites(syntax.ListPool[nd.C+i], fnNode)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKIncDec {
+		rsym := extractExprRootSym(nd.A)
+		if isCapturedNonSync(rsym, fnNode) {
+			pool.AddDiagStr(pool.E3010, nd.FileID, nd.Off, "data race: ParScope.ForEachMut closure cannot mutate captured outer variable")
+		}
+		checkForEachMutCapturedWrites(nd.A, fnNode)
+		return
+	}
+	if nd.Kind == syntax.NKUnary {
+		if nd.Op == syntax.TKAnd {
+			rsym := extractExprRootSym(nd.A)
+			if isCapturedNonSync(rsym, fnNode) {
+				pool.AddDiagStr(pool.E3010, nd.FileID, nd.Off, "data race: ParScope.ForEachMut closure cannot take mutable address of captured outer variable")
+			}
+		}
+		checkForEachMutCapturedWrites(nd.A, fnNode)
+		return
+	}
+	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKDefer || nd.Kind == syntax.NKTry {
+		checkForEachMutCapturedWrites(nd.A, fnNode)
+		return
+	}
+	if nd.Kind == syntax.NKBinary || nd.Kind == syntax.NKCancelScope {
+		checkForEachMutCapturedWrites(nd.A, fnNode)
+		checkForEachMutCapturedWrites(nd.B, fnNode)
+		return
+	}
+	if nd.Kind == syntax.NKIf || nd.Kind == syntax.NKFor {
+		checkForEachMutCapturedWrites(nd.A, fnNode)
+		checkForEachMutCapturedWrites(nd.B, fnNode)
+		checkForEachMutCapturedWrites(nd.C, fnNode)
+		checkForEachMutCapturedWrites(nd.D, fnNode)
+		return
+	}
+	if nd.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < nd.D; i++ {
+			checkForEachMutCapturedWrites(syntax.ListPool[nd.C+i], fnNode)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[nd.A]
+		if d.Kind == syntax.NKVarDecl {
+			checkForEachMutCapturedWrites(d.C, fnNode)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKReturn {
+		for i := u32(0); i < nd.B; i++ {
+			checkForEachMutCapturedWrites(syntax.ListPool[nd.A+i], fnNode)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKCall || nd.Kind == syntax.NKIndex {
+		checkForEachMutCapturedWrites(nd.A, fnNode)
+		for i := u32(0); i < nd.C; i++ {
+			checkForEachMutCapturedWrites(syntax.ListPool[nd.B+i], fnNode)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
+		checkForEachMutCapturedWrites(nd.A, fnNode)
+		for i := u32(0); i < nd.C; i++ {
+			checkForEachMutCapturedWrites(syntax.Nodes[syntax.ListPool[nd.B+i]].B, fnNode)
+		}
+		return
+	}
+}
+
+func (c *Checker) checkSpawnDataRace(fnNode u32) decreases(MaxCheckDepth - checkRecDepth) {
+	if fnNode == 0 || syntax.Nodes[fnNode].Kind != syntax.NKFuncLit {
+		return
+	}
+	cs := types.LitCapStart[fnNode]
+	cc := types.LitCapCount[fnNode]
+	for i := u32(0); i < cc; i++ {
+		csym := types.CapPool[cs+i]
+		cty := types.Syms[csym].TypeID
+		if !isSendSafeType(cty) {
+			pool.AddDiagStr(pool.E3010, syntax.Nodes[fnNode].FileID, syntax.Nodes[fnNode].Off, "data race: spawned fiber captures unsynchronized mutable pointer or slice (use const view or Atomic)")
+		}
+	}
+	checkSpawnGlobalRaces(syntax.Nodes[fnNode].B)
+}
+
+// ---------------------------------------------------------------------------
+// Flat Match Statement / Expression Checker (with Exhaustiveness & Reachability E2012)
+
+func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[mn]
+	st := c.checkExpr(n.A, 0)
+	if types.ClassOf(st) == types.ClsLinear {
+		c.consumeLinear(n.A)
+	}
+	su := types.Under(st)
+	isEnum := su != 0 && types.Types[su].Kind == types.TKindEnum
+	hasWild := false
+	var covered [128]bool
+	var resTy u32 = 0
+	if isExpr && hint != 0 && !types.IsUntyped(hint) {
+		resTy = hint
+	}
+	var preMoved [MaxLocals]bool
+	var firstArmMoved [MaxLocals]bool
+	hasNonTermArm := false
+	nPre := c.nLocals
+	for k := u32(0); k < nPre; k++ {
+		preMoved[k] = c.locals[k].moved
+	}
+
+	for i := u32(0); i < n.C; i++ {
+		armNode := syntax.ListPool[n.B+i]
+		arm := syntax.Nodes[armNode]
+		if hasWild {
+			pool.AddDiagStr(pool.E2012, arm.FileID, arm.Off, "unreachable match arm after wildcard")
+		}
+		for k := u32(0); k < nPre; k++ {
+			c.locals[k].moved = preMoved[k]
+		}
+		saved := c.nLocals
+		c.blockDepth++
+		armIsWild := c.checkPattern(arm.A, st, isEnum, covered[:])
+		if armIsWild {
+			hasWild = true
+		}
+		if isExpr {
+			at := c.checkExpr(arm.B, resTy)
+			if resTy == 0 {
+				resTy = at
+			} else if types.IsUntyped(resTy) && !types.IsUntyped(at) && at != 0 {
+				if types.Assignable(resTy, at) {
+					resTy = at
+				} else {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[arm.B].FileID, syntax.Nodes[arm.B].Off, "match arm type mismatch")
+				}
+			} else if !c.checkAssignable(arm.B, at, resTy) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[arm.B].FileID, syntax.Nodes[arm.B].Off, "match arm type mismatch")
+			}
+		} else {
+			if syntax.Nodes[arm.B].Kind == syntax.NKBlock {
+				c.checkBlock(arm.B)
+			} else {
+				c.checkStmt(arm.B)
+			}
+		}
+		c.recordDropsAndCheckLeaks(armNode, saved)
+		c.nLocals = saved
+		c.blockDepth--
+		armTerm := !isExpr && stmtTerminates(arm.B)
+		if !armTerm {
+			if !hasNonTermArm {
+				for k := u32(0); k < nPre; k++ {
+					firstArmMoved[k] = c.locals[k].moved
+				}
+				hasNonTermArm = true
+			} else {
+				for k := u32(0); k < nPre; k++ {
+					lty := types.Syms[c.locals[k].symID].TypeID
+					if c.locals[k].isLinear && !c.locals[k].deferred && (types.HasAutoDrop(lty) || types.IsStrictLinearType(lty)) && firstArmMoved[k] != c.locals[k].moved {
+						pool.AddDiagStr(pool.E3003, arm.FileID, arm.Off, "linear resource conditionally moved in only some match arms")
+					}
+					if c.locals[k].moved {
+						firstArmMoved[k] = true
+					}
+				}
+			}
+		}
+	}
+	if hasNonTermArm {
+		for k := u32(0); k < nPre; k++ {
+			c.locals[k].moved = firstArmMoved[k]
+		}
+	}
+
+	// Exhaustiveness check (E2012)
+	exhaustive := hasWild
+	if !exhaustive && isEnum {
+		exhaustive = true
+		vc := types.Types[su].B
+		if usize(vc) > len(covered) {
+			vc = u32(len(covered))
+		}
+		for v := u32(0); v < vc; v++ {
+			if !covered[v] {
+				exhaustive = false
+				break
+			}
+		}
+	}
+	if !exhaustive && types.IsBoolType(st) {
+		if covered[0] && covered[1] {
+			exhaustive = true
+		}
+	}
+	if !exhaustive && (isExpr || isEnum) {
+		pool.AddDiagStr(pool.E2012, n.FileID, n.Off, "non-exhaustive match")
+	}
+	if exhaustive {
+		types.NodeFlags[mn] |= types.NFExhaustive
+	}
+	if isExpr && types.NodeVal[n.A] != 0 {
+		types.NodeType[mn] = resTy
+		if v, ok := evalConstExpr(c.PkgID, mn, 0); ok {
+			types.NodeVal[mn] = v
+		}
+	}
+	return resTy
+}
+
+func (c *Checker) checkPattern(patNode u32, scrutTy u32, isEnum bool, covered []bool) bool decreases(MaxCheckDepth - checkRecDepth) {
+	pn := syntax.Nodes[patNode]
+	if pn.Kind == syntax.NKPatWild {
+		return true
+	}
+	if pn.Kind == syntax.NKPatOr {
+		anyWild := false
+		for i := u32(0); i < pn.B; i++ {
+			if c.checkPattern(syntax.ListPool[pn.A+i], scrutTy, isEnum, covered) {
+				anyWild = true
+			}
+		}
+		return anyWild
+	}
+	if pn.Kind == syntax.NKPatLit {
+		lt := c.checkExpr(pn.A, scrutTy)
+		if !types.Assignable(lt, scrutTy) {
+			pool.AddDiagStr(pool.E2002, pn.FileID, pn.Off, "pattern literal type mismatch")
+		}
+		if types.IsBoolType(scrutTy) && types.NodeVal[pn.A] != 0 && Vals[types.NodeVal[pn.A]].Kind == VKBool {
+			bidx := usize(Vals[types.NodeVal[pn.A]].A)
+			if bidx < len(covered) {
+				if covered[bidx] {
+					pool.AddDiagStr(pool.E2012, pn.FileID, pn.Off, "unreachable duplicate match pattern")
+				}
+				covered[bidx] = true
+			}
+		}
+		return false
+	}
+	if pn.Kind == syntax.NKPatCtor {
+		if isEnum {
+			vname := syntax.Nodes[pn.A].A
+			if syntax.Nodes[pn.A].Kind == syntax.NKSelector {
+				vname = syntax.Nodes[pn.A].B
+			}
+			vidx, ok := types.FindEnumVariant(scrutTy, vname)
+			if !ok {
+				pool.AddDiagStr(pool.E2001, pn.FileID, pn.Off, "unknown enum variant in pattern")
+				return false
+			}
+			types.NodeSelIdx[patNode] = vidx
+			types.NodeFlags[patNode] |= types.NFVariantSel
+			if usize(vidx) < len(covered) {
+				if covered[vidx] {
+					pool.AddDiagStr(pool.E2012, pn.FileID, pn.Off, "unreachable duplicate enum variant pattern")
+				}
+				covered[vidx] = true
+			}
+			vr := types.Variants[types.Types[types.Under(scrutTy)].A+vidx]
+			if pn.C != vr.PayCount {
+				pool.AddDiagStr(pool.E2003, pn.FileID, pn.Off, "wrong number of payload bindings in enum pattern")
+				return false
+			}
+			for i := u32(0); i < pn.C; i++ {
+				bn := syntax.ListPool[pn.B+i]
+				if syntax.Nodes[bn].Kind == syntax.NKIdent && syntax.Nodes[bn].A != syntax.KwBlank {
+					pty := types.TypeList[vr.PayStart+i]
+					bsym := addSym(types.Sym{Kind: types.SymLocal, NameStr: syntax.Nodes[bn].A, PkgID: c.PkgID, FileID: syntax.Nodes[bn].FileID, Off: syntax.Nodes[bn].Off, DeclNode: bn, TypeID: pty})
+					types.NodeSym[bn] = bsym
+					types.NodeType[bn] = pty
+					c.pushLocal(syntax.Nodes[bn].A, bsym, pty, c.blockDepth)
+				}
+			}
+			return false
+		}
+		// Constant name pattern (e.g. `ErrIO`, `MaxN`)
+		ct := c.checkExpr(pn.A, scrutTy)
+		if !types.Assignable(ct, scrutTy) {
+			pool.AddDiagStr(pool.E2002, pn.FileID, pn.Off, "constant pattern type mismatch")
+		}
+		return false
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Call Checker (conversions, variants, builtins, builtin methods, user funcs/methods)
+
+func newCallInfo(ci types.CallInfo) u32 {
+	if types.CallCount >= types.MaxCalls {
+		return 0
+	}
+	id := types.CallCount
+	types.CallCount++
+	types.Calls[id] = ci
+	return id
+}
+
+func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	_ = hint
+	n := syntax.Nodes[en]
+	fun := n.A
+	fn := syntax.Nodes[fun]
+
+	// 1. Type conversion `T(x)` (e.g. `u32(x)`, `usize(i)`, `NodeID(1)`)
+	if convTy := resolveExprAsType(c.PkgID, fun); convTy != 0 {
+		// Make sure it's not shadowed by a local variable!
+		shadowed := false
+		if fn.Kind == syntax.NKIdent {
+			if _, ok := c.lookupLocal(fn.A); ok {
+				shadowed = true
+			}
+		}
+		if !shadowed {
+			if n.C != 1 {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "type conversion requires exactly 1 argument")
+				return convTy
+			}
+			arg := syntax.ListPool[n.B]
+			at := c.checkExpr(arg, convTy)
+			// Disallow string -> []byte conversion (must use strBytes)
+			if types.IsByteSlice(convTy) && types.IsStringType(at) {
+				pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot convert string to []byte; use strBytes")
+			}
+			types.NodeCall[en] = newCallInfo(types.CallInfo{Kind: types.CKConv, ConvType: convTy})
+			if types.NodeVal[arg] != 0 {
+				if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+					types.NodeVal[en] = v
+				}
+			}
+			return convTy
+		}
+	}
+
+	// 2. Builtin function call `len(...)`, `formatTo(...)`, `NewContext()`, `CodeArray(...)`, ...
+	if fn.Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
+			if sym := lookupPkgOrUniverse(c.PkgID, fn.A); sym != 0 && types.Syms[sym].Kind == types.SymBuiltin {
+				return c.checkBuiltinCall(en, types.Syms[sym].Builtin)
+			}
+		}
+	}
+
+	// 3. Selector call: enum variant ctor, pkg.Func, builtin method, or user method!
+	if fn.Kind == syntax.NKSelector {
+		// 3a. Package-qualified function `pkg.Fn(...)`
+		if syntax.Nodes[fn.A].Kind == syntax.NKIdent {
+			if _, isLoc := c.lookupLocal(syntax.Nodes[fn.A].A); !isLoc {
+				if targetPkg, ok := lookupFileImport(fn.FileID, syntax.Nodes[fn.A].A); ok {
+					sym := LookupPkgSym(targetPkg, fn.B)
+					if sym != 0 && targetPkg != c.PkgID && !types.IsExportedName(fn.B) {
+						pool.AddDiagStr(pool.E2017, fn.FileID, fn.Off, "cannot reference unexported symbol from another package")
+						return types.TYInvalid
+					}
+					if sym != 0 && types.Syms[sym].Kind == types.SymFunc {
+						return c.checkUserFuncCall(en, sym, 0, 0)
+					}
+				}
+			}
+		}
+		// 3b. Enum variant constructor `Shape.Circle(2)` / `Option[u32].Some(40)`
+		if et := resolveExprAsType(c.PkgID, fn.A); et != 0 && types.Types[types.Under(et)].Kind == types.TKindEnum {
+			vidx, ok := types.FindEnumVariant(et, fn.B)
+			if !ok {
+				pool.AddDiagStr(pool.E2001, fn.FileID, fn.Off, "unknown enum variant")
+				return et
+			}
+			vr := types.Variants[types.Types[types.Under(et)].A+vidx]
+			if n.C != vr.PayCount {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "wrong number of variant payload arguments")
+			}
+			allConst := true
+			lim := n.C
+			if vr.PayCount < lim {
+				lim = vr.PayCount
+			}
+			for i := u32(0); i < lim; i++ {
+				arg := syntax.ListPool[n.B+i]
+				pt := types.TypeList[vr.PayStart+i]
+				at := c.checkExpr(arg, pt)
+				if !c.checkAssignable(arg, at, pt) {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "variant argument type mismatch")
+				}
+				if types.ClassOf(pt) == types.ClsLinear {
+					c.consumeLinear(arg)
+				}
+				if types.NodeVal[arg] == 0 {
+					allConst = false
+				}
+			}
+			types.NodeCall[en] = newCallInfo(types.CallInfo{Kind: types.CKVariant, VarType: et, VarIdx: vidx})
+			if allConst && types.ClassOf(et) == types.ClsValue {
+				types.NodeType[en] = et
+				if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+					types.NodeVal[en] = v
+				}
+			}
+			return et
+		}
+		// 3c. Method call `recv.M(...)`
+		rty := c.checkExpr(fn.A, 0)
+		if rty == 0 {
+			return types.TYInvalid
+		}
+		// Check builtin capability/resource method first
+		if bm := types.LookupBuiltinMethod(types.Under(rty), fn.B); bm != types.BMNone {
+			return c.checkBuiltinMethodCall(en, fn.A, rty, bm)
+		}
+		// Check builtin methods on *Atomic[T] (pointer receiver auto-deref)
+		if types.Types[types.Under(rty)].Kind == types.TKindPtr && types.IsAtomicType(types.Under(types.Types[types.Under(rty)].A)) {
+			if bm := types.LookupBuiltinMethod(types.Under(types.Types[types.Under(rty)].A), fn.B); bm != types.BMNone {
+				return c.checkBuiltinMethodCall(en, fn.A, rty, bm)
+			}
+		}
+		// Check user method on receiver type (with auto-deref or auto-addr)
+		baseTy := rty
+		isPtr := false
+		if types.Types[types.Under(baseTy)].Kind == types.TKindPtr {
+			baseTy = types.Types[types.Under(baseTy)].A
+			isPtr = true
+		}
+		origSym := types.TypeOriginSym(baseTy)
+		if origSym != 0 {
+			if mSym, ok := types.FindUserMethodForType(baseTy, fn.B); ok {
+				if types.Syms[mSym].PkgID != c.PkgID && !types.IsExportedName(fn.B) {
+					pool.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot call unexported method from another package")
+					return types.TYInvalid
+				}
+				return c.checkUserMethodCall(en, fn.A, rty, baseTy, isPtr, mSym)
+			}
+			if mSym, existsOtherState := types.FindUserMethod(origSym, fn.B); existsOtherState {
+				if types.Syms[mSym].PkgID != c.PkgID && !types.IsExportedName(fn.B) {
+					pool.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot call unexported method from another package")
+					return types.TYInvalid
+				}
+				pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "method not valid for current typestate/protocol state")
+				return types.TYInvalid
+			}
+		}
+		// Otherwise maybe a struct field of function type! Fall through to CallValue.
+	}
+
+	// 4. Generic function call `fn[T, ...](args...)`
+	if fn.Kind == syntax.NKIndex {
+		ft := c.checkIndex(fun, 0)
+		if (types.NodeFlags[fun] & types.NFGenericInst) != 0 {
+			return c.checkUserFuncCall(en, types.NodeSym[fun], types.NodeInstStart[fun], types.NodeInstCount[fun])
+		}
+		_ = ft
+	}
+
+	// 4b. Linear one-shot continuation `resume(...)` inside a handle arm
+	if fn.Kind == syntax.NKIdent && fn.A == syntax.KwResume {
+		if idx, isLoc := c.lookupLocal(fn.A); isLoc {
+			rsym := c.locals[idx].symID
+			rty := types.Syms[rsym].TypeID
+			if types.Types[rty].Kind == types.TKindResume {
+				types.NodeSym[fun] = rsym
+				types.NodeType[fun] = rty
+				c.consumeLinear(fun)
+				opRetTy := types.Types[rty].A
+				hResTy := types.Types[rty].B
+				if opRetTy == 0 {
+					if n.C != 0 {
+						pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume takes no arguments for void effect operation")
+					}
+				} else {
+					if n.C != 1 {
+						pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume expects 1 argument")
+					} else {
+						arg := syntax.ListPool[n.B]
+						got := c.checkExpr(arg, opRetTy)
+						if !c.checkAssignable(arg, got, opRetTy) {
+							pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "resume argument type mismatch")
+						}
+					}
+				}
+				types.NodeCall[en] = newCallInfo(types.CallInfo{
+						Kind:      types.CKResume,
+						CalleeSym: c.curHandleNode,
+						VarIdx:    c.curHandleArm,
+						SigType:   opRetTy,
+						ConvType:  hResTy,
+				})
+				if hResTy == 0 {
+					return types.TYInvalid
+				}
+				return hResTy
+			}
+		}
+	}
+
+	// 4c. Effect operation call `op(args...)` from active lexical effect capability
+	if fn.Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
+			if evSym, effTy, opIdx, opSig, ok := c.findActiveEffectOp(fn.A); ok {
+				c.checkCallArgs(en, types.Types[opSig])
+				types.NodeCall[en] = newCallInfo(types.CallInfo{
+						Kind:      types.CKEffectOp,
+						CalleeSym: evSym,
+						RecvType:  effTy,
+						VarIdx:    opIdx,
+						SigType:   opSig,
+				})
+				return sigResultType(types.Types[opSig])
+			}
+		}
+	}
+
+	// 5. Direct user function call `fn(args...)`
+	if fn.Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
+			if sym := lookupPkgOrUniverse(c.PkgID, fn.A); sym != 0 && types.Syms[sym].Kind == types.SymFunc {
+				return c.checkUserFuncCall(en, sym, 0, 0)
+			}
+		}
+	}
+
+	// 6. Call through function value (`CancelFunc` or `func(...) ...`)
+	ft := c.checkExpr(fun, 0)
+	if types.Under(ft) == types.TYCancelFunc {
+		if n.C != 0 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "CancelFunc takes no arguments")
+		}
+		c.consumeLinear(fun)
+		types.NodeCall[en] = newCallInfo(types.CallInfo{Kind: types.CKValue, SigType: types.NewType(types.Type{Kind: types.TKindSig})})
+		return types.TYInvalid
+	}
+	fu := types.Under(ft)
+	if types.Types[fu].Kind != types.TKindSig {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot call non-function value")
+		return types.TYInvalid
+	}
+	sig := types.Types[fu]
+	if sig.Op == syntax.EffDriver || sig.Op == syntax.EffPoly {
+		c.usedDiv = true
+	}
+	if sig.Op == syntax.EffDriver && c.fnEff != syntax.EffDriver {
+		pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Div function from total function")
+	} else if sig.Op == syntax.EffPoly && c.fnEff != syntax.EffDriver && sig.Origin != c.fnPolyEffSym {
+		pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call effect-polymorphic function from total function without matching effect")
+	}
+	if (sig.Flags&2) != 0 && !c.inUnsafe {
+		pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling function value with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
+	}
+	c.checkCallArgs(en, sig)
+	types.NodeCall[en] = newCallInfo(types.CallInfo{Kind: types.CKValue, SigType: fu})
+	return sigResultType(sig)
+}
+
+func sigResultType(sig types.Type) u32 {
+	if sig.D == 0 {
+		return types.TYInvalid
+	}
+	if sig.D == 1 {
+		return types.TypeList[sig.C]
+	}
+	var rs [16]u32
+	for i := u32(0); i < sig.D; i++ {
+		rs[i] = types.TypeList[sig.C+i]
+	}
+	return types.MakeTupleType(rs[:usize(sig.D)])
+}
+
+func (c *Checker) checkCallArgs(en u32, sig types.Type) decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	// Multi-result call as sole argument `f(g())`
+	if n.C == 1 && sig.B > 1 {
+		a0 := syntax.ListPool[n.B]
+		at := c.checkExpr(a0, 0)
+		if at != 0 && types.Types[at].Kind == types.TKindTuple && types.Types[at].B == sig.B {
+			for i := u32(0); i < sig.B; i++ {
+				if !types.Assignable(types.TypeList[types.Types[at].A+i], types.TypeList[sig.A+i]) {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "argument type mismatch")
+				}
+			}
+			return
+		}
+	}
+	if n.C != sig.B {
+		pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "wrong number of arguments in call")
+		return
+	}
+	for i := u32(0); i < n.C; i++ {
+		arg := syntax.ListPool[n.B+i]
+		want := types.TypeList[sig.A+i]
+		got := c.checkExpr(arg, want)
+		if !c.checkAssignable(arg, got, want) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "argument type mismatch")
+		}
+		if types.ClassOf(want) == types.ClsLinear {
+			_, isDropTy := types.LookupDropMethod(want)
+			if sig.Op == syntax.EffDriver || isDropTy {
+				c.consumeLinear(arg)
+			}
+		}
+	}
+}
+
+func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	dn := types.Syms[sym].DeclNode
+	sigTy := types.Syms[sym].TypeID
+	if sigTy == 0 {
+		return types.TYInvalid
+	}
+	// Substitute generic type arguments (and auto-infer omitted trailing `E effect` parameters!)
+	argsAlreadyChecked := false
+	if types.NodeInstCount[dn] > 0 {
+		var tpsyms [16]u32
+		var targs [16]u32
+		ntp := usize(types.NodeInstCount[dn])
+		for i := usize(0); i < ntp; i++ {
+			tpsyms[i] = types.TypeList[usize(types.NodeInstStart[dn])+i]
+		}
+		for i := u32(0); i < targCount; i++ {
+			if !(usize(i) < 16) {
+				break
+			}
+			targs[i] = types.TypeList[targStart+i]
+		}
+		needEffInfer := usize(targCount) < ntp
+		if needEffInfer {
+			for k := usize(targCount); k < ntp; k++ {
+				if (types.Syms[tpsyms[k]].Flags & u8(syntax.TPFlagEffect)) == 0 {
+					needEffInfer = false
+					break
+				}
+			}
+		}
+		if targCount > 0 {
+			sigTy = types.SubstType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		}
+		if needEffInfer {
+			sigPre := types.Types[sigTy]
+			if n.C == sigPre.B {
+				var gotTys [32]u32
+				_lim_i := n.C
+				if 32 < _lim_i {
+					_lim_i = 32
+				}
+				for i := u32(0); i < _lim_i; i++ {
+					arg := syntax.ListPool[n.B+i]
+					want := types.TypeList[sigPre.A+i]
+					hint := want
+					wu := types.Under(want)
+					if types.Types[wu].Kind == types.TKindSig && types.Types[wu].Op == syntax.EffPoly {
+						hop := c.fnEff
+						var horig u32 = 0
+						if c.fnEff == syntax.EffTotal && c.fnPolyEffSym != 0 {
+							hop = syntax.EffPoly
+							horig = c.fnPolyEffSym
+						}
+						ws := types.Types[wu]
+						hint = types.NewType(types.Type{Kind: types.TKindSig, Op: hop, Flags: ws.Flags, A: ws.A, B: ws.B, C: ws.C, D: ws.D, Origin: horig})
+					}
+					got := c.checkExpr(arg, hint)
+					gotTys[i] = got
+					if types.Types[wu].Kind == types.TKindSig && types.Types[wu].Op == syntax.EffPoly {
+						esym := types.Types[wu].Origin
+						gu := types.Under(got)
+						if types.Types[gu].Kind == types.TKindSig {
+							for k := usize(targCount); k < ntp; k++ {
+								if tpsyms[k] == esym {
+									if types.Types[gu].Op == syntax.EffDriver {
+										targs[k] = types.TYEffDiv
+									} else if types.Types[gu].Op == syntax.EffPoly {
+										if targs[k] != types.TYEffDiv {
+											targs[k] = types.Syms[types.Types[gu].Origin].TypeID
+										}
+									} else if targs[k] == 0 {
+										targs[k] = types.TYEffPure
+									}
+									break
+								}
+							}
+						}
+					}
+				}
+				for k := usize(targCount); k < ntp; k++ {
+					if targs[k] == 0 {
+						targs[k] = types.TYEffPure
+					}
+				}
+				targStart, targCount = types.PushTypeList(targs[:ntp])
+				sigTy = types.SubstType(types.Syms[sym].TypeID, tpsyms[:ntp], targs[:ntp])
+				sigPost := types.Types[sigTy]
+				_lim_i := n.C
+				if 32 < _lim_i {
+					_lim_i = 32
+				}
+				for i := u32(0); i < _lim_i; i++ {
+					arg := syntax.ListPool[n.B+i]
+					want := types.TypeList[sigPost.A+i]
+					if !c.checkAssignable(arg, gotTys[i], want) {
+						pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "argument type mismatch")
+					}
+					_, isDropTy := types.LookupDropMethod(want)
+					if (sigPost.Op == syntax.EffDriver || isDropTy) && types.ClassOf(want) == types.ClsLinear {
+						c.consumeLinear(arg)
+					}
+				}
+				argsAlreadyChecked = true
+			}
+		}
+	}
+	if sym < types.MaxSyms {
+		symFnRef[sym] = true
+	}
+	sig := types.Types[sigTy]
+	if sig.Op == syntax.EffDriver || sig.Op == syntax.EffPoly || sym == c.fnSym || (dn != 0 && (syntax.Nodes[dn].Flags&1) != 0) {
+		c.usedDiv = true
+	}
+	if sig.Op == syntax.EffDriver && c.fnEff != syntax.EffDriver {
+		pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Div function from total function")
+	} else if sig.Op == syntax.EffPoly && c.fnEff != syntax.EffDriver && sig.Origin != c.fnPolyEffSym {
+		pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call effect-polymorphic function from total function without matching effect")
+	}
+	if dn != 0 && (syntax.Nodes[dn].Flags&1) != 0 && !c.inUnsafe {
+		pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling extern C function requires unsafe { ... } block")
+	} else if (types.Syms[sym].Flags&32) != 0 && !c.inUnsafe {
+		pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling function with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
+	}
+	// Record call graph edge for totality check
+	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal && cgCount < MaxCallGraph {
+		cgCaller[cgCount] = c.fnSym
+		cgCallee[cgCount] = sym
+		cgFile[cgCount] = n.FileID
+		cgOff[cgCount] = n.Off
+		cgCount++
+	}
+	if c.inParTask && parCallCount < 512 {
+		parCallCallee[parCallCount] = sym
+		parCallFile[parCallCount] = n.FileID
+		parCallOff[parCallCount] = n.Off
+		parCallCount++
+	}
+	if !argsAlreadyChecked {
+		c.checkCallArgs(en, sig)
+	}
+	// Verify parameter `where` refinement constraints statically at call site (E2013)!
+	if dn != 0 && syntax.Nodes[dn].C != 0 {
+		var wTPSyms [16]u32
+		var wTArgs [16]u32
+		ntp := usize(types.NodeInstCount[dn])
+		_lim_k := ntp
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := usize(0); k < _lim_k; k++ {
+			wTPSyms[k] = types.TypeList[usize(types.NodeInstStart[dn])+k]
+		}
+		_lim_k := targCount
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := u32(0); k < _lim_k; k++ {
+			wTArgs[k] = types.TypeList[targStart+k]
+		}
+		calSig := syntax.Nodes[syntax.Nodes[dn].C]
+		for k := u32(0); k < calSig.D; k++ {
+			wh := syntax.ParamWhere[syntax.ListPool[calSig.C+k]]
+			if wh != 0 {
+				if !c.proveWhereClauseAtCall(wh, en, dn, wTPSyms[:ntp], wTArgs[:usize(targCount)]) {
+					pool.AddDiagStr(pool.E2013, n.FileID, n.Off, "refinement constraint (where) not proven at call site")
+				}
+			}
+		}
+	}
+	cid := newCallInfo(types.CallInfo{
+			Kind:      types.CKFunc,
+			CalleeSym: sym,
+			SigType:   sigTy,
+			TargStart: targStart,
+			TargCount: targCount,
+	})
+	types.NodeCall[en] = cid
+	// Resolve required `with E1, E2` effect capabilities from caller's lexical scope
+	ec := types.SigTypeEffCount[sigTy]
+	if ec > 0 {
+		var evs [16]u32
+		nev := usize(0)
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			reqEff := types.TypeList[types.SigTypeEffStart[sigTy]+i]
+			evSym, ok := c.findActiveEffect(reqEff)
+			if !ok {
+				pool.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by function call")
+			}
+			evs[nev] = evSym
+			nev++
+		}
+		es, ec2 := types.PushEvSyms(evs[:nev])
+		types.CallEvStart[cid] = es
+		types.CallEvCount[cid] = ec2
+	}
+	// Fold comptime calls at compile time!
+	if sig.Op == syntax.EffComptime {
+		if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+			types.NodeVal[en] = v
+		}
+	}
+	return sigResultType(sig)
+}
+
+func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u32, isPtr bool, mSym u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	dn := types.Syms[mSym].DeclNode
+	needPtr := (types.Syms[mSym].Flags & 8) != 0
+	isConstRecv := (types.Syms[mSym].Flags & 16) != 0
+	var autoAddr u8 = 0
+	finalRecvTy := recvTy
+	if needPtr && !isPtr {
+		if (types.NodeFlags[recvExpr] & types.NFAddressable) == 0 {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot call pointer-receiver method on non-addressable value")
+		}
+		autoAddr = 1
+		if isConstRecv {
+			finalRecvTy = types.MakeConstPtrType(baseTy)
+		} else {
+			finalRecvTy = types.MakePtrType(baseTy)
+		}
+	} else if !needPtr && isPtr {
+		finalRecvTy = baseTy
+	} else if needPtr && isPtr && types.IsConstView(recvTy) && !isConstRecv {
+		pool.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot call mutable pointer-receiver method on const pointer")
+	}
+
+	// Receiver type arguments for generic / typestate methods
+	sigTy := types.Syms[mSym].TypeID
+	var targStart u32 = 0
+	var targCount u32 = 0
+	if types.NodeInstCount[dn] > 0 {
+		var tpsyms [16]u32
+		var targs [16]u32
+		ntp := usize(types.NodeInstCount[dn])
+		if ntp > 16 {
+			ntp = 16
+		}
+		for i := usize(0); i < ntp; i++ {
+			tpsyms[i] = types.TypeList[usize(types.NodeInstStart[dn])+i]
+		}
+		recvPat := types.NodeType[syntax.Nodes[dn].B]
+		if recvPat != 0 && types.Types[recvPat].Kind == types.TKindPtr {
+			recvPat = types.Types[recvPat].A
+		}
+		if recvPat != 0 && types.UnifyTypePattern(recvPat, baseTy, tpsyms[:ntp], targs[:ntp]) {
+			allBound := true
+			for i := usize(0); i < ntp; i++ {
+				if targs[i] == 0 {
+					allBound = false
+					break
+				}
+			}
+			if allBound {
+				targStart, targCount = types.PushTypeList(targs[:ntp])
+				sigTy = types.SubstType(sigTy, tpsyms[:ntp], targs[:ntp])
+			}
+		} else if types.Types[baseTy].Kind == types.TKindNamed && types.Types[baseTy].D > 0 {
+			targStart = types.Types[baseTy].C
+			targCount = types.Types[baseTy].D
+			_lim_i := targCount
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				targs[i] = types.TypeList[targStart+i]
+			}
+			sigTy = types.SubstType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		}
+	}
+	if mSym < types.MaxSyms {
+		symFnRef[mSym] = true
+	}
+	sig := types.Types[sigTy]
+	if sig.Op == syntax.EffDriver || sig.Op == syntax.EffPoly || mSym == c.fnSym {
+		c.usedDiv = true
+	}
+	if sig.Op == syntax.EffDriver && c.fnEff != syntax.EffDriver {
+		pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Div method from total function")
+	}
+	if (types.Syms[mSym].Flags&32) != 0 && !c.inUnsafe {
+		pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling method with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
+	}
+	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal && cgCount < MaxCallGraph {
+		cgCaller[cgCount] = c.fnSym
+		cgCallee[cgCount] = mSym
+		cgFile[cgCount] = n.FileID
+		cgOff[cgCount] = n.Off
+		cgCount++
+	}
+	if types.IsParAccType(baseTy) && pool.SliceEq(pool.StrSlice(types.Syms[mSym].NameStr), strBytes("Get")) {
+		if c.inParTask {
+			pool.AddDiagStr(pool.E3012, n.FileID, n.Off, "cannot read Reducer/LVar (.Get) inside deterministic ParScope (read after scope exits)")
+		}
+		if c.fnSym != 0 && c.fnSym < types.MaxSyms {
+			symParObserves[c.fnSym] = true
+		}
+	} else if c.inParTask && parCallCount < 512 {
+		parCallCallee[parCallCount] = mSym
+		parCallFile[parCallCount] = n.FileID
+		parCallOff[parCallCount] = n.Off
+		parCallCount++
+	}
+	if !needPtr && isPtr && types.IsStrictLinearType(baseTy) {
+		pool.AddDiagStr(pool.E3003, n.FileID, n.Off, "cannot consume linear value through pointer")
+	}
+	if !needPtr && !isPtr && types.ClassOf(baseTy) == types.ClsLinear {
+		c.consumeLinear(recvExpr)
+	}
+	c.checkCallArgs(en, sig)
+	// Verify parameter `where` refinement constraints statically at call site (E2013)!
+	if dn != 0 && syntax.Nodes[dn].C != 0 {
+		var wTPSyms [16]u32
+		var wTArgs [16]u32
+		ntp := usize(types.NodeInstCount[dn])
+		_lim_k := ntp
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := usize(0); k < _lim_k; k++ {
+			wTPSyms[k] = types.TypeList[usize(types.NodeInstStart[dn])+k]
+		}
+		_lim_k := targCount
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := u32(0); k < _lim_k; k++ {
+			wTArgs[k] = types.TypeList[targStart+k]
+		}
+		calSig := syntax.Nodes[syntax.Nodes[dn].C]
+		for k := u32(0); k < calSig.D; k++ {
+			wh := syntax.ParamWhere[syntax.ListPool[calSig.C+k]]
+			if wh != 0 {
+				if !c.proveWhereClauseAtCall(wh, en, dn, wTPSyms[:ntp], wTArgs[:usize(targCount)]) {
+					pool.AddDiagStr(pool.E2013, n.FileID, n.Off, "refinement constraint (where) not proven at call site")
+				}
+			}
+		}
+	}
+	cid := newCallInfo(types.CallInfo{
+			Kind:      types.CKMethod,
+			AutoAddr:  autoAddr,
+			CalleeSym: mSym,
+			RecvExpr:  recvExpr,
+			RecvType:  finalRecvTy,
+			SigType:   sigTy,
+			TargStart: targStart,
+			TargCount: targCount,
+	})
+	types.NodeCall[en] = cid
+	ec := types.SigTypeEffCount[sigTy]
+	if ec > 0 {
+		var evs [16]u32
+		nev := usize(0)
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			reqEff := types.TypeList[types.SigTypeEffStart[sigTy]+i]
+			evSym, ok := c.findActiveEffect(reqEff)
+			if !ok {
+				pool.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by method call")
+			}
+			evs[nev] = evSym
+			nev++
+		}
+		es, ec2 := types.PushEvSyms(evs[:nev])
+		types.CallEvStart[cid] = es
+		types.CallEvCount[cid] = ec2
+	}
+	return sigResultType(sig)
+}
+
+func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	var retTy u32 = types.TYInvalid
+	var tstart u32 = 0
+	var tcnt u32 = 0
+
+	if bid == types.BFLen || bid == types.BFCap {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "len/cap requires 1 argument")
+		} else {
+			at := c.checkExpr(syntax.ListPool[n.B], 0)
+			u := types.Under(at)
+			if types.Types[u].Kind == types.TKindArray {
+				types.NodeVal[en] = makeIntVal(types.Types[u].LenVal, false, types.TYUsize)
+			} else if bid == types.BFLen && (u == types.TYString || u == types.TYUntypedStr) && types.NodeVal[syntax.ListPool[n.B]] != 0 {
+				types.NodeVal[en] = makeIntVal(u64(len(pool.StrSlice(Vals[types.NodeVal[syntax.ListPool[n.B]]].A))), false, types.TYUsize)
+			}
+		}
+		retTy = types.TYUsize
+	} else if bid == types.BFCopy {
+		if n.C != 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "copy requires 2 arguments")
+		} else {
+			dt := c.checkExpr(syntax.ListPool[n.B], 0)
+			if types.IsConstView(dt) {
+				pool.AddDiagStr(pool.E2014, syntax.Nodes[syntax.ListPool[n.B]].FileID, syntax.Nodes[syntax.ListPool[n.B]].Off, "cannot copy into const slice")
+			}
+			st := c.checkExpr(syntax.ListPool[n.B+1], dt)
+			if types.Types[types.Under(dt)].Kind == types.TKindSlice {
+				var el [1]u32
+				el[0] = types.Types[types.Under(dt)].A
+				tstart, tcnt = types.PushTypeList(el[:])
+			}
+			_ = st
+		}
+		retTy = types.TYUsize
+	} else if bid == types.BFBytesEqual {
+		if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.MakeSliceType(types.TYU8))
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.MakeSliceType(types.TYU8))
+		}
+		retTy = types.TYBool
+	} else if bid == types.BFStrBytes {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		retTy = types.MakeSliceType(types.TYU8)
+	} else if bid == types.BFBytesToStr {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.MakeSliceType(types.TYU8))
+		}
+		retTy = types.TYString
+	} else if bid == types.BFFormatUint {
+		if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU64)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.MakeSliceType(types.TYU8))
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bid == types.BFParseUint {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.MakeSliceType(types.TYU8))
+		}
+		var rs [2]u32
+		rs[0] = types.TYU64
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bid == types.BFNewContext {
+		var rs [2]u32
+		rs[0] = types.TYContext
+		rs[1] = types.TYCancelFunc
+		retTy = types.MakeTupleType(rs[:])
+	} else if bid == types.BFNewScope {
+		if n.C == 1 {
+			a0 := syntax.ListPool[n.B]
+			_ = c.checkExpr(a0, types.TYUsize)
+			if bound, ok := c.proveStaticUpperBound(a0); ok {
+				syntax.NodeBoundCap[a0] = bound
+			} else {
+				pool.AddDiagStr(pool.E3014, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "unbounded NewScope capacity (use a constant or guard with 'if n <= MaxCap')")
+			}
+		}
+		retTy = types.TYScope
+	} else if bid == types.BFNewFiberScope {
+		c.usedDiv = true
+		if n.C != 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "NewFiberScope requires 2 arguments (workers, maxFibers)")
+		} else {
+			a0 := syntax.ListPool[n.B]
+			a1 := syntax.ListPool[n.B+1]
+			_ = c.checkExpr(a0, types.TYUsize)
+			_ = c.checkExpr(a1, types.TYUsize)
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				syntax.NodeBoundCap[a0] = b0
+			} else {
+				pool.AddDiagStr(pool.E3014, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "unbounded NewFiberScope workers (use a constant or guard with 'if w <= MaxWorkers')")
+			}
+			if b1, ok := c.proveStaticUpperBound(a1); ok {
+				syntax.NodeBoundCap[a1] = b1
+			} else {
+				pool.AddDiagStr(pool.E3014, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "unbounded NewFiberScope maxFibers (use a constant or guard with 'if m <= MaxFibers')")
+			}
+		}
+		retTy = types.TYScope
+	} else if bid == types.BFNewParScope {
+		if n.C != 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "NewParScope requires 2 arguments (workers, maxTasks)")
+		} else {
+			a0 := syntax.ListPool[n.B]
+			a1 := syntax.ListPool[n.B+1]
+			_ = c.checkExpr(a0, types.TYUsize)
+			_ = c.checkExpr(a1, types.TYUsize)
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				syntax.NodeBoundCap[a0] = b0
+			} else {
+				pool.AddDiagStr(pool.E3014, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "unbounded NewParScope workers (use a constant or guard with 'if w <= MaxWorkers')")
+			}
+			if b1, ok := c.proveStaticUpperBound(a1); ok {
+				syntax.NodeBoundCap[a1] = b1
+			} else {
+				pool.AddDiagStr(pool.E3014, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "unbounded NewParScope maxTasks (use a constant or guard with 'if m <= MaxTasks')")
+			}
+		}
+		retTy = types.TYParScope
+	} else if bid == types.BFFiberYield {
+		if n.C != 0 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "FiberYield takes no arguments")
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFCancelled {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "Cancelled() requires 'with Div'")
+		}
+		if n.C != 0 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Cancelled takes no arguments")
+		}
+		retTy = types.TYError
+	} else if bid == types.BFNewArena {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "NewArena requires 1 argument (capacity in bytes)")
+		} else {
+			a0 := syntax.ListPool[n.B]
+			_ = c.checkExpr(a0, types.TYUsize)
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				syntax.NodeBoundCap[a0] = b0
+			} else {
+				pool.AddDiagStr(pool.E3014, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "unbounded NewArena capacity (use a constant or guard with 'if cap <= MaxCap')")
+			}
+		}
+		retTy = types.TYArena
+	} else if bid == types.BFStrView {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "strView requires 1 argument (string)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		retTy = types.MakeConstSliceType(types.TYU8)
+	} else if bid == types.BFEmbed || bid == types.BFEmbedBytes {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "embed requires 1 argument (string literal path)")
+		} else {
+			arg := syntax.ListPool[n.B]
+			_ = c.checkExpr(arg, types.TYString)
+			if syntax.Nodes[arg].Kind != syntax.NKStrLit {
+				pool.AddDiagStr(pool.E2002, n.FileID, syntax.Nodes[arg].Off, "embed path must be a string literal")
+			} else if NodeEmbedID[en] == 0 && nodeEmbedErr[en] == 0 {
+				pool.AddDiagStr(pool.E2001, n.FileID, syntax.Nodes[arg].Off, "embedded file not loaded")
+			}
+		}
+		if bid == types.BFEmbed {
+			retTy = types.TYString
+		} else {
+			retTy = types.MakeConstSliceType(types.TYU8)
+		}
+	} else if bid == types.BFSpirvBytes || bid == types.BFWgslSource {
+		if n.C != 1 {
+			if bid == types.BFWgslSource {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "wgslSource requires 1 argument (shader function)")
+			} else {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "spirvBytes requires 1 argument (shader function)")
+			}
+		} else {
+			arg := syntax.ListPool[n.B]
+			_ = c.checkExpr(arg, 0)
+			fsym := types.NodeSym[arg]
+			if fsym == 0 || types.Syms[fsym].Kind != types.SymFunc || types.Syms[fsym].DeclNode == 0 || syntax.FnShaderStage[types.Syms[fsym].DeclNode] == syntax.ShaderNone {
+				if bid == types.BFWgslSource {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "wgslSource argument must be a shader(vertex|fragment|compute) function")
+				} else {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "spirvBytes argument must be a shader(vertex|fragment|compute) function")
+				}
+			}
+		}
+		retTy = types.MakeConstSliceType(types.TYU8)
+	} else if bid == types.BFCFuncPtr {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "cFuncPtr requires 1 argument (exportc function)")
+		} else {
+			arg := syntax.ListPool[n.B]
+			_ = c.checkExpr(arg, 0)
+			fsym := types.NodeSym[arg]
+			if fsym == 0 || types.Syms[fsym].Kind != types.SymFunc || types.Syms[fsym].DeclNode == 0 || syntax.FnIsExportC[types.Syms[fsym].DeclNode] == 0 {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "cFuncPtr argument must be an 'exportc func'")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFCstr {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "cstr requires unsafe { ... } block")
+		}
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "cstr requires 1 argument (string)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFPtrAddr {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "ptrAddr requires unsafe { ... } block")
+		}
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "ptrAddr requires 1 argument (pointer)")
+		} else {
+			at := c.checkExpr(syntax.ListPool[n.B], 0)
+			if types.Types[types.Under(at)].Kind != types.TKindPtr {
+				pool.AddDiagStr(pool.E2002, n.FileID, syntax.Nodes[syntax.ListPool[n.B]].Off, "ptrAddr requires a pointer argument")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFSlicePtr {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "slicePtr requires unsafe { ... } block")
+		}
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "slicePtr requires 1 argument (slice)")
+		} else {
+			at := c.checkExpr(syntax.ListPool[n.B], 0)
+			if types.Types[types.Under(at)].Kind != types.TKindSlice {
+				pool.AddDiagStr(pool.E2002, n.FileID, syntax.Nodes[syntax.ListPool[n.B]].Off, "slicePtr requires a slice argument")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFMMIORead32 {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "mmioRead32 requires unsafe { ... } block")
+		}
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "mmioRead32 requires 1 argument (addr u32)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU32)
+		}
+		retTy = types.TYU32
+	} else if bid == types.BFMMIOWrite32 {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "mmioWrite32 requires unsafe { ... } block")
+		}
+		if n.C != 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "mmioWrite32 requires 2 arguments (addr u32, val u32)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU32)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.TYU32)
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFMMIORead8 {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "mmioRead8 requires unsafe { ... } block")
+		}
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "mmioRead8 requires 1 argument (addr u32)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU32)
+		}
+		retTy = types.TYU8
+	} else if bid == types.BFMMIOWrite8 {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "mmioWrite8 requires unsafe { ... } block")
+		}
+		if n.C != 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "mmioWrite8 requires 2 arguments (addr u32, val u8)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU32)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.TYU8)
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFPanic {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "panic requires 'with Div'")
+		}
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFFormatTo {
+		return c.checkFormatToCall(en)
+	} else if bid >= types.BFCodeBool && bid <= types.BFCodeUniv {
+		for i := u32(0); i < n.C; i++ {
+			_ = c.checkExpr(syntax.ListPool[n.B+i], 0)
+		}
+		if bid == types.BFCodeField {
+			retTy = types.TYFieldCode
+		} else if bid == types.BFCodeUniv {
+			var lvl u32 = 1
+			if n.C == 1 {
+				if v, ok := evalConstExpr(c.PkgID, syntax.ListPool[n.B], 0); ok && Vals[v].Kind == VKInt {
+					lvl = u32(Vals[v].U64Val) + 1
+				}
+			}
+			retTy = types.NewType(types.Type{Kind: types.TKindCode, A: lvl})
+		} else {
+			retTy = types.NewType(types.Type{Kind: types.TKindCode, A: 0})
+		}
+		if v, ok := evalConstExpr(c.PkgID, en, 0); ok {
+			types.NodeVal[en] = v
+		}
+	}
+	types.NodeCall[en] = newCallInfo(types.CallInfo{Kind: types.CKBuiltin, BuiltinID: bid, TargStart: tstart, TargCount: tcnt})
+	return retTy
+}
+
+// checkFormatToCall parses & validates formatTo(dst, fmtStr, args...) at compile time!
+func (c *Checker) checkFormatToCall(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	if n.C < 2 {
+		pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "formatTo requires dst and format string")
+		return types.TYUsize
+	}
+	dstT := c.checkExpr(syntax.ListPool[n.B], types.MakeSliceType(types.TYU8))
+	if !types.IsByteSlice(dstT) {
+		pool.AddDiagStr(pool.E2002, syntax.Nodes[syntax.ListPool[n.B]].FileID, syntax.Nodes[syntax.ListPool[n.B]].Off, "formatTo destination must be []byte")
+	} else if types.IsConstView(dstT) {
+		pool.AddDiagStr(pool.E2014, syntax.Nodes[syntax.ListPool[n.B]].FileID, syntax.Nodes[syntax.ListPool[n.B]].Off, "cannot formatTo into const []byte")
+	}
+	fmtArg := syntax.ListPool[n.B+1]
+	ft := c.checkExpr(fmtArg, types.TYString)
+	if (ft != types.TYString && ft != types.TYUntypedStr) || types.NodeVal[fmtArg] == 0 || Vals[types.NodeVal[fmtArg]].Kind != VKStr {
+		pool.AddDiagStr(pool.E2002, syntax.Nodes[fmtArg].FileID, syntax.Nodes[fmtArg].Off, "formatTo format string must be a compile-time constant string")
+		return types.TYUsize
+	}
+	var argTypes [32]u32
+	nArgs := n.C - 2
+	limArgs := nArgs
+	if limArgs > 32 {
+		limArgs = 32
+	}
+	for i := u32(0); i < limArgs; i++ {
+		argTypes[i] = c.checkExpr(syntax.ListPool[n.B+2+i], 0)
+	}
+
+	fb := pool.StrSlice(Vals[types.NodeVal[fmtArg]].A)
+	itemStart := types.FmtItemCount
+	var argIdx u32 = 0
+	var litBuf [512]byte
+	litLen := usize(0)
+
+	i := usize(0)
+	for step := usize(0); step < len(fb)+1; step++ {
+		if i >= len(fb) {
+			break
+		}
+		if fb[i] != '%' {
+			if litLen < len(litBuf) {
+				litBuf[litLen] = fb[i]
+				litLen++
+			}
+			i++
+			continue
+		}
+		// Flush accumulated literal
+		if litLen > 0 {
+			if types.FmtItemCount < types.MaxFmtItems {
+				types.FmtItems[types.FmtItemCount] = types.FmtItem{Kind: types.FmtLit, LitStrID: pool.InternBytes(litBuf[:litLen])}
+				types.FmtItemCount++
+			}
+			litLen = 0
+		}
+		i++ // skip '%'
+		if i >= len(fb) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[fmtArg].FileID, syntax.Nodes[fmtArg].Off, "incomplete format directive")
+			break
+		}
+		if fb[i] == '%' {
+			if litLen < len(litBuf) {
+				litBuf[litLen] = '%'
+				litLen++
+			}
+			i++
+			continue
+		}
+		var leftAlign u8 = 0
+		if fb[i] == '-' {
+			leftAlign = 1
+			i++
+		}
+		var zeroPad u8 = 0
+		if i < len(fb) && fb[i] == '0' {
+			zeroPad = 1
+			i++
+		}
+		var width u16 = 0
+		for w := usize(0); w < 8; w++ {
+			if i >= len(fb) || !syntax.IsDigit(fb[i]) {
+				break
+			}
+			width = width*10 + u16(fb[i]-'0')
+			i++
+		}
+		if i >= len(fb) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[fmtArg].FileID, syntax.Nodes[fmtArg].Off, "incomplete format directive")
+			break
+		}
+		verb := fb[i]
+		i++
+		if argIdx >= nArgs {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "not enough arguments for formatTo")
+			break
+		}
+		at := argTypes[argIdx]
+		argNode := syntax.ListPool[n.B+2+argIdx]
+		untypedNeg := at == types.TYUntypedInt && types.NodeVal[argNode] != 0 && Vals[types.NodeVal[argNode]].Kind == VKInt && Vals[types.NodeVal[argNode]].Flags != 0
+		if types.ClassOf(at) != types.ClsValue && !types.IsByteSlice(at) {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "formatTo argument must be a Value type or []byte")
+		}
+		var item types.FmtItem
+		item.ZeroPad = zeroPad
+		item.LeftAlign = leftAlign
+		item.Width = width
+		item.ArgIdx = argIdx
+		if verb == 'd' {
+			if types.IsSignedInt(at) || untypedNeg {
+				item.Kind = types.FmtInt
+			} else if types.IsUnsignedInt(at) || at == types.TYUntypedInt {
+				item.Kind = types.FmtUint
+			} else {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "%d requires integer argument")
+			}
+		} else if verb == 'x' {
+			if types.IsSignedInt(at) || untypedNeg {
+				item.Kind = types.FmtHexInt
+			} else if types.IsUnsignedInt(at) || at == types.TYUntypedInt {
+				item.Kind = types.FmtHex
+			} else {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "%x requires integer argument")
+			}
+		} else if verb == 's' {
+			if types.IsStringType(at) {
+				item.Kind = types.FmtStr
+			} else if types.IsByteSlice(at) {
+				item.Kind = types.FmtBytes
+			} else {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "%s requires string or []byte")
+			}
+		} else if verb == 'q' {
+			item.Kind = types.FmtQuote
+			if types.IsByteSlice(at) {
+				item.IsBytes = 1
+			} else if !types.IsStringType(at) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "%q requires string or []byte")
+			}
+		} else if verb == 'c' {
+			item.Kind = types.FmtChar
+			if types.Under(at) != types.TYU8 && at != types.TYUntypedInt {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "%c requires u8/byte")
+			}
+		} else if verb == 'f' {
+			item.Kind = types.FmtFloat
+			if !types.IsFloatType(at) && at != types.TYUntypedFloat {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "%f requires f32 or f64 argument")
+			}
+		} else if verb == 'v' {
+			// Check user Format method FIRST (even on named basic types like `type Temp i32`)!
+			handledFmtMeth := false
+			if origSym := types.TypeOriginSym(at); origSym != 0 {
+				if mSym, ok := types.FindUserMethod(origSym, types.StrFormat); ok {
+					handledFmtMeth = true
+					msig := types.Types[types.Syms[mSym].TypeID]
+					if (types.Syms[mSym].Flags&8) == 0 && msig.B == 1 && types.IsByteSlice(types.TypeList[msig.A]) && msig.D == 1 && types.Under(types.TypeList[msig.C]) == types.TYUsize {
+						item.Kind = types.FmtMethod
+						item.MethSym = mSym
+						item.ArgType = at
+						if c.fnEff == syntax.EffTotal && msig.Op == syntax.EffTotal && cgCount < MaxCallGraph {
+							cgCaller[cgCount] = c.fnSym
+							cgCallee[cgCount] = mSym
+							cgFile[cgCount] = n.FileID
+							cgOff[cgCount] = n.Off
+							cgCount++
+						}
+					} else {
+						pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "Format method must have signature func (T) Format([]byte) usize")
+					}
+				}
+			}
+			if !handledFmtMeth {
+				if types.IsBoolType(at) {
+					item.Kind = types.FmtBool
+				} else if types.IsFloatType(at) || at == types.TYUntypedFloat {
+					item.Kind = types.FmtFloat
+				} else if types.IsSignedInt(at) || untypedNeg {
+					item.Kind = types.FmtInt
+				} else if types.IsUnsignedInt(at) || at == types.TYUntypedInt {
+					item.Kind = types.FmtUint
+				} else if types.IsStringType(at) {
+					item.Kind = types.FmtStr
+				} else if types.IsByteSlice(at) {
+					item.Kind = types.FmtBytes
+				} else {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[syntax.ListPool[n.B+2+argIdx]].FileID, syntax.Nodes[syntax.ListPool[n.B+2+argIdx]].Off, "type has no Format method for %v")
+				}
+			}
+		} else {
+			pool.AddDiagStr(pool.E2002, syntax.Nodes[fmtArg].FileID, syntax.Nodes[fmtArg].Off, "unknown format verb")
+		}
+		if types.FmtItemCount < types.MaxFmtItems {
+			types.FmtItems[types.FmtItemCount] = item
+			types.FmtItemCount++
+		}
+		argIdx++
+	}
+	if litLen > 0 {
+		if types.FmtItemCount < types.MaxFmtItems {
+			types.FmtItems[types.FmtItemCount] = types.FmtItem{Kind: types.FmtLit, LitStrID: pool.InternBytes(litBuf[:litLen])}
+			types.FmtItemCount++
+		}
+	}
+	if argIdx != nArgs {
+		pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "wrong number of arguments for formatTo")
+	}
+	specID := types.FmtSpecCount
+	if types.FmtSpecCount < types.MaxFmtSpecs {
+		types.FmtSpecs[specID] = types.FmtSpec{ItemStart: itemStart, ItemCount: types.FmtItemCount - itemStart}
+		types.FmtSpecCount++
+	}
+	types.NodeCall[en] = newCallInfo(types.CallInfo{Kind: types.CKBuiltin, BuiltinID: types.BFFormatTo, FmtSpecID: specID})
+	return types.TYUsize
+}
+
+func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u16) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[en]
+	var retTy u32 = types.TYInvalid
+	var tstart u32 = 0
+	var tcnt u32 = 0
+
+	if bm == types.BMNetListenTCP {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "Net.ListenTCP requires 'with Div'")
+		}
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		var rs [2]u32
+		rs[0] = types.TYListener
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMNetDialTCP || bm == types.BMNetDialUDP {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "Net.DialTCP/DialUDP requires 'with Div'")
+		}
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		} else if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYContext)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.TYString)
+		}
+		var rs [2]u32
+		rs[0] = types.TYConn
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMListenerAddr {
+		retTy = types.TYString
+	} else if bm == types.BMListenerAccept {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "Listener.Accept requires 'with Div'")
+		}
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYContext)
+		}
+		var rs [2]u32
+		rs[0] = types.TYConn
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMListenerClose || bm == types.BMConnClose {
+		c.consumeLinear(recvExpr)
+		retTy = types.TYError
+	} else if bm == types.BMConnCloseWrite {
+		retTy = types.TYError
+	} else if bm == types.BMConnRead || bm == types.BMConnWrite {
+		c.usedDiv = true
+		bufTy := types.MakeSliceType(types.TYU8)
+		if bm == types.BMConnWrite {
+			bufTy = types.MakeConstSliceType(types.TYU8)
+		}
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], bufTy)
+		} else if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYContext)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], bufTy)
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMSignalsNotifyCtx {
+		for i := u32(0); i < n.C; i++ {
+			_ = c.checkExpr(syntax.ListPool[n.B+i], types.TYU32)
+		}
+		var rs [2]u32
+		rs[0] = types.TYContext
+		rs[1] = types.TYCancelFunc
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMSignalsCancelOn {
+		if n.C < 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Signals.CancelOn requires (scope, sig...)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYScope)
+			for i := u32(1); i < n.C; i++ {
+				_ = c.checkExpr(syntax.ListPool[n.B+i], types.TYU32)
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMClockNow || bm == types.BMClockUnixNs {
+		retTy = types.TYU64
+	} else if bm == types.BMClockSleep {
+		c.usedDiv = true
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU64)
+		} else if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYContext)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.TYU64)
+		} else {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Clock.Sleep requires (u64) or (Context, u64)")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMCtxDone {
+		retTy = types.TYBool
+	} else if bm == types.BMCtxErr {
+		retTy = types.TYError
+	} else if bm == types.BMCtxWithTimeout {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU64)
+		}
+		retTy = types.TYContext
+	} else if bm == types.BMScopeAcquireSlot {
+		// AcquireSlot(ctx, &pool) where pool has type [N]T -> (Slot[T], error)
+		var elemTy u32 = types.TYInvalid
+		var poolLen u64 = 0
+		if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYContext)
+			pt := c.checkExpr(syntax.ListPool[n.B+1], 0)
+			if types.Types[types.Under(pt)].Kind == types.TKindPtr {
+				au := types.Under(types.Types[types.Under(pt)].A)
+				if types.Types[au].Kind == types.TKindArray {
+					elemTy = types.Types[au].A
+					poolLen = types.Types[au].LenVal
+				}
+			}
+		}
+		var ta [2]u32
+		ta[0] = types.MakeConstArgType(poolLen)
+		ta[1] = elemTy
+		tstart, tcnt = types.PushTypeList(ta[:])
+		var rs [2]u32
+		rs[0] = types.MakeSlotType(elemTy)
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMScopeReleaseSlot {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.ReleaseSlot requires 1 argument (slot)")
+		} else {
+			a0 := syntax.ListPool[n.B]
+			st := c.checkExpr(a0, 0)
+			if st != types.TYInvalid && !types.IsSlotType(st) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "Scope.ReleaseSlot requires a Slot argument")
+			}
+			c.consumeLinear(a0)
+			var ta [1]u32
+			ta[0] = types.SlotElemType(st)
+			tstart, tcnt = types.PushTypeList(ta[:])
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMScopeGo {
+		if n.C == 1 {
+			// Clean structured-concurrency form: `scope.Go(|| { ... }) -> error`
+			drvVoidSig := types.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffDriver})
+			a0 := syntax.ListPool[n.B]
+			ft := c.checkExpr(a0, drvVoidSig)
+			fu := types.Under(ft)
+			if ft != types.TYInvalid && (types.Types[fu].Kind != types.TKindSig || types.Types[fu].B != 0 || types.Types[fu].D != 0) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "Scope.Go task must be func()")
+			}
+			c.checkSpawnDataRace(a0)
+			retTy = types.TYError
+		} else if n.C == 2 {
+			a0 := syntax.ListPool[n.B]
+			st := c.checkExpr(a0, 0)
+			if st != types.TYInvalid && !types.IsSlotType(st) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "Scope.Go requires (fn) or (slot, fn)")
+			}
+			c.consumeLinear(a0)
+			a1 := syntax.ListPool[n.B+1]
+			savedDiags := pool.DiagCount
+			ft := c.checkExpr(a1, 0)
+			if ft != types.TYInvalid && (ft == 0 || types.Types[types.Under(ft)].Kind != types.TKindSig) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "Scope.Go second argument must be a function")
+			}
+			if pool.DiagCount == savedDiags {
+				c.checkSpawnDataRace(a1)
+			}
+			var ta [1]u32
+			ta[0] = types.SlotElemType(st)
+			tstart, tcnt = types.PushTypeList(ta[:])
+			retTy = types.TYInvalid
+		} else {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Go requires 1 argument (fn)")
+			retTy = types.TYError
+		}
+	} else if bm == types.BMScopeSpawn {
+		drvVoidSig := types.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffDriver})
+		if n.C == 1 {
+			a0 := syntax.ListPool[n.B]
+			ft := c.checkExpr(a0, drvVoidSig)
+			fu := types.Under(ft)
+			if ft != types.TYInvalid && (types.Types[fu].Kind != types.TKindSig || types.Types[fu].B != 0 || types.Types[fu].D != 0) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "Scope.Spawn task must be func()")
+			}
+			c.checkSpawnDataRace(a0)
+		} else if n.C == 2 {
+			a0 := syntax.ListPool[n.B]
+			ct := c.checkExpr(a0, types.TYContext)
+			if ct != types.TYInvalid && ct != types.TYContext {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "Scope.Spawn first argument must be Context")
+			}
+			a1 := syntax.ListPool[n.B+1]
+			ft := c.checkExpr(a1, drvVoidSig)
+			fu := types.Under(ft)
+			if types.Types[fu].Kind != types.TKindSig || types.Types[fu].B != 0 || types.Types[fu].D != 0 {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "Scope.Spawn task must be func()")
+			}
+			c.checkSpawnDataRace(a1)
+		} else {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Spawn requires (fn) or (ctx, fn)")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMScopeReady {
+		if n.C == 0 {
+			// Ambient structured cancellation form: `scope.Ready() -> error`
+		} else if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYContext)
+		} else {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Ready requires 0 or 1 argument")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMParScopeGo {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "ParScope.Go requires 1 argument (pure func())")
+		} else {
+			totalVoidSig := types.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffTotal})
+			a0 := syntax.ListPool[n.B]
+			savedInPar := c.inParTask
+			c.inParTask = true
+			ft := c.checkExpr(a0, totalVoidSig)
+			c.inParTask = savedInPar
+			fu := types.Under(ft)
+			if ft != types.TYInvalid {
+				if types.Types[fu].Kind != types.TKindSig || types.Types[fu].B != 0 || types.Types[fu].D != 0 {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "ParScope.Go task must be pure func()")
+				} else if types.Types[fu].Op != syntax.EffTotal {
+					pool.AddDiagStr(pool.E5001, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "ParScope.Go task must be a pure total func(), not driver")
+				}
+			}
+			c.checkSpawnDataRace(a0)
+			// Hermetically forbid capturing OS capabilities / IO handles inside deterministic ParScope!
+			if syntax.Nodes[a0].Kind == syntax.NKFuncLit {
+				pcs := types.LitCapStart[a0]
+				pcc := types.LitCapCount[a0]
+				for pi := u32(0); pi < pcc; pi++ {
+					pcty := types.Under(types.Syms[types.CapPool[pcs+pi]].TypeID)
+					if types.IsCapabilityType(pcty) || pcty == types.TYConn || pcty == types.TYListener || pcty == types.TYScope {
+						pool.AddDiagStr(pool.E5001, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "deterministic ParScope task cannot capture OS/IO capability")
+					}
+				}
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMParScopeForEachMut {
+		if n.C != 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "ParScope.ForEachMut requires 2 arguments (dst []T, fn func(usize, *T))")
+		} else {
+			a0 := syntax.ListPool[n.B]
+			a1 := syntax.ListPool[n.B+1]
+			dstTy := c.checkExpr(a0, 0)
+			du := types.Under(dstTy)
+			if dstTy != types.TYInvalid {
+				if types.Types[du].Kind != types.TKindSlice {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "ParScope.ForEachMut first argument must be a mutable slice []T")
+				} else if types.Types[du].Flags != 0 {
+					pool.AddDiagStr(pool.E2014, syntax.Nodes[a0].FileID, syntax.Nodes[a0].Off, "cannot pass const slice to ParScope.ForEachMut")
+				} else {
+					elemTy := types.Types[du].A
+					ptrElem := types.MakePtrType(elemTy)
+					var ps [2]u32
+					ps[0] = types.TYUsize
+					ps[1] = ptrElem
+					pStart, pCnt := types.PushTypeList(ps[:])
+					wantSig := types.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffTotal, A: pStart, B: pCnt})
+					savedInPar := c.inParTask
+					c.inParTask = true
+					ft := c.checkExpr(a1, wantSig)
+					c.inParTask = savedInPar
+					fu := types.Under(ft)
+					if ft != types.TYInvalid {
+						if types.Types[fu].Kind != types.TKindSig || types.Types[fu].B != 2 || types.Types[fu].D != 0 ||
+						!types.TypeEqual(types.TypeList[types.Types[fu].A], types.TYUsize) ||
+						!types.TypeEqual(types.TypeList[types.Types[fu].A+1], ptrElem) {
+							pool.AddDiagStr(pool.E2002, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "ParScope.ForEachMut callback must be pure func(usize, *T)")
+						} else if types.Types[fu].Op != syntax.EffTotal {
+							pool.AddDiagStr(pool.E5001, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "ParScope.ForEachMut callback must be a pure total func(usize, *T), not with Div")
+						}
+					}
+					c.checkSpawnDataRace(a1)
+					if syntax.Nodes[a1].Kind == syntax.NKFuncLit {
+						dstRoot := extractExprRootSym(a0)
+						pcs := types.LitCapStart[a1]
+						pcc := types.LitCapCount[a1]
+						for pi := u32(0); pi < pcc; pi++ {
+							csym := types.CapPool[pcs+pi]
+							if dstRoot != 0 && csym == dstRoot {
+								pool.AddDiagStr(pool.E3010, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "data race: ParScope.ForEachMut closure cannot also capture destination slice/array")
+							}
+							pcty := types.Under(types.Syms[csym].TypeID)
+							if types.IsCapabilityType(pcty) || pcty == types.TYConn || pcty == types.TYListener || pcty == types.TYScope {
+								pool.AddDiagStr(pool.E5001, syntax.Nodes[a1].FileID, syntax.Nodes[a1].Off, "deterministic ParScope task cannot capture OS/IO capability")
+							}
+						}
+						checkForEachMutCapturedWrites(syntax.Nodes[a1].B, a1)
+					}
+				}
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMScopeCancel {
+		if n.C != 0 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Cancel takes no arguments")
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMScopeWait {
+		retTy = types.TYInvalid
+	} else if bm == types.BMScopeWaitTimeout {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYU64)
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMFSReadFileInto {
+		if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.MakeSliceType(types.TYU8))
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMFSWriteFile {
+		if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.MakeConstSliceType(types.TYU8))
+		}
+		retTy = types.TYError
+	} else if bm == types.BMFSIsDir {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMFSListSourceFiles {
+		if n.C == 2 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.MakeSliceType(types.TYString))
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMFSMkdirTemp {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		var rs [2]u32
+		rs[0] = types.TYString
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMFSRemoveAll {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		retTy = types.TYError
+	} else if bm == types.BMEnvArgsCount {
+		retTy = types.TYUsize
+	} else if bm == types.BMEnvArg {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYUsize)
+		}
+		retTy = types.TYString
+	} else if bm == types.BMEnvGetenv {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYString)
+		}
+		var rs [2]u32
+		rs[0] = types.TYString
+		rs[1] = types.TYBool
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMStdioWriteStdout || bm == types.BMStdioWriteStderr {
+		if n.C == 1 {
+			arg := syntax.ListPool[n.B]
+			wantBytes := types.MakeConstSliceType(types.TYU8)
+			at := c.checkExpr(arg, wantBytes)
+			if !c.checkAssignable(arg, at, wantBytes) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "WriteStdout/WriteStderr requires const []byte")
+			}
+		}
+		retTy = types.TYError
+	} else if bm == types.BMStdioReadStdin {
+		if n.C == 1 {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.MakeSliceType(types.TYU8))
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMStdioEnableRawMode || bm == types.BMStdioRestoreMode {
+		retTy = types.TYError
+	} else if bm == types.BMStdioTermSize {
+		var rs [3]u32
+		rs[0] = types.TYU32
+		rs[1] = types.TYU32
+		rs[2] = types.TYBool
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMStdioReadStdinTimeout {
+		if n.C != 2 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "ReadStdinTimeout requires ([]byte, u32)")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.MakeSliceType(types.TYU8))
+			_ = c.checkExpr(syntax.ListPool[n.B+1], types.TYU32)
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMExecRun {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffDriver {
+			pool.AddDiagStr(pool.E5001, n.FileID, n.Off, "Exec.Run requires 'with Div'")
+		}
+		for i := u32(0); i < n.C; i++ {
+			_ = c.checkExpr(syntax.ListPool[n.B+i], 0)
+		}
+		var rs [3]u32
+		rs[0] = types.TYExitStatus
+		rs[1] = types.TYUsize
+		rs[2] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMSyscallRaw6 {
+		if !c.inUnsafe {
+			pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "Syscall.Raw6 requires 'with Unsafe' or an unsafe { ... } block")
+		}
+		if n.C != 7 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Syscall.Raw6 requires 7 arguments (num, a1, a2, a3, a4, a5, a6)")
+		} else {
+			for i := u32(0); i < 7; i++ {
+				_ = c.checkExpr(syntax.ListPool[n.B+i], types.TYU64)
+			}
+		}
+		retTy = types.TYI64
+	} else if bm == types.BMArenaAllocBytes {
+		if n.C != 1 {
+			pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Arena.AllocBytes requires 1 argument")
+		} else {
+			_ = c.checkExpr(syntax.ListPool[n.B], types.TYUsize)
+		}
+		var rs [2]u32
+		rs[0] = types.MakeSliceType(types.TYU8)
+		rs[1] = types.TYError
+		retTy = types.MakeTupleType(rs[:])
+	} else if bm == types.BMArenaUsed || bm == types.BMArenaCap {
+		retTy = types.TYUsize
+	} else if bm == types.BMArenaReset {
+		retTy = types.TYInvalid
+	} else if bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS {
+		if c.inParTask {
+			pool.AddDiagStr(pool.E3012, n.FileID, n.Off, "cannot access raw Atomic inside deterministic ParScope (use std/par reducers/LVars)")
+		} else if c.fnSym != 0 && c.fnSym < types.MaxSyms && !pool.SliceEq(pool.StrSlice(types.Pkgs[c.PkgID].ImportPathStr), strBytes("std/par")) {
+			symParObserves[c.fnSym] = true
+		}
+		atTy := types.Under(recvTy)
+		var isPtrRecv bool = false
+		if types.Types[atTy].Kind == types.TKindPtr {
+			isPtrRecv = true
+			if bm != types.BMAtomicLoad && types.Types[atTy].Flags != 0 {
+				pool.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot mutate const *Atomic")
+			}
+			atTy = types.Under(types.Types[atTy].A)
+		} else if (types.NodeFlags[recvExpr] & types.NFAddressable) == 0 {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic method requires addressable value or pointer")
+		}
+		elemTy := types.AtomicElemType(atTy)
+		if !types.IsAtomicSupportedElem(elemTy) {
+			pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic[T] requires u32, u64, i32, i64, usize, int, or bool")
+		}
+		var ta [1]u32
+		ta[0] = elemTy
+		tstart, tcnt = types.PushTypeList(ta[:])
+		if bm == types.BMAtomicLoad {
+			if n.C != 0 {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Load takes no arguments")
+			}
+			retTy = elemTy
+		} else if bm == types.BMAtomicStore {
+			if n.C != 1 {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Store requires 1 argument")
+			} else {
+				arg := syntax.ListPool[n.B]
+				gt := c.checkExpr(arg, elemTy)
+				if !c.checkAssignable(arg, gt, elemTy) {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "Atomic.Store value type mismatch")
+				}
+			}
+			retTy = types.TYInvalid
+		} else if bm == types.BMAtomicAdd {
+			if !types.IsIntType(elemTy) {
+				pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic.Add requires integer Atomic[T]")
+			}
+			if n.C != 1 {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Add requires 1 argument")
+			} else {
+				arg := syntax.ListPool[n.B]
+				gt := c.checkExpr(arg, elemTy)
+				if !c.checkAssignable(arg, gt, elemTy) {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "Atomic.Add delta type mismatch")
+				}
+			}
+			retTy = elemTy
+		} else if bm == types.BMAtomicSwap {
+			if n.C != 1 {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Swap requires 1 argument")
+			} else {
+				arg := syntax.ListPool[n.B]
+				gt := c.checkExpr(arg, elemTy)
+				if !c.checkAssignable(arg, gt, elemTy) {
+					pool.AddDiagStr(pool.E2002, syntax.Nodes[arg].FileID, syntax.Nodes[arg].Off, "Atomic.Swap value type mismatch")
+				}
+			}
+			retTy = elemTy
+		} else if bm == types.BMAtomicCAS {
+			if n.C != 2 {
+				pool.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.CompareAndSwap requires 2 arguments (old, new)")
+			} else {
+				a0 := syntax.ListPool[n.B]
+				a1 := syntax.ListPool[n.B+1]
+				g0 := c.checkExpr(a0, elemTy)
+				g1 := c.checkExpr(a1, elemTy)
+				if !c.checkAssignable(a0, g0, elemTy) || !c.checkAssignable(a1, g1, elemTy) {
+					pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic.CompareAndSwap argument type mismatch")
+				}
+			}
+			retTy = types.TYBool
+		}
+		var aa u8 = 1
+		if isPtrRecv {
+			aa = 0
+		}
+		types.NodeCall[en] = newCallInfo(types.CallInfo{
+				Kind:      types.CKBuiltinMeth,
+				AutoAddr:  aa,
+				BuiltinID: bm,
+				RecvExpr:  recvExpr,
+				RecvType:  recvTy,
+				TargStart: tstart,
+				TargCount: tcnt,
+		})
+		return retTy
+	}
+	types.NodeCall[en] = newCallInfo(types.CallInfo{
+			Kind:      types.CKBuiltinMeth,
+			BuiltinID: bm,
+			RecvExpr:  recvExpr,
+			RecvType:  recvTy,
+			TargStart: tstart,
+			TargCount: tcnt,
+	})
+	return retTy
+}
+
+// ---------------------------------------------------------------------------
+// Totality checks (T1 counting loops, T2 slice-shrink, T3/T4 decreases/recursion)
+
+func (c *Checker) isForProvablyTotal(fn u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	s := syntax.Nodes[fn]
+	// Explicit decreases(...) clause
+	if s.E != 0 {
+		return true
+	}
+	// T1: counting loop with strict comparison `<` / `>` (including `i < n && cond`) and `++` / `--` / `+=` / `-=` post
+	if s.B != 0 && s.C != 0 {
+		cond := syntax.Nodes[s.B]
+		post := syntax.Nodes[s.C]
+		hasBoundCmp := cond.Kind == syntax.NKBinary && (cond.Op == syntax.TKLss || cond.Op == syntax.TKGtr || cond.Op == syntax.TKLeq || cond.Op == syntax.TKGeq)
+		if !hasBoundCmp && cond.Kind == syntax.NKBinary && cond.Op == syntax.TKLAnd {
+			la := syntax.Nodes[cond.A]
+			lb := syntax.Nodes[cond.B]
+			hasBoundCmp = (la.Kind == syntax.NKBinary && (la.Op == syntax.TKLss || la.Op == syntax.TKGtr || la.Op == syntax.TKLeq || la.Op == syntax.TKGeq)) ||
+				(lb.Kind == syntax.NKBinary && (lb.Op == syntax.TKLss || lb.Op == syntax.TKGtr || lb.Op == syntax.TKLeq || lb.Op == syntax.TKGeq))
+		}
+		if hasBoundCmp {
+			if post.Kind == syntax.NKIncDec || (post.Kind == syntax.NKAssign && (post.Op == syntax.TKAddAssign || post.Op == syntax.TKSubAssign || post.Op == syntax.TKAssign)) {
+				return true
+			}
+		}
+	}
+	// T2: slice-shrink loop `for ...; len(rem) > 0; ...` with proven positive shrink
+	if s.B != 0 {
+		cond := syntax.Nodes[s.B]
+		if cond.Kind == syntax.NKBinary && cond.Op == syntax.TKGtr && syntax.Nodes[cond.A].Kind == syntax.NKCall {
+			if types.NodeCall[cond.A] != 0 && types.Calls[types.NodeCall[cond.A]].BuiltinID == types.BFLen {
+				if bodyHasPositiveShrink(s.D) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (c *Checker) checkForTotality(fn u32) decreases(MaxCheckDepth - checkRecDepth) {
+	if c.isForProvablyTotal(fn) {
+		return
+	}
+	s := syntax.Nodes[fn]
+	pool.AddDiagStr(pool.E4002, s.FileID, s.Off, "cannot prove termination of for loop in total function")
+}
+
+// checkUnusedDivAndPrivateFns enforces:
+//   - E5005: explicit `with Div` on a function/method whose body is provably total
+//   - E2016: unreferenced private (lowercase) top-level function in the root package
+func checkUnusedDivAndPrivateFns() {
+	// 0. E5005: unused OS capability parameters
+	for ui := u32(0); ui < unusedCapCount; ui++ {
+		ps := types.Syms[unusedCapSyms[ui]]
+		pool.AddDiagStr(pool.E5005, ps.FileID, ps.Off, "unused OS capability parameter (remove it or discard with '_')")
+	}
+	if types.RootPkgID >= types.PkgCount {
+		return
+	}
+	p := types.Pkgs[types.RootPkgID]
+	for fi := u32(0); fi < p.FileCount; fi++ {
+		fid := types.PkgFiles[p.FileStart+fi]
+		if fid >= pool.FileCount {
+			continue
+		}
+		fp := pool.StrSlice(pool.Files[fid].PathID)
+		if isTestSourceName(bytesToStr(fp)) || pool.SliceEq(fp, strBytes("_finc_testmain.fc")) {
+			continue
+		}
+		fnode := pool.Files[fid].AstNode
+		if fnode == 0 || syntax.Nodes[fnode].Kind != syntax.NKFile {
+			continue
+		}
+		fn := syntax.Nodes[fnode]
+		for di := u32(0); di < fn.E; di++ {
+			dn := syntax.ListPool[fn.D+di]
+			if dn == 0 || syntax.Nodes[dn].Kind != syntax.NKFuncDecl {
+				continue
+			}
+			d := syntax.Nodes[dn]
+			// Skip extern C FFI, exportc, shader, and bodyless declarations
+			if (d.Flags&1) != 0 || (d.Flags&2) != 0 || syntax.FnShaderStage[dn] != syntax.ShaderNone || d.D == 0 {
+				continue
+			}
+			sym := types.NodeSym[dn]
+			if sym == 0 || sym >= types.MaxSyms {
+				continue
+			}
+			nm := pool.StrSlice(types.Syms[sym].NameStr)
+			if len(nm) == 0 {
+				continue
+			}
+			// 1. E5005: unnecessary explicit `with Div`
+			if (d.Flags&4) != 0 && !symUsedDiv[sym] && !symFnTakenAsVal[sym] {
+				isEntryHook := pool.SliceEq(nm, strBytes("WebInit")) || pool.SliceEq(nm, strBytes("WebFrame")) || pool.SliceEq(nm, strBytes("Drop")) || (len(nm) >= 4 && pool.SliceEq(nm[:4], strBytes("Test")))
+				if !isEntryHook {
+					pool.AddDiagStr(pool.E5005, d.FileID, d.Off, "unnecessary 'with Div' — function is provably total (remove 'with Div')")
+				}
+			}
+			// 2. E2016: unused private (lowercase) top-level function
+			if d.B == 0 && !symFnRef[sym] && nm[0] >= 'a' && nm[0] <= 'z' {
+				if sym != types.MainFuncSym && !pool.SliceEq(nm, strBytes("init")) && !pool.SliceEq(nm, strBytes("main")) {
+					pool.AddDiagStr(pool.E2016, d.FileID, d.Off, "unused private function")
+				}
+			}
+		}
+	}
+}
+
+func bodyHasPositiveShrink(blkNode u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if blkNode == 0 || syntax.Nodes[blkNode].Kind != syntax.NKBlock {
+		return false
+	}
+	b := syntax.Nodes[blkNode]
+	hasZeroCheck := false
+	hasConstPosSlice := false
+	for i := u32(0); i < b.B; i++ {
+		st := syntax.Nodes[syntax.ListPool[b.A+i]]
+		if st.Kind == syntax.NKIf && st.B != 0 {
+			cb := syntax.Nodes[st.B]
+			if cb.Kind == syntax.NKBinary && (cb.Op == syntax.TKEql || cb.Op == syntax.TKLeq || cb.Op == syntax.TKLss) {
+				if stmtTerminates(st.C) {
+					hasZeroCheck = true
+				}
+			}
+		}
+		if st.Kind == syntax.NKAssign && st.D == 1 {
+			rhs := syntax.Nodes[syntax.ListPool[st.C]]
+			if rhs.Kind == syntax.NKSlice && rhs.B != 0 {
+				lo := syntax.Nodes[rhs.B]
+				if lo.Kind == syntax.NKIntLit && syntax.U64Pool[lo.B] > 0 {
+					hasConstPosSlice = true
+				}
+				if lo.Kind == syntax.NKBinary && lo.Op == syntax.TKAdd {
+					hasConstPosSlice = true
+				}
+			}
+		}
+	}
+	return hasZeroCheck || hasConstPosSlice
+}
+
+func cgIsGuarded(sym u32) bool {
+	if sym == 0 || sym >= types.MaxSyms {
+		return true
+	}
+	dn := types.Syms[sym].DeclNode
+	return dn == 0 || syntax.Nodes[dn].E != 0
+}
+
+// checkTotalityCallGraph verifies in O(V+E) via Kosaraju's SCC algorithm that
+// removing functions with a verified `decreases(...)` measure leaves a DAG:
+//   - Any unguarded direct self-loop emits E4002.
+//   - Any unguarded mutual-recursion SCC (size >= 2) emits E4004 at its first member in source order.
+func checkTotalityCallGraph() {
+	cgc := cgCount
+	if cgc == 0 {
+		return
+	}
+	nV := u32(0)
+	// Build forward + reverse adjacency lists restricted to G \ D (unguarded total functions)
+	for e := u32(0); e < cgc; e++ {
+		u := cgCaller[e]
+		v := cgCallee[e]
+		if cgIsGuarded(u) || cgIsGuarded(v) {
+			continue
+		}
+		if !cgInVerts[u] && nV < 4096 {
+			cgInVerts[u] = true
+			cgHead[u] = 0
+			cgRHead[u] = 0
+			cgHasSelf[u] = false
+			cgVis1[u] = false
+			cgVis2[u] = false
+			cgVerts[nV] = u
+			nV++
+		}
+		if !cgInVerts[v] && nV < 4096 {
+			cgInVerts[v] = true
+			cgHead[v] = 0
+			cgRHead[v] = 0
+			cgHasSelf[v] = false
+			cgVis1[v] = false
+			cgVis2[v] = false
+			cgVerts[nV] = v
+			nV++
+		}
+		if u == v {
+			cgHasSelf[u] = true
+		} else {
+			cgNext[e] = cgHead[u]
+			cgHead[u] = e + 1
+			cgRNext[e] = cgRHead[v]
+			cgRHead[v] = e + 1
+		}
+	}
+
+	// Pass 1: iterative forward DFS to compute post-order finishing list
+	ordLen := u32(0)
+	maxSteps := cgc*2 + nV*2 + 16
+	for vi := u32(0); vi < nV; vi++ {
+		start := cgVerts[vi]
+		if cgVis1[start] {
+			continue
+		}
+		cgVis1[start] = true
+		sp := u32(1)
+		cgStkSym[0] = start
+		cgStkEdge[0] = cgHead[start]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := cgStkEdge[top]
+			if e1 == 0 {
+				if ordLen < 4096 {
+					cgOrder[ordLen] = cgStkSym[top]
+					ordLen++
+				}
+				sp--
+				continue
+			}
+			e := e1 - 1
+			cgStkEdge[top] = cgNext[e]
+			nxt := cgCallee[e]
+			if !cgVis1[nxt] && sp < 4096 {
+				cgVis1[nxt] = true
+				cgStkSym[sp] = nxt
+				cgStkEdge[sp] = cgHead[nxt]
+				sp++
+			}
+		}
+	}
+
+	// Pass 2: iterative reverse DFS in reverse post-order to extract SCCs
+	for oi := ordLen; oi > 0; oi-- {
+		root := cgOrder[oi-1]
+		if cgVis2[root] {
+			continue
+		}
+		cgVis2[root] = true
+		sccSize := u32(1)
+		firstSym := root
+		sp := u32(1)
+		cgStkSym[0] = root
+		cgStkEdge[0] = cgRHead[root]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := cgStkEdge[top]
+			if e1 == 0 {
+				sp--
+				continue
+			}
+			e := e1 - 1
+			cgStkEdge[top] = cgRNext[e]
+			prev := cgCaller[e]
+			if !cgVis2[prev] && sp < 4096 {
+				cgVis2[prev] = true
+				sccSize++
+				if types.Syms[prev].FileID < types.Syms[firstSym].FileID || (types.Syms[prev].FileID == types.Syms[firstSym].FileID && types.Syms[prev].Off < types.Syms[firstSym].Off) {
+					firstSym = prev
+				}
+				cgStkSym[sp] = prev
+				cgStkEdge[sp] = cgRHead[prev]
+				sp++
+			}
+		}
+		if sccSize == 1 && cgHasSelf[root] {
+			pool.AddDiagStr(pool.E4002, types.Syms[root].FileID, types.Syms[root].Off, "recursive total function requires decreases(...) clause")
+		} else if sccSize >= 2 {
+			pool.AddDiagStr(pool.E4004, types.Syms[firstSym].FileID, types.Syms[firstSym].Off, "mutually recursive total functions require decreases(...) clause")
+		}
+	}
+
+	// Clean vertex flags for any subsequent checkProgram() run (e.g., `finc studio` / `finc test`)
+	for vi := u32(0); vi < nV; vi++ {
+		u := cgVerts[vi]
+		cgInVerts[u] = false
+		cgHead[u] = 0
+		cgRHead[u] = 0
+		cgHasSelf[u] = false
+		cgVis1[u] = false
+		cgVis2[u] = false
+	}
+}
+
+func cgReaches(fromSym u32, targetSym u32) bool {
+	var stack [256]u32
+	var vis [256]u32
+	nVis := u32(0)
+	sp := u32(0)
+	cgc := cgCount
+	for e := u32(0); e < cgc; e++ {
+		if cgCaller[e] == fromSym && sp < 256 {
+			stack[sp] = cgCallee[e]
+			sp++
+		}
+	}
+	for step := u32(0); step < 512; step++ {
+		if sp == 0 {
+			break
+		}
+		sp--
+		cur := stack[sp]
+		if cur == targetSym {
+			return true
+		}
+		seen := false
+		for k := u32(0); k < nVis; k++ {
+			if vis[k] == cur {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		if nVis < 256 {
+			vis[nVis] = cur
+			nVis++
+		}
+		for e := u32(0); e < cgc; e++ {
+			if cgCaller[e] == cur && sp < 256 {
+				stack[sp] = cgCallee[e]
+				sp++
+			}
+		}
+	}
+	return false
+}
+
+func checkParDeterminismCallGraph() {
+	if parCallCount == 0 {
+		return
+	}
+	for i := u32(0); i < parCallCount; i++ {
+		callee := parCallCallee[i]
+		if callee == 0 || callee >= types.MaxSyms {
+			continue
+		}
+		observes := symParObserves[callee]
+		if !observes {
+			lim := types.SymCount
+			if lim > types.MaxSyms {
+				lim = types.MaxSyms
+			}
+			for s := u32(1); s < lim; s++ {
+				if symParObserves[s] && cgReaches(callee, s) {
+					observes = true
+					break
+				}
+			}
+		}
+		if observes {
+			pool.AddDiagStr(pool.E3012, parCallFile[i], parCallOff[i], "cannot call function that observes Atomic or Reducer/LVar inside deterministic ParScope")
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Algebraic Effect Handle Checker & Tail-Resumptive Analyzer (FinCore v0.3)
+
+func (c *Checker) inferHandleEffect(hn u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[hn]
+	if n.D != 0 {
+		return resolveTypeNode(c.PkgID, n.D)
+	}
+	if n.C == 0 {
+		return types.TYInvalid
+	}
+	firstArmOp := syntax.Nodes[syntax.ListPool[n.B]].A
+	// 1. If handled body is a direct call `f(args...)` to a function with `with E1, E2`,
+	//    check if any declared effect of `f` has `firstArmOp`! (Handles generic `Yield[[]byte]`!)
+	if (n.Flags&1) == 0 && n.A != 0 && syntax.Nodes[n.A].Kind == syntax.NKCall {
+		fn := syntax.Nodes[syntax.Nodes[n.A].A]
+		var fsym u32 = 0
+		var instStart u32 = 0
+		var instCount u32 = 0
+		if fn.Kind == syntax.NKIdent {
+			fsym = lookupPkgOrUniverse(c.PkgID, fn.A)
+		} else if fn.Kind == syntax.NKSelector && syntax.Nodes[fn.A].Kind == syntax.NKIdent {
+			if targetPkg, ok := lookupFileImport(fn.FileID, syntax.Nodes[fn.A].A); ok {
+				if targetPkg == c.PkgID || types.IsExportedName(fn.B) {
+					fsym = LookupPkgSym(targetPkg, fn.B)
+				}
+			}
+		} else if fn.Kind == syntax.NKIndex && syntax.Nodes[fn.A].Kind == syntax.NKIdent {
+			fsym = lookupPkgOrUniverse(c.PkgID, syntax.Nodes[fn.A].A)
+			if fsym != 0 && types.Syms[fsym].Kind == types.SymFunc {
+				var targs [16]u32
+				_lim_i := fn.C
+				if 16 < _lim_i {
+					_lim_i = 16
+				}
+				for i := u32(0); i < _lim_i; i++ {
+					targs[i] = resolveGenericArg(c.PkgID, syntax.ListPool[fn.B+i], fsym, i)
+				}
+				instStart, instCount = types.PushTypeList(targs[:usize(fn.C)])
+			}
+		}
+		if fsym != 0 && types.Syms[fsym].Kind == types.SymFunc && types.Syms[fsym].TypeID != 0 {
+			sigTy := types.Syms[fsym].TypeID
+			dn := types.Syms[fsym].DeclNode
+			if instCount > 0 && types.NodeInstCount[dn] > 0 {
+				var tpsyms [16]u32
+				var targs [16]u32
+				ntp := usize(types.NodeInstCount[dn])
+				for i := usize(0); i < ntp; i++ {
+					tpsyms[i] = types.TypeList[usize(types.NodeInstStart[dn])+i]
+				}
+				for i := u32(0); i < instCount; i++ {
+					targs[i] = types.TypeList[instStart+i]
+				}
+				sigTy = types.SubstType(sigTy, tpsyms[:ntp], targs[:usize(instCount)])
+			}
+			ec := types.SigTypeEffCount[sigTy]
+			for i := u32(0); i < ec; i++ {
+				et := types.TypeList[types.SigTypeEffStart[sigTy]+i]
+				if _, _, ok := types.FindEffectOp(et, firstArmOp); ok {
+					return et
+				}
+			}
+		}
+	}
+	// 2. Otherwise search package-level non-generic effects in current & imported packages
+	p := types.Pkgs[c.PkgID]
+	for i := u32(0); i < p.SymCount; i++ {
+		s := types.PkgSyms[p.SymStart+i]
+		if types.Syms[s].Kind == types.SymEffect && types.Syms[s].Extra2 == 0 {
+			if _, _, ok := types.FindEffectOp(types.Syms[s].TypeID, firstArmOp); ok {
+				return types.Syms[s].TypeID
+			}
+		}
+	}
+	for i := u32(0); i < types.PkgCount; i++ {
+		if i == c.PkgID {
+			continue
+		}
+		op := types.Pkgs[i]
+		for j := u32(0); j < op.SymCount; j++ {
+			s := types.PkgSyms[op.SymStart+j]
+			if types.Syms[s].Kind == types.SymEffect && types.Syms[s].Extra2 == 0 {
+				if _, _, ok := types.FindEffectOp(types.Syms[s].TypeID, firstArmOp); ok {
+					return types.Syms[s].TypeID
+				}
+			}
+		}
+	}
+	return types.TYInvalid
+}
+
+func nodeHasReturnOrResume(n u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if n == 0 {
+		return false
+	}
+	nd := syntax.Nodes[n]
+	if nd.Kind == syntax.NKReturn {
+		return true
+	}
+	if nd.Kind == syntax.NKCall && types.NodeCall[n] != 0 && types.Calls[types.NodeCall[n]].Kind == types.CKResume {
+		return true
+	}
+	if nd.Kind == syntax.NKBlock {
+		for i := u32(0); i < nd.B; i++ {
+			if nodeHasReturnOrResume(syntax.ListPool[nd.A+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKIf {
+		return nodeHasReturnOrResume(nd.A) || nodeHasReturnOrResume(nd.B) || nodeHasReturnOrResume(nd.C) || nodeHasReturnOrResume(nd.D)
+	}
+	if nd.Kind == syntax.NKFor {
+		return nodeHasReturnOrResume(nd.A) || nodeHasReturnOrResume(nd.B) || nodeHasReturnOrResume(nd.C) || nodeHasReturnOrResume(nd.D)
+	}
+	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
+		if nodeHasReturnOrResume(nd.A) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			if nodeHasReturnOrResume(syntax.Nodes[syntax.ListPool[nd.B+i]].B) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKUnary || nd.Kind == syntax.NKDefer {
+		return nodeHasReturnOrResume(nd.A)
+	}
+	if nd.Kind == syntax.NKBinary {
+		return nodeHasReturnOrResume(nd.A) || nodeHasReturnOrResume(nd.B)
+	}
+	if nd.Kind == syntax.NKAssign || nd.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < nd.D; i++ {
+			if nodeHasReturnOrResume(syntax.ListPool[nd.C+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKCall {
+		if nodeHasReturnOrResume(nd.A) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			if nodeHasReturnOrResume(syntax.ListPool[nd.B+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[nd.A]
+		if d.Kind == syntax.NKVarDecl {
+			return nodeHasReturnOrResume(d.C)
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKScope {
+		return nodeHasReturnOrResume(nd.B) || nodeHasReturnOrResume(nd.C)
+	}
+	return false
+}
+
+func isTailResumeExpr(en u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if en == 0 || syntax.Nodes[en].Kind != syntax.NKCall || types.NodeCall[en] == 0 {
+		return false
+	}
+	if types.Calls[types.NodeCall[en]].Kind != types.CKResume {
+		return false
+	}
+	for i := u32(0); i < syntax.Nodes[en].C; i++ {
+		if nodeHasReturnOrResume(syntax.ListPool[syntax.Nodes[en].B+i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isArmTailResumptive(bodyNode u32) bool decreases(MaxCheckDepth - checkRecDepth) {
+	if bodyNode == 0 {
+		return false
+	}
+	nd := syntax.Nodes[bodyNode]
+	if nd.Kind == syntax.NKCall {
+		return isTailResumeExpr(bodyNode)
+	}
+	if nd.Kind == syntax.NKExprStmt {
+		return isTailResumeExpr(nd.A)
+	}
+	if nd.Kind == syntax.NKBlock {
+		if nd.B == 0 {
+			return false
+		}
+		for i := u32(0); i < nd.B-1; i++ {
+			if nodeHasReturnOrResume(syntax.ListPool[nd.A+i]) {
+				return false
+			}
+		}
+		last := syntax.ListPool[nd.A+nd.B-1]
+		return syntax.Nodes[last].Kind == syntax.NKExprStmt && isTailResumeExpr(syntax.Nodes[last].A)
+	}
+	return false
+}
+
+func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
+	n := syntax.Nodes[hn]
+	effTy := c.inferHandleEffect(hn)
+	if effTy == 0 || types.Types[effTy].Kind != types.TKindEffect {
+		pool.AddDiagStr(pool.E2001, n.FileID, n.Off, "cannot determine handled effect type; add explicit 'with EffectType'")
+		return types.TYInvalid
+	}
+	esym := types.Types[effTy].A
+
+	// Push evidence local symbol and activate effect for handled body
+	savedLocals := c.nLocals
+	savedEffs := c.activeEffCount
+	c.blockDepth++
+	evSym := addSym(types.Sym{Kind: types.SymLocal, NameStr: 0, PkgID: c.PkgID, FileID: n.FileID, Off: n.Off, DeclNode: hn, TypeID: effTy})
+	c.pushLocal(0, evSym, effTy, c.blockDepth)
+	if c.activeEffCount < 32 {
+		c.activeEffType[c.activeEffCount] = effTy
+		c.activeEffSym[c.activeEffCount] = evSym
+		c.activeEffCount++
+	}
+
+	// Check handled body
+	var resTy u32 = 0
+	var bodyValDepth u32 = c.blockDepth
+	if (n.Flags & 1) != 0 {
+		// Block body `{ ... }`
+		b := syntax.Nodes[n.A]
+		if isExpr && b.B > 0 {
+			for i := u32(0); i < b.B-1; i++ {
+				c.checkStmt(syntax.ListPool[b.A+i])
+			}
+			last := syntax.ListPool[b.A+b.B-1]
+			if syntax.Nodes[last].Kind == syntax.NKExprStmt {
+				resTy = c.checkExpr(syntax.Nodes[last].A, hint)
+				if types.IsUntyped(resTy) && hint != 0 && !types.IsUntyped(hint) {
+					resTy = hint
+				}
+				resTy = types.DefaultType(resTy)
+			} else {
+				c.checkStmt(last)
+			}
+		} else {
+			c.checkBlock(n.A)
+		}
+	} else {
+		// Single expression body: yielded Scoped slices inherit the body expression's arg depth!
+		bt := c.checkExpr(n.A, hint)
+		bodyValDepth = c.exprDepth(n.A)
+		if isExpr {
+			resTy = bt
+			if types.IsUntyped(resTy) && hint != 0 && !types.IsUntyped(hint) {
+				resTy = hint
+			}
+			resTy = types.DefaultType(resTy)
+		}
+	}
+
+	// Pop body's effect capability before checking arms (arms run in outer effect scope!)
+	c.activeEffCount = savedEffs
+	c.recordDropsAndCheckLeaks(hn, savedLocals)
+	c.nLocals = savedLocals
+	c.blockDepth--
+
+	// Check handler arms
+	var handledMask u64 = 0
+	allTailResump := true
+	savedHandle := c.curHandleNode
+	savedArm := c.curHandleArm
+	savedResume := c.curResumeSym
+	c.curHandleNode = hn
+
+	for i := u32(0); i < n.C; i++ {
+		an := syntax.ListPool[n.B+i]
+		arm := syntax.Nodes[an]
+		opIdx, opSig, ok := types.FindEffectOp(effTy, arm.A)
+		if !ok {
+			pool.AddDiagStr(pool.E2001, arm.FileID, arm.Off, "unknown operation for handled effect")
+			continue
+		}
+		types.HandleArmOpIdx[an] = opIdx
+		if opIdx < 64 {
+			handledMask |= (u64(1) << opIdx)
+		}
+		sig := types.Types[opSig]
+		if arm.C != sig.B {
+			pool.AddDiagStr(pool.E2003, arm.FileID, arm.Off, "handle arm parameter count mismatch")
+		}
+		var opRetTy u32 = 0
+		if sig.D >= 1 {
+			opRetTy = types.TypeList[sig.C]
+		}
+
+		// Enter arm scope: bind op params + linear scoped `resume`
+		armSavedLoc := c.nLocals
+		c.blockDepth++
+		lim := arm.C
+		if sig.B < lim {
+			lim = sig.B
+		}
+		for j := u32(0); j < lim; j++ {
+			bn := syntax.ListPool[arm.B+j]
+			pty := types.TypeList[sig.A+j]
+			if syntax.Nodes[bn].Kind == syntax.NKIdent && syntax.Nodes[bn].A != syntax.KwBlank {
+				bsym := addSym(types.Sym{Kind: types.SymLocal, NameStr: syntax.Nodes[bn].A, PkgID: c.PkgID, FileID: syntax.Nodes[bn].FileID, Off: syntax.Nodes[bn].Off, DeclNode: bn, TypeID: pty})
+				types.NodeSym[bn] = bsym
+				types.NodeType[bn] = pty
+				c.pushLocal(syntax.Nodes[bn].A, bsym, pty, bodyValDepth)
+			}
+		}
+		resumeTy := types.NewType(types.Type{Kind: types.TKindResume, A: opRetTy, B: resTy})
+		resSym := addSym(types.Sym{Kind: types.SymLocal, NameStr: syntax.KwResume, PkgID: c.PkgID, FileID: arm.FileID, Off: arm.Off, DeclNode: an, TypeID: resumeTy})
+		types.HandleArmResumeSym[an] = resSym
+		rIdx := c.pushLocal(syntax.KwResume, resSym, resumeTy, c.blockDepth)
+		// Affine with deterministic unwind: omitting resume is allowed (abort), double resume is E3003!
+		c.locals[rIdx].deferred = true
+
+		c.curHandleArm = i
+		c.curResumeSym = resSym
+
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			ab := syntax.Nodes[arm.D]
+			if isExpr && ab.B > 0 {
+				for k := u32(0); k < ab.B-1; k++ {
+					c.checkStmt(syntax.ListPool[ab.A+k])
+				}
+				last := syntax.ListPool[ab.A+ab.B-1]
+				if syntax.Nodes[last].Kind == syntax.NKExprStmt {
+					lt := c.checkExpr(syntax.Nodes[last].A, resTy)
+					if !isTailResumeExpr(syntax.Nodes[last].A) && resTy != 0 && !c.checkAssignable(syntax.Nodes[last].A, lt, resTy) {
+						pool.AddDiagStr(pool.E2002, syntax.Nodes[last].FileID, syntax.Nodes[last].Off, "handle arm result type mismatch")
+					}
+				} else {
+					c.checkStmt(last)
+				}
+			} else {
+				c.checkBlock(arm.D)
+			}
+		} else if isExpr {
+			at := c.checkExpr(arm.D, resTy)
+			if !isTailResumeExpr(arm.D) && resTy != 0 && !c.checkAssignable(arm.D, at, resTy) {
+				pool.AddDiagStr(pool.E2002, syntax.Nodes[arm.D].FileID, syntax.Nodes[arm.D].Off, "handle arm result type mismatch")
+			}
+		} else {
+			c.checkStmt(arm.D)
+		}
+
+		if !isArmTailResumptive(arm.D) {
+			allTailResump = false
+		}
+		c.recordDropsAndCheckLeaks(an, armSavedLoc)
+		c.nLocals = armSavedLoc
+		c.blockDepth--
+	}
+
+	c.curHandleNode = savedHandle
+	c.curHandleArm = savedArm
+	c.curResumeSym = savedResume
+
+	// Verify exhaustiveness: all operations of effTy must be handled
+	oc := types.SymEffOpCount[esym]
+	_lim_i := oc
+	if 64 < _lim_i {
+		_lim_i = 64
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		if (handledMask & (u64(1) << i)) == 0 {
+			pool.AddDiagStr(pool.E2012, n.FileID, n.Off, "non-exhaustive handle: missing effect operation arm")
+		}
+	}
+
+	if types.HandleCount < types.MaxHandles {
+		hid := types.HandleCount
+		types.HandleCount++
+		types.Handles[hid] = types.HandleInfo{
+			EffType:      effTy,
+			EvLocalSym:   evSym,
+			ResType:      resTy,
+			IsTailResump: allTailResump,
+			IsExpr:       isExpr,
+		}
+		types.NodeHandle[hn] = hid
+	}
+	if isExpr && resTy != 0 {
+		return resTy
+	}
+	return types.TYInvalid
+}

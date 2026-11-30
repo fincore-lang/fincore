@@ -1,0 +1,212 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Compile-time file embedding (`embed("path")` -> string, `embedBytes("path")` -> const []byte).
+// Files are read once during compilation relative to the referencing source file,
+// deduplicated, and emitted directly into `.rodata` (zero heap, zero runtime syscalls).
+
+const (
+	MaxEmbedFiles = 128
+	MaxEmbedBytes = 2 * 1024 * 1024 // 2 MB in .bss (demand-paged by Linux)
+)
+
+type EmbedEntry struct {
+	PathStr u32
+	Off     u32
+	Length  u32
+	Emitted bool
+}
+
+var EmbedData [MaxEmbedBytes]byte
+var EmbedUsed u32
+var EmbedEntries [MaxEmbedFiles]EmbedEntry
+var EmbedCount u32
+var NodeEmbedID [syntax.MaxNodes]u32  // 1-based index into embedEntries (0 = none)
+var nodeEmbedErr [syntax.MaxNodes]u8  // 1 = diagnostic already emitted by loadEmbeds
+
+func embedInit() {
+	EmbedUsed = 0
+	EmbedCount = 0
+	hw := syntax.AstHighWater
+	if hw > syntax.MaxNodes {
+		hw = syntax.MaxNodes
+	}
+	for i := u32(0); i < hw; i++ {
+		NodeEmbedID[i] = 0
+		nodeEmbedErr[i] = 0
+	}
+}
+
+func EmbedResetEmitted() {
+	for i := u32(0); i < EmbedCount; i++ {
+		EmbedEntries[i].Emitted = false
+	}
+}
+
+func isValidEmbedPath(p []byte) bool {
+	n := len(p)
+	if n == 0 || p[0] == '/' {
+		return false
+	}
+	segStart := usize(0)
+	limit := n + 1
+	for i := usize(0); i < limit; i++ {
+		if i < n && (p[i] == '\\' || p[i] == 0) {
+			return false
+		}
+		if i == n || p[i] == '/' {
+			segLen := i - segStart
+			if segLen == 2 && p[segStart] == '.' && p[segStart+1] == '.' {
+				return false
+			}
+			segStart = i + 1
+		}
+	}
+	return true
+}
+
+func resolveEmbedPath(dst []byte, srcFilePath []byte, relPath []byte) usize {
+	// Find directory prefix of srcFilePath (up to and including last '/').
+	dirLen := usize(0)
+	for i := usize(0); i < len(srcFilePath); i++ {
+		if srcFilePath[i] == '/' {
+			dirLen = i + 1
+		}
+	}
+	pos := usize(0)
+	if dirLen > 0 {
+		pos = pool.BufAppend(dst, pos, srcFilePath[:dirLen])
+	}
+	pos = pool.BufAppend(dst, pos, relPath)
+	return pos
+}
+
+func findPkgForFile(fid u32) u32 {
+	for i := u32(0); i < types.PkgOrderCount; i++ {
+		pid := types.PkgOrder[i]
+		p := types.Pkgs[pid]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			if types.PkgFiles[p.FileStart+fi] == fid {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+func findEmbedByPath(pathStr u32) u32 {
+	for i := u32(0); i < EmbedCount; i++ {
+		if EmbedEntries[i].PathStr == pathStr {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func loadEmbeds(fs FS) {
+	strEmbed := pool.InternStr("embed")
+	strEmbedBytes := pool.InternStr("embedBytes")
+	var fullBuf [512]byte
+
+	nc := syntax.NodeCount
+	for nid := u32(1); nid < nc; nid++ {
+		nd := syntax.Nodes[nid]
+		if nd.Kind != syntax.NKCall {
+			continue
+		}
+		callee := syntax.Nodes[nd.A]
+		if callee.Kind != syntax.NKIdent {
+			continue
+		}
+		if callee.A != strEmbed && callee.A != strEmbedBytes {
+			continue
+		}
+		// Skip if shadowed by a package-level symbol of the same name.
+		pid := findPkgForFile(nd.FileID)
+		if LookupPkgSym(pid, callee.A) != 0 {
+			continue
+		}
+		if nd.C != 1 {
+			continue
+		}
+		arg := syntax.ListPool[nd.B]
+		if syntax.Nodes[arg].Kind != syntax.NKStrLit {
+			continue
+		}
+		rel := pool.StrSlice(syntax.Nodes[arg].A)
+		if !isValidEmbedPath(rel) {
+			pool.AddDiagStr(pool.E2001, nd.FileID, syntax.Nodes[arg].Off, "embed path must be relative and cannot contain '..'")
+			nodeEmbedErr[nid] = 1
+			continue
+		}
+		srcPath := pool.StrSlice(pool.Files[nd.FileID].PathID)
+		fl := resolveEmbedPath(fullBuf[:], srcPath, rel)
+		pathStr := pool.InternBytes(fullBuf[:fl])
+		if existing := findEmbedByPath(pathStr); existing != 0 {
+			NodeEmbedID[nid] = existing
+			continue
+		}
+		if EmbedCount >= MaxEmbedFiles {
+			pool.AddDiagStr(pool.E2001, nd.FileID, nd.Off, "too many embedded files (max 128)")
+			nodeEmbedErr[nid] = 1
+			continue
+		}
+		fullStr := bytesToStr(fullBuf[:fl])
+		if fs.IsDir(fullStr) {
+			pool.AddDiagStr(pool.E2001, nd.FileID, syntax.Nodes[arg].Off, "embed target is a directory, not a file")
+			nodeEmbedErr[nid] = 1
+			continue
+		}
+		if usize(EmbedUsed) >= MaxEmbedBytes {
+			pool.AddDiagStr(pool.E2001, nd.FileID, syntax.Nodes[arg].Off, "embedded files exceed 2MB compiler limit")
+			nodeEmbedErr[nid] = 1
+			continue
+		}
+		n, err := fs.ReadFileInto(fullStr, EmbedData[usize(EmbedUsed):])
+		if err != nil {
+			if err == ErrArenaFull {
+				pool.AddDiagStr(pool.E2001, nd.FileID, syntax.Nodes[arg].Off, "embedded files exceed 2MB compiler limit")
+			} else {
+				pool.AddDiagStr(pool.E2001, nd.FileID, syntax.Nodes[arg].Off, "embedded file not found")
+			}
+			nodeEmbedErr[nid] = 1
+			continue
+		}
+		eid := EmbedCount + 1
+		EmbedEntries[EmbedCount] = EmbedEntry{
+			PathStr: pathStr,
+			Off:     EmbedUsed,
+			Length:  u32(n),
+			Emitted: false,
+		}
+		EmbedCount++
+		EmbedUsed += u32(n)
+		NodeEmbedID[nid] = eid
+	}
+}
+
+// emitEmbedRodata emits `.L_emb_<eid>:` into SecStrAsm once per unique embedded file.
+func EmbedAddBlob(data []byte) u32 {
+	n := u32(len(data))
+	if EmbedCount >= MaxEmbedFiles || EmbedUsed+n > MaxEmbedBytes {
+		return 0
+	}
+	off := EmbedUsed
+	for i := u32(0); i < n; i++ {
+		EmbedData[usize(off+i)] = data[usize(i)]
+	}
+	EmbedUsed += n
+	EmbedEntries[EmbedCount] = EmbedEntry{
+		PathStr: 0,
+		Off:     off,
+		Length:  n,
+		Emitted: false,
+	}
+	EmbedCount++
+	return EmbedCount
+}

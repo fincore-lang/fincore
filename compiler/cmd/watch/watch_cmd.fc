@@ -1,0 +1,189 @@
+package watch with FS, Clock, Env, Stdio, Div
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"finc/sema"
+	"finc/codegen"
+	"finc/cmd/build"
+)
+
+// Live watch driver (`finc watch --live <target.fc | dir>`):
+// builds `<target>` with `--hot-reload`, prints the live `FINC_HOT_PATCH` path,
+// and watches source files for edits, emitting atomic `.fcpatch` blobs in ~10ms.
+
+const (
+	MaxWatchFiles   usize = 256
+	MaxWatchReadBuf usize = 512 * 1024
+)
+
+var watchPathBuf [MaxWatchFiles][512]byte
+var watchPathLen [MaxWatchFiles]usize
+var watchPathCount usize
+var watchReadBuf [MaxWatchReadBuf]byte
+
+func snapshotWatchedFiles() {
+	watchPathCount = 0
+	fc := pool.FileCount
+	for fid := u32(0); fid < fc; fid++ {
+		if watchPathCount >= MaxWatchFiles {
+			break
+		}
+		p := pool.StrSlice(pool.Files[fid].PathID)
+		if len(p) == 0 || len(p) >= 512 {
+			continue
+		}
+		watchPathLen[watchPathCount] = copy(watchPathBuf[watchPathCount][:], p)
+		watchPathCount++
+	}
+}
+
+func hashWatchedFiles(fs FS, fallbackTarget []byte) u64 {
+	if watchPathCount == 0 {
+		return hashTargetSources(fs, fallbackTarget)
+	}
+	var h u64 = 14695981039346656037
+	for i := usize(0); i < watchPathCount; i++ {
+		rn, rerr := fs.ReadFileInto(bytesToStr(watchPathBuf[i][:watchPathLen[i]]), watchReadBuf[:])
+		if rerr == nil {
+			for k := usize(0); k < rn; k++ {
+				h ^= u64(watchReadBuf[k])
+				h *= 1099511628211
+			}
+		}
+	}
+	return h
+}
+
+func hashTargetSources(fs FS, target []byte) u64 {
+	var h u64 = 14695981039346656037
+	if fs.IsDir(bytesToStr(target)) {
+		var names [64]string
+		n, err := fs.ListSourceFiles(bytesToStr(target), names[:])
+		if err != nil {
+			return 0
+		}
+		var pbuf [512]byte
+		for i := usize(0); i < n; i++ {
+			pl := build.PathJoin2(pbuf[:], target, names[i])
+			rn, rerr := fs.ReadFileInto(bytesToStr(pbuf[:pl]), watchReadBuf[:])
+			if rerr == nil {
+				for k := usize(0); k < rn; k++ {
+					h ^= u64(watchReadBuf[k])
+					h *= 1099511628211
+				}
+			}
+		}
+		return h
+	}
+	rn, rerr := fs.ReadFileInto(bytesToStr(target), watchReadBuf[:])
+	if rerr == nil {
+		for k := usize(0); k < rn; k++ {
+			h ^= u64(watchReadBuf[k])
+			h *= 1099511628211
+		}
+	}
+	return h
+}
+
+func CmdWatch(io Stdio, env Env, fs FS, clock Clock) error with Div {
+	argc := env.ArgsCount()
+	var targetBuf [512]byte
+	var targetLen usize = 0
+	var outBuf [512]byte
+	var outLen usize = 0
+	var patchBuf [512]byte
+	var patchLen usize = 0
+	var maxPatches u64 = 0 // 0 = watch forever
+	sema.CliLinkCount = 0
+	for i := usize(2); i < argc; i++ {
+		arg := strBytes(env.Arg(i))
+		if pool.SliceEq(arg, strBytes("--live")) {
+			// enabled by default
+		} else if pool.SliceEq(arg, strBytes("-o")) && i+1 < argc {
+			i++
+			outLen = copy(outBuf[:], strBytes(env.Arg(i)))
+		} else if len(arg) > 2 && arg[0] == '-' && arg[1] == 'l' {
+			if sema.CliLinkCount < sema.MaxModLinks {
+				sema.CliLinkLen[sema.CliLinkCount] = copy(sema.CliLinkBuf[sema.CliLinkCount][:], arg[2:])
+				sema.CliLinkCount++
+			}
+		} else if len(arg) > 8 && pool.SliceEq(arg[:8], strBytes("--patch=")) {
+			patchLen = copy(patchBuf[:], arg[8:])
+		} else if len(arg) > 14 && pool.SliceEq(arg[:14], strBytes("--max-patches=")) {
+			if v, ok := syntax.ParseIntLit(arg[14:]); ok {
+				maxPatches = v
+			}
+		} else {
+			targetLen = copy(targetBuf[:], arg)
+		}
+	}
+	if targetLen == 0 {
+		_ = io.WriteStderr(strBytes("usage: finc watch --live [-o bin] [-l<lib>...] [--patch=live.fcpatch] <file.fc | dir>\n"))
+		return ErrIO
+	}
+	target := targetBuf[:targetLen]
+	if outLen == 0 {
+		outLen = build.DefaultOutName(outBuf[:], target)
+	}
+	if patchLen == 0 {
+		patchLen = copy(patchBuf[:], outBuf[:outLen])
+		patchLen = pool.BufAppendStr(patchBuf[:], patchLen, ".fcpatch")
+	}
+
+	// 1. Initial hot-reload build (`bin` + `bin.hotsym`)
+	codegen.HotReloadMode = true
+	codegen.HotPatchMode = false
+	types.SetTargetArch(types.TargetX86_64)
+	var noEmit [0]byte
+	t0 := clock.Now()
+	berr := build.BuildNativeBinary(io, env, fs, target, outBuf[:outLen], noEmit[:])
+	codegen.HotReloadMode = false
+	if berr != nil {
+		return berr
+	}
+	ms0 := (clock.Now() - t0) / 1_000_000
+
+	var symPath [560]byte
+	spLen := copy(symPath[:], outBuf[:outLen])
+	spLen = pool.BufAppendStr(symPath[:], spLen, ".hotsym")
+
+	var msg [512]byte
+	runPrefix := "./"
+	if outLen > 0 && (outBuf[0] == '/' || outBuf[0] == '.') {
+		runPrefix = ""
+	}
+	mn := formatTo(msg[:], "[hot-reload] built %s (%dms). Run with: FINC_HOT_PATCH=%s %s%s\n[hot-reload] watching %s for live edits...\n",
+		outBuf[:outLen], ms0, patchBuf[:patchLen], runPrefix, outBuf[:outLen], target)
+	_ = io.WriteStdout(msg[:mn])
+
+	snapshotWatchedFiles()
+	lastHash := hashWatchedFiles(fs, target)
+	var count u64 = 0
+	for {
+		clock.Sleep(100_000_000) // 100ms poll
+		curHash := hashWatchedFiles(fs, target)
+		if curHash == lastHash || curHash == 0 {
+			continue
+		}
+		lastHash = curHash
+		tp := clock.Now()
+		codegen.HotReloadMode = false
+		codegen.HotPatchMode = true
+		codegen.HotSymPathLen = copy(codegen.HotSymPathBuf[:], symPath[:spLen])
+		perr := build.BuildNativeBinary(io, env, fs, target, patchBuf[:patchLen], noEmit[:])
+		codegen.HotPatchMode = false
+		if perr != nil {
+			_ = io.WriteStderr(strBytes("[hot-reload] compile error (waiting for next edit)\n"))
+			continue
+		}
+		pms := (clock.Now() - tp) / 1_000_000
+		count++
+		mn2 := formatTo(msg[:], "[hot-reload] #%d patched -> %s in %dms (live state preserved)\n", count, patchBuf[:patchLen], pms)
+		_ = io.WriteStdout(msg[:mn2])
+		if maxPatches > 0 && count >= maxPatches {
+			return nil
+		}
+	}
+}

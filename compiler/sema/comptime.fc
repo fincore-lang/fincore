@@ -1,0 +1,1573 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Compile-time value representation and fuel-bounded `comptime` evaluator.
+// Handles constant folding, Layer-1 `Code n` / `El(...)` types, and `comptime func`.
+
+const (
+	MaxVals     = 65536
+	MaxValList  = 131072
+	MaxCTEnv    = 256
+	MaxCTDepth  = 64
+)
+
+const (
+	VKNone   u8 = 0
+	VKInt    u8 = 1 // u64Val (bit pattern); flags: bit0=isSigned
+	VKBool   u8 = 2 // a=0/1
+	VKStr    u8 = 3 // a=strID
+	VKErr    u8 = 4 // a=errID (0..11)
+	VKArray  u8 = 5 // a=valListStart, b=count, typeID=arrayType
+	VKStruct u8 = 6 // a=valListStart, b=count, typeID=structType
+	VKEnum   u8 = 7 // a=varIdx, b=valListStart, c=payCount, typeID=enumType
+	VKSlice  u8 = 8 // a=baseValID(VKArray), b=lo, c=hi, typeID=sliceType
+	VKCode   u8 = 9 // a=codeKind, b=level, c=extra1, d=extra2, u64Val=len
+	VKField  u8 = 10 // a=nameStrID, b=codeValID (FieldCode)
+	VKFloat  u8 = 11 // u64Val = IEEE-754 f64 bit pattern
+	VKEmbed  u8 = 12 // a=embedID (1-based into embedEntries)
+)
+
+// Code kinds (for VKCode).
+const (
+	CodeBool   u32 = 1
+	CodeU8     u32 = 2
+	CodeU16    u32 = 3
+	CodeU32    u32 = 4
+	CodeU64    u32 = 5
+	CodeUsize  u32 = 6
+	CodeI8     u32 = 7
+	CodeI16    u32 = 8
+	CodeI32    u32 = 9
+	CodeI64    u32 = 10
+	CodeInt    u32 = 11
+	CodeString u32 = 12
+	CodeArray  u32 = 13 // u64Val=len, c=elemCodeValID
+	CodeStruct u32 = 14 // c=valListStart (VKField...), d=count
+)
+
+type Val struct {
+	Kind   u8
+	Flags  u8
+	Pad    u16
+	TypeID u32
+	A      u32
+	B      u32
+	C      u32
+	D      u32
+	U64Val u64
+}
+
+var Vals [MaxVals]Val
+var valCount u32
+var ValList [MaxValList]u32
+var valListUsed u32
+
+var ComptimeFuelBudget u64 = 1_000_000
+var ctRecDepth u32
+
+func ValsInit() {
+	valCount = 1 // 0 = VKNone
+	Vals[0] = Val{}
+	valListUsed = 0
+}
+
+func newVal(v Val) u32 {
+	if valCount >= MaxVals {
+		return 0
+	}
+	id := valCount
+	valCount++
+	Vals[id] = v
+	return id
+}
+
+func makeIntVal(bits u64, signed bool, ty u32) u32 {
+	var fl u8 = 0
+	if signed {
+		fl = 1
+	}
+	return newVal(Val{Kind: VKInt, Flags: fl, TypeID: ty, U64Val: bits})
+}
+
+func makeFloatVal(bits u64, ty u32) u32 {
+	return newVal(Val{Kind: VKFloat, TypeID: ty, U64Val: bits})
+}
+
+func makeBoolVal(b bool) u32 {
+	var a u32 = 0
+	if b {
+		a = 1
+	}
+	return newVal(Val{Kind: VKBool, TypeID: types.TYBool, A: a})
+}
+
+func makeStrVal(strID u32) u32 {
+	return newVal(Val{Kind: VKStr, TypeID: types.TYString, A: strID})
+}
+
+func makeErrVal(errID u32) u32 {
+	return newVal(Val{Kind: VKErr, TypeID: types.TYError, A: errID})
+}
+
+func pushValList(items []u32) (u32, u32) {
+	n := len(items)
+	if n == 0 {
+		return 0, 0
+	}
+	if usize(valListUsed)+n > MaxValList {
+		return 0, 0
+	}
+	start := valListUsed
+	for i := usize(0); i < n; i++ {
+		ValList[usize(start)+i] = items[i]
+	}
+	valListUsed += u32(n)
+	return start, u32(n)
+}
+
+func valMaskInt(bits u64, ty u32) u64 {
+	u := types.Under(ty)
+	if u == types.TYU8 {
+		return bits & 0xff
+	}
+	if u == types.TYI8 {
+		return u64(i64(i8(bits)))
+	}
+	if u == types.TYU16 {
+		return bits & 0xffff
+	}
+	if u == types.TYI16 {
+		return u64(i64(i16(bits)))
+	}
+	if u == types.TYU32 {
+		return bits & 0xffffffff
+	}
+	if u == types.TYI32 {
+		return u64(i64(i32(bits)))
+	}
+	return bits
+}
+
+func valEqual(a u32, b u32) bool decreases(MaxCTDepth - ctRecDepth) {
+	if a == b {
+		return true
+	}
+	if a == 0 || b == 0 {
+		return false
+	}
+	va := Vals[a]
+	vb := Vals[b]
+	if va.Kind != vb.Kind {
+		return false
+	}
+	if va.Kind == VKInt {
+		return va.U64Val == vb.U64Val
+	}
+	if va.Kind == VKBool || va.Kind == VKErr || va.Kind == VKEmbed {
+		return va.A == vb.A
+	}
+	if va.Kind == VKStr {
+		return va.A == vb.A
+	}
+	if va.Kind == VKEnum {
+		if va.A != vb.A || va.C != vb.C {
+			return false
+		}
+		for i := u32(0); i < va.C; i++ {
+			if !valEqual(ValList[va.B+i], ValList[vb.B+i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if va.Kind == VKArray || va.Kind == VKStruct {
+		if va.B != vb.B {
+			return false
+		}
+		for i := u32(0); i < va.B; i++ {
+			if !valEqual(ValList[va.A+i], ValList[vb.A+i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// decodeCodeType decodes a Layer-1 VKCode value into a concrete TypeID (`El(c)`).
+func decodeCodeType(valID u32) u32 decreases(MaxCTDepth - ctRecDepth) {
+	if valID == 0 || Vals[valID].Kind != VKCode {
+		return types.TYInvalid
+	}
+	v := Vals[valID]
+	if v.A == CodeBool {
+		return types.TYBool
+	}
+	if v.A == CodeU8 {
+		return types.TYU8
+	}
+	if v.A == CodeU16 {
+		return types.TYU16
+	}
+	if v.A == CodeU32 {
+		return types.TYU32
+	}
+	if v.A == CodeU64 {
+		return types.TYU64
+	}
+	if v.A == CodeUsize {
+		return types.TYUsize
+	}
+	if v.A == CodeI8 {
+		return types.TYI8
+	}
+	if v.A == CodeI16 {
+		return types.TYI16
+	}
+	if v.A == CodeI32 {
+		return types.TYI32
+	}
+	if v.A == CodeI64 {
+		return types.TYI64
+	}
+	if v.A == CodeInt {
+		return types.TYInt
+	}
+	if v.A == CodeString {
+		return types.TYString
+	}
+	if v.A == CodeArray {
+		elem := decodeCodeType(v.C)
+		return types.MakeArrayType(elem, v.U64Val)
+	}
+	if v.A == CodeStruct {
+		fs := types.FieldCount
+		for i := u32(0); i < v.D; i++ {
+			fv := Vals[ValList[v.C+i]]
+			if types.FieldCount < types.MaxFields {
+				types.Fields[types.FieldCount] = types.Field{NameStr: fv.A, TypeID: decodeCodeType(fv.B)}
+				types.FieldCount++
+			}
+		}
+		return types.NewType(types.Type{Kind: types.TKindStruct, A: fs, B: v.D})
+	}
+	return types.TYInvalid
+}
+
+// ---------------------------------------------------------------------------
+// Fuel-bounded Comptime Evaluator (evaluates const exprs & comptime funcs)
+
+type CTFrame struct {
+	fuel     u64
+	outOfFuel bool
+	failed   bool
+	FileID   u32
+	callOff  u32
+	depth    u32
+	// Local variable bindings (nameStr -> valID)
+	names    [MaxCTEnv]u32
+	varVals  [MaxCTEnv]u32
+	varTypes [MaxCTEnv]u32
+	nVars    u32
+	// Control flow
+	didReturn bool
+	didBreak  bool
+	didCont   bool
+	retVal    u32
+	// Current iota value (for const specs)
+	iotaVal   u32
+	PkgID     u32
+}
+
+func (ct *CTFrame) tick() bool {
+	if ct.fuel == 0 {
+		if !ct.outOfFuel {
+			ct.outOfFuel = true
+			pool.AddDiagStr(pool.E4001, ct.FileID, ct.callOff, "comptime evaluation exceeded fuel limit")
+		}
+		ct.failed = true
+		return false
+	}
+	ct.fuel--
+	return true
+}
+
+func (ct *CTFrame) lookupLocal(nameStr u32) (u32, bool) {
+	if ct.nVars == 0 {
+		return 0, false
+	}
+	i := ct.nVars
+	for step := u32(0); step < MaxCTEnv; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		if ct.names[i] == nameStr {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (ct *CTFrame) bindLocal(nameStr u32, valID u32, ty u32) {
+	if ct.nVars < MaxCTEnv {
+		ct.names[ct.nVars] = nameStr
+		ct.varVals[ct.nVars] = valID
+		ct.varTypes[ct.nVars] = ty
+		ct.nVars++
+	}
+}
+
+func ctZeroVal(ty u32) u32 decreases(MaxCTDepth - ctRecDepth) {
+	if ty == 0 {
+		return 0
+	}
+	u := types.Under(ty)
+	t := types.Types[u]
+	if t.Kind == types.TKindBasic {
+		if u == types.TYBool {
+			return makeBoolVal(false)
+		}
+		if u == types.TYString {
+			return makeStrVal(0)
+		}
+		if u == types.TYError {
+			return makeErrVal(0)
+		}
+		return makeIntVal(0, types.IsSignedInt(u), ty)
+	}
+	if t.Kind == types.TKindArray {
+		if t.LenVal > 4096 {
+			return 0
+		}
+		z := ctZeroVal(t.A)
+		start := valListUsed
+		for i := u64(0); i < t.LenVal; i++ {
+			if valListUsed < MaxValList {
+				ValList[valListUsed] = z
+				valListUsed++
+			}
+		}
+		return newVal(Val{Kind: VKArray, TypeID: ty, A: start, B: u32(t.LenVal)})
+	}
+	if t.Kind == types.TKindStruct {
+		var fs [64]u32
+		for i := u32(0); i < t.B; i++ {
+			fs[i] = ctZeroVal(types.Fields[t.A+i].TypeID)
+		}
+		s, c := pushValList(fs[:usize(t.B)])
+		return newVal(Val{Kind: VKStruct, TypeID: ty, A: s, B: c})
+	}
+	if t.Kind == types.TKindEnum {
+		return newVal(Val{Kind: VKEnum, TypeID: ty, A: 0, B: 0, C: 0})
+	}
+	return 0
+}
+
+func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
+	if n == 0 || ct.failed || !ct.tick() {
+		return 0
+	}
+	nd := syntax.Nodes[n]
+	if nd.Kind == syntax.NKIntLit {
+		return makeIntVal(syntax.U64Pool[nd.B], false, types.TYUntypedInt)
+	}
+	if nd.Kind == syntax.NKFloatLit {
+		return makeFloatVal(syntax.U64Pool[nd.B], types.TYUntypedFloat)
+	}
+	if nd.Kind == syntax.NKCharLit {
+		return makeIntVal(u64(nd.A), false, types.TYUntypedInt)
+	}
+	if nd.Kind == syntax.NKBoolLit {
+		return makeBoolVal(nd.A != 0)
+	}
+	if nd.Kind == syntax.NKStrLit {
+		return makeStrVal(nd.A)
+	}
+	if nd.Kind == syntax.NKNilLit {
+		return makeErrVal(0)
+	}
+	if nd.Kind == syntax.NKIdent {
+		if nd.A == syntax.KwIota {
+			return makeIntVal(u64(ct.iotaVal), false, types.TYUntypedInt)
+		}
+		if idx, ok := ct.lookupLocal(nd.A); ok {
+			return ct.varVals[idx]
+		}
+		sym := types.NodeSym[n]
+		if sym == 0 {
+			sym = lookupPkgOrUniverse(ct.PkgID, nd.A)
+		}
+		if sym != 0 && types.Syms[sym].Kind == types.SymConst {
+			if types.Syms[sym].ValID == 0 {
+				evalConstSym(sym)
+			}
+			return types.Syms[sym].ValID
+		}
+		ct.failed = true
+		return 0
+	}
+	if nd.Kind == syntax.NKSelector {
+		// Package-qualified const `pkg.C`
+		sym := types.NodeSym[n]
+		if sym == 0 && syntax.Nodes[nd.A].Kind == syntax.NKIdent {
+			if targetPkg, ok := lookupFileImport(nd.FileID, syntax.Nodes[nd.A].A); ok {
+				sym = LookupPkgSym(targetPkg, nd.B)
+				if sym != 0 && targetPkg != ct.PkgID && !types.IsExportedName(nd.B) {
+					pool.AddDiagStr(pool.E2017, nd.FileID, nd.Off, "cannot reference unexported symbol from another package")
+					ct.failed = true
+					return 0
+				}
+			}
+		}
+		if sym != 0 && types.Syms[sym].Kind == types.SymConst {
+			if types.Syms[sym].ValID == 0 {
+				evalConstSym(sym)
+			}
+			return types.Syms[sym].ValID
+		}
+		// Enum variant without payload `Color.Red`
+		if (types.NodeFlags[n] & types.NFVariantSel) != 0 {
+			et := types.NodeType[n]
+			return newVal(Val{Kind: VKEnum, TypeID: et, A: types.NodeSelIdx[n], B: 0, C: 0})
+		}
+		if et := resolveExprAsType(ct.PkgID, nd.A); et != 0 && types.Types[types.Under(et)].Kind == types.TKindEnum {
+			if vidx, ok := types.FindEnumVariant(et, nd.B); ok {
+				return newVal(Val{Kind: VKEnum, TypeID: et, A: vidx, B: 0, C: 0})
+			}
+		}
+		// Struct field access `x.f`
+		xv := ct.evalExpr(nd.A)
+		if xv != 0 && Vals[xv].Kind == VKStruct {
+			fi, _, ok := types.FindStructField(Vals[xv].TypeID, nd.B)
+			if ok && fi < Vals[xv].B {
+				if declPkg, hasPkg := types.StructDeclPkg(Vals[xv].TypeID); hasPkg && declPkg != ct.PkgID && !types.IsExportedName(nd.B) {
+					pool.AddDiagStr(pool.E2017, nd.FileID, nd.Off, "cannot access unexported struct field from another package")
+					ct.failed = true
+					return 0
+				}
+				return ValList[Vals[xv].A+fi]
+			}
+		}
+		ct.failed = true
+		return 0
+	}
+	if nd.Kind == syntax.NKUnary {
+		xv := ct.evalExpr(nd.A)
+		if xv == 0 {
+			ct.failed = true
+			return 0
+		}
+		v := Vals[xv]
+		if nd.Op == syntax.TKAdd && v.Kind == VKInt {
+			return xv
+		}
+		if nd.Op == syntax.TKSub && v.Kind == VKInt {
+			return makeIntVal(0-v.U64Val, true, v.TypeID)
+		}
+		if nd.Op == syntax.TKXor && v.Kind == VKInt {
+			return makeIntVal(valMaskInt(^v.U64Val, v.TypeID), v.Flags != 0, v.TypeID)
+		}
+		if nd.Op == syntax.TKNot && v.Kind == VKBool {
+			return makeBoolVal(v.A == 0)
+		}
+		ct.failed = true
+		return 0
+	}
+	if nd.Kind == syntax.NKBinary {
+		// Short-circuit && and ||
+		if nd.Op == syntax.TKLAnd {
+			lv := ct.evalExpr(nd.A)
+			if lv == 0 || Vals[lv].Kind != VKBool {
+				ct.failed = true
+				return 0
+			}
+			if Vals[lv].A == 0 {
+				return makeBoolVal(false)
+			}
+			return ct.evalExpr(nd.B)
+		}
+		if nd.Op == syntax.TKLOr {
+			lv := ct.evalExpr(nd.A)
+			if lv == 0 || Vals[lv].Kind != VKBool {
+				ct.failed = true
+				return 0
+			}
+			if Vals[lv].A != 0 {
+				return makeBoolVal(true)
+			}
+			return ct.evalExpr(nd.B)
+		}
+		lv := ct.evalExpr(nd.A)
+		rv := ct.evalExpr(nd.B)
+		if lv == 0 || rv == 0 {
+			ct.failed = true
+			return 0
+		}
+		vl := Vals[lv]
+		vr := Vals[rv]
+		if nd.Op == syntax.TKEql {
+			return makeBoolVal(valEqual(lv, rv))
+		}
+		if nd.Op == syntax.TKNeq {
+			return makeBoolVal(!valEqual(lv, rv))
+		}
+		// Constant string concatenation
+		if nd.Op == syntax.TKAdd && vl.Kind == VKStr && vr.Kind == VKStr {
+			sb1 := pool.StrSlice(vl.A)
+			sb2 := pool.StrSlice(vr.A)
+			var buf [4096]byte
+			p := copy(buf[:], sb1)
+			p += copy(buf[p:], sb2)
+			return makeStrVal(pool.InternBytes(buf[:p]))
+		}
+		if vl.Kind == VKInt && vr.Kind == VKInt {
+			resTy := types.NodeType[n]
+			if resTy == 0 {
+				resTy = vl.TypeID
+			}
+			signed := types.IsSignedInt(resTy) || (resTy == types.TYUntypedInt && (vl.Flags != 0 || vr.Flags != 0))
+			a := vl.U64Val
+			b := vr.U64Val
+			if nd.Op == syntax.TKAdd {
+				return makeIntVal(valMaskInt(a+b, resTy), signed, resTy)
+			}
+			if nd.Op == syntax.TKSub {
+				return makeIntVal(valMaskInt(a-b, resTy), signed, resTy)
+			}
+			if nd.Op == syntax.TKMul {
+				return makeIntVal(valMaskInt(a*b, resTy), signed, resTy)
+			}
+			if nd.Op == syntax.TKQuo {
+				if b == 0 {
+					ct.failed = true
+					return 0
+				}
+				if signed {
+					return makeIntVal(valMaskInt(u64(i64(a)/i64(b)), resTy), true, resTy)
+				}
+				return makeIntVal(valMaskInt(a/b, resTy), false, resTy)
+			}
+			if nd.Op == syntax.TKRem {
+				if b == 0 {
+					ct.failed = true
+					return 0
+				}
+				if signed {
+					return makeIntVal(valMaskInt(u64(i64(a)%i64(b)), resTy), true, resTy)
+				}
+				return makeIntVal(valMaskInt(a%b, resTy), false, resTy)
+			}
+			if nd.Op == syntax.TKAnd {
+				return makeIntVal(valMaskInt(a&b, resTy), signed, resTy)
+			}
+			if nd.Op == syntax.TKOr {
+				return makeIntVal(valMaskInt(a|b, resTy), signed, resTy)
+			}
+			if nd.Op == syntax.TKXor {
+				return makeIntVal(valMaskInt(a^b, resTy), signed, resTy)
+			}
+			if nd.Op == syntax.TKShl {
+				if b >= 64 {
+					return makeIntVal(0, signed, resTy)
+				}
+				return makeIntVal(valMaskInt(a<<b, resTy), signed, resTy)
+			}
+			if nd.Op == syntax.TKShr {
+				if b >= 64 {
+					if signed && i64(a) < 0 {
+						return makeIntVal(valMaskInt(^u64(0), resTy), true, resTy)
+					}
+					return makeIntVal(0, signed, resTy)
+				}
+				if signed {
+					return makeIntVal(valMaskInt(u64(i64(a)>>b), resTy), true, resTy)
+				}
+				return makeIntVal(valMaskInt(a>>b, resTy), false, resTy)
+			}
+			if nd.Op == syntax.TKLss {
+				if signed {
+					return makeBoolVal(i64(a) < i64(b))
+				}
+				return makeBoolVal(a < b)
+			}
+			if nd.Op == syntax.TKLeq {
+				if signed {
+					return makeBoolVal(i64(a) <= i64(b))
+				}
+				return makeBoolVal(a <= b)
+			}
+			if nd.Op == syntax.TKGtr {
+				if signed {
+					return makeBoolVal(i64(a) > i64(b))
+				}
+				return makeBoolVal(a > b)
+			}
+			if nd.Op == syntax.TKGeq {
+				if signed {
+					return makeBoolVal(i64(a) >= i64(b))
+				}
+				return makeBoolVal(a >= b)
+			}
+		}
+		ct.failed = true
+		return 0
+	}
+	if nd.Kind == syntax.NKSlice {
+		xv := ct.evalExpr(nd.A)
+		if xv == 0 {
+			ct.failed = true
+			return 0
+		}
+		if Vals[xv].Kind == VKArray || Vals[xv].Kind == VKSlice {
+			var base u32 = xv
+			var baseLo u32 = 0
+			var baseLen u32 = Vals[xv].B
+			if Vals[xv].Kind == VKSlice {
+				base = Vals[xv].A
+				baseLo = Vals[xv].B
+				baseLen = Vals[xv].C - Vals[xv].B
+			}
+			var lo u32 = 0
+			var hi u32 = baseLen
+			if nd.B != 0 {
+				lv := ct.evalExpr(nd.B)
+				if lv == 0 || Vals[lv].Kind != VKInt {
+					ct.failed = true
+					return 0
+				}
+				lo = u32(Vals[lv].U64Val)
+			}
+			if nd.C != 0 {
+				hv := ct.evalExpr(nd.C)
+				if hv == 0 || Vals[hv].Kind != VKInt {
+					ct.failed = true
+					return 0
+				}
+				hi = u32(Vals[hv].U64Val)
+			}
+			if lo > hi || hi > baseLen {
+				pool.AddDiagStr(pool.E4003, nd.FileID, nd.Off, "comptime slice out of bounds")
+				ct.failed = true
+				return 0
+			}
+			return newVal(Val{Kind: VKSlice, TypeID: types.NodeType[n], A: base, B: baseLo + lo, C: baseLo + hi})
+		}
+		return xv
+	}
+	if nd.Kind == syntax.NKIndex {
+		xv := ct.evalExpr(nd.A)
+		iv := ct.evalExpr(syntax.ListPool[nd.B])
+		if xv == 0 || iv == 0 || Vals[iv].Kind != VKInt {
+			ct.failed = true
+			return 0
+		}
+		idx := Vals[iv].U64Val
+		if Vals[xv].Kind == VKArray {
+			if idx >= u64(Vals[xv].B) {
+				pool.AddDiagStr(pool.E4003, nd.FileID, nd.Off, "comptime array index out of bounds")
+				ct.failed = true
+				return 0
+			}
+			return ValList[Vals[xv].A+u32(idx)]
+		}
+		if Vals[xv].Kind == VKStr {
+			sb := pool.StrSlice(Vals[xv].A)
+			if idx >= u64(len(sb)) {
+				ct.failed = true
+				return 0
+			}
+			return makeIntVal(u64(sb[usize(idx)]), false, types.TYU8)
+		}
+		if Vals[xv].Kind == VKEmbed {
+			eid := Vals[xv].A
+			if eid == 0 || eid > EmbedCount || idx >= u64(EmbedEntries[eid-1].Length) {
+				ct.failed = true
+				return 0
+			}
+			return makeIntVal(u64(EmbedData[usize(EmbedEntries[eid-1].Off)+usize(idx)]), false, types.TYU8)
+		}
+		ct.failed = true
+		return 0
+	}
+	if nd.Kind == syntax.NKStructLit {
+		stTy := types.NodeType[n]
+		if stTy == 0 {
+			stTy = resolveExprAsType(ct.PkgID, nd.A)
+		}
+		if stTy == 0 {
+			ct.failed = true
+			return 0
+		}
+		u := types.Under(stTy)
+		if types.Types[u].Kind != types.TKindStruct {
+			ct.failed = true
+			return 0
+		}
+		var fvs [64]u32
+		fc := types.Types[u].B
+		for i := u32(0); i < fc; i++ {
+			fvs[i] = ctZeroVal(types.Fields[types.Types[u].A+i].TypeID)
+		}
+		declPkg, hasPkg := types.StructDeclPkg(stTy)
+		for i := u32(0); i < nd.C; i++ {
+			fi := syntax.Nodes[syntax.ListPool[nd.B+i]]
+			idx, _, ok := types.FindStructField(u, fi.A)
+			if ok && idx < fc {
+				if hasPkg && declPkg != ct.PkgID && !types.IsExportedName(fi.A) {
+					pool.AddDiagStr(pool.E2017, fi.FileID, fi.Off, "cannot access unexported struct field from another package")
+					ct.failed = true
+					return 0
+				}
+				fvs[idx] = ct.evalExpr(fi.B)
+			}
+		}
+		if ct.failed {
+			return 0
+		}
+		s, c := pushValList(fvs[:usize(fc)])
+		return newVal(Val{Kind: VKStruct, TypeID: stTy, A: s, B: c})
+	}
+	if nd.Kind == syntax.NKArrayLit {
+		arrTy := types.NodeType[n]
+		if arrTy == 0 {
+			arrTy = resolveTypeNode(ct.PkgID, nd.A)
+		}
+		u := types.Under(arrTy)
+		if types.Types[u].Kind != types.TKindArray || types.Types[u].LenVal > 4096 {
+			ct.failed = true
+			return 0
+		}
+		z := ctZeroVal(types.Types[u].A)
+		arrLen := types.Types[u].LenVal
+		if usize(valListUsed)+usize(arrLen) > MaxValList {
+			ct.failed = true
+			return 0
+		}
+		start := valListUsed
+		valListUsed += u32(arrLen)
+		for i := u64(0); i < arrLen; i++ {
+			v := z
+			if i < u64(nd.C) {
+				v = ct.evalExpr(syntax.ListPool[nd.B+u32(i)])
+			}
+			ValList[start+u32(i)] = v
+		}
+		if ct.failed {
+			return 0
+		}
+		return newVal(Val{Kind: VKArray, TypeID: arrTy, A: start, B: u32(types.Types[u].LenVal)})
+	}
+	if nd.Kind == syntax.NKMatchExpr {
+		sv := ct.evalExpr(nd.A)
+		if sv == 0 {
+			ct.failed = true
+			return 0
+		}
+		for i := u32(0); i < nd.C; i++ {
+			arm := syntax.Nodes[syntax.ListPool[nd.B+i]]
+			savedVars := ct.nVars
+			if ct.matchPat(arm.A, sv) {
+				res := ct.evalExpr(arm.B)
+				ct.nVars = savedVars
+				return res
+			}
+			ct.nVars = savedVars
+		}
+		ct.failed = true
+		return 0
+	}
+	if nd.Kind == syntax.NKCall {
+		return ct.evalCall(n)
+	}
+	ct.failed = true
+	return 0
+}
+
+func (ct *CTFrame) matchPat(patNode u32, sv u32) bool decreases(ct.fuel) {
+	pn := syntax.Nodes[patNode]
+	if pn.Kind == syntax.NKPatWild {
+		return true
+	}
+	if pn.Kind == syntax.NKPatOr {
+		for i := u32(0); i < pn.B; i++ {
+			if ct.matchPat(syntax.ListPool[pn.A+i], sv) {
+				return true
+			}
+		}
+		return false
+	}
+	if pn.Kind == syntax.NKPatLit {
+		lv := ct.evalExpr(pn.A)
+		return valEqual(sv, lv)
+	}
+	if pn.Kind == syntax.NKPatCtor {
+		if Vals[sv].Kind == VKEnum {
+			et := types.Under(Vals[sv].TypeID)
+			vname := syntax.Nodes[pn.A].A
+			if syntax.Nodes[pn.A].Kind == syntax.NKSelector {
+				vname = syntax.Nodes[pn.A].B
+			}
+			vidx, ok := types.FindEnumVariant(et, vname)
+			if !ok || Vals[sv].A != vidx {
+				return false
+			}
+			for i := u32(0); i < pn.C; i++ {
+				bn := syntax.Nodes[syntax.ListPool[pn.B+i]]
+				if bn.Kind == syntax.NKIdent && bn.A != syntax.KwBlank && i < Vals[sv].C {
+					ct.bindLocal(bn.A, ValList[Vals[sv].B+i], 0)
+				}
+			}
+			return true
+		}
+		// Constant pattern
+		cv := ct.evalExpr(pn.A)
+		return valEqual(sv, cv)
+	}
+	return false
+}
+
+func (ct *CTFrame) evalCall(n u32) u32 decreases(ct.fuel) {
+	nd := syntax.Nodes[n]
+	// Check classified call if available, otherwise resolve callee by name
+	var ci types.CallInfo
+	if types.NodeCall[n] != 0 {
+		ci = types.Calls[types.NodeCall[n]]
+	} else {
+		// Early const-eval before full typecheck: resolve simple ident callee
+		if syntax.Nodes[nd.A].Kind == syntax.NKIdent {
+			sym := lookupPkgOrUniverse(ct.PkgID, syntax.Nodes[nd.A].A)
+			if sym != 0 {
+				if types.Syms[sym].Kind == types.SymType {
+					ci.Kind = types.CKConv
+					ci.ConvType = types.Syms[sym].TypeID
+				} else if types.Syms[sym].Kind == types.SymBuiltin {
+					ci.Kind = types.CKBuiltin
+					ci.BuiltinID = types.Syms[sym].Builtin
+				} else if types.Syms[sym].Kind == types.SymFunc {
+					if sym < types.MaxSyms {
+						symFnRef[sym] = true
+					}
+					ci.Kind = types.CKFunc
+					ci.CalleeSym = sym
+				}
+			}
+		} else if syntax.Nodes[nd.A].Kind == syntax.NKSelector {
+			if (types.NodeFlags[nd.A] & types.NFVariantSel) != 0 {
+				ci.Kind = types.CKVariant
+				ci.VarType = types.NodeType[n]
+				ci.VarIdx = types.NodeSelIdx[nd.A]
+			} else if et := resolveExprAsType(ct.PkgID, syntax.Nodes[nd.A].A); et != 0 && types.Types[types.Under(et)].Kind == types.TKindEnum {
+				if vidx, ok := types.FindEnumVariant(et, syntax.Nodes[nd.A].B); ok {
+					ci.Kind = types.CKVariant
+					ci.VarType = et
+					ci.VarIdx = vidx
+				}
+			}
+		}
+	}
+
+	if ci.Kind == types.CKConv {
+		if nd.C != 1 {
+			ct.failed = true
+			return 0
+		}
+		xv := ct.evalExpr(syntax.ListPool[nd.B])
+		if xv == 0 {
+			ct.failed = true
+			return 0
+		}
+		if Vals[xv].Kind == VKInt && types.IsIntType(ci.ConvType) {
+			return makeIntVal(valMaskInt(Vals[xv].U64Val, ci.ConvType), types.IsSignedInt(ci.ConvType), ci.ConvType)
+		}
+		if Vals[xv].Kind == VKBool && types.IsBoolType(ci.ConvType) {
+			return xv
+		}
+		if Vals[xv].Kind == VKStr && types.IsStringType(ci.ConvType) {
+			return xv
+		}
+		return xv
+	}
+	if ci.Kind == types.CKVariant {
+		var pays [16]u32
+		for i := u32(0); i < nd.C; i++ {
+			pays[i] = ct.evalExpr(syntax.ListPool[nd.B+i])
+		}
+		if ct.failed {
+			return 0
+		}
+		ps, pc := pushValList(pays[:usize(nd.C)])
+		return newVal(Val{Kind: VKEnum, TypeID: ci.VarType, A: ci.VarIdx, B: ps, C: pc})
+	}
+	if ci.Kind == types.CKBuiltin {
+		if ci.BuiltinID == types.BFEmbed || ci.BuiltinID == types.BFEmbedBytes {
+			eid := NodeEmbedID[n]
+			if eid == 0 {
+				ct.failed = true
+				return 0
+			}
+			var ty u32 = types.TYString
+			if ci.BuiltinID == types.BFEmbedBytes {
+				ty = types.MakeConstSliceType(types.TYU8)
+			}
+			return newVal(Val{Kind: VKEmbed, TypeID: ty, A: eid})
+		}
+		return ct.evalBuiltin(ci.BuiltinID, nd.B, nd.C, nd.FileID, nd.Off)
+	}
+	if ci.Kind == types.CKFunc && ci.CalleeSym != 0 {
+		fnDecl := types.Syms[ci.CalleeSym].DeclNode
+		if fnDecl == 0 || (syntax.Nodes[fnDecl].Op != syntax.EffComptime && (ct.depth == 0 || syntax.Nodes[fnDecl].Op != syntax.EffTotal)) {
+			ct.failed = true
+			return 0
+		}
+		if ct.depth >= MaxCTDepth {
+			pool.AddDiagStr(pool.E4001, ct.FileID, ct.callOff, "comptime recursion depth exceeded")
+			ct.failed = true
+			return 0
+		}
+		// Evaluate arguments
+		var argVals [16]u32
+		for i := u32(0); i < nd.C; i++ {
+			argVals[i] = ct.evalExpr(syntax.ListPool[nd.B+i])
+		}
+		if ct.failed {
+			return 0
+		}
+		// Create child frame sharing remaining fuel!
+		var child CTFrame
+		child.fuel = ct.fuel
+		child.FileID = ct.FileID
+		child.callOff = ct.callOff
+		child.depth = ct.depth + 1
+		child.PkgID = types.Syms[ci.CalleeSym].PkgID
+		sig := syntax.Nodes[syntax.Nodes[fnDecl].C]
+		lim := sig.D
+		if nd.C < lim {
+			lim = nd.C
+		}
+		for i := u32(0); i < lim; i++ {
+			pnode := syntax.Nodes[syntax.ListPool[sig.C+i]]
+			child.bindLocal(pnode.A, argVals[i], types.NodeType[pnode.B])
+		}
+		child.execBlock(syntax.Nodes[fnDecl].D)
+		ct.fuel = child.fuel
+		if child.outOfFuel {
+			ct.outOfFuel = true
+		}
+		if child.failed {
+			ct.failed = true
+			return 0
+		}
+		return child.retVal
+	}
+	ct.failed = true
+	return 0
+}
+
+func ctExtractBytes(v u32, dst []byte) usize {
+	if v == 0 {
+		return 0
+	}
+	var base u32 = 0
+	var lo u32 = 0
+	var n u32 = 0
+	if Vals[v].Kind == VKSlice {
+		base = Vals[v].A
+		lo = Vals[v].B
+		n = Vals[v].C - Vals[v].B
+	} else if Vals[v].Kind == VKArray {
+		base = v
+		lo = 0
+		n = Vals[v].B
+	} else {
+		return 0
+	}
+	if usize(n) > len(dst) {
+		n = u32(len(dst))
+	}
+	for i := u32(0); i < n; i++ {
+		if lo+i < Vals[base].B {
+			ev := ValList[Vals[base].A+lo+i]
+			dst[usize(i)] = byte(Vals[ev].U64Val)
+		}
+	}
+	return usize(n)
+}
+
+func (ct *CTFrame) evalBuiltin(bid u16, argStart u32, argCount u32, fileID u32, off u32) u32 decreases(ct.fuel) {
+	if bid == types.BFLen && argCount == 1 {
+		v := ct.evalExpr(syntax.ListPool[argStart])
+		if v == 0 {
+			ct.failed = true
+			return 0
+		}
+		if Vals[v].Kind == VKArray {
+			return makeIntVal(u64(Vals[v].B), false, types.TYUsize)
+		}
+		if Vals[v].Kind == VKStr {
+			return makeIntVal(u64(len(pool.StrSlice(Vals[v].A))), false, types.TYUsize)
+		}
+		if Vals[v].Kind == VKEmbed {
+			eid := Vals[v].A
+			if eid > 0 && eid <= EmbedCount {
+				return makeIntVal(u64(EmbedEntries[eid-1].Length), false, types.TYUsize)
+			}
+			return makeIntVal(0, false, types.TYUsize)
+		}
+	}
+	if bid == types.BFStrView && argCount == 1 {
+		v := ct.evalExpr(syntax.ListPool[argStart])
+		if v != 0 && Vals[v].Kind == VKEmbed {
+			return newVal(Val{Kind: VKEmbed, TypeID: types.MakeConstSliceType(types.TYU8), A: Vals[v].A})
+		}
+	}
+	if bid == types.BFFormatTo && argCount >= 2 {
+		dstv := ct.evalExpr(syntax.ListPool[argStart])
+		fmtv := ct.evalExpr(syntax.ListPool[argStart+1])
+		if fmtv == 0 || Vals[fmtv].Kind != VKStr {
+			ct.failed = true
+			return 0
+		}
+		var dstBase u32 = 0
+		var dstLo u32 = 0
+		var dstCap usize = 1024
+		if dstv != 0 && Vals[dstv].Kind == VKSlice {
+			dstBase = Vals[dstv].A
+			dstLo = Vals[dstv].B
+			dstCap = usize(Vals[dstv].C - Vals[dstv].B)
+		} else if dstv != 0 && Vals[dstv].Kind == VKArray {
+			dstBase = dstv
+			dstLo = 0
+			dstCap = usize(Vals[dstv].B)
+		}
+		if dstCap > 1024 {
+			dstCap = 1024
+		}
+		fb := pool.StrSlice(Vals[fmtv].A)
+		var outBuf [1024]byte
+		pos := usize(0)
+		aidx := u32(2)
+		i := usize(0)
+		for step := usize(0); step < len(fb)+1; step++ {
+			if i >= len(fb) {
+				break
+			}
+			if fb[i] != '%' {
+				if pos < dstCap {
+					outBuf[pos] = fb[i]
+					pos++
+				}
+				i++
+				continue
+			}
+			i++
+			if i >= len(fb) {
+				break
+			}
+			if fb[i] == '%' {
+				if pos < dstCap {
+					outBuf[pos] = '%'
+					pos++
+				}
+				i++
+				continue
+			}
+			leftAlign := false
+			if fb[i] == '-' {
+				leftAlign = true
+				i++
+			}
+			zeroPad := false
+			if i < len(fb) && fb[i] == '0' {
+				zeroPad = true
+				i++
+			}
+			width := usize(0)
+			for sk := usize(0); sk < 8; sk++ {
+				if i >= len(fb) || !syntax.IsDigit(fb[i]) {
+					break
+				}
+				width = width*10 + usize(fb[i]-'0')
+				i++
+			}
+			if i >= len(fb) || aidx >= argCount {
+				break
+			}
+			verb := fb[i]
+			i++
+			av := ct.evalExpr(syntax.ListPool[argStart+aidx])
+			aidx++
+			if av == 0 {
+				ct.failed = true
+				return 0
+			}
+			var ftmp [256]byte
+			flen := usize(0)
+			isNum := false
+			if verb == 'd' && Vals[av].Kind == VKInt {
+				isNum = true
+				if Vals[av].Flags != 0 {
+					flen = formatTo(ftmp[:], "%d", i64(Vals[av].U64Val))
+				} else {
+					flen = formatTo(ftmp[:], "%d", Vals[av].U64Val)
+				}
+			} else if verb == 'x' && Vals[av].Kind == VKInt {
+				isNum = true
+				if Vals[av].Flags != 0 {
+					flen = formatTo(ftmp[:], "%x", i64(Vals[av].U64Val))
+				} else {
+					flen = formatTo(ftmp[:], "%x", Vals[av].U64Val)
+				}
+			} else if verb == 's' {
+				if Vals[av].Kind == VKStr {
+					flen = copy(ftmp[:], pool.StrSlice(Vals[av].A))
+				} else if Vals[av].Kind == VKSlice || Vals[av].Kind == VKArray {
+					flen = ctExtractBytes(av, ftmp[:])
+				}
+			} else if verb == 'q' {
+				if Vals[av].Kind == VKStr {
+					flen = formatTo(ftmp[:], "%q", bytesToStr(pool.StrSlice(Vals[av].A)))
+				} else if Vals[av].Kind == VKSlice || Vals[av].Kind == VKArray {
+					var rawB [256]byte
+					rn := ctExtractBytes(av, rawB[:])
+					flen = formatTo(ftmp[:], "%q", rawB[:rn])
+				}
+			} else if verb == 'c' && Vals[av].Kind == VKInt {
+				ftmp[0] = byte(Vals[av].U64Val)
+				flen = 1
+			} else if verb == 'v' {
+				if Vals[av].Kind == VKBool {
+					flen = formatTo(ftmp[:], "%v", Vals[av].A != 0)
+				} else if Vals[av].Kind == VKInt {
+					isNum = true
+					if Vals[av].Flags != 0 {
+						flen = formatTo(ftmp[:], "%d", i64(Vals[av].U64Val))
+					} else {
+						flen = formatTo(ftmp[:], "%d", Vals[av].U64Val)
+					}
+				} else if Vals[av].Kind == VKStr {
+					flen = copy(ftmp[:], pool.StrSlice(Vals[av].A))
+				} else if Vals[av].Kind == VKSlice || Vals[av].Kind == VKArray {
+					flen = ctExtractBytes(av, ftmp[:])
+				} else if Vals[av].Kind == VKStruct || Vals[av].Kind == VKEnum {
+					origSym := types.TypeOriginSym(Vals[av].TypeID)
+					if origSym != 0 {
+						if mSym, ok := types.FindUserMethod(origSym, types.StrFormat); ok {
+							fnDecl := types.Syms[mSym].DeclNode
+							// Scratch array for Format([]byte) output
+							scArr := ctZeroVal(types.MakeArrayType(types.TYU8, 64))
+							scSlice := newVal(Val{Kind: VKSlice, TypeID: types.MakeSliceType(types.TYU8), A: scArr, B: 0, C: 64})
+							var child CTFrame
+							child.fuel = ct.fuel
+							child.FileID = ct.FileID
+							child.callOff = ct.callOff
+							child.depth = ct.depth + 1
+							child.PkgID = types.Syms[mSym].PkgID
+							if syntax.Nodes[fnDecl].B != 0 {
+								child.bindLocal(syntax.Nodes[syntax.Nodes[fnDecl].B].A, av, Vals[av].TypeID)
+							}
+							sig := syntax.Nodes[syntax.Nodes[fnDecl].C]
+							if sig.D >= 1 {
+								pnode := syntax.Nodes[syntax.ListPool[sig.C]]
+								child.bindLocal(pnode.A, scSlice, types.MakeSliceType(types.TYU8))
+							}
+							child.execBlock(syntax.Nodes[fnDecl].D)
+							ct.fuel = child.fuel
+							if !child.failed && child.retVal != 0 && Vals[child.retVal].Kind == VKInt {
+								rn := usize(Vals[child.retVal].U64Val)
+								if rn > 64 {
+									rn = 64
+								}
+								for j := usize(0); j < rn; j++ {
+									ev := ValList[Vals[scArr].A+u32(j)]
+									ftmp[j] = byte(Vals[ev].U64Val)
+								}
+								flen = rn
+							}
+						}
+					}
+				}
+			}
+			// Apply width & padding, truncating to dstCap
+			var padN usize = 0
+			if width > flen {
+				padN = width - flen
+			}
+			var padCh byte = ' '
+			if zeroPad && isNum && !leftAlign {
+				padCh = '0'
+			}
+			if !leftAlign && padN > 0 {
+				start := usize(0)
+				if padCh == '0' && flen > 0 && ftmp[0] == '-' {
+					if pos < dstCap {
+						outBuf[pos] = '-'
+						pos++
+					}
+					start = 1
+				}
+				for p := usize(0); p < padN; p++ {
+					if pos < dstCap {
+						outBuf[pos] = padCh
+						pos++
+					}
+				}
+				for j := start; j < flen; j++ {
+					if pos < dstCap {
+						outBuf[pos] = ftmp[j]
+						pos++
+					}
+				}
+			} else {
+				for j := usize(0); j < flen; j++ {
+					if pos < dstCap {
+						outBuf[pos] = ftmp[j]
+						pos++
+					}
+				}
+				if leftAlign {
+					for p := usize(0); p < padN; p++ {
+						if pos < dstCap {
+							outBuf[pos] = ' '
+							pos++
+						}
+					}
+				}
+			}
+		}
+		if dstBase != 0 && Vals[dstBase].Kind == VKArray {
+			for j := usize(0); j < pos; j++ {
+				idx := dstLo + u32(j)
+				if idx < Vals[dstBase].B {
+					ValList[Vals[dstBase].A+idx] = makeIntVal(u64(outBuf[j]), false, types.TYU8)
+				}
+			}
+		}
+		return makeIntVal(u64(pos), false, types.TYUsize)
+	}
+	if bid >= types.BFCodeBool && bid <= types.BFCodeString {
+		ck := u32(bid-types.BFCodeBool) + CodeBool
+		return newVal(Val{Kind: VKCode, A: ck, B: 0})
+	}
+	if bid == types.BFCodeArray && argCount == 2 {
+		lv := ct.evalExpr(syntax.ListPool[argStart])
+		ev := ct.evalExpr(syntax.ListPool[argStart+1])
+		if lv == 0 || ev == 0 || Vals[lv].Kind != VKInt || Vals[ev].Kind != VKCode {
+			ct.failed = true
+			return 0
+		}
+		return newVal(Val{Kind: VKCode, A: CodeArray, B: Vals[ev].B, C: ev, U64Val: Vals[lv].U64Val})
+	}
+	if bid == types.BFCodeField && argCount == 2 {
+		nv := ct.evalExpr(syntax.ListPool[argStart])
+		tv := ct.evalExpr(syntax.ListPool[argStart+1])
+		if nv == 0 || tv == 0 || Vals[nv].Kind != VKStr || Vals[tv].Kind != VKCode {
+			ct.failed = true
+			return 0
+		}
+		return newVal(Val{Kind: VKField, A: Vals[nv].A, B: tv})
+	}
+	if bid == types.BFCodeStruct {
+		var fvs [64]u32
+		var maxLvl u32 = 0
+		for i := u32(0); i < argCount; i++ {
+			fv := ct.evalExpr(syntax.ListPool[argStart+i])
+			if fv == 0 || Vals[fv].Kind != VKField {
+				ct.failed = true
+				return 0
+			}
+			fvs[i] = fv
+			if Vals[Vals[fv].B].B > maxLvl {
+				maxLvl = Vals[Vals[fv].B].B
+			}
+		}
+		s, c := pushValList(fvs[:usize(argCount)])
+		return newVal(Val{Kind: VKCode, A: CodeStruct, B: maxLvl, C: s, D: c})
+	}
+	if bid == types.BFCodeUniv && argCount == 1 {
+		lv := ct.evalExpr(syntax.ListPool[argStart])
+		if lv == 0 || Vals[lv].Kind != VKInt {
+			ct.failed = true
+			return 0
+		}
+		return newVal(Val{Kind: VKCode, A: CodeBool, B: u32(Vals[lv].U64Val) + 1})
+	}
+	_ = fileID
+	_ = off
+	ct.failed = true
+	return 0
+}
+
+func (ct *CTFrame) execBlock(blkNode u32) decreases(ct.fuel) {
+	if blkNode == 0 || ct.failed {
+		return
+	}
+	saved := ct.nVars
+	b := syntax.Nodes[blkNode]
+	for i := u32(0); i < b.B; i++ {
+		ct.execStmt(syntax.ListPool[b.A+i])
+		if ct.failed || ct.didReturn || ct.didBreak || ct.didCont {
+			break
+		}
+	}
+	ct.nVars = saved
+}
+
+func (ct *CTFrame) execStmt(n u32) decreases(ct.fuel) {
+	if n == 0 || ct.failed || !ct.tick() {
+		return
+	}
+	nd := syntax.Nodes[n]
+	if nd.Kind == syntax.NKBlock {
+		ct.execBlock(n)
+		return
+	}
+	if nd.Kind == syntax.NKReturn {
+		if nd.B > 0 {
+			ct.retVal = ct.evalExpr(syntax.ListPool[nd.A])
+		}
+		ct.didReturn = true
+		return
+	}
+	if nd.Kind == syntax.NKBreak {
+		ct.didBreak = true
+		return
+	}
+	if nd.Kind == syntax.NKContinue {
+		ct.didCont = true
+		return
+	}
+	if nd.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[nd.A]
+		if d.Kind == syntax.NKVarDecl {
+			ty := types.NodeType[nd.A]
+			if ty == 0 && d.B != 0 {
+				ty = resolveTypeNode(ct.PkgID, d.B)
+			}
+			var v u32 = 0
+			if d.C != 0 {
+				v = ct.evalExpr(d.C)
+			} else {
+				v = ctZeroVal(ty)
+			}
+			ct.bindLocal(d.A, v, ty)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKShortDecl {
+		lim := nd.B
+		if nd.D < lim {
+			lim = nd.D
+		}
+		for i := u32(0); i < lim; i++ {
+			lhs := syntax.Nodes[syntax.ListPool[nd.A+i]]
+			v := ct.evalExpr(syntax.ListPool[nd.C+i])
+			if lhs.A != syntax.KwBlank {
+				if idx, ok := ct.lookupLocal(lhs.A); ok {
+					ct.varVals[idx] = v
+				} else {
+					ct.bindLocal(lhs.A, v, Vals[v].TypeID)
+				}
+			}
+		}
+		return
+	}
+	if nd.Kind == syntax.NKAssign {
+		lim := nd.B
+		if nd.D < lim {
+			lim = nd.D
+		}
+		for i := u32(0); i < lim; i++ {
+			lhs := syntax.ListPool[nd.A+i]
+			rv := ct.evalExpr(syntax.ListPool[nd.C+i])
+			if ct.failed {
+				return
+			}
+			if nd.Op != syntax.TKAssign {
+				lv := ct.evalExpr(lhs)
+				if lv != 0 && rv != 0 && Vals[lv].Kind == VKInt && Vals[rv].Kind == VKInt {
+					a := Vals[lv].U64Val
+					b := Vals[rv].U64Val
+					var res u64 = a
+					if nd.Op == syntax.TKAddAssign {
+						res = a + b
+					} else if nd.Op == syntax.TKSubAssign {
+						res = a - b
+					} else if nd.Op == syntax.TKMulAssign {
+						res = a * b
+					} else if nd.Op == syntax.TKQuoAssign && b != 0 {
+						res = a / b
+					} else if nd.Op == syntax.TKRemAssign && b != 0 {
+						res = a % b
+					} else if nd.Op == syntax.TKAndAssign {
+						res = a & b
+					} else if nd.Op == syntax.TKOrAssign {
+						res = a | b
+					} else if nd.Op == syntax.TKXorAssign {
+						res = a ^ b
+					} else if nd.Op == syntax.TKShlAssign {
+						res = a << b
+					} else if nd.Op == syntax.TKShrAssign {
+						res = a >> b
+					}
+					rv = makeIntVal(valMaskInt(res, Vals[lv].TypeID), Vals[lv].Flags != 0, Vals[lv].TypeID)
+				}
+			}
+			ct.assignLValue(lhs, rv)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKIncDec {
+		lv := ct.evalExpr(nd.A)
+		if lv != 0 && Vals[lv].Kind == VKInt {
+			v := Vals[lv].U64Val
+			if nd.Op == syntax.TKInc {
+				v++
+			} else {
+				v--
+			}
+			ct.assignLValue(nd.A, makeIntVal(valMaskInt(v, Vals[lv].TypeID), Vals[lv].Flags != 0, Vals[lv].TypeID))
+		}
+		return
+	}
+	if nd.Kind == syntax.NKIf {
+		saved := ct.nVars
+		if nd.A != 0 {
+			ct.execStmt(nd.A)
+		}
+		cv := ct.evalExpr(nd.B)
+		if !ct.failed && cv != 0 && Vals[cv].Kind == VKBool {
+			if Vals[cv].A != 0 {
+				ct.execBlock(nd.C)
+			} else if nd.D != 0 {
+				ct.execStmt(nd.D)
+			}
+		}
+		ct.nVars = saved
+		return
+	}
+	if nd.Kind == syntax.NKFor {
+		saved := ct.nVars
+		if nd.A != 0 {
+			ct.execStmt(nd.A)
+		}
+		for _lim := ct.fuel + 1; _lim > 0; _lim-- {
+			if ct.failed || !ct.tick() {
+				break
+			}
+			if nd.B != 0 {
+				cv := ct.evalExpr(nd.B)
+				if ct.failed || cv == 0 || Vals[cv].Kind != VKBool || Vals[cv].A == 0 {
+					break
+				}
+			}
+			ct.execBlock(nd.D)
+			if ct.didReturn {
+				break
+			}
+			if ct.didBreak {
+				ct.didBreak = false
+				break
+			}
+			if ct.didCont {
+				ct.didCont = false
+			}
+			if nd.C != 0 {
+				ct.execStmt(nd.C)
+			}
+		}
+		ct.nVars = saved
+		return
+	}
+	if nd.Kind == syntax.NKMatchStmt {
+		sv := ct.evalExpr(nd.A)
+		if sv == 0 {
+			ct.failed = true
+			return
+		}
+		for i := u32(0); i < nd.C; i++ {
+			arm := syntax.Nodes[syntax.ListPool[nd.B+i]]
+			saved := ct.nVars
+			if ct.matchPat(arm.A, sv) {
+				if syntax.Nodes[arm.B].Kind == syntax.NKBlock {
+					ct.execBlock(arm.B)
+				} else {
+					ct.execStmt(arm.B)
+				}
+				ct.nVars = saved
+				return
+			}
+			ct.nVars = saved
+		}
+		return
+	}
+	if nd.Kind == syntax.NKExprStmt {
+		_ = ct.evalExpr(nd.A)
+		return
+	}
+}
+
+func (ct *CTFrame) assignLValue(lhs u32, rv u32) decreases(ct.fuel) {
+	nd := syntax.Nodes[lhs]
+	if nd.Kind == syntax.NKIdent {
+		if nd.A == syntax.KwBlank {
+			return
+		}
+		if idx, ok := ct.lookupLocal(nd.A); ok {
+			ct.varVals[idx] = rv
+		}
+		return
+	}
+	if nd.Kind == syntax.NKIndex {
+		// Copy-on-write update of array element `arr[i] = rv`
+		if syntax.Nodes[nd.A].Kind == syntax.NKIdent {
+			if idx, ok := ct.lookupLocal(syntax.Nodes[nd.A].A); ok {
+				iv := ct.evalExpr(syntax.ListPool[nd.B])
+				av := ct.varVals[idx]
+				if iv != 0 && av != 0 && Vals[av].Kind == VKArray && Vals[iv].Kind == VKInt {
+					pos := Vals[iv].U64Val
+					if pos < u64(Vals[av].B) {
+						ValList[Vals[av].A+u32(pos)] = rv
+					} else {
+						pool.AddDiagStr(pool.E4003, nd.FileID, nd.Off, "comptime array index out of bounds")
+						ct.failed = true
+					}
+				}
+			}
+		}
+		return
+	}
+	if nd.Kind == syntax.NKSelector {
+		if syntax.Nodes[nd.A].Kind == syntax.NKIdent {
+			if idx, ok := ct.lookupLocal(syntax.Nodes[nd.A].A); ok {
+				sv := ct.varVals[idx]
+				if sv != 0 && Vals[sv].Kind == VKStruct {
+					fi, _, found := types.FindStructField(Vals[sv].TypeID, nd.B)
+					if found && fi < Vals[sv].B {
+						ValList[Vals[sv].A+fi] = rv
+					}
+				}
+			}
+		}
+	}
+}
+
+// evalConstExpr evaluates a standalone constant expression with full fuel budget.
+func evalConstExpr(pkgID u32, exprNode u32, iotaVal u32) (u32, bool) decreases(MaxCTDepth - ctRecDepth) {
+	var ct CTFrame
+	ct.fuel = ComptimeFuelBudget
+	ct.FileID = syntax.Nodes[exprNode].FileID
+	ct.callOff = syntax.Nodes[exprNode].Off
+	ct.iotaVal = iotaVal
+	ct.PkgID = pkgID
+	v := ct.evalExpr(exprNode)
+	if ct.failed || v == 0 {
+		return 0, false
+	}
+	return v, true
+}

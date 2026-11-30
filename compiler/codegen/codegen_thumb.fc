@@ -1,0 +1,2443 @@
+package codegen pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"finc/sema"
+)
+
+// Native ARMv6-M (Cortex-M0+ / RP2040) Thumb-16 Code Generator for FinCore.
+// Compiles monomorphized FinCore programs directly to bootable RP2040 Flash
+// images & Microsoft UF2 firmware — ZERO external C compiler, assembler, or linker!
+//
+// Frame ABI:
+//   Callee saves {r4, r5, r6, r7, lr} (20 bytes).
+//   r5 = SP right after push  -> incoming receiver/args/results at [r5 + 20 + abi.off]
+//   r7 = SP after sub #frame  -> all local vars & temps at [r7 + 0 .. frameBytes-1]
+//   r6 = closure environment pointer (0 for plain functions)
+//   Epilogue: `mov sp, r5; pop {r4, r5, r6, r7, pc}`.
+
+type ThFnGen struct {
+	monoIdx     u32
+	FuncSym     u32
+	LitNode     u32
+	isMain      bool
+	tpSyms      [16]u32
+	targs       [16]u32
+	nTP         u32
+
+	frameUsed   u32
+	abi         CallABI
+	RecvType    u32
+	params      [32]u32
+	nParams     u32
+	results     [16]u32
+	nResults    u32
+
+	// Variable offsets: varIsArg[i]==true -> [r5 + varOffs[i]]; false -> [r7 + varOffs[i]]
+	varSyms     [MaxFnVars]u32
+	varOffs     [MaxFnVars]u32
+	varIsArg    [MaxFnVars]bool
+	nVars       u32
+
+	// Captured outer variables inside closure env (r6)
+	capSyms     [64]u32
+	capOffs     [64]u32
+	nCaps       u32
+	envSaveOff  u32
+	hasEnvSave  bool
+
+	loops       [MaxFnLoops]LoopCtx
+	nLoops      u32
+	epilogueLbl u32
+}
+
+// Per-monoItem Thumb entry labels & Flash string literal table
+var thMonoLbl [MaxMonoItems]u32
+var thMonoEmitted [MaxMonoItems]bool
+
+var thGlobalAddr [types.MaxSyms]u32
+var thGlobalInit [types.MaxSyms]bool
+
+const MaxThumbStrs = 1024
+
+var thStrID [MaxThumbStrs]u32
+var thStrLbl [MaxThumbStrs]u32
+var thStrCount u32
+
+func thInternStr(strID u32) u32 {
+	for i := u32(0); i < thStrCount; i++ {
+		if thStrID[i] == strID {
+			return thStrLbl[i]
+		}
+	}
+	lbl := thNewLabel()
+	if usize(thStrCount) < MaxThumbStrs {
+		thStrID[thStrCount] = strID
+		thStrLbl[thStrCount] = lbl
+		thStrCount++
+	}
+	return lbl
+}
+
+func thGetMonoLbl(mi u32) u32 {
+	if usize(mi) >= MaxMonoItems {
+		return 0
+	}
+	if thMonoLbl[mi] == 0 {
+		thMonoLbl[mi] = thNewLabel()
+	}
+	return thMonoLbl[mi]
+}
+
+// ---------------------------------------------------------------------------
+// ThFnGen Variable & Type Helpers
+
+func (f *ThFnGen) subst(ty u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	if f.nTP == 0 || ty == 0 {
+		return ty
+	}
+	return types.SubstType(ty, f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)])
+}
+
+func (f *ThFnGen) typeOf(en u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	if en == 0 {
+		return 0
+	}
+	return f.subst(types.NodeType[en])
+}
+
+func (f *ThFnGen) symType(sym u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	if sym == 0 {
+		return 0
+	}
+	return f.subst(types.Syms[sym].TypeID)
+}
+
+func (f *ThFnGen) allocLocal(sz u64, al u64) u32 {
+	if sz == 0 {
+		sz = 4
+	}
+	if al < 4 {
+		al = 4
+	}
+	off := u32(types.AlignUp64Safe(u64(f.frameUsed), al))
+	f.frameUsed = off + u32(types.AlignUp64Safe(sz, 4))
+	return off
+}
+
+func (f *ThFnGen) findVar(sym u32) (u32, bool, bool) {
+	for i := u32(0); i < f.nVars; i++ {
+		if f.varSyms[i] == sym {
+			return f.varOffs[i], f.varIsArg[i], true
+		}
+	}
+	return 0, false, false
+}
+
+func (f *ThFnGen) setVar(sym u32, off u32, isArg bool) {
+	for i := u32(0); i < f.nVars; i++ {
+		if f.varSyms[i] == sym {
+			f.varOffs[i] = off
+			f.varIsArg[i] = isArg
+			return
+		}
+	}
+	if usize(f.nVars) < MaxFnVars {
+		f.varSyms[f.nVars] = sym
+		f.varOffs[f.nVars] = off
+		f.varIsArg[f.nVars] = isArg
+		f.nVars++
+	}
+}
+
+func (f *ThFnGen) ensureLocal(sym u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	if off, isArg, ok := f.findVar(sym); ok && !isArg {
+		return off
+	}
+	ty := f.symType(sym)
+	sz, al := types.LayoutOf(ty)
+	off := f.allocLocal(sz, al)
+	f.setVar(sym, off, false)
+	return off
+}
+
+func (f *ThFnGen) findCap(sym u32) (u32, bool) {
+	for i := u32(0); i < f.nCaps; i++ {
+		if f.capSyms[i] == sym {
+			return f.capOffs[i], true
+		}
+	}
+	return 0, false
+}
+
+// thBaseAddr loads `baseReg + off` into `rd` (baseReg is 5 or 7).
+func thBaseAddr(rd u8, baseReg u8, off u32) {
+	if off == 0 {
+		thMovReg(rd, baseReg)
+		return
+	}
+	if off <= 7 {
+		thAddImm3(rd, baseReg, u8(off))
+		return
+	}
+	if off <= 255 {
+		thMovReg(rd, baseReg)
+		thAddImm8(rd, u8(off))
+		return
+	}
+	thLoadU32(rd, off)
+	thAddReg(rd, rd, baseReg)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level memory copy / zero / scalar load & store on Cortex-M0+
+
+func thEmitZeroAddr(addrReg u8, sz u64) {
+	if sz == 0 {
+		return
+	}
+	if sz <= 16 && (sz&3) == 0 {
+		thMovImm(1, 0)
+		for p := u32(0); p < u32(sz); p += 4 {
+			thStr(1, addrReg, p)
+		}
+		return
+	}
+	if addrReg != 0 {
+		thMovReg(0, addrReg)
+	}
+	thMovImm(1, 0)
+	thLoadU32(2, u32(sz))
+	thBL(thLblMemset)
+}
+
+func thEmitZeroLocal(off u32, sz u64) {
+	if sz == 0 {
+		return
+	}
+	thAddrFrame(0, off)
+	thEmitZeroAddr(0, sz)
+}
+
+// Copy `sz` bytes from address in `srcReg` to local frame `dstOff` (clobbers r0-r3).
+func thEmitCopyRegToLocal(dstOff u32, srcReg u8, sz u64) {
+	if sz == 0 {
+		return
+	}
+	if srcReg != 1 {
+		thMovReg(1, srcReg)
+	}
+	thAddrFrame(0, dstOff)
+	if sz == 4 {
+		thLdr(2, 1, 0)
+		thStr(2, 0, 0)
+		return
+	}
+	if sz == 1 {
+		thLdrb(2, 1, 0)
+		thStrb(2, 0, 0)
+		return
+	}
+	if sz == 2 {
+		thLdrh(2, 1, 0)
+		thStrh(2, 0, 0)
+		return
+	}
+	if sz == 8 {
+		thLdr(2, 1, 0)
+		thStr(2, 0, 0)
+		thLdr(2, 1, 4)
+		thStr(2, 0, 4)
+		return
+	}
+	if sz == 12 {
+		thLdr(2, 1, 0)
+		thStr(2, 0, 0)
+		thLdr(2, 1, 4)
+		thStr(2, 0, 4)
+		thLdr(2, 1, 8)
+		thStr(2, 0, 8)
+		return
+	}
+	thLoadU32(2, u32(sz))
+	thBL(thLblMemcpy)
+}
+
+// Copy `sz` bytes from local `srcOff` to address in `dstReg` (clobbers r0-r3).
+func thEmitCopyLocalToReg(dstReg u8, srcOff u32, sz u64) {
+	if sz == 0 {
+		return
+	}
+	if dstReg != 0 {
+		thMovReg(0, dstReg)
+	}
+	thAddrFrame(1, srcOff)
+	if sz == 4 {
+		thLdr(2, 1, 0)
+		thStr(2, 0, 0)
+		return
+	}
+	if sz == 1 {
+		thLdrb(2, 1, 0)
+		thStrb(2, 0, 0)
+		return
+	}
+	if sz == 2 {
+		thLdrh(2, 1, 0)
+		thStrh(2, 0, 0)
+		return
+	}
+	if sz == 8 {
+		thLdr(2, 1, 0)
+		thStr(2, 0, 0)
+		thLdr(2, 1, 4)
+		thStr(2, 0, 4)
+		return
+	}
+	if sz == 12 {
+		thLdr(2, 1, 0)
+		thStr(2, 0, 0)
+		thLdr(2, 1, 4)
+		thStr(2, 0, 4)
+		thLdr(2, 1, 8)
+		thStr(2, 0, 8)
+		return
+	}
+	thLoadU32(2, u32(sz))
+	thBL(thLblMemcpy)
+}
+
+func thEmitCopyLocal(dstOff u32, srcOff u32, sz u64) {
+	if sz == 0 || dstOff == srcOff {
+		return
+	}
+	thAddrFrame(0, dstOff)
+	thEmitCopyLocalToReg(0, srcOff, sz)
+}
+
+// Load scalar of type `ty` from `[addrReg]` into `r0` (zero/sign extended to 32-bit; for 64-bit loads low word in r0, high word in r1).
+func thLoadScalarFromReg(addrReg u8, ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sz, _ := types.LayoutOf(ty)
+	signed := types.IsSignedInt(ty)
+	if sz == 1 {
+		thLdrb(0, addrReg, 0)
+		if signed {
+			thSxtb(0, 0)
+		}
+		return
+	}
+	if sz == 2 {
+		thLdrh(0, addrReg, 0)
+		if signed {
+			thSxth(0, 0)
+		}
+		return
+	}
+	if sz == 8 {
+		if addrReg == 0 {
+			thMovReg(2, 0)
+			thLdr(0, 2, 0)
+			thLdr(1, 2, 4)
+		} else {
+			thLdr(0, addrReg, 0)
+			thLdr(1, addrReg, 4)
+		}
+		return
+	}
+	thLdr(0, addrReg, 0)
+}
+
+// Store scalar in `r0` (and `r1` for 64-bit) to `[addrReg]`.
+func thStoreScalarToReg(addrReg u8, ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sz, _ := types.LayoutOf(ty)
+	if sz == 1 {
+		thStrb(0, addrReg, 0)
+		return
+	}
+	if sz == 2 {
+		thStrh(0, addrReg, 0)
+		return
+	}
+	if sz == 8 {
+		thStr(0, addrReg, 0)
+		thStr(1, addrReg, 4)
+		return
+	}
+	thStr(0, addrReg, 0)
+}
+
+func thLoadScalarLocal(off u32, ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sz, _ := types.LayoutOf(ty)
+	if sz == 4 && off <= 124 && (off&3) == 0 {
+		thLdr(0, 7, off)
+		return
+	}
+	thAddrFrame(2, off)
+	thLoadScalarFromReg(2, ty)
+}
+
+func thStoreScalarLocal(off u32, ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sz, _ := types.LayoutOf(ty)
+	if sz == 4 && off <= 124 && (off&3) == 0 {
+		thStr(0, 7, off)
+		return
+	}
+	thAddrFrame(2, off)
+	thStoreScalarToReg(2, ty)
+}
+
+func thMaskScalar(ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sz, _ := types.LayoutOf(ty)
+	signed := types.IsSignedInt(ty)
+	if sz == 1 {
+		if signed {
+			thSxtb(0, 0)
+		} else {
+			thUxtb(0, 0)
+		}
+	} else if sz == 2 {
+		if signed {
+			thSxth(0, 0)
+		} else {
+			thUxth(0, 0)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Address & Expression Codegen
+
+func (f *ThFnGen) emitSymAddr(sym u32) {
+	if off, isArg, ok := f.findVar(sym); ok {
+		if isArg {
+			thBaseAddr(0, 5, off)
+		} else {
+			thBaseAddr(0, 7, off)
+		}
+		return
+	}
+	if coff, ok := f.findCap(sym); ok {
+		thLoadFrame32(2, f.envSaveOff)
+		if coff <= 124 {
+			thLdr(0, 2, coff)
+		} else {
+			thLoadU32(3, coff)
+			thLdrReg(0, 2, 3)
+		}
+		return
+	}
+	// Global variable in SRAM
+	thLoadU32(0, thGlobalAddr[sym])
+}
+
+func (f *ThFnGen) emitAddr(en u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKIdent {
+		f.emitSymAddr(types.NodeSym[en])
+		return
+	}
+	if n.Kind == syntax.NKSelector {
+		if types.NodeSym[en] != 0 && types.Syms[types.NodeSym[en]].Kind == types.SymVar {
+			thLoadU32(0, thGlobalAddr[types.NodeSym[en]])
+			return
+		}
+		xt := f.typeOf(n.A)
+		if (types.NodeFlags[en] & types.NFIndirect) != 0 {
+			f.emitScalar(n.A, xt)
+			stTy := types.Types[types.Under(xt)].A
+			foff := u32(types.StructFieldOffset(stTy, types.NodeSelIdx[en]))
+			if foff > 0 {
+				thLoadU32(1, foff)
+				thAddReg(0, 0, 1)
+			}
+			return
+		}
+		f.emitAddr(n.A)
+		foff := u32(types.StructFieldOffset(xt, types.NodeSelIdx[en]))
+		if foff > 0 {
+			thLoadU32(1, foff)
+			thAddReg(0, 0, 1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKIndex {
+		xt := f.typeOf(n.A)
+		idxOff := f.allocLocal(4, 4)
+		idxExpr := syntax.ListPool[n.B]
+		f.emitScalar(idxExpr, f.typeOf(idxExpr))
+		thStoreFrame32(0, idxOff, 2)
+		u := types.Under(xt)
+		if types.Types[u].Kind == types.TKindArray {
+			f.emitAddr(n.A)
+			thLoadFrame32(1, idxOff)
+			if (types.NodeFlags[en] & types.NFBoundsProven) == 0 {
+				thLoadU32(2, u32(types.Types[u].LenVal))
+				thCmpReg(1, 2)
+				thBcc(ThCondCS, thLblPanic)
+			}
+			es, ea := types.LayoutOf(types.Types[u].A)
+			stride := u32(types.AlignUp64Safe(es, ea))
+			if stride != 1 {
+				thLoadU32(2, stride)
+				thMul(1, 2)
+			}
+			thAddReg(0, 0, 1)
+			return
+		}
+		if types.Types[u].Kind == types.TKindPtr && types.Types[types.Under(types.Types[u].A)].Kind == types.TKindArray {
+			au := types.Under(types.Types[u].A)
+			f.emitScalar(n.A, xt)
+			thLoadFrame32(1, idxOff)
+			if (types.NodeFlags[en] & types.NFBoundsProven) == 0 {
+				thLoadU32(2, u32(types.Types[au].LenVal))
+				thCmpReg(1, 2)
+				thBcc(ThCondCS, thLblPanic)
+			}
+			es, ea := types.LayoutOf(types.Types[au].A)
+			stride := u32(types.AlignUp64Safe(es, ea))
+			if stride != 1 {
+				thLoadU32(2, stride)
+				thMul(1, 2)
+			}
+			thAddReg(0, 0, 1)
+			return
+		}
+		if types.Types[u].Kind == types.TKindSlice {
+			slOff := f.allocLocal(12, 4)
+			f.emitExprTo(n.A, slOff, xt)
+			thLoadFrame32(1, idxOff)
+			if (types.NodeFlags[en] & types.NFBoundsProven) == 0 {
+				thLoadFrame32(2, slOff+4)
+				thCmpReg(1, 2)
+				thBcc(ThCondCS, thLblPanic)
+			}
+			es, ea := types.LayoutOf(types.Types[u].A)
+			stride := u32(types.AlignUp64Safe(es, ea))
+			if stride != 1 {
+				thLoadU32(2, stride)
+				thMul(1, 2)
+			}
+			thLoadFrame32(0, slOff)
+			thAddReg(0, 0, 1)
+			return
+		}
+		return
+	}
+	if n.Kind == syntax.NKUnary && n.Op == syntax.TKMul {
+		f.emitScalar(n.A, f.typeOf(n.A))
+		return
+	}
+}
+
+func (f *ThFnGen) emitScalar(en u32, ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if ty == 0 {
+		ty = f.typeOf(en)
+	}
+	sz, al := types.LayoutOf(ty)
+	tmp := f.allocLocal(sz, al)
+	f.emitExprTo(en, tmp, ty)
+	thLoadScalarLocal(tmp, ty)
+}
+
+func (f *ThFnGen) emitConstVal(vid u32, dstOff u32, ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sz, _ := types.LayoutOf(ty)
+	if sz == 0 {
+		return
+	}
+	u := types.Under(ty)
+	if u == types.TYBool || u == types.TYUntypedBool {
+		if sema.Vals[vid].A != 0 {
+			thMovImm(0, 1)
+		} else {
+			thMovImm(0, 0)
+		}
+		thStoreScalarLocal(dstOff, types.TYBool)
+		return
+	}
+	if u == types.TYString || u == types.TYUntypedStr {
+		sid := sema.Vals[vid].A
+		sb := pool.StrSlice(sid)
+		if len(sb) == 0 {
+			thEmitZeroLocal(dstOff, 8)
+			return
+		}
+		lbl := thInternStr(sid)
+		thLoadLabelAddr(0, lbl, false)
+		thStoreFrame32(0, dstOff, 2)
+		thLoadU32(0, u32(len(sb)))
+		thStoreFrame32(0, dstOff+4, 2)
+		return
+	}
+	if sema.Vals[vid].Kind == sema.VKInt {
+		v := sema.Vals[vid].U64Val
+		if sz == 8 {
+			thLoadU32(0, u32(v&0xFFFFFFFF))
+			thStoreFrame32(0, dstOff, 2)
+			thLoadU32(0, u32(v>>32))
+			thStoreFrame32(0, dstOff+4, 2)
+		} else {
+			thLoadU32(0, u32(v&0xFFFFFFFF))
+			thStoreScalarLocal(dstOff, ty)
+		}
+		return
+	}
+	t := types.Types[u]
+	if t.Kind == types.TKindEnum && sema.Vals[vid].Kind == sema.VKEnum {
+		tagSize, totalSize, _ := types.EnumLayout(u)
+		thEmitZeroLocal(dstOff, totalSize)
+		vidx := sema.Vals[vid].A
+		thLoadU32(0, vidx)
+		thAddrFrame(2, dstOff)
+		if tagSize == 1 {
+			thStrb(0, 2, 0)
+		} else if tagSize == 2 {
+			thStrh(0, 2, 0)
+		} else {
+			thStr(0, 2, 0)
+		}
+		vr := types.Variants[t.A+vidx]
+		_lim_pi := vr.PayCount
+		if sema.Vals[vid].C < _lim_pi {
+			_lim_pi = sema.Vals[vid].C
+		}
+		for pi := u32(0); pi < _lim_pi; pi++ {
+			po := u32(types.EnumPayloadOffset(u, vidx, pi))
+			f.emitConstVal(sema.ValList[sema.Vals[vid].B+pi], dstOff+po, types.TypeList[vr.PayStart+pi])
+		}
+		return
+	}
+	if t.Kind == types.TKindStruct && sema.Vals[vid].Kind == sema.VKStruct {
+		thEmitZeroLocal(dstOff, sz)
+		_lim_i := t.B
+		if sema.Vals[vid].B < _lim_i {
+			_lim_i = sema.Vals[vid].B
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			foff := u32(types.StructFieldOffset(u, i))
+			f.emitConstVal(sema.ValList[sema.Vals[vid].A+i], dstOff+foff, types.Fields[t.A+i].TypeID)
+		}
+		return
+	}
+	if t.Kind == types.TKindArray && sema.Vals[vid].Kind == sema.VKArray {
+		thEmitZeroLocal(dstOff, sz)
+		es, ea := types.LayoutOf(t.A)
+		stride := u32(types.AlignUp64Safe(es, ea))
+		for i := u32(0); u64(i) < t.LenVal; i++ {
+			if !(i < sema.Vals[vid].B) {
+				break
+			}
+			f.emitConstVal(sema.ValList[sema.Vals[vid].A+i], dstOff+i*stride, t.A)
+		}
+		return
+	}
+	thEmitZeroLocal(dstOff, sz)
+}
+
+func (f *ThFnGen) emitExprTo(en u32, dstOff u32, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if en == 0 {
+		return
+	}
+	if wantTy == 0 {
+		wantTy = f.typeOf(en)
+	}
+	if (types.NodeFlags[en] & types.NFImplicitBytes) != 0 {
+		vid := types.NodeVal[en]
+		if vid != 0 && sema.Vals[vid].Kind == sema.VKStr {
+			sid := sema.Vals[vid].A
+			sb := pool.StrSlice(sid)
+			if len(sb) == 0 {
+				thEmitZeroLocal(dstOff, 12)
+				return
+			}
+			lbl := thInternStr(sid)
+			thLoadLabelAddr(0, lbl, false)
+			thStoreFrame32(0, dstOff, 2)
+			thLoadU32(0, u32(len(sb)))
+			thStoreFrame32(0, dstOff+4, 2)
+			thStoreFrame32(0, dstOff+8, 2)
+			return
+		}
+	}
+	if types.NodeVal[en] != 0 {
+		isConstTP := syntax.Nodes[en].Kind == syntax.NKIdent && types.NodeSym[en] != 0 && types.Syms[types.NodeSym[en]].Kind == types.SymTypeParam
+		if !isConstTP {
+			f.emitConstVal(types.NodeVal[en], dstOff, wantTy)
+			return
+		}
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKNilLit {
+		sz, _ := types.LayoutOf(wantTy)
+		thEmitZeroLocal(dstOff, sz)
+		return
+	}
+	if n.Kind == syntax.NKIdent {
+		sym := types.NodeSym[en]
+		if types.Syms[sym].Kind == types.SymTypeParam {
+			for i := u32(0); i < f.nTP; i++ {
+				if f.tpSyms[i] == sym && types.Types[f.targs[i]].Kind == types.TKindConstArg {
+					thLoadU32(0, u32(types.Types[f.targs[i]].LenVal))
+					thStoreScalarLocal(dstOff, wantTy)
+					return
+				}
+			}
+			return
+		}
+		if types.Syms[sym].Kind == types.SymFunc {
+			var empty [0]u32
+			mi := requestFunc(sym, empty[:])
+			lbl := thGetMonoLbl(mi)
+			thLoadLabelAddr(0, lbl, true)
+			thStoreFrame32(0, dstOff, 2)
+			thMovImm(0, 0)
+			thStoreFrame32(0, dstOff+4, 2)
+			return
+		}
+		f.emitAddr(en)
+		sz, _ := types.LayoutOf(wantTy)
+		thEmitCopyRegToLocal(dstOff, 0, sz)
+		return
+	}
+	if n.Kind == syntax.NKUnary {
+		f.emitUnary(en, dstOff, wantTy)
+		return
+	}
+	if n.Kind == syntax.NKBinary {
+		f.emitBinary(en, dstOff, wantTy)
+		return
+	}
+	if n.Kind == syntax.NKSelector {
+		if types.NodeSym[en] != 0 && types.Syms[types.NodeSym[en]].Kind == types.SymFunc {
+			var empty [0]u32
+			mi := requestFunc(types.NodeSym[en], empty[:])
+			lbl := thGetMonoLbl(mi)
+			thLoadLabelAddr(0, lbl, true)
+			thStoreFrame32(0, dstOff, 2)
+			thMovImm(0, 0)
+			thStoreFrame32(0, dstOff+4, 2)
+			return
+		}
+		if (types.NodeFlags[en] & types.NFVariantSel) != 0 {
+			eu := types.Under(wantTy)
+			tagSize, totalSize, _ := types.EnumLayout(eu)
+			thEmitZeroLocal(dstOff, totalSize)
+			vidx := types.NodeSelIdx[en]
+			thLoadU32(0, vidx)
+			thAddrFrame(2, dstOff)
+			if tagSize == 1 {
+				thStrb(0, 2, 0)
+			} else if tagSize == 2 {
+				thStrh(0, 2, 0)
+			} else {
+				thStr(0, 2, 0)
+			}
+			return
+		}
+		xt := f.typeOf(n.A)
+		sz, _ := types.LayoutOf(wantTy)
+		if (types.NodeFlags[en] & types.NFIndirect) != 0 {
+			f.emitScalar(n.A, xt)
+			stTy := types.Types[types.Under(xt)].A
+			foff := u32(types.StructFieldOffset(stTy, types.NodeSelIdx[en]))
+			if foff > 0 {
+				thLoadU32(1, foff)
+				thAddReg(0, 0, 1)
+			}
+			thEmitCopyRegToLocal(dstOff, 0, sz)
+			return
+		}
+		if (types.NodeFlags[n.A] & types.NFAddressable) != 0 {
+			f.emitAddr(n.A)
+			foff := u32(types.StructFieldOffset(xt, types.NodeSelIdx[en]))
+			if foff > 0 {
+				thLoadU32(1, foff)
+				thAddReg(0, 0, 1)
+			}
+			thEmitCopyRegToLocal(dstOff, 0, sz)
+			return
+		}
+		xsz, xal := types.LayoutOf(xt)
+		tmp := f.allocLocal(xsz, xal)
+		f.emitExprTo(n.A, tmp, xt)
+		foff := u32(types.StructFieldOffset(xt, types.NodeSelIdx[en]))
+		thEmitCopyLocal(dstOff, tmp+foff, sz)
+		return
+	}
+	if n.Kind == syntax.NKIndex {
+		if (types.NodeFlags[en] & types.NFGenericInst) != 0 {
+			var targs [16]u32
+			_lim_i := types.NodeInstCount[en]
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				targs[i] = f.subst(types.TypeList[types.NodeInstStart[en]+i])
+			}
+			mi := requestFunc(types.NodeSym[en], targs[:usize(types.NodeInstCount[en])])
+			lbl := thGetMonoLbl(mi)
+			thLoadLabelAddr(0, lbl, true)
+			thStoreFrame32(0, dstOff, 2)
+			thMovImm(0, 0)
+			thStoreFrame32(0, dstOff+4, 2)
+			return
+		}
+		xt := f.typeOf(n.A)
+		if types.IsStringType(xt) {
+			strOff := f.allocLocal(8, 4)
+			f.emitExprTo(n.A, strOff, xt)
+			idxExpr := syntax.ListPool[n.B]
+			f.emitScalar(idxExpr, f.typeOf(idxExpr))
+			if (types.NodeFlags[en] & types.NFBoundsProven) == 0 {
+				thLoadFrame32(1, strOff+4)
+				thCmpReg(0, 1)
+				thBcc(ThCondCS, thLblPanic)
+			}
+			thLoadFrame32(1, strOff)
+			thLdrbReg(0, 1, 0)
+			thStoreScalarLocal(dstOff, types.TYU8)
+			return
+		}
+		f.emitAddr(en)
+		sz, _ := types.LayoutOf(wantTy)
+		thEmitCopyRegToLocal(dstOff, 0, sz)
+		return
+	}
+	if n.Kind == syntax.NKSlice {
+		f.emitSliceExpr(en, dstOff)
+		return
+	}
+	if n.Kind == syntax.NKStructLit {
+		stTy := types.Under(wantTy)
+		sz, _ := types.LayoutOf(stTy)
+		thEmitZeroLocal(dstOff, sz)
+		for i := u32(0); i < n.C; i++ {
+			fi := syntax.Nodes[syntax.ListPool[n.B+i]]
+			idx, fty, ok := types.FindStructField(stTy, fi.A)
+			if ok {
+				foff := u32(types.StructFieldOffset(stTy, idx))
+				f.emitExprTo(fi.B, dstOff+foff, fty)
+			}
+		}
+		return
+	}
+	if n.Kind == syntax.NKArrayLit {
+		au := types.Under(wantTy)
+		sz, _ := types.LayoutOf(au)
+		thEmitZeroLocal(dstOff, sz)
+		elemTy := types.Types[au].A
+		es, ea := types.LayoutOf(elemTy)
+		stride := u32(types.AlignUp64Safe(es, ea))
+		for i := u32(0); i < n.C; i++ {
+			f.emitExprTo(syntax.ListPool[n.B+i], dstOff+i*stride, elemTy)
+		}
+		return
+	}
+	if n.Kind == syntax.NKCall {
+		var dsts [1]u32
+		var dts [1]u32
+		dsts[0] = dstOff
+		dts[0] = wantTy
+		f.emitMultiCallTo(en, dsts[:], dts[:], true)
+		return
+	}
+	if n.Kind == syntax.NKTry {
+		f.emitTryTo(en, dstOff, wantTy, false)
+		return
+	}
+	if n.Kind == syntax.NKMatchExpr {
+		f.emitMatch(en, true, dstOff, wantTy)
+		return
+	}
+	if n.Kind == syntax.NKFuncLit {
+		f.emitFuncLit(en, dstOff)
+		return
+	}
+}
+
+func (f *ThFnGen) emitUnary(en u32, dstOff u32, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	if n.Op == syntax.TKAnd {
+		f.emitAddr(n.A)
+		thStoreFrame32(0, dstOff, 2)
+		return
+	}
+	if n.Op == syntax.TKMul {
+		f.emitScalar(n.A, f.typeOf(n.A))
+		sz, _ := types.LayoutOf(wantTy)
+		thEmitCopyRegToLocal(dstOff, 0, sz)
+		return
+	}
+	f.emitScalar(n.A, wantTy)
+	if n.Op == syntax.TKSub {
+		thNeg(0, 0)
+		thMaskScalar(wantTy)
+	} else if n.Op == syntax.TKNot {
+		thMovImm(1, 1)
+		thEor(0, 1)
+	} else if n.Op == syntax.TKXor {
+		thMvn(0, 0)
+		thMaskScalar(wantTy)
+	}
+	thStoreScalarLocal(dstOff, wantTy)
+}
+
+func (f *ThFnGen) emitIntBinOpRegs(op u8, ty u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	// Input: r0 = lhs, r1 = rhs -> Output: r0 = result
+	signed := types.IsSignedInt(ty)
+	if op == syntax.TKAdd {
+		thAddReg(0, 0, 1)
+	} else if op == syntax.TKSub {
+		thSubReg(0, 0, 1)
+	} else if op == syntax.TKMul {
+		thMul(0, 1)
+	} else if op == syntax.TKQuo || op == syntax.TKRem {
+		if signed {
+			thBL(thLblSdivmod)
+		} else {
+			thBL(thLblUdivmod)
+		}
+		if op == syntax.TKRem {
+			thMovReg(0, 1)
+		}
+	} else if op == syntax.TKAnd {
+		thAnd(0, 1)
+	} else if op == syntax.TKOr {
+		thOrr(0, 1)
+	} else if op == syntax.TKXor {
+		thEor(0, 1)
+	} else if op == syntax.TKShl {
+		thLslReg(0, 1)
+	} else if op == syntax.TKShr {
+		if signed {
+			thAsrReg(0, 1)
+		} else {
+			thLsrReg(0, 1)
+		}
+	}
+	thMaskScalar(ty)
+}
+
+func (f *ThFnGen) emitBinary(en u32, dstOff u32, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	op := n.Op
+	if op == syntax.TKLAnd {
+		fls := thNewLabel()
+		done := thNewLabel()
+		f.emitScalar(n.A, types.TYBool)
+		thCmpImm(0, 0)
+		thBcc(ThCondEQ, fls)
+		f.emitScalar(n.B, types.TYBool)
+		thStoreScalarLocal(dstOff, types.TYBool)
+		thB(done)
+		thBindLabel(fls)
+		thMovImm(0, 0)
+		thStoreScalarLocal(dstOff, types.TYBool)
+		thBindLabel(done)
+		return
+	}
+	if op == syntax.TKLOr {
+		tru := thNewLabel()
+		done := thNewLabel()
+		f.emitScalar(n.A, types.TYBool)
+		thCmpImm(0, 0)
+		thBcc(ThCondNE, tru)
+		f.emitScalar(n.B, types.TYBool)
+		thStoreScalarLocal(dstOff, types.TYBool)
+		thB(done)
+		thBindLabel(tru)
+		thMovImm(0, 1)
+		thStoreScalarLocal(dstOff, types.TYBool)
+		thBindLabel(done)
+		return
+	}
+	if op == syntax.TKEql || op == syntax.TKNeq {
+		lt := f.typeOf(n.A)
+		rt := f.typeOf(n.B)
+		cmpTy := lt
+		if cmpTy == 0 || cmpTy == types.TYUntypedNil || types.IsUntyped(cmpTy) {
+			cmpTy = rt
+		}
+		if cmpTy == 0 || types.IsUntyped(cmpTy) {
+			cmpTy = types.DefaultType(cmpTy)
+		}
+		sz, al := types.LayoutOf(cmpTy)
+		lOff := f.allocLocal(sz, al)
+		rOff := f.allocLocal(sz, al)
+		f.emitExprTo(n.A, lOff, cmpTy)
+		f.emitExprTo(n.B, rOff, cmpTy)
+		if types.IsScalarType(cmpTy) && sz <= 4 {
+			thLoadScalarLocal(lOff, cmpTy)
+			thMovReg(4, 0)
+			thLoadScalarLocal(rOff, cmpTy)
+			thCmpReg(4, 0)
+			tLbl := thNewLabel()
+			dLbl := thNewLabel()
+			if op == syntax.TKEql {
+				thBccShort(ThCondEQ, tLbl)
+			} else {
+				thBccShort(ThCondNE, tLbl)
+			}
+			thMovImm(0, 0)
+			thB(dLbl)
+			thBindLabel(tLbl)
+			thMovImm(0, 1)
+			thBindLabel(dLbl)
+			thStoreScalarLocal(dstOff, types.TYBool)
+			return
+		}
+		// Byte-wise structural equality for larger types (64-bit / structs / enums)
+		thAddrFrame(0, lOff)
+		thAddrFrame(1, rOff)
+		thLoadU32(2, u32(sz))
+		lp := thNewLabel()
+		neq := thNewLabel()
+		eq := thNewLabel()
+		dn := thNewLabel()
+		thBindLabel(lp)
+		thCmpImm(2, 0)
+		thBccShort(ThCondEQ, eq)
+		thLdrb(3, 0, 0)
+		thLdrb(4, 1, 0)
+		thCmpReg(3, 4)
+		thBccShort(ThCondNE, neq)
+		thAddImm3(0, 0, 1)
+		thAddImm3(1, 1, 1)
+		thSubImm3(2, 2, 1)
+		thB(lp)
+		thBindLabel(eq)
+		if op == syntax.TKEql {
+			thMovImm(0, 1)
+		} else {
+			thMovImm(0, 0)
+		}
+		thB(dn)
+		thBindLabel(neq)
+		if op == syntax.TKEql {
+			thMovImm(0, 0)
+		} else {
+			thMovImm(0, 1)
+		}
+		thBindLabel(dn)
+		thStoreScalarLocal(dstOff, types.TYBool)
+		return
+	}
+	if op == syntax.TKLss || op == syntax.TKLeq || op == syntax.TKGtr || op == syntax.TKGeq {
+		lt := f.typeOf(n.A)
+		rt := f.typeOf(n.B)
+		cmpTy := lt
+		if types.IsUntyped(cmpTy) {
+			cmpTy = rt
+		}
+		if types.IsUntyped(cmpTy) {
+			cmpTy = types.DefaultType(cmpTy)
+		}
+		lOff := f.allocLocal(4, 4)
+		f.emitScalar(n.A, cmpTy)
+		thStoreFrame32(0, lOff, 2)
+		f.emitScalar(n.B, cmpTy)
+		thLoadFrame32(1, lOff)
+		thCmpReg(1, 0)
+		signed := types.IsSignedInt(cmpTy)
+		var cond u8 = ThCondCC
+		if op == syntax.TKLss {
+			if signed {
+				cond = ThCondLT
+			} else {
+				cond = ThCondCC
+			}
+		} else if op == syntax.TKLeq {
+			if signed {
+				cond = ThCondLE
+			} else {
+				cond = ThCondLS
+			}
+		} else if op == syntax.TKGtr {
+			if signed {
+				cond = ThCondGT
+			} else {
+				cond = ThCondHI
+			}
+		} else {
+			if signed {
+				cond = ThCondGE
+			} else {
+				cond = ThCondCS
+			}
+		}
+		tLbl := thNewLabel()
+		dLbl := thNewLabel()
+		thBccShort(cond, tLbl)
+		thMovImm(0, 0)
+		thB(dLbl)
+		thBindLabel(tLbl)
+		thMovImm(0, 1)
+		thBindLabel(dLbl)
+		thStoreScalarLocal(dstOff, types.TYBool)
+		return
+	}
+	// Arithmetic / bitwise / shift
+	lOff := f.allocLocal(8, 4)
+	sz, _ := types.LayoutOf(wantTy)
+	f.emitScalar(n.A, wantTy)
+	thStoreFrame32(0, lOff, 2)
+	if sz == 8 {
+		thStoreFrame32(1, lOff+4, 2)
+	}
+	if op == syntax.TKShl || op == syntax.TKShr {
+		f.emitScalar(n.B, f.typeOf(n.B))
+	} else {
+		f.emitScalar(n.B, wantTy)
+	}
+	if sz == 8 && (op == syntax.TKAdd || op == syntax.TKSub) {
+		// 64-bit add/sub on Cortex-M0+ using ADDS+ADC / SUBS+SBC!
+		thMovReg(2, 0) // r2 = rhs.lo
+		thMovReg(3, 1) // r3 = rhs.hi
+		thLoadFrame32(0, lOff)
+		thLoadFrame32(1, lOff+4)
+		if op == syntax.TKAdd {
+			thAddReg(0, 0, 2)
+			thAdc(1, 3)
+		} else {
+			thSubReg(0, 0, 2)
+			thSbc(1, 3)
+		}
+		thStoreFrame32(0, dstOff, 2)
+		thStoreFrame32(1, dstOff+4, 2)
+		return
+	}
+	thMovReg(1, 0)
+	thLoadFrame32(0, lOff)
+	f.emitIntBinOpRegs(op, wantTy)
+	thStoreScalarLocal(dstOff, wantTy)
+}
+
+func (f *ThFnGen) emitSliceExpr(en u32, dstOff u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	xt := f.typeOf(n.A)
+	u := types.Under(xt)
+	baseOff := f.allocLocal(4, 4)
+	lenOff := f.allocLocal(4, 4)
+	capOff := f.allocLocal(4, 4)
+	var stride u32 = 1
+	if types.Types[u].Kind == types.TKindArray {
+		f.emitAddr(n.A)
+		thStoreFrame32(0, baseOff, 2)
+		thLoadU32(0, u32(types.Types[u].LenVal))
+		thStoreFrame32(0, lenOff, 2)
+		thStoreFrame32(0, capOff, 2)
+		es, ea := types.LayoutOf(types.Types[u].A)
+		stride = u32(types.AlignUp64Safe(es, ea))
+	} else if types.Types[u].Kind == types.TKindSlice {
+		sl := f.allocLocal(12, 4)
+		f.emitExprTo(n.A, sl, xt)
+		thLoadFrame32(0, sl)
+		thStoreFrame32(0, baseOff, 2)
+		thLoadFrame32(0, sl+4)
+		thStoreFrame32(0, lenOff, 2)
+		thLoadFrame32(0, sl+8)
+		thStoreFrame32(0, capOff, 2)
+		es, ea := types.LayoutOf(types.Types[u].A)
+		stride = u32(types.AlignUp64Safe(es, ea))
+	} else if types.IsStringType(xt) {
+		sl := f.allocLocal(8, 4)
+		f.emitExprTo(n.A, sl, xt)
+		thLoadFrame32(0, sl)
+		thStoreFrame32(0, baseOff, 2)
+		thLoadFrame32(0, sl+4)
+		thStoreFrame32(0, lenOff, 2)
+		thStoreFrame32(0, capOff, 2)
+	}
+	loOff := f.allocLocal(4, 4)
+	hiOff := f.allocLocal(4, 4)
+	if n.B != 0 {
+		f.emitScalar(n.B, types.TYUsize)
+		thStoreFrame32(0, loOff, 2)
+	} else {
+		thMovImm(0, 0)
+		thStoreFrame32(0, loOff, 2)
+	}
+	if n.C != 0 {
+		f.emitScalar(n.C, types.TYUsize)
+		thStoreFrame32(0, hiOff, 2)
+	} else {
+		thLoadFrame32(0, lenOff)
+		thStoreFrame32(0, hiOff, 2)
+	}
+	// Bounds checks: lo <= hi <= cap
+	thLoadFrame32(0, loOff)
+	thLoadFrame32(1, hiOff)
+	thLoadFrame32(2, capOff)
+	thCmpReg(0, 1)
+	thBcc(ThCondHI, thLblPanic)
+	thCmpReg(1, 2)
+	thBcc(ThCondHI, thLblPanic)
+	// newPtr = base + lo * stride; newLen = hi - lo; newCap = cap - lo
+	thMovReg(3, 0)
+	if stride != 1 {
+		thLoadU32(4, stride)
+		thMul(3, 4)
+	}
+	thLoadFrame32(4, baseOff)
+	thAddReg(3, 3, 4)
+	thSubReg(1, 1, 0)
+	thSubReg(2, 2, 0)
+	thStoreFrame32(3, dstOff, 4)
+	thStoreFrame32(1, dstOff+4, 4)
+	if !types.IsStringType(xt) {
+		thStoreFrame32(2, dstOff+8, 4)
+	}
+}
+
+func (f *ThFnGen) emitFuncLit(en u32, dstOff u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	mi := requestLit(en, f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)])
+	lbl := thGetMonoLbl(mi)
+	thLoadLabelAddr(0, lbl, true)
+	thStoreFrame32(0, dstOff, 2)
+	cc := types.LitCapCount[en]
+	if cc == 0 {
+		thMovImm(0, 0)
+		thStoreFrame32(0, dstOff+4, 2)
+		return
+	}
+	envOff := f.allocLocal(u64(cc)*4, 4)
+	cs := types.LitCapStart[en]
+	for i := u32(0); i < cc; i++ {
+		f.emitSymAddr(types.CapPool[cs+i])
+		thStoreFrame32(0, envOff+i*4, 2)
+	}
+	thAddrFrame(0, envOff)
+	thStoreFrame32(0, dstOff+4, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Calls, Builtins, Variants, and Try (?)
+
+func (f *ThFnGen) emitMultiCallTo(en u32, dsts []u32, dts []u32, hasDsts bool) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if syntax.Nodes[en].Kind == syntax.NKTry {
+		var d0 u32 = 0
+		var dt0 u32 = 0
+		if hasDsts && len(dsts) > 0 {
+			d0 = dsts[0]
+			dt0 = dts[0]
+		}
+		f.emitTryTo(en, d0, dt0, !hasDsts)
+		return
+	}
+	if types.NodeCall[en] == 0 {
+		return
+	}
+	ci := types.Calls[types.NodeCall[en]]
+	n := syntax.Nodes[en]
+	if ci.Kind == types.CKConv {
+		src := syntax.ListPool[n.B]
+		target := f.subst(ci.ConvType)
+		if !hasDsts || len(dsts) == 0 {
+			return
+		}
+		if types.IsStringType(target) {
+			f.emitExprTo(src, dsts[0], target)
+			return
+		}
+		f.emitScalar(src, f.typeOf(src))
+		thMaskScalar(target)
+		thStoreScalarLocal(dsts[0], target)
+		return
+	}
+	if ci.Kind == types.CKVariant {
+		if !hasDsts || len(dsts) == 0 {
+			return
+		}
+		eu := types.Under(f.subst(ci.VarType))
+		tagSize, totalSize, _ := types.EnumLayout(eu)
+		thEmitZeroLocal(dsts[0], totalSize)
+		thLoadU32(0, ci.VarIdx)
+		thAddrFrame(2, dsts[0])
+		if tagSize == 1 {
+			thStrb(0, 2, 0)
+		} else if tagSize == 2 {
+			thStrh(0, 2, 0)
+		} else {
+			thStr(0, 2, 0)
+		}
+		vr := types.Variants[types.Types[eu].A+ci.VarIdx]
+		_lim_i := vr.PayCount
+		if n.C < _lim_i {
+			_lim_i = n.C
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			po := u32(types.EnumPayloadOffset(eu, ci.VarIdx, i))
+			f.emitExprTo(syntax.ListPool[n.B+i], dsts[0]+po, types.TypeList[vr.PayStart+i])
+		}
+		return
+	}
+	if ci.Kind == types.CKBuiltin {
+		f.emitBuiltinCall(en, ci, dsts, hasDsts)
+		return
+	}
+	if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKValue {
+		f.emitUserCall(en, ci, dsts, hasDsts)
+		return
+	}
+}
+
+func (f *ThFnGen) emitBuiltinCall(en u32, ci types.CallInfo, dsts []u32, hasDsts bool) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[en]
+	bid := ci.BuiltinID
+	var dst0 u32 = 0
+	if hasDsts && len(dsts) > 0 {
+		dst0 = dsts[0]
+	}
+	if bid == types.BFMMIORead32 {
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		thLdr(0, 0, 0)
+		if hasDsts {
+			thStoreFrame32(0, dst0, 2)
+		}
+		return
+	}
+	if bid == types.BFMMIOWrite32 {
+		addrOff := f.allocLocal(4, 4)
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		thStoreFrame32(0, addrOff, 2)
+		f.emitScalar(syntax.ListPool[n.B+1], types.TYU32)
+		thLoadFrame32(1, addrOff)
+		thStr(0, 1, 0)
+		return
+	}
+	if bid == types.BFMMIORead8 {
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		thLdrb(0, 0, 0)
+		if hasDsts {
+			thStoreScalarLocal(dst0, types.TYU8)
+		}
+		return
+	}
+	if bid == types.BFMMIOWrite8 {
+		addrOff := f.allocLocal(4, 4)
+		f.emitScalar(syntax.ListPool[n.B], types.TYU32)
+		thStoreFrame32(0, addrOff, 2)
+		f.emitScalar(syntax.ListPool[n.B+1], types.TYU8)
+		thLoadFrame32(1, addrOff)
+		thStrb(0, 1, 0)
+		return
+	}
+	if bid == types.BFLen || bid == types.BFCap {
+		arg := syntax.ListPool[n.B]
+		at := f.typeOf(arg)
+		u := types.Under(at)
+		if types.Types[u].Kind == types.TKindArray {
+			thLoadU32(0, u32(types.Types[u].LenVal))
+		} else if types.Types[u].Kind == types.TKindPtr && types.Types[types.Under(types.Types[u].A)].Kind == types.TKindArray {
+			thLoadU32(0, u32(types.Types[types.Under(types.Types[u].A)].LenVal))
+		} else if types.IsStringType(at) {
+			sOff := f.allocLocal(8, 4)
+			f.emitExprTo(arg, sOff, at)
+			thLoadFrame32(0, sOff+4)
+		} else {
+			sOff := f.allocLocal(12, 4)
+			f.emitExprTo(arg, sOff, at)
+			if bid == types.BFLen {
+				thLoadFrame32(0, sOff+4)
+			} else {
+				thLoadFrame32(0, sOff+8)
+			}
+		}
+		if hasDsts {
+			thStoreFrame32(0, dst0, 2)
+		}
+		return
+	}
+	if bid == types.BFStrView || bid == types.BFStrBytes {
+		sOff := f.allocLocal(8, 4)
+		f.emitExprTo(syntax.ListPool[n.B], sOff, types.TYString)
+		if hasDsts {
+			thLoadFrame32(0, sOff)
+			thStoreFrame32(0, dst0, 2)
+			thLoadFrame32(0, sOff+4)
+			thStoreFrame32(0, dst0+4, 2)
+			thStoreFrame32(0, dst0+8, 2)
+		}
+		return
+	}
+	if bid == types.BFCopy {
+		dstArg := syntax.ListPool[n.B]
+		srcArg := syntax.ListPool[n.B+1]
+		dstTy := f.typeOf(dstArg)
+		dOff := f.allocLocal(12, 4)
+		sOff := f.allocLocal(12, 4)
+		f.emitExprTo(dstArg, dOff, dstTy)
+		f.emitExprTo(srcArg, sOff, f.typeOf(srcArg))
+		elemTy := types.Types[types.Under(dstTy)].A
+		es, ea := types.LayoutOf(elemTy)
+		stride := u32(types.AlignUp64Safe(es, ea))
+		thLoadFrame32(2, dOff+4)
+		thLoadFrame32(3, sOff+4)
+		thCmpReg(2, 3)
+		okLbl := thNewLabel()
+		thBccShort(ThCondLS, okLbl)
+		thMovReg(2, 3)
+		thBindLabel(okLbl)
+		nOff := f.allocLocal(4, 4)
+		thStoreFrame32(2, nOff, 4)
+		if stride != 1 {
+			thLoadU32(3, stride)
+			thMul(2, 3)
+		}
+		thLoadFrame32(0, dOff)
+		thLoadFrame32(1, sOff)
+		thBL(thLblMemcpy)
+		if hasDsts {
+			thLoadFrame32(0, nOff)
+			thStoreFrame32(0, dst0, 2)
+		}
+		return
+	}
+	if bid == types.BFPtrAddr {
+		f.emitScalar(syntax.ListPool[n.B], f.typeOf(syntax.ListPool[n.B]))
+		if hasDsts {
+			thStoreFrame32(0, dst0, 2)
+			thMovImm(0, 0)
+			thStoreFrame32(0, dst0+4, 2)
+		}
+		return
+	}
+	if bid == types.BFSlicePtr {
+		sOff := f.allocLocal(12, 4)
+		f.emitExprTo(syntax.ListPool[n.B], sOff, f.typeOf(syntax.ListPool[n.B]))
+		if hasDsts {
+			thLoadFrame32(0, sOff)
+			thStoreFrame32(0, dst0, 2)
+			thMovImm(0, 0)
+			thStoreFrame32(0, dst0+4, 2)
+		}
+		return
+	}
+	if bid == types.BFPanic {
+		thBL(thLblPanic)
+		return
+	}
+}
+
+func (f *ThFnGen) emitUserCall(en u32, ci types.CallInfo, dsts []u32, hasDsts bool) decreases(MaxCodegenDepth - codegenRecDepth) {
+	sigTy := f.subst(ci.SigType)
+	sig := types.Types[sigTy]
+	var recvTy u32 = 0
+	var recvSlot u32 = 0
+	if ci.Kind == types.CKMethod {
+		recvTy = f.subst(ci.RecvType)
+		if ci.AutoAddr != 0 {
+			recvTy = types.MakePtrType(recvTy)
+		}
+		rsz, ral := types.LayoutOf(recvTy)
+		recvSlot = f.allocLocal(rsz, ral)
+		if ci.AutoAddr != 0 {
+			f.emitAddr(ci.RecvExpr)
+			thStoreFrame32(0, recvSlot, 2)
+		} else {
+			f.emitExprTo(ci.RecvExpr, recvSlot, recvTy)
+		}
+	}
+	var fnValSlot u32 = 0
+	if ci.Kind == types.CKValue {
+		fnValSlot = f.allocLocal(8, 4)
+		f.emitExprTo(syntax.Nodes[en].A, fnValSlot, sigTy)
+	}
+	var ptypes [32]u32
+	var argSlots [32]u32
+	_lim_i := sig.B
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		ptypes[i] = f.subst(types.TypeList[sig.A+i])
+		sz, al := types.LayoutOf(ptypes[i])
+		argSlots[i] = f.allocLocal(sz, al)
+	}
+	var rtypes [16]u32
+	_lim_i := sig.D
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		rtypes[i] = f.subst(types.TypeList[sig.C+i])
+	}
+	n := syntax.Nodes[en]
+	if n.C == 1 && sig.B > 1 {
+		f.emitMultiCallTo(syntax.ListPool[n.B], argSlots[:usize(sig.B)], ptypes[:usize(sig.B)], true)
+	} else {
+		_lim_i := n.C
+		if sig.B < _lim_i {
+			_lim_i = sig.B
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			f.emitExprTo(syntax.ListPool[n.B+i], argSlots[i], ptypes[i])
+		}
+	}
+
+	abi := computeCallABI(recvTy, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+	if abi.totalSize > 0 {
+		thSubSP(u32(abi.totalSize))
+	}
+	if recvTy != 0 {
+		rsz, _ := types.LayoutOf(recvTy)
+		thMovReg(0, 13) // SP
+		if abi.recvOff > 0 {
+			thLoadU32(1, u32(abi.recvOff))
+			thAddReg(0, 0, 1)
+		}
+		thEmitCopyLocalToReg(0, recvSlot, rsz)
+	}
+	for i := u32(0); i < sig.B; i++ {
+		asz, _ := types.LayoutOf(ptypes[i])
+		thMovReg(0, 13)
+		if abi.argOffs[i] > 0 {
+			thLoadU32(1, u32(abi.argOffs[i]))
+			thAddReg(0, 0, 1)
+		}
+		thEmitCopyLocalToReg(0, argSlots[i], asz)
+	}
+
+	if ci.Kind == types.CKValue {
+		memRecordIndirect(f.monoIdx)
+		thLoadFrame32(6, fnValSlot+4) // env ptr -> r6
+		thLoadFrame32(0, fnValSlot)   // code ptr (with Thumb bit)
+		thBLX(0)
+	} else {
+		var targs [16]u32
+		_lim_i := ci.TargCount
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			targs[i] = f.subst(types.TypeList[ci.TargStart+i])
+		}
+		mi := requestFunc(ci.CalleeSym, targs[:usize(ci.TargCount)])
+		memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
+		thMovImm(6, 0)
+		thBL(thGetMonoLbl(mi))
+	}
+
+	if hasDsts {
+		for i := u32(0); i < sig.D; i++ {
+			if !(usize(i) < len(dsts)) {
+				break
+			}
+			rsz, _ := types.LayoutOf(rtypes[i])
+			thMovReg(1, 13)
+			if abi.retOffs[i] > 0 {
+				thLoadU32(2, u32(abi.retOffs[i]))
+				thAddReg(1, 1, 2)
+			}
+			thEmitCopyRegToLocal(dsts[i], 1, rsz)
+		}
+	}
+	if abi.totalSize > 0 {
+		thAddSP(u32(abi.totalSize))
+	}
+}
+
+func (f *ThFnGen) emitTryTo(en u32, dstOff u32, wantTy u32, discard bool) decreases(MaxCodegenDepth - codegenRecDepth) {
+	inner := syntax.Nodes[en].A
+	innerTy := f.typeOf(inner)
+	if _, isOpt := types.IsOptionEnum(innerTy); isOpt {
+		isz, ial := types.LayoutOf(innerTy)
+		tmpOff := f.allocLocal(isz, ial)
+		f.emitExprTo(inner, tmpOff, innerTy)
+		tagSize, _, _ := types.EnumLayout(types.Under(innerTy))
+		thAddrFrame(2, tmpOff)
+		if tagSize == 1 {
+			thLdrb(0, 2, 0)
+		} else if tagSize == 2 {
+			thLdrh(0, 2, 0)
+		} else {
+			thLdr(0, 2, 0)
+		}
+		okLbl := thNewLabel()
+		thCmpImm(0, 0)
+		thBcc(ThCondNE, okLbl)
+		if f.nResults > 0 {
+			rsz, _ := types.LayoutOf(f.results[0])
+			thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0]))
+			thEmitZeroAddr(0, rsz)
+		}
+		f.emitNodeDrops(en)
+		thB(f.epilogueLbl)
+		thBindLabel(okLbl)
+		if !discard {
+			po := u32(types.EnumPayloadOffset(types.Under(innerTy), 1, 0))
+			vsz, _ := types.LayoutOf(wantTy)
+			thEmitCopyLocal(dstOff, tmpOff+po, vsz)
+		}
+		return
+	}
+	if _, errTy, isRes := types.IsResultEnum(innerTy); isRes {
+		isz, ial := types.LayoutOf(innerTy)
+		tmpOff := f.allocLocal(isz, ial)
+		f.emitExprTo(inner, tmpOff, innerTy)
+		tagSize, _, _ := types.EnumLayout(types.Under(innerTy))
+		thAddrFrame(2, tmpOff)
+		if tagSize == 1 {
+			thLdrb(0, 2, 0)
+		} else if tagSize == 2 {
+			thLdrh(0, 2, 0)
+		} else {
+			thLdr(0, 2, 0)
+		}
+		okLbl := thNewLabel()
+		thCmpImm(0, 0)
+		thBcc(ThCondEQ, okLbl)
+		if f.nResults > 0 {
+			retTy := f.results[0]
+			rsz, _ := types.LayoutOf(retTy)
+			thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0]))
+			thEmitZeroAddr(0, rsz)
+			rTagSz, _, _ := types.EnumLayout(types.Under(retTy))
+			thBaseAddr(2, 5, 20+u32(f.abi.retOffs[0]))
+			thMovImm(0, 1)
+			if rTagSz == 1 {
+				thStrb(0, 2, 0)
+			} else if rTagSz == 2 {
+				thStrh(0, 2, 0)
+			} else {
+				thStr(0, 2, 0)
+			}
+			esz, _ := types.LayoutOf(errTy)
+			srcErrPo := u32(types.EnumPayloadOffset(types.Under(innerTy), 1, 0))
+			dstErrPo := u32(types.EnumPayloadOffset(types.Under(retTy), 1, 0))
+			thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0])+dstErrPo)
+			thEmitCopyLocalToReg(0, tmpOff+srcErrPo, esz)
+		}
+		f.emitNodeDrops(en)
+		thB(f.epilogueLbl)
+		thBindLabel(okLbl)
+		if !discard {
+			po := u32(types.EnumPayloadOffset(types.Under(innerTy), 0, 0))
+			vsz, _ := types.LayoutOf(wantTy)
+			thEmitCopyLocal(dstOff, tmpOff+po, vsz)
+		}
+		return
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Match Statement / Expression Codegen
+
+func (f *ThFnGen) emitMatch(mn u32, isExpr bool, dstOff u32, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[mn]
+	st := f.typeOf(n.A)
+	su := types.Under(st)
+	sz, al := types.LayoutOf(st)
+	scrutOff := f.allocLocal(sz, al)
+	f.emitExprTo(n.A, scrutOff, st)
+	endLbl := thNewLabel()
+	for i := u32(0); i < n.C; i++ {
+		armNode := syntax.ListPool[n.B+i]
+		arm := syntax.Nodes[armNode]
+		nextLbl := thNewLabel()
+		f.emitMatchPatCheck(arm.A, scrutOff, st, su, nextLbl)
+		if isExpr {
+			f.emitExprTo(arm.B, dstOff, wantTy)
+		} else {
+			if syntax.Nodes[arm.B].Kind == syntax.NKBlock {
+				f.emitBlock(arm.B)
+			} else {
+				f.emitStmt(arm.B)
+			}
+		}
+		f.emitNodeDrops(armNode)
+		thB(endLbl)
+		thBindLabel(nextLbl)
+	}
+	thBindLabel(endLbl)
+}
+
+func (f *ThFnGen) emitMatchPatCheck(pn u32, scrutOff u32, st u32, su u32, failLbl u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	p := syntax.Nodes[pn]
+	if p.Kind == syntax.NKPatWild {
+		return
+	}
+	if p.Kind == syntax.NKPatLit {
+		if types.NodeVal[p.A] != 0 {
+			thLoadScalarLocal(scrutOff, st)
+			var want u32 = 0
+			if sema.Vals[types.NodeVal[p.A]].Kind == sema.VKBool {
+				want = sema.Vals[types.NodeVal[p.A]].A
+			} else {
+				want = u32(sema.Vals[types.NodeVal[p.A]].U64Val)
+			}
+			thLoadU32(1, want)
+			thCmpReg(0, 1)
+			thBcc(ThCondNE, failLbl)
+		}
+		return
+	}
+	if p.Kind == syntax.NKPatCtor {
+		vidx := types.NodeSelIdx[pn]
+		tagSize, _, _ := types.EnumLayout(su)
+		thAddrFrame(2, scrutOff)
+		if tagSize == 1 {
+			thLdrb(0, 2, 0)
+		} else if tagSize == 2 {
+			thLdrh(0, 2, 0)
+		} else {
+			thLdr(0, 2, 0)
+		}
+		thLoadU32(1, vidx)
+		thCmpReg(0, 1)
+		thBcc(ThCondNE, failLbl)
+		vr := types.Variants[types.Types[su].A+vidx]
+		_lim_bi := p.C
+		if vr.PayCount < _lim_bi {
+			_lim_bi = vr.PayCount
+		}
+		for bi := u32(0); bi < _lim_bi; bi++ {
+			bn := syntax.ListPool[p.B+bi]
+			if syntax.Nodes[bn].A != syntax.KwBlank && types.NodeSym[bn] != 0 {
+				po := u32(types.EnumPayloadOffset(su, vidx, bi))
+				voff := f.ensureLocal(types.NodeSym[bn])
+				psz, _ := types.LayoutOf(types.TypeList[vr.PayStart+bi])
+				thEmitCopyLocal(voff, scrutOff+po, psz)
+			}
+		}
+		return
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Statement Codegen
+
+func (f *ThFnGen) emitNodeDrops(nodeID u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if nodeID == 0 || types.NodeDropCount[nodeID] == 0 {
+		return
+	}
+	start := types.NodeDropStart[nodeID]
+	cnt := types.NodeDropCount[nodeID]
+	for i := u32(0); i < cnt; i++ {
+		sym := types.DropPool[start+i]
+		off, isArg, ok := f.findVar(sym)
+		if !ok {
+			continue
+		}
+		ty := f.symType(sym)
+		if msym, hasDrop := types.LookupDropMethod(ty); hasDrop {
+			var targs [16]u32
+			var nt u32 = 0
+			dn := types.Syms[msym].DeclNode
+			if types.Types[ty].Kind == types.TKindNamed && types.Types[ty].D > 0 && dn != 0 && types.NodeInstCount[dn] > 0 {
+				nt = types.Types[ty].D
+				_lim_ti := nt
+				if 16 < _lim_ti {
+					_lim_ti = 16
+				}
+				for ti := u32(0); ti < _lim_ti; ti++ {
+					targs[ti] = types.TypeList[types.Types[ty].C+ti]
+				}
+			}
+			mi := requestFunc(msym, targs[:usize(nt)])
+			needPtr := (types.Syms[msym].Flags & 8) != 0
+			var recvTy u32 = ty
+			if needPtr {
+				recvTy = types.MakePtrType(ty)
+			}
+			var empty [1]u32
+			abi := computeCallABI(recvTy, empty[:0], empty[:0])
+			memRecordCallEdge(f.monoIdx, mi, abi.totalSize)
+			if abi.totalSize > 0 {
+				thSubSP(u32(abi.totalSize))
+			}
+			if needPtr {
+				if isArg {
+					thBaseAddr(0, 5, off)
+				} else {
+					thBaseAddr(0, 7, off)
+				}
+				thMovReg(1, 13)
+				if abi.recvOff > 0 {
+					thLoadU32(2, u32(abi.recvOff))
+					thAddReg(1, 1, 2)
+				}
+				thStr(0, 1, 0)
+			} else {
+				rsz, _ := types.LayoutOf(ty)
+				thMovReg(0, 13)
+				if abi.recvOff > 0 {
+					thLoadU32(1, u32(abi.recvOff))
+					thAddReg(0, 0, 1)
+				}
+				if isArg {
+					thBaseAddr(1, 5, off)
+					// Copy arg struct to stack
+					for wb := u64(0); wb+4 <= rsz; wb += 4 {
+						thLoadU32(2, u32(wb))
+						thLdrReg(3, 1, 2)
+						thStrReg(3, 0, 2)
+					}
+					for bb := (rsz / 4) * 4; bb < rsz; bb++ {
+						thLoadU32(2, u32(bb))
+						thLdrbReg(3, 1, 2)
+						thStrbReg(3, 0, 2)
+					}
+				} else {
+					thEmitCopyLocalToReg(0, off, rsz)
+				}
+			}
+			thMovImm(6, 0)
+			thBL(thGetMonoLbl(mi))
+			if abi.totalSize > 0 {
+				thAddSP(u32(abi.totalSize))
+			}
+		}
+	}
+}
+
+func (f *ThFnGen) emitBlock(blkNode u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	b := syntax.Nodes[blkNode]
+	for i := u32(0); i < b.B; i++ {
+		f.emitStmt(syntax.ListPool[b.A+i])
+		thMaybeFlushLitPool()
+	}
+	f.emitNodeDrops(blkNode)
+}
+
+func (f *ThFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if sn == 0 {
+		return
+	}
+	s := syntax.Nodes[sn]
+	if s.Kind == syntax.NKBlock || s.Kind == syntax.NKUnsafeBlock {
+		if s.Kind == syntax.NKUnsafeBlock {
+			f.emitBlock(s.A)
+		} else {
+			f.emitBlock(sn)
+		}
+		return
+	}
+	if s.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[s.A]
+		if d.Kind == syntax.NKVarDecl && types.NodeSym[s.A] != 0 {
+			sym := types.NodeSym[s.A]
+			off := f.ensureLocal(sym)
+			ty := f.symType(sym)
+			if d.C != 0 {
+				f.emitExprTo(d.C, off, ty)
+			} else {
+				sz, _ := types.LayoutOf(ty)
+				thEmitZeroLocal(off, sz)
+			}
+		}
+		return
+	}
+	if s.Kind == syntax.NKShortDecl {
+		if s.D == 1 && s.B > 1 {
+			var dsts [16]u32
+			var dts [16]u32
+			_lim_i := s.B
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				ln := syntax.ListPool[s.A+i]
+				if syntax.Nodes[ln].A == syntax.KwBlank || types.NodeSym[ln] == 0 {
+					dts[i] = 0
+					dsts[i] = f.allocLocal(4, 4)
+				} else {
+					dsts[i] = f.ensureLocal(types.NodeSym[ln])
+					dts[i] = f.symType(types.NodeSym[ln])
+				}
+			}
+			f.emitMultiCallTo(syntax.ListPool[s.C], dsts[:usize(s.B)], dts[:usize(s.B)], true)
+			return
+		}
+		_lim_i := s.B
+		if s.D < _lim_i {
+			_lim_i = s.D
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ln := syntax.ListPool[s.A+i]
+			rn := syntax.ListPool[s.C+i]
+			if syntax.Nodes[ln].A == syntax.KwBlank || types.NodeSym[ln] == 0 {
+				ty := f.typeOf(rn)
+				if ty != 0 {
+					sz, al := types.LayoutOf(ty)
+					tmp := f.allocLocal(sz, al)
+					f.emitExprTo(rn, tmp, ty)
+				}
+				continue
+			}
+			ty := f.symType(types.NodeSym[ln])
+			off := f.ensureLocal(types.NodeSym[ln])
+			f.emitExprTo(rn, off, ty)
+		}
+		return
+	}
+	if s.Kind == syntax.NKAssign {
+		if s.Op != syntax.TKAssign {
+			ln := syntax.ListPool[s.A]
+			rn := syntax.ListPool[s.C]
+			lt := f.typeOf(ln)
+			addrOff := f.allocLocal(4, 4)
+			f.emitAddr(ln)
+			thStoreFrame32(0, addrOff, 2)
+			rhsOff := f.allocLocal(4, 4)
+			if s.Op == syntax.TKShlAssign || s.Op == syntax.TKShrAssign {
+				f.emitScalar(rn, f.typeOf(rn))
+			} else {
+				f.emitScalar(rn, lt)
+			}
+			thStoreFrame32(0, rhsOff, 2)
+			thLoadFrame32(2, addrOff)
+			thLoadScalarFromReg(2, lt)
+			thLoadFrame32(1, rhsOff)
+			var bop u8 = syntax.TKAdd
+			if s.Op == syntax.TKSubAssign {
+				bop = syntax.TKSub
+			} else if s.Op == syntax.TKMulAssign {
+				bop = syntax.TKMul
+			} else if s.Op == syntax.TKQuoAssign {
+				bop = syntax.TKQuo
+			} else if s.Op == syntax.TKRemAssign {
+				bop = syntax.TKRem
+			} else if s.Op == syntax.TKAndAssign {
+				bop = syntax.TKAnd
+			} else if s.Op == syntax.TKOrAssign {
+				bop = syntax.TKOr
+			} else if s.Op == syntax.TKXorAssign {
+				bop = syntax.TKXor
+			} else if s.Op == syntax.TKShlAssign {
+				bop = syntax.TKShl
+			} else if s.Op == syntax.TKShrAssign {
+				bop = syntax.TKShr
+			}
+			f.emitIntBinOpRegs(bop, lt)
+			thLoadFrame32(2, addrOff)
+			thStoreScalarToReg(2, lt)
+			return
+		}
+		if s.D == 1 && s.B > 1 {
+			callNode := syntax.ListPool[s.C]
+			tu := f.typeOf(callNode)
+			var tmps [16]u32
+			var dts [16]u32
+			_lim_i := s.B
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				ty := f.subst(types.TypeList[types.Types[tu].A+i])
+				sz, al := types.LayoutOf(ty)
+				tmps[i] = f.allocLocal(sz, al)
+				dts[i] = ty
+			}
+			f.emitMultiCallTo(callNode, tmps[:usize(s.B)], dts[:usize(s.B)], true)
+			_lim_i := s.B
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				ln := syntax.ListPool[s.A+i]
+				if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+					continue
+				}
+				f.emitAddr(ln)
+				sz, _ := types.LayoutOf(dts[i])
+				thEmitCopyLocalToReg(0, tmps[i], sz)
+			}
+			return
+		}
+		var addrs [16]u32
+		var tmps [16]u32
+		var tts [16]u32
+		_lim_i := s.B
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ln := syntax.ListPool[s.A+i]
+			if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+				continue
+			}
+			addrs[i] = f.allocLocal(4, 4)
+			f.emitAddr(ln)
+			thStoreFrame32(0, addrs[i], 2)
+		}
+		_lim_i := s.D
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ln := syntax.ListPool[s.A+i]
+			rn := syntax.ListPool[s.C+i]
+			var ty u32 = 0
+			if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+				ty = f.typeOf(rn)
+			} else {
+				ty = f.typeOf(ln)
+			}
+			sz, al := types.LayoutOf(ty)
+			tmps[i] = f.allocLocal(sz, al)
+			tts[i] = ty
+			f.emitExprTo(rn, tmps[i], ty)
+		}
+		_lim_i := s.B
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			ln := syntax.ListPool[s.A+i]
+			if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+				continue
+			}
+			thLoadFrame32(0, addrs[i])
+			sz, _ := types.LayoutOf(tts[i])
+			thEmitCopyLocalToReg(0, tmps[i], sz)
+		}
+		return
+	}
+	if s.Kind == syntax.NKIncDec {
+		ty := f.typeOf(s.A)
+		addrOff := f.allocLocal(4, 4)
+		f.emitAddr(s.A)
+		thStoreFrame32(0, addrOff, 2)
+		thLoadScalarFromReg(0, ty)
+		if s.Op == syntax.TKInc {
+			thAddImm3(0, 0, 1)
+		} else {
+			thSubImm3(0, 0, 1)
+		}
+		thMaskScalar(ty)
+		thLoadFrame32(2, addrOff)
+		thStoreScalarToReg(2, ty)
+		return
+	}
+	if s.Kind == syntax.NKExprStmt {
+		en := s.A
+		if syntax.Nodes[en].Kind == syntax.NKCall {
+			var ed [0]u32
+			f.emitMultiCallTo(en, ed[:], ed[:], false)
+			return
+		}
+		if syntax.Nodes[en].Kind == syntax.NKTry {
+			f.emitTryTo(en, 0, 0, true)
+			return
+		}
+		ty := f.typeOf(en)
+		if ty != 0 {
+			sz, al := types.LayoutOf(ty)
+			tmp := f.allocLocal(sz, al)
+			f.emitExprTo(en, tmp, ty)
+		}
+		return
+	}
+	if s.Kind == syntax.NKIf {
+		if s.A != 0 {
+			f.emitStmt(s.A)
+		}
+		elseLbl := thNewLabel()
+		endLbl := thNewLabel()
+		f.emitScalar(s.B, types.TYBool)
+		thCmpImm(0, 0)
+		if s.D != 0 {
+			thBcc(ThCondEQ, elseLbl)
+		} else {
+			thBcc(ThCondEQ, endLbl)
+		}
+		f.emitBlock(s.C)
+		if s.D != 0 {
+			thB(endLbl)
+			thBindLabel(elseLbl)
+			if syntax.Nodes[s.D].Kind == syntax.NKBlock {
+				f.emitBlock(s.D)
+			} else {
+				f.emitStmt(s.D)
+			}
+		}
+		thBindLabel(endLbl)
+		f.emitNodeDrops(sn)
+		return
+	}
+	if s.Kind == syntax.NKFor {
+		if s.A != 0 {
+			f.emitStmt(s.A)
+		}
+		condLbl := thNewLabel()
+		postLbl := thNewLabel()
+		endLbl := thNewLabel()
+		if usize(f.nLoops) < MaxFnLoops {
+			f.loops[f.nLoops] = LoopCtx{contLbl: postLbl, breakLbl: endLbl}
+			f.nLoops++
+		}
+		thBindLabel(condLbl)
+		if s.B != 0 {
+			f.emitScalar(s.B, types.TYBool)
+			thCmpImm(0, 0)
+			thBcc(ThCondEQ, endLbl)
+		}
+		f.emitBlock(s.D)
+		thBindLabel(postLbl)
+		if s.C != 0 {
+			f.emitStmt(s.C)
+		}
+		thB(condLbl)
+		thBindLabel(endLbl)
+		f.emitNodeDrops(sn)
+		if f.nLoops > 0 {
+			f.nLoops--
+		}
+		return
+	}
+	if s.Kind == syntax.NKBreak {
+		f.emitNodeDrops(sn)
+		if f.nLoops > 0 {
+			thB(f.loops[f.nLoops-1].breakLbl)
+		}
+		return
+	}
+	if s.Kind == syntax.NKContinue {
+		f.emitNodeDrops(sn)
+		if f.nLoops > 0 {
+			thB(f.loops[f.nLoops-1].contLbl)
+		}
+		return
+	}
+	if s.Kind == syntax.NKReturn {
+		if s.B == 1 && f.nResults > 1 {
+			var tmps [16]u32
+			_lim_i := f.nResults
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				sz, al := types.LayoutOf(f.results[i])
+				tmps[i] = f.allocLocal(sz, al)
+			}
+			f.emitMultiCallTo(syntax.ListPool[s.A], tmps[:usize(f.nResults)], f.results[:usize(f.nResults)], true)
+			_lim_i := f.nResults
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				rsz, _ := types.LayoutOf(f.results[i])
+				thBaseAddr(0, 5, 20+u32(f.abi.retOffs[i]))
+				thEmitCopyLocalToReg(0, tmps[i], rsz)
+			}
+		} else {
+			_lim_i := s.B
+			if f.nResults < _lim_i {
+				_lim_i = f.nResults
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				rsz, ral := types.LayoutOf(f.results[i])
+				tmp := f.allocLocal(rsz, ral)
+				f.emitExprTo(syntax.ListPool[s.A+i], tmp, f.results[i])
+				thBaseAddr(0, 5, 20+u32(f.abi.retOffs[i]))
+				thEmitCopyLocalToReg(0, tmp, rsz)
+			}
+		}
+		f.emitNodeDrops(sn)
+		thB(f.epilogueLbl)
+		return
+	}
+	if s.Kind == syntax.NKMatchStmt {
+		f.emitMatch(sn, false, 0, 0)
+		return
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Function & Whole-Program RP2040 Thumb-16 Emission
+
+func emitThumbMonoFunc(monoIdx u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	it := MonoItems[monoIdx]
+	var f ThFnGen
+	f.monoIdx = monoIdx
+	f.FuncSym = it.FuncSym
+	f.LitNode = it.LitNode
+	f.isMain = it.FuncSym == types.MainFuncSym && it.FuncSym != 0
+	f.nTP = it.TpCount
+	_lim_i := it.TpCount
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		f.tpSyms[i] = types.TypeList[it.TpStart+i]
+		f.targs[i] = types.TypeList[it.TaStart+i]
+	}
+	f.epilogueLbl = thNewLabel()
+
+	var bodyNode u32 = 0
+	var sigNode u32 = 0
+	var recvNode u32 = 0
+	var sigTy u32 = 0
+	if it.LitNode != 0 {
+		ln := syntax.Nodes[it.LitNode]
+		sigNode = ln.A
+		bodyNode = ln.B
+		sigTy = f.typeOf(it.LitNode)
+	} else {
+		dn := types.Syms[it.FuncSym].DeclNode
+		recvNode = syntax.Nodes[dn].B
+		sigNode = syntax.Nodes[dn].C
+		bodyNode = syntax.Nodes[dn].D
+		sigTy = f.subst(types.Syms[it.FuncSym].TypeID)
+	}
+	if bodyNode == 0 || sigTy == 0 {
+		return
+	}
+	sig := types.Types[sigTy]
+	if recvNode != 0 {
+		f.RecvType = f.subst(types.NodeType[recvNode])
+	}
+	f.nParams = sig.B
+	_lim_i := sig.B
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		f.params[i] = f.subst(types.TypeList[sig.A+i])
+	}
+	f.nResults = sig.D
+	_lim_i := sig.D
+	if 16 < _lim_i {
+		_lim_i = 16
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		f.results[i] = f.subst(types.TypeList[sig.C+i])
+	}
+	f.abi = computeCallABI(f.RecvType, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+
+	if recvNode != 0 && types.NodeSym[recvNode] != 0 {
+		f.setVar(types.NodeSym[recvNode], 20+u32(f.abi.recvOff), true)
+	}
+	sn := syntax.Nodes[sigNode]
+	_lim_i := sn.D
+	if 32 < _lim_i {
+		_lim_i = 32
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		psym := types.NodeSym[syntax.ListPool[sn.C+i]]
+		if psym != 0 {
+			f.setVar(psym, 20+u32(f.abi.argOffs[i]), true)
+		}
+	}
+	if it.LitNode != 0 && types.LitCapCount[it.LitNode] > 0 {
+		f.envSaveOff = f.allocLocal(4, 4)
+		f.hasEnvSave = true
+		cs := types.LitCapStart[it.LitNode]
+		cc := types.LitCapCount[it.LitNode]
+		_lim_i := cc
+		if 64 < _lim_i {
+			_lim_i = 64
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			f.capSyms[f.nCaps] = types.CapPool[cs+i]
+			f.capOffs[f.nCaps] = i * 4
+			f.nCaps++
+		}
+	}
+
+	// Emit function entry label & prologue
+	thAlign4()
+	fnLbl := thGetMonoLbl(monoIdx)
+	thBindLabel(fnLbl)
+	thPush(0xF0, true) // push {r4, r5, r6, r7, lr} (20 bytes)
+	thMovReg(5, 13)    // r5 = SP anchor for incoming args/results
+
+	// Reserve PC-relative load of frameBytes (patched right after body emission!)
+	frameLitIdx := thLitCount
+	thLoadU32(3, 0x12345678) // force literal pool slot (never <=255)
+	thMovReg(4, 13)
+	thSubReg(4, 4, 3)
+	thMovReg(13, 4) // SP -= frameBytes
+	thMovReg(7, 13) // r7 = local frame base
+	// Zero local frame
+	thMovReg(0, 7)
+	thMovImm(1, 0)
+	thMovReg(2, 3)
+	thBL(thLblMemset)
+	if f.hasEnvSave {
+		thStoreFrame32(6, f.envSaveOff, 2)
+	}
+
+	// Flush prologue literal ONLY if body gets big; patch frameBytes slot after body!
+	// Wait: if body flushes lit pool early, frameLitIdx would already be emitted!
+	// So emit frameBytes literal in a dedicated 1-word local patch right after a 2-byte jump?
+	// Even cleaner: patch the exact Flash offset where frameBytes is stored!
+	skipFrameLit := thNewLabel()
+	thB(skipFrameLit)
+	thAlign4()
+	frameWordFlashOff := thPos
+	thEmit32(0) // patched below with exact `frameBytes`!
+	// Patch the prologue `ldr r3, [pc, #imm]` immediately!
+	ppos := thLitPatchPos[frameLitIdx]
+	pcAligned := (ppos + 4) & ^u32(3)
+	dispW := (frameWordFlashOff - pcAligned) >> 2
+	orig := u16(thFlashBuf[ppos]) | (u16(thFlashBuf[ppos+1]) << 8)
+	thPutU16At(ppos, (orig&0xFF00)|u16(dispW&0xFF))
+	thLitCount = frameLitIdx // consumed!
+	thBindLabel(skipFrameLit)
+
+	// Emit body
+	if it.LitNode != 0 && (syntax.Nodes[it.LitNode].Flags&2) != 0 {
+		if f.nResults == 1 {
+			rsz, ral := types.LayoutOf(f.results[0])
+			tmp := f.allocLocal(rsz, ral)
+			f.emitExprTo(bodyNode, tmp, f.results[0])
+			thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0]))
+			thEmitCopyLocalToReg(0, tmp, rsz)
+		} else {
+			tmp := f.allocLocal(4, 4)
+			f.emitExprTo(bodyNode, tmp, f.typeOf(bodyNode))
+		}
+	} else {
+		f.emitBlock(bodyNode)
+		if it.LitNode == 0 && it.FuncSym != 0 {
+			f.emitNodeDrops(types.Syms[it.FuncSym].DeclNode)
+		}
+	}
+
+	// Epilogue: `mov sp, r5; pop {r4, r5, r6, r7, pc}`
+	thBindLabel(f.epilogueLbl)
+	thMovReg(13, 5)
+	thPop(0xF0, true)
+	thFlushLitPool(false)
+
+	// Patch exact aligned frameBytes into prologue literal word & record WCSE stack frame!
+	frameBytes := u32(types.AlignUp64Safe(u64(f.frameUsed), 4))
+	thPutU32At(frameWordFlashOff, frameBytes)
+	memRecordFuncFrame(monoIdx, u64(frameBytes)+20, f.isMain, false)
+}
+
+func thLayoutGlobals() decreases(MaxCodegenDepth - codegenRecDepth) {
+	thSramDataLen = 0
+	thSramBssLen = 0
+	for i := u32(0); i < types.SymCount; i++ {
+		thGlobalInit[i] = false
+		thGlobalAddr[i] = 0
+	}
+	// Pass 1: initialized globals (.data)
+	for pi := u32(0); pi < types.PkgOrderCount; pi++ {
+		p := types.Pkgs[types.PkgOrder[pi]]
+		for si := u32(0); si < p.SymCount; si++ {
+			s := types.PkgSyms[p.SymStart+si]
+			if types.Syms[s].Kind != types.SymVar {
+				continue
+			}
+			ty := types.Syms[s].TypeID
+			sz, al := types.LayoutOf(ty)
+			if sz == 0 {
+				continue
+			}
+			vid := types.Syms[s].ValID
+			if vid != 0 && !isZeroVal(vid) {
+				al4 := al
+				if al4 < 4 {
+					al4 = 4
+				}
+				off := u32(types.AlignUp64Safe(u64(thSramDataLen), al4))
+				thGlobalAddr[s] = RP2040SramBase + off
+				thGlobalInit[s] = true
+				v := sema.Vals[vid]
+				if v.Kind == sema.VKInt && usize(off)+usize(sz) <= len(thDataInitBuf) {
+					val := v.U64Val
+					for b := u64(0); b < sz; b++ {
+						thDataInitBuf[usize(off)+usize(b)] = byte((val >> (b * 8)) & 0xFF)
+					}
+				}
+				thSramDataLen = off + u32(sz)
+			}
+		}
+	}
+	thSramDataLen = u32(types.AlignUp64Safe(u64(thSramDataLen), 4))
+	// Pass 2: zero-initialized globals (.bss)
+	for pi := u32(0); pi < types.PkgOrderCount; pi++ {
+		p := types.Pkgs[types.PkgOrder[pi]]
+		for si := u32(0); si < p.SymCount; si++ {
+			s := types.PkgSyms[p.SymStart+si]
+			if types.Syms[s].Kind != types.SymVar || thGlobalInit[s] {
+				continue
+			}
+			ty := types.Syms[s].TypeID
+			sz, al := types.LayoutOf(ty)
+			if sz == 0 {
+				continue
+			}
+			al4 := al
+			if al4 < 4 {
+				al4 = 4
+			}
+			off := u32(types.AlignUp64Safe(u64(thSramBssLen), al4))
+			thGlobalAddr[s] = RP2040SramBase + thSramDataLen + off
+			thSramBssLen = off + u32(sz)
+		}
+	}
+	thSramBssLen = u32(types.AlignUp64Safe(u64(thSramBssLen), 4))
+	MemDataBytes = u64(thSramDataLen)
+	MemBssBytes = u64(thSramBssLen)
+}
+
+func GenerateRP2040Image() bool decreases(MaxCodegenDepth - codegenRecDepth) {
+	codegenInit()
+	thInit()
+	thStrCount = 0
+	for i := usize(0); i < MaxMonoItems; i++ {
+		thMonoLbl[i] = 0
+		thMonoEmitted[i] = false
+	}
+	if types.RootPkgID >= types.PkgCount {
+		return false
+	}
+	types.MainFuncSym = sema.LookupPkgSym(types.RootPkgID, pool.InternStr("main"))
+	if types.MainFuncSym == 0 {
+		return false
+	}
+
+	thLayoutGlobals()
+	thEmitRP2040Boot2AndVectors()
+
+	var empty [0]u32
+	mainMI := requestFunc(types.MainFuncSym, empty[:])
+	mainLbl := thGetMonoLbl(mainMI)
+	thEmitRuntimeHelpers(mainLbl)
+
+	// Drain monomorphization queue
+	var idx u32 = 0
+	for step := u32(0); step < MaxMonoItems; step++ {
+		if idx >= MonoCount {
+			break
+		}
+		if !thMonoEmitted[idx] {
+			thMonoEmitted[idx] = true
+			emitThumbMonoFunc(idx)
+		}
+		idx++
+	}
+
+	// Emit Flash .rodata strings
+	thAlign4()
+	roStart := thPos
+	for i := u32(0); i < thStrCount; i++ {
+		thBindLabel(thStrLbl[i])
+		sb := pool.StrSlice(thStrID[i])
+		for k := usize(0); k < len(sb); k++ {
+			thEmit8(sb[k])
+		}
+		thEmit8(0)
+	}
+	MemRodataBytes = u64(thPos - roStart)
+
+	// Emit Flash .data initializers (copied to SRAM 0x20000000 by Reset_Handler!)
+	thAlign4()
+	thBindLabel(thLblDataFlashStart)
+	for i := u32(0); i < thSramDataLen; i++ {
+		thEmit8(thDataInitBuf[i])
+	}
+	thBindLabel(thLblDataFlashEnd)
+
+	if !thResolveFixups() {
+		return false
+	}
+	_ = thBuildUF2()
+	return true
+}

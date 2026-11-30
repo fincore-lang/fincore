@@ -1,0 +1,431 @@
+package analysis pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"finc/sema"
+	"finc/codegen"
+)
+
+const MaxMemWalkDepth u32 = 256
+var memWalkDepth u32
+
+// Static Worst-Case Memory & Stack-Overflow Analyzer (WCSE + Scoped RAM Certificate).
+//
+// Because FinCore has zero GC, zero hidden malloc, fixed-size fiber stacks, and
+// acyclic Layer-2 call graphs, the compiler computes exact upper bounds on:
+//   1. Static memory (.bss, .data, .rodata / embeds / strings)
+//   2. Worst-case call-graph stack usage (WCSE) for `main` and every spawned fiber
+//      (catching 32 KiB FiberScope stack overflows at compile time with E3013!)
+//   3. Peak lexical Arena, FiberScope/ParScope, and OS-thread Scope mmap memory.
+
+const (
+	FiberStackSize      u64 = 32768 // matches runtime/linux_amd64/fiber.s FIBER_STACK_SIZE
+	FiberStackSafeLimit u64 = 31744 // 32 KiB minus 1 KiB headroom for switch/signals
+	WorkerStackSize     u64 = 65536 // fiber.s WORKER_STACK_SIZE
+	FiberDescSize       u64 = 128   // fiber.s FIBER_DESC_SIZE
+	WorkerTlsSize       u64 = 64    // fiber.s WORKER_TLS_SIZE
+	FScopeHdrSize       u64 = 144   // fiber.s FSCOPE_HDR_SIZE
+	SlotStackSize       u64 = 262144 // scope.s SLOT_STACK_SIZE (256 KiB per thread)
+)
+
+// Per-monoItem WCSE memoization tables
+var memDfsColor [codegen.MaxMonoItems]u8 // 0=unvisited, 1=visiting, 2=done
+var monoMaxStack [codegen.MaxMonoItems]u64
+var monoStackCyclic [codegen.MaxMonoItems]bool
+var monoStackIndirect [codegen.MaxMonoItems]bool
+
+type MemReport struct {
+	BssBytes         u64
+	DataBytes        u64
+	RodataBytes      u64
+	MainMaxStack     u64
+	MainCyclic       bool
+	MainIndirect     bool
+	MaxFiberStack    u64
+	MaxFiberMonoIdx  u32
+	FiberCount       u32
+	FiberOverflow    bool
+	FiberCyclic      bool
+	FiberIndirect    bool
+	PeakArenaBytes   u64
+	PeakFiberScopes  u64
+	PeakThreadScopes u64
+	HasDynamicScope  bool
+	TotalWorstCase   u64
+	ExactBound       bool
+}
+
+func memComputeWCSE(mi u32) decreases(MaxMemWalkDepth - memWalkDepth) {
+	if mi >= codegen.MonoCount || mi >= codegen.MaxMonoItems {
+		return
+	}
+	if memDfsColor[mi] == 2 {
+		return
+	}
+	if memDfsColor[mi] == 1 {
+		monoStackCyclic[mi] = true
+		return
+	}
+	memDfsColor[mi] = 1
+	bestChild := u64(0)
+	cyclic := false
+	indirect := codegen.MonoHasIndirect[mi]
+	ec := codegen.MemEdgeCount
+	for e := u32(0); e < ec; e++ {
+		if codegen.MemEdgeFrom[e] != mi {
+			continue
+		}
+		callee := codegen.MemEdgeTo[e]
+		if callee >= codegen.MonoCount || callee >= codegen.MaxMonoItems {
+			continue
+		}
+		if memDfsColor[callee] == 1 {
+			cyclic = true
+			continue
+		}
+		memComputeWCSE(callee)
+		if monoStackCyclic[callee] {
+			cyclic = true
+		}
+		if monoStackIndirect[callee] {
+			indirect = true
+		}
+		cand := codegen.MemEdgeArgBytes[e] + monoMaxStack[callee]
+		if cand > bestChild {
+			bestChild = cand
+		}
+	}
+	monoMaxStack[mi] = codegen.MonoFrameBytes[mi] + bestChild
+	monoStackCyclic[mi] = cyclic
+	monoStackIndirect[mi] = indirect
+	memDfsColor[mi] = 2
+}
+
+// Exact mmap byte formula matching runtime/linux_amd64/fiber.s:_fc_rt_fscope_new
+func fiberScopeMmapBytes(workers u64, maxFibers u64) u64 {
+	if workers == 0 {
+		workers = 1
+	}
+	if maxFibers == 0 {
+		maxFibers = 1
+	}
+	var sz u64 = FScopeHdrSize
+	sz += maxFibers * FiberDescSize
+	sz = types.AlignUp64Safe(sz, 16)
+	sz += types.AlignUp64Safe(maxFibers*4, 16) // free_slots
+	sz += types.AlignUp64Safe(maxFibers*4, 16) // ready_ring
+	sz = types.AlignUp64Safe(sz, 4096)
+	sz += maxFibers * FiberStackSize
+	sz += workers * (WorkerStackSize + WorkerTlsSize)
+	return types.AlignUp64Safe(sz, 4096)
+}
+
+// Exact mmap byte formula matching runtime/linux_amd64/scope.s:_fc_rt_scope_new
+func threadScopeMmapBytes(workers u64) u64 {
+	if workers == 0 {
+		workers = 1
+	}
+	return types.AlignUp64Safe(64+workers*4+workers*SlotStackSize, 4096)
+}
+
+// Scoped peak memory walker across AST statements & reachable functions (O(V+E) memoized!).
+var memScopeState [types.MaxSyms]u8 // 0=unvisited, 1=visiting, 2=done
+var memScopeCache [types.MaxSyms]ScopePeaks
+
+type ScopePeaks struct {
+	Arena   u64
+	Fiber   u64
+	Thread  u64
+	Dynamic bool
+}
+
+func maxPeaks(a ScopePeaks, b ScopePeaks) ScopePeaks {
+	out := a
+	if b.Arena > out.Arena {
+		out.Arena = b.Arena
+	}
+	if b.Fiber > out.Fiber {
+		out.Fiber = b.Fiber
+	}
+	if b.Thread > out.Thread {
+		out.Thread = b.Thread
+	}
+	out.Dynamic = out.Dynamic || b.Dynamic
+	return out
+}
+
+func addPeaks(a ScopePeaks, b ScopePeaks) ScopePeaks {
+	return ScopePeaks{
+		Arena:   a.Arena + b.Arena,
+		Fiber:   a.Fiber + b.Fiber,
+		Thread:  a.Thread + b.Thread,
+		Dynamic: a.Dynamic || b.Dynamic,
+	}
+}
+
+func memWalkExprPeaks(en u32) ScopePeaks decreases(MaxMemWalkDepth - memWalkDepth) {
+	var zero ScopePeaks
+	if en == 0 {
+		return zero
+	}
+	n := syntax.Nodes[en]
+	if n.Kind == syntax.NKCall {
+		p := memWalkExprPeaks(n.A)
+		for i := u32(0); i < n.C; i++ {
+			p = maxPeaks(p, memWalkExprPeaks(syntax.ListPool[n.B+i]))
+		}
+		if types.NodeCall[en] != 0 {
+			ci := types.Calls[types.NodeCall[en]]
+			if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && ci.CalleeSym != 0 && ci.CalleeSym < types.MaxSyms {
+				st := memScopeState[ci.CalleeSym]
+				if st == 2 {
+					p = maxPeaks(p, memScopeCache[ci.CalleeSym])
+				} else if st == 0 {
+					dn := types.Syms[ci.CalleeSym].DeclNode
+					if dn != 0 && syntax.Nodes[dn].Kind == syntax.NKFuncDecl && (syntax.Nodes[dn].Flags&1) == 0 && syntax.Nodes[dn].D != 0 {
+						memScopeState[ci.CalleeSym] = 1
+						sub := memWalkStmtPeaks(syntax.Nodes[dn].D)
+						memScopeCache[ci.CalleeSym] = sub
+						memScopeState[ci.CalleeSym] = 2
+						p = maxPeaks(p, sub)
+					} else {
+						memScopeState[ci.CalleeSym] = 2
+					}
+				}
+			}
+		}
+		return p
+	}
+	if n.Kind == syntax.NKFuncLit {
+		if (n.Flags & 2) != 0 {
+			return memWalkExprPeaks(n.B)
+		}
+		return memWalkStmtPeaks(n.B)
+	}
+	if n.Kind == syntax.NKBinary {
+		return maxPeaks(memWalkExprPeaks(n.A), memWalkExprPeaks(n.B))
+	}
+	if n.Kind == syntax.NKUnary || n.Kind == syntax.NKSelector || n.Kind == syntax.NKTry {
+		return memWalkExprPeaks(n.A)
+	}
+	if n.Kind == syntax.NKMatchExpr {
+		p := memWalkExprPeaks(n.A)
+		for i := u32(0); i < n.C; i++ {
+			p = maxPeaks(p, memWalkStmtPeaks(syntax.Nodes[syntax.ListPool[n.B+i]].B))
+		}
+		return p
+	}
+	return zero
+}
+
+func memWalkStmtPeaks(sn u32) ScopePeaks decreases(MaxMemWalkDepth - memWalkDepth) {
+	var zero ScopePeaks
+	if sn == 0 {
+		return zero
+	}
+	s := syntax.Nodes[sn]
+	if s.Kind == syntax.NKBlock {
+		var best ScopePeaks
+		for i := u32(0); i < s.B; i++ {
+			best = maxPeaks(best, memWalkStmtPeaks(syntax.ListPool[s.A+i]))
+		}
+		return best
+	}
+	if s.Kind == syntax.NKScope {
+		var own ScopePeaks
+		valExpr := s.B
+		if valExpr != 0 && syntax.Nodes[valExpr].Kind == syntax.NKCall && types.NodeCall[valExpr] != 0 {
+			ci := types.Calls[types.NodeCall[valExpr]]
+			if ci.Kind == types.CKBuiltin {
+				if ci.BuiltinID == types.BFNewArena && syntax.Nodes[valExpr].C == 1 {
+					if capVal, ok := sema.MemConstU64(syntax.ListPool[syntax.Nodes[valExpr].B]); ok {
+						own.Arena = capVal
+					} else {
+						own.Dynamic = true
+					}
+				} else if (ci.BuiltinID == types.BFNewFiberScope || ci.BuiltinID == types.BFNewParScope) && syntax.Nodes[valExpr].C == 2 {
+					w, okW := sema.MemConstU64(syntax.ListPool[syntax.Nodes[valExpr].B])
+					m, okM := sema.MemConstU64(syntax.ListPool[syntax.Nodes[valExpr].B+1])
+					if okW && okM {
+						own.Fiber = fiberScopeMmapBytes(w, m)
+					} else {
+						own.Dynamic = true
+					}
+				} else if ci.BuiltinID == types.BFNewScope && syntax.Nodes[valExpr].C == 1 {
+					if w, okW := sema.MemConstU64(syntax.ListPool[syntax.Nodes[valExpr].B]); okW {
+						own.Thread = threadScopeMmapBytes(w)
+					} else {
+						own.Dynamic = true
+					}
+				}
+			}
+		}
+		inner := memWalkStmtPeaks(s.C)
+		return addPeaks(own, inner)
+	}
+	if s.Kind == syntax.NKIf {
+		p := memWalkStmtPeaks(s.A)
+		p = maxPeaks(p, memWalkExprPeaks(s.B))
+		p = maxPeaks(p, memWalkStmtPeaks(s.C))
+		p = maxPeaks(p, memWalkStmtPeaks(s.D))
+		return p
+	}
+	if s.Kind == syntax.NKFor {
+		p := memWalkStmtPeaks(s.A)
+		p = maxPeaks(p, memWalkExprPeaks(s.B))
+		p = maxPeaks(p, memWalkStmtPeaks(s.C))
+		p = maxPeaks(p, memWalkStmtPeaks(s.D))
+		return p
+	}
+	if s.Kind == syntax.NKCancelScope {
+		return memWalkStmtPeaks(s.B)
+	}
+	if s.Kind == syntax.NKUnsafeBlock {
+		return memWalkStmtPeaks(s.A)
+	}
+	if s.Kind == syntax.NKExprStmt || s.Kind == syntax.NKDefer {
+		return memWalkExprPeaks(s.A)
+	}
+	if s.Kind == syntax.NKAssign || s.Kind == syntax.NKShortDecl {
+		var p ScopePeaks
+		for i := u32(0); i < s.D; i++ {
+			p = maxPeaks(p, memWalkExprPeaks(syntax.ListPool[s.C+i]))
+		}
+		return p
+	}
+	if s.Kind == syntax.NKReturn {
+		var p ScopePeaks
+		for i := u32(0); i < s.B; i++ {
+			p = maxPeaks(p, memWalkExprPeaks(syntax.ListPool[s.A+i]))
+		}
+		return p
+	}
+	if s.Kind == syntax.NKDeclStmt {
+		d := syntax.Nodes[s.A]
+		if d.Kind == syntax.NKVarDecl {
+			return memWalkExprPeaks(d.C)
+		}
+		return zero
+	}
+	if s.Kind == syntax.NKMatchStmt {
+		p := memWalkExprPeaks(s.A)
+		for i := u32(0); i < s.C; i++ {
+			p = maxPeaks(p, memWalkStmtPeaks(syntax.Nodes[syntax.ListPool[s.B+i]].B))
+		}
+		return p
+	}
+	if s.Kind == syntax.NKHandleStmt {
+		p := memWalkStmtPeaks(s.A)
+		for i := u32(0); i < s.C; i++ {
+			p = maxPeaks(p, memWalkStmtPeaks(syntax.Nodes[syntax.ListPool[s.B+i]].D))
+		}
+		return p
+	}
+	return zero
+}
+
+func AnalyzeProgramMemory() MemReport decreases(MaxMemWalkDepth - memWalkDepth) {
+	var r MemReport
+	r.BssBytes = codegen.MemBssBytes
+	r.DataBytes = codegen.MemDataBytes
+	r.RodataBytes = codegen.MemRodataBytes + u64(sema.EmbedUsed)
+
+	mc := codegen.MonoCount
+	if mc > codegen.MaxMonoItems {
+		mc = codegen.MaxMonoItems
+	}
+	for i := u32(0); i < mc; i++ {
+		memDfsColor[i] = 0
+		monoMaxStack[i] = 0
+		monoStackCyclic[i] = false
+		monoStackIndirect[i] = false
+	}
+	for i := u32(0); i < mc; i++ {
+		memComputeWCSE(i)
+	}
+
+	if codegen.MemHasMain && codegen.MemMainMonoIdx < codegen.MaxMonoItems {
+		r.MainMaxStack = monoMaxStack[codegen.MemMainMonoIdx]
+		r.MainCyclic = monoStackCyclic[codegen.MemMainMonoIdx]
+		r.MainIndirect = monoStackIndirect[codegen.MemMainMonoIdx]
+	}
+
+	for i := u32(0); i < mc; i++ {
+		if !codegen.MonoIsFiber[i] {
+			continue
+		}
+		r.FiberCount++
+		if monoMaxStack[i] > r.MaxFiberStack {
+			r.MaxFiberStack = monoMaxStack[i]
+			r.MaxFiberMonoIdx = i
+		}
+		if monoStackCyclic[i] {
+			r.FiberCyclic = true
+		}
+		if monoStackIndirect[i] {
+			r.FiberIndirect = true
+		}
+		if !monoStackCyclic[i] && monoMaxStack[i] > FiberStackSafeLimit {
+			r.FiberOverflow = true
+		}
+	}
+
+	sc := types.SymCount
+	if sc > types.MaxSyms {
+		sc = types.MaxSyms
+	}
+	for si := u32(0); si < sc; si++ {
+		memScopeState[si] = 0
+	}
+	if types.MainFuncSym != 0 && types.MainFuncSym < types.MaxSyms {
+		dn := types.Syms[types.MainFuncSym].DeclNode
+		if dn != 0 && syntax.Nodes[dn].D != 0 {
+			memScopeState[types.MainFuncSym] = 1
+			peaks := memWalkStmtPeaks(syntax.Nodes[dn].D)
+			memScopeCache[types.MainFuncSym] = peaks
+			memScopeState[types.MainFuncSym] = 2
+			r.PeakArenaBytes = peaks.Arena
+			r.PeakFiberScopes = peaks.Fiber
+			r.PeakThreadScopes = peaks.Thread
+			r.HasDynamicScope = peaks.Dynamic
+		}
+	}
+
+	if types.TargetArch == types.TargetRP2040 {
+		// On RP2040 XIP Flash, .rodata resides in Flash (0x10000000), not in the 264 KiB SRAM!
+		r.TotalWorstCase = r.BssBytes + r.DataBytes + r.MainMaxStack +
+		r.PeakArenaBytes + r.PeakFiberScopes + r.PeakThreadScopes
+	} else {
+		r.TotalWorstCase = r.BssBytes + r.DataBytes + r.RodataBytes + r.MainMaxStack +
+		r.PeakArenaBytes + r.PeakFiberScopes + r.PeakThreadScopes
+	}
+	r.ExactBound = !r.MainCyclic && !r.MainIndirect && !r.FiberCyclic && !r.HasDynamicScope && !r.FiberOverflow
+	return r
+}
+
+// checkFiberStackSafety verifies at compile time that no spawned fiber exceeds 32 KiB stack!
+func CheckFiberStackSafety() decreases(MaxMemWalkDepth - memWalkDepth) {
+	_ = AnalyzeProgramMemory()
+	mc := codegen.MonoCount
+	if mc > codegen.MaxMonoItems {
+		mc = codegen.MaxMonoItems
+	}
+	for i := u32(0); i < mc; i++ {
+		if codegen.MonoIsFiber[i] && !monoStackCyclic[i] && monoMaxStack[i] > FiberStackSafeLimit {
+			it := codegen.MonoItems[i]
+			var fid u32 = 0
+			var off u32 = 0
+			if it.LitNode != 0 {
+				fid = syntax.Nodes[it.LitNode].FileID
+				off = syntax.Nodes[it.LitNode].Off
+			} else if it.FuncSym != 0 {
+				fid = types.Syms[it.FuncSym].FileID
+				off = types.Syms[it.FuncSym].Off
+			}
+			pool.AddDiagStr(pool.E3013, fid, off, "fiber worst-case stack exceeds 32 KiB FiberScope stack limit")
+		}
+	}
+}
+
