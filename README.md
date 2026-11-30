@@ -1,6 +1,6 @@
 # FinCore
 
-**FinCore** (`v0.12.0`) is a finitist systems programming language with **Go ergonomics** that compiles directly to **standalone native machine code** with **zero external toolchain** — **no `libc`, no garbage collector, no runtime VM, no `gcc`/`clang`/`lld`**.
+**FinCore** (`v0.13.0`) is a finitist systems programming language with **Go ergonomics** that compiles directly to **standalone native machine code** with **zero external toolchain** — **no `libc`, no garbage collector, no runtime VM, no `gcc`/`clang`/`lld`**.
 
 Read the full language manifesto, mathematical foundations, and roadmap in [`VISION.md`](VISION.md).
 
@@ -12,7 +12,12 @@ Read the full language manifesto, mathematical foundations, and roadmap in [`VIS
 | Cantor-style diagonalization | **Stratified intensional type codes** (`Code n` / `El`) and **statically bounded capacities** (`E3014` on `NewArena`, `NewScope`, `NewFiberScope`, `NewParScope`). |
 | Parametricity vs. ambient authority | **Zero ambient authority** via scoped OS capability values (`Syscall`, `FS`, `Net`, `Exec`, `Stdio`, `Clock`, `Env`, `Signals`), user-defined `scoped type`, **package-level capability ceilings** (`package foo pure` / `package foo with ...`, `E5004`), and **linear resources** closed exactly once (`E3003`–`E3005`). |
 
-## Highlights (`v0.12.0`)
+## Highlights (`v0.13.0`)
+
+- **CSP Concurrency + Discrete Synchronous Dataflow (`v0.13.0`):**
+  - **Go-style `select` statement** (`case v, ok := <-ch:`, `case ch <- val:`, `case err := ch <- val:`, `case cancelled:`, `default:`) with lock-free round-robin fairness (`_fc_rt_select_rr`), structural `TryRecv`/`TrySend` duck-typing, zero-alloc stack `chan.After` / `chan.NewTicker`, and Layer-2 Total non-blocking `select` (`default:`).
+  - **Dataflow pipe operator `|>`** (`x |> f |> g(a)`) and **ADT `match` guards** (`Pat if cond -> ...`) with sound exhaustiveness (`E2012`).
+  - **Pure standard libraries:** `std/flow` (Lustre-inspired `Pre`, `RisingEdge`, `FallingEdge`, `WindowSum`, `Debounce`, `Hysteresis`), `std/datalog` (DBSP Z-Set incremental streaming Datalog), `std/durable` (`O_APPEND` + `fdatasync(2)` WAL + idempotency keys), and `std/crypto/tls` (pure-FinCore RFC 8446 TLS 1.3 + ChaCha20-Poly1305/AES-GCM/X25519).
 
 - **Zero External Toolchain (8 Targets Built-In):**
   - **Linux x86-64 ELF64** (static & zero-gcc dynamic linker + native DWARF v4 `-g` debug info)
