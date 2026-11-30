@@ -1,0 +1,384 @@
+package main
+
+// Subcommand: `finc get`
+
+// ---------------------------------------------------------------------------
+// Remote module fetching (`finc get`)
+
+func isSafeModPath(s []byte) bool {
+	if len(s) == 0 || s[0] == '/' || s[0] == '.' {
+		return false
+	}
+	for i := usize(0); i < len(s); i++ {
+		c := s[i]
+		if c == '\\' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return false
+		}
+		if c == '.' && i+1 < len(s) && s[i+1] == '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func buildGitHTTPSUrl(dst []byte, env Env, modPath []byte) usize {
+	if base, ok := env.GetEnv("FINC_GIT_BASE"); ok && len(base) > 0 {
+		p := bufAppendStr(dst, 0, base)
+		if p > 0 && dst[p-1] != '/' {
+			p = bufAppendByte(dst, p, '/')
+		}
+		p = bufAppend(dst, p, modPath)
+		p = bufAppendStr(dst, p, ".git")
+		return p
+	}
+	p := bufAppendStr(dst, 0, "https://")
+	p = bufAppend(dst, p, modPath)
+	p = bufAppendStr(dst, p, ".git")
+	return p
+}
+
+func buildGitSSHUrl(dst []byte, modPath []byte) (usize, bool) {
+	// Split "host/org/repo" -> "git@host:org/repo.git"
+	slash := usize(0)
+	found := false
+	for i := usize(0); i < len(modPath); i++ {
+		if modPath[i] == '/' {
+			slash = i
+			found = true
+			break
+		}
+	}
+	if !found || slash == 0 || slash+1 >= len(modPath) {
+		return 0, false
+	}
+	p := bufAppendStr(dst, 0, "git@")
+	p = bufAppend(dst, p, modPath[:slash])
+	p = bufAppendByte(dst, p, ':')
+	p = bufAppend(dst, p, modPath[slash+1:])
+	p = bufAppendStr(dst, p, ".git")
+	return p, true
+}
+
+func gitCloneRef(ex Exec, url []byte, ver []byte, tmpDest []byte, errBuf []byte) (usize, bool) with Div {
+	var emptyEnv [0]string
+	var rmArgs [2]string
+	rmArgs[0] = "-rf"
+	rmArgs[1] = bytesToStr(tmpDest)
+
+	// 1. Fast shallow clone of branch/tag
+	_, _, _ = ex.Run("/usr/bin/rm", rmArgs[:], emptyEnv[:], "", errBuf)
+	var cloneArgs7 [7]string
+	cloneArgs7[0] = "clone"
+	cloneArgs7[1] = "--depth"
+	cloneArgs7[2] = "1"
+	cloneArgs7[3] = "--branch"
+	cloneArgs7[4] = bytesToStr(ver)
+	cloneArgs7[5] = bytesToStr(url)
+	cloneArgs7[6] = bytesToStr(tmpDest)
+	st, en, err := ex.Run("/usr/bin/git", cloneArgs7[:], emptyEnv[:], "", errBuf)
+	if err == nil && st.Code == 0 {
+		return en, true
+	}
+
+	// 2. Fallback: full clone + checkout (supports commit SHAs)
+	_, _, _ = ex.Run("/usr/bin/rm", rmArgs[:], emptyEnv[:], "", errBuf)
+	var fullArgs [3]string
+	fullArgs[0] = "clone"
+	fullArgs[1] = bytesToStr(url)
+	fullArgs[2] = bytesToStr(tmpDest)
+	st2, en2, err2 := ex.Run("/usr/bin/git", fullArgs[:], emptyEnv[:], "", errBuf)
+	if err2 != nil || st2.Code != 0 {
+		_, _, _ = ex.Run("/usr/bin/rm", rmArgs[:], emptyEnv[:], "", errBuf)
+		return en2, false
+	}
+	var coArgs [4]string
+	coArgs[0] = "-C"
+	coArgs[1] = bytesToStr(tmpDest)
+	coArgs[2] = "checkout"
+	coArgs[3] = bytesToStr(ver)
+	st3, en3, err3 := ex.Run("/usr/bin/git", coArgs[:], emptyEnv[:], "", errBuf)
+	if err3 != nil || st3.Code != 0 {
+		_, _, _ = ex.Run("/usr/bin/rm", rmArgs[:], emptyEnv[:], "", errBuf)
+		return en3, false
+	}
+	return en3, true
+}
+
+func fetchRemoteModule(io Stdio, env Env, fs FS, ex Exec, modPath []byte, ver []byte) error with Div {
+	if !isSafeModPath(modPath) || !isSafeModPath(ver) {
+		_ = io.WriteStderr(strBytes("finc get: invalid module path or version\n"))
+		return ErrIO
+	}
+	var empty [0]byte
+	var dest [512]byte
+	destLen := buildRemoteModDir(dest[:], modPath, ver, empty[:])
+	if fs.IsDir(bytesToStr(dest[:destLen])) {
+		var msg [512]byte
+		mn := formatTo(msg[:], "finc get: cached %s@%s\n", modPath, ver)
+		_ = io.WriteStdout(msg[:mn])
+		return nil
+	}
+
+	// Ensure parent directory exists
+	parLen := parentDirLen(dest[:], destLen)
+	var emptyEnv [0]string
+	var errBuf [4096]byte
+	if parLen > 0 {
+		var mkArgs [2]string
+		mkArgs[0] = "-p"
+		mkArgs[1] = bytesToStr(dest[:parLen])
+		st, en, merr := ex.Run("/usr/bin/mkdir", mkArgs[:], emptyEnv[:], "", errBuf[:])
+		if merr != nil || st.Code != 0 {
+			if en > 0 {
+				_ = io.WriteStderr(errBuf[:en])
+			}
+			return ErrExec
+		}
+	}
+
+	var tmpDest [540]byte
+	tmpLen := bufAppend(tmpDest[:], 0, dest[:destLen])
+	tmpLen = bufAppendStr(tmpDest[:], tmpLen, ".tmp")
+
+	var url [540]byte
+	urlLen := buildGitHTTPSUrl(url[:], env, modPath)
+	en, ok := gitCloneRef(ex, url[:urlLen], ver, tmpDest[:tmpLen], errBuf[:])
+	if !ok {
+		// If FINC_GIT_BASE is not set, try SSH fallback (useful for private repos)
+		if _, hasBase := env.GetEnv("FINC_GIT_BASE"); !hasBase {
+			if sshLen, hasSSH := buildGitSSHUrl(url[:], modPath); hasSSH {
+				en2, ok2 := gitCloneRef(ex, url[:sshLen], ver, tmpDest[:tmpLen], errBuf[:])
+				if ok2 {
+					ok = true
+					en = en2
+				}
+			}
+		}
+	}
+	if !ok {
+		if en > 0 {
+			_ = io.WriteStderr(errBuf[:en])
+		}
+		var emsg [512]byte
+		emn := formatTo(emsg[:], "finc get: failed to fetch %s@%s\n", modPath, ver)
+		_ = io.WriteStderr(emsg[:emn])
+		return ErrExec
+	}
+
+	var mvArgs [2]string
+	mvArgs[0] = bytesToStr(tmpDest[:tmpLen])
+	mvArgs[1] = bytesToStr(dest[:destLen])
+	mst, men, merr := ex.Run("/usr/bin/mv", mvArgs[:], emptyEnv[:], "", errBuf[:])
+	if merr != nil || mst.Code != 0 {
+		if men > 0 {
+			_ = io.WriteStderr(errBuf[:men])
+		}
+		return ErrExec
+	}
+
+	var msg [512]byte
+	mn := formatTo(msg[:], "finc get: downloaded %s@%s\n", modPath, ver)
+	_ = io.WriteStdout(msg[:mn])
+	return nil
+}
+
+// upsertModRequire updates or appends `require <modPath> <ver>` in `./finc.mod` if it exists.
+func upsertModRequire(fs FS, modPath []byte, ver []byte) error {
+	n, err := fs.ReadFileInto("finc.mod", modFileBuf[:])
+	if err != nil {
+		return nil
+	}
+	data := modFileBuf[:n]
+	outPos := usize(0)
+	pos := usize(0)
+	inRequire := false
+	updated := false
+
+	for step := usize(0); step < n; step++ {
+		if pos >= n {
+			break
+		}
+		lineEnd := n
+		for j := pos; j < n; j++ {
+			if data[j] == '\n' {
+				lineEnd = j
+				break
+			}
+		}
+		rawLine := data[pos:lineEnd]
+		hasNL := lineEnd < n
+		pos = lineEnd + 1
+
+		trimmed := trimModLine(rawLine)
+		if len(trimmed) == 1 && trimmed[0] == ')' {
+			inRequire = false
+			outPos = bufAppend(modOutBuf[:], outPos, rawLine)
+			if hasNL {
+				outPos = bufAppendByte(modOutBuf[:], outPos, '\n')
+			}
+			continue
+		}
+
+		t0s, t0e, p1 := nextModToken(trimmed, 0)
+		tok0 := trimmed[t0s:t0e]
+		t1s, t1e, _ := nextModToken(trimmed, p1)
+		tok1 := trimmed[t1s:t1e]
+
+		if inRequire && sliceEq(tok0, modPath) {
+			outPos = bufAppendByte(modOutBuf[:], outPos, '\t')
+			outPos = bufAppend(modOutBuf[:], outPos, modPath)
+			outPos = bufAppendByte(modOutBuf[:], outPos, ' ')
+			outPos = bufAppend(modOutBuf[:], outPos, ver)
+			outPos = bufAppendByte(modOutBuf[:], outPos, '\n')
+			updated = true
+			continue
+		}
+		if sliceEq(tok0, strBytes("require")) {
+			if len(tok1) == 1 && tok1[0] == '(' {
+				inRequire = true
+			} else if sliceEq(tok1, modPath) {
+				outPos = bufAppendStr(modOutBuf[:], outPos, "require ")
+				outPos = bufAppend(modOutBuf[:], outPos, modPath)
+				outPos = bufAppendByte(modOutBuf[:], outPos, ' ')
+				outPos = bufAppend(modOutBuf[:], outPos, ver)
+				outPos = bufAppendByte(modOutBuf[:], outPos, '\n')
+				updated = true
+				continue
+			}
+		}
+
+		outPos = bufAppend(modOutBuf[:], outPos, rawLine)
+		if hasNL {
+			outPos = bufAppendByte(modOutBuf[:], outPos, '\n')
+		}
+	}
+
+	if !updated {
+		if outPos > 0 && modOutBuf[outPos-1] != '\n' {
+			outPos = bufAppendByte(modOutBuf[:], outPos, '\n')
+		}
+		outPos = bufAppendStr(modOutBuf[:], outPos, "require ")
+		outPos = bufAppend(modOutBuf[:], outPos, modPath)
+		outPos = bufAppendByte(modOutBuf[:], outPos, ' ')
+		outPos = bufAppend(modOutBuf[:], outPos, ver)
+		outPos = bufAppendByte(modOutBuf[:], outPos, '\n')
+	}
+
+	return fs.WriteFile("finc.mod", modOutBuf[:outPos])
+}
+
+// cmdGet implements `finc get [<module>[@<version>] ...]`
+func cmdGet(io Stdio, env Env, fs FS, ex Exec) error with Div {
+	poolInit()
+	modInit()
+	modInitCache(env)
+
+	argc := env.ArgsCount()
+	if argc == 2 {
+		// Sync all remote `require`s from `./finc.mod` (including transitive deps)
+		n, err := fs.ReadFileInto("finc.mod", modFileBuf[:])
+		if err != nil {
+			_ = io.WriteStderr(strBytes("finc get: finc.mod not found in current directory\n"))
+			return ErrIO
+		}
+		parseModFile(modFileBuf[:n])
+	} else {
+		// Parse any existing finc.mod replaces, then add explicit targets
+		if n, err := fs.ReadFileInto("finc.mod", modFileBuf[:]); err == nil {
+			parseModFile(modFileBuf[:n])
+		}
+		for i := usize(2); i < argc; i++ {
+			spec := strBytes(env.Arg(i))
+			atIdx := usize(0)
+			hasAt := false
+			for j := usize(0); j < len(spec); j++ {
+				if spec[j] == '@' {
+					atIdx = j
+					hasAt = true
+					break
+				}
+			}
+			var mp []byte
+			var ver []byte
+			if hasAt {
+				mp = spec[:atIdx]
+				ver = spec[atIdx+1:]
+			} else {
+				mp = spec
+				ver = strBytes("main")
+			}
+			fetchRemoteModule(io, env, fs, ex, mp, ver)?
+			upsertModRequire(fs, mp, ver)?
+			// Update or add entry in modDeps so transitive deps get scanned too
+			mpID := internBytes(mp)
+			verID := internBytes(ver)
+			found := false
+			dc := modDepCount
+			for k := u32(0); k < dc; k++ {
+				if modDeps[k].prefixStr == mpID && !modDeps[k].isReplace {
+					modDeps[k].dirStr = verID
+					modDeps[k].isRemote = true
+					found = true
+					break
+				}
+			}
+			if !found {
+				addModDep(mp, ver, false)
+			}
+		}
+	}
+
+	// Download any uncached remote deps (including transitive deps discovered in dep finc.mod)
+	var depDir [512]byte
+	var cand [512]byte
+	for i := u32(0); i < MaxModDeps; i++ {
+		if i >= modDepCount {
+			break
+		}
+		dep := modDeps[i]
+		if !dep.isRemote || hasModDepPrefix(dep.prefixStr, true) {
+			continue
+		}
+		mp := strSlice(dep.prefixStr)
+		ver := strSlice(dep.dirStr)
+		dl := resolveDepRootDir(depDir[:], dep)
+		if argc == 2 || !fs.IsDir(bytesToStr(depDir[:dl])) {
+			fetchRemoteModule(io, env, fs, ex, mp, ver)?
+		}
+		if dl > 0 {
+			// Compute and verify/record SHA-256 in finc.lock
+			var gotHash [96]byte
+			var wantHash [96]byte
+			if gl, gok := hashModuleDir(fs, depDir[:dl], gotHash[:]); gok {
+				if ln, lerr := fs.ReadFileInto("finc.lock", lockFileBuf[:]); lerr == nil {
+					if wl, wok := lookupLockHash(lockFileBuf[:ln], mp, ver, wantHash[:]); wok {
+						if !sliceEq(wantHash[:wl], gotHash[:gl]) {
+							var em [256]byte
+							emn := formatTo(em[:], "finc get: checksum mismatch for %s@%s (expected %s, got %s)\n", mp, ver, wantHash[:wl], gotHash[:gl])
+							_ = io.WriteStderr(em[:emn])
+							return ErrIO
+						}
+					} else {
+						_ = upsertLockEntry(fs, mp, ver, gotHash[:gl])
+					}
+				} else {
+					if _, perr := fs.ReadFileInto("finc.mod", modFileBuf[:]); perr == nil {
+						_ = upsertLockEntry(fs, mp, ver, gotHash[:gl])
+					}
+				}
+			}
+
+			cl := bufAppend(cand[:], 0, depDir[:dl])
+			if cl > 0 && cand[cl-1] != '/' {
+				cl = bufAppendByte(cand[:], cl, '/')
+			}
+			cl = bufAppendStr(cand[:], cl, "finc.mod")
+			if !fs.IsDir(bytesToStr(cand[:cl])) {
+				if dn, derr := fs.ReadFileInto(bytesToStr(cand[:cl]), depModFileBuf[:]); derr == nil {
+					parseDepModFile(depModFileBuf[:dn])
+				}
+			}
+		}
+	}
+	return nil
+}

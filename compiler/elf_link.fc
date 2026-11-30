@@ -84,6 +84,224 @@ func elfWritePhdr(off usize, pType u32, pFlags u32, pOff u64, pVaddr u64, pFileS
 	elfPutU64(off+48, pAlign)
 }
 
+func elfWriteShdr(off usize, name u32, shType u32, flags u64, addr u64, foff u64, size u64, align u64) {
+	if off+64 > ELFMaxOut {
+		return
+	}
+	for i := usize(0); i < 64; i++ {
+		elfOutBuf[off+i] = 0
+	}
+	elfPutU32(off+0, name)
+	elfPutU32(off+4, shType)
+	elfPutU64(off+8, flags)
+	elfPutU64(off+16, addr)
+	elfPutU64(off+24, foff)
+	elfPutU64(off+32, size)
+	elfPutU64(off+48, align)
+}
+
+func elfDbgPut1(pos usize, b u8) usize {
+	if pos < ELFMaxOut {
+		elfOutBuf[pos] = b
+		return pos + 1
+	}
+	return pos
+}
+
+func elfDbgPutUleb(pos usize, v u64) usize {
+	cur := v
+	for step := usize(0); step < 10; step++ {
+		b := u8(cur & 0x7F)
+		cur >>= 7
+		if cur != 0 {
+			b |= 0x80
+		}
+		pos = elfDbgPut1(pos, b)
+		if cur == 0 {
+			break
+		}
+	}
+	return pos
+}
+
+func elfDbgPutSleb(pos usize, v i64) usize {
+	cur := v
+	for step := usize(0); step < 10; step++ {
+		b := u8(cur & 0x7F)
+		cur >>= 7
+		done := (cur == 0 && (b&0x40) == 0) || (cur == -1 && (b&0x40) != 0)
+		if !done {
+			b |= 0x80
+		}
+		pos = elfDbgPut1(pos, b)
+		if done {
+			break
+		}
+	}
+	return pos
+}
+
+// elfAppendDebugLine appends a spec-compliant DWARF v4 `.debug_line` section,
+// `.shstrtab`, and ELF64 section header table directly in memory (zero `as`/`ld`).
+func elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u64, roVaddr u64, roFileOff u64, roFileSz u64, dataVaddr u64, dataFileOff u64) usize {
+	dbgOff := baseOff
+	pos := dbgOff
+
+	// Reserve unit_length (u32) + version=4 (u16) + header_length (u32)
+	unitLenPos := pos
+	pos += 4
+	if pos+6 <= ELFMaxOut {
+		elfPutU16(pos, 4) // DWARF v4
+	}
+	pos += 2
+	hdrLenPos := pos
+	pos += 4
+	hdrStart := pos
+
+	// Standard DWARF v4 line-number prologue
+	pos = elfDbgPut1(pos, 1)    // minimum_instruction_length = 1
+	pos = elfDbgPut1(pos, 1)    // maximum_operations_per_instruction = 1
+	pos = elfDbgPut1(pos, 1)    // default_is_stmt = 1
+	pos = elfDbgPut1(pos, 0xFB) // line_base = -5
+	pos = elfDbgPut1(pos, 14)   // line_range = 14
+	pos = elfDbgPut1(pos, 13)   // opcode_base = 13
+	stdLens := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
+	for i := usize(0); i < 12; i++ {
+		pos = elfDbgPut1(pos, stdLens[i])
+	}
+	// include_directories (empty -> NUL)
+	pos = elfDbgPut1(pos, 0)
+	// file_names table (1-based indices matching `.loc file line col`)
+	fc := fileCount
+	for fi := u32(0); fi < fc; fi++ {
+		pb := strSlice(files[fi].pathID)
+		for k := usize(0); k < len(pb); k++ {
+			pos = elfDbgPut1(pos, pb[k])
+		}
+		pos = elfDbgPut1(pos, 0) // NUL path terminator
+		pos = elfDbgPut1(pos, 0) // dir index
+		pos = elfDbgPut1(pos, 0) // mtime
+		pos = elfDbgPut1(pos, 0) // size
+	}
+	pos = elfDbgPut1(pos, 0) // end of file_names
+
+	if hdrLenPos+4 <= ELFMaxOut {
+		elfPutU32(hdrLenPos, u32(pos-hdrStart))
+	}
+
+	// DWARF v4 line-number state machine program
+	var curFile u32 = 1
+	var curLine i64 = 1
+	var curAddr u64 = 0
+	addrSet := false
+	lc := xDbgLocCnt
+	for i := u32(0); i < lc; i++ {
+		addr := textVaddr + u64(xDbgLocOff[i])
+		if !addrSet || addr < curAddr {
+			// DW_LNE_set_address (extended opcode 2, 1+8=9 bytes)
+			pos = elfDbgPut1(pos, 0)
+			pos = elfDbgPut1(pos, 9)
+			pos = elfDbgPut1(pos, 2)
+			if pos+8 <= ELFMaxOut {
+				elfPutU64(pos, addr)
+			}
+			pos += 8
+			addrSet = true
+			curAddr = addr
+		} else if addr > curAddr {
+			// DW_LNS_advance_pc (opcode 2)
+			pos = elfDbgPut1(pos, 2)
+			pos = elfDbgPutUleb(pos, addr-curAddr)
+			curAddr = addr
+		}
+		f := u32(xDbgLocFile[i])
+		if f != curFile && f > 0 {
+			// DW_LNS_set_file (opcode 4)
+			pos = elfDbgPut1(pos, 4)
+			pos = elfDbgPutUleb(pos, u64(f))
+			curFile = f
+		}
+		ln := i64(xDbgLocLine[i])
+		if ln != curLine {
+			// DW_LNS_advance_line (opcode 3)
+			pos = elfDbgPut1(pos, 3)
+			pos = elfDbgPutSleb(pos, ln-curLine)
+			curLine = ln
+		}
+		col := u64(xDbgLocCol[i])
+		if col > 0 {
+			// DW_LNS_set_column (opcode 5)
+			pos = elfDbgPut1(pos, 5)
+			pos = elfDbgPutUleb(pos, col)
+		}
+		// DW_LNS_copy (opcode 1)
+		pos = elfDbgPut1(pos, 1)
+	}
+	endAddr := textVaddr + xTextLen
+	if !addrSet {
+		pos = elfDbgPut1(pos, 0)
+		pos = elfDbgPut1(pos, 9)
+		pos = elfDbgPut1(pos, 2)
+		if pos+8 <= ELFMaxOut {
+			elfPutU64(pos, endAddr)
+		}
+		pos += 8
+	} else if endAddr > curAddr {
+		pos = elfDbgPut1(pos, 2)
+		pos = elfDbgPutUleb(pos, endAddr-curAddr)
+	}
+	// DW_LNE_end_sequence (extended opcode 1)
+	pos = elfDbgPut1(pos, 0)
+	pos = elfDbgPut1(pos, 1)
+	pos = elfDbgPut1(pos, 1)
+
+	if unitLenPos+4 <= ELFMaxOut {
+		elfPutU32(unitLenPos, u32(pos-(unitLenPos+4)))
+	}
+	dbgLen := u64(pos - dbgOff)
+
+	// Append `.shstrtab`
+	shstrOff := pos
+	shNames := "\x00.text\x00.rodata\x00.data\x00.debug_line\x00.shstrtab\x00"
+	snb := strBytes(shNames)
+	for i := usize(0); i < len(snb); i++ {
+		pos = elfDbgPut1(pos, snb[i])
+	}
+	shstrLen := u64(pos - shstrOff)
+
+	// Align section header table to 8 bytes
+	for pad := usize(0); pad < 8; pad++ {
+		if (pos & 7) == 0 {
+			break
+		}
+		pos = elfDbgPut1(pos, 0)
+	}
+	shOff := pos
+	if shOff+6*64 > ELFMaxOut {
+		return baseOff
+	}
+	// 0: SHT_NULL
+	elfWriteShdr(shOff+0*64, 0, 0, 0, 0, 0, 0, 0)
+	// 1: .text (off 1)
+	elfWriteShdr(shOff+1*64, 1, 1, 6, textVaddr, textFileOff, xTextLen, 16)
+	// 2: .rodata (off 7)
+	elfWriteShdr(shOff+2*64, 7, 1, 2, roVaddr, roFileOff, roFileSz, 16)
+	// 3: .data (off 15)
+	elfWriteShdr(shOff+3*64, 15, 1, 3, dataVaddr, dataFileOff, xDataLen, 16)
+	// 4: .debug_line (off 21)
+	elfWriteShdr(shOff+4*64, 21, 1, 0, 0, u64(dbgOff), dbgLen, 1)
+	// 5: .shstrtab (off 33)
+	elfWriteShdr(shOff+5*64, 33, 3, 0, 0, u64(shstrOff), shstrLen, 1)
+	pos = shOff + 6*64
+
+	// Patch ELF64 header section-header fields
+	elfPutU64(40, u64(shOff))
+	elfPutU16(58, 64)
+	elfPutU16(60, 6)
+	elfPutU16(62, 5)
+	return pos
+}
+
 func elfLinkStatic() bool {
 	// Layout (all PT_LOAD segments page-aligned with p_vaddr % 0x1000 == p_offset % 0x1000 == 0):
 	//   [0x0000 .. 0x1000)         ELF64 header + 4 program headers (inside RX segment)
@@ -210,7 +428,11 @@ func elfLinkStatic() bool {
 		elfOutBuf[usize(dataFileOff)+i] = xDataBuf[i]
 	}
 
-	elfOutLen = usize(totalFileSz)
+	outLen := usize(totalFileSz)
+	if emitDebugInfo {
+		outLen = elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff)
+	}
+	elfOutLen = outLen
 	return true
 }
 
@@ -361,7 +583,7 @@ func elfWellKnownSoname(lib []byte) (string, bool) {
 
 // elfExtractSoname inspects an ELF64 shared object (or GNU ld script) in `buf`
 // and writes its SONAME into `out`, returning the byte length (0 if not found).
-func elfExtractSoname(buf []byte, out []byte) usize with Div {
+func elfExtractSoname(buf []byte, out []byte) usize {
 	n := len(buf)
 	if n >= 64 && buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F' && buf[4] == 2 && buf[5] == 1 {
 		phoff := elfReadU64(buf, 32)
@@ -423,8 +645,15 @@ func elfExtractSoname(buf []byte, out []byte) usize with Div {
 						so := usize(strtabFileOff + sonameOff)
 						if so < n {
 							l := usize(0)
-							for so+l < n && buf[so+l] != 0 && l < len(out) {
-								out[l] = buf[so+l]
+							maxL := n - so
+							if maxL > len(out) {
+								maxL = len(out)
+							}
+							for k := usize(0); k < maxL; k++ {
+								if buf[so+k] == 0 {
+									break
+								}
+								out[k] = buf[so+k]
 								l++
 							}
 							return l
@@ -438,13 +667,22 @@ func elfExtractSoname(buf []byte, out []byte) usize with Div {
 	// Fallback: ASCII GNU ld script (`GROUP ( /usr/lib/libfoo.so.1 ... )`)
 	if n > 0 && n < 4096 {
 		i := usize(0)
-		for i < n {
-			for i < n && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r' || buf[i] == '(' || buf[i] == ')') {
-				i++
+		for step := usize(0); step < n; step++ {
+			if i >= n {
+				break
+			}
+			for ; i < n; i++ {
+				c := buf[i]
+				if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '(' && c != ')' {
+					break
+				}
 			}
 			s := i
-			for i < n && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\n' && buf[i] != '\r' && buf[i] != '(' && buf[i] != ')' {
-				i++
+			for ; i < n; i++ {
+				c := buf[i]
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')' {
+					break
+				}
 			}
 			tok := buf[s:i]
 			if bytesContains(tok, strBytes(".so.")) {
@@ -465,7 +703,7 @@ func elfExtractSoname(buf []byte, out []byte) usize with Div {
 	return 0
 }
 
-func elfResolveAndAddLib(fs FS, lib []byte) with Div {
+func elfResolveAndAddLib(fs FS, lib []byte) {
 	if len(lib) == 0 {
 		return
 	}
@@ -528,7 +766,7 @@ func elfAddDynImport(symIdx u32) (usize, bool) {
 	return idx, true
 }
 
-func elfLinkDynamic(fs FS) bool with Div {
+func elfLinkDynamic(fs FS) bool {
 	// 1. Resolve DT_NEEDED shared libraries (always include libc.so.6 for __libc_start_main)
 	elfNeededCount = 0
 	elfAddNeeded(strBytes("libc.so.6"))
@@ -879,6 +1117,10 @@ func elfLinkDynamic(fs FS) bool with Div {
 		elfOutBuf[usize(dataFileOff)+i] = xDataBuf[i]
 	}
 
-	elfOutLen = usize(totalFileSz)
+	outLen := usize(totalFileSz)
+	if emitDebugInfo {
+		outLen = elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff)
+	}
+	elfOutLen = outLen
 	return true
 }

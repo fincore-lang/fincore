@@ -221,6 +221,25 @@ _fc_rt_bump_alloc:
     movq    $31, %rsi
     call    _fc_rt_panic
 
+.global _fc_rt_str_arena_reset
+_fc_rt_str_arena_reset:
+    movq    $0, _fc_str_arena_pos(%rip)
+    ret
+
+# _fc_rt_syscall6(%rdi = ptr to [7]u64 {num, a1, a2, a3, a4, a5, a6}) -> %rax (i64)
+# Minimal root OS syscall primitive enabling pure-FinCore std/os and std/net libraries.
+.global _fc_rt_syscall6
+_fc_rt_syscall6:
+    movq    0(%rdi),  %rax
+    movq    48(%rdi), %r9
+    movq    40(%rdi), %r8
+    movq    32(%rdi), %r10
+    movq    24(%rdi), %rdx
+    movq    16(%rdi), %rsi
+    movq    8(%rdi),  %rdi
+    syscall
+    ret
+
 # ---------------------------------------------------------------------------
 # Memory / slice / string builtins
 
@@ -1885,6 +1904,94 @@ _fc_rt_fs_list_fc:
     xorq    %rax, %rax
     movq    $ERR_NOTFOUND, %rdx
 .L_lf_ret:
+    addq    $8208, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_list_entries(path_ptr %rdi, path_len %rsi, dst_ptr %rdx, dst_cap %rcx) -> bytes_written %rax
+# Lists non-hidden directory entries (both files and subdirectories) separated by '\n' via SYS_getdents64.
+.globl _fc_rt_fs_list_entries
+_fc_rt_fs_list_entries:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8208, %rsp       # cpath[4096] at 4112(%rsp), dirents[4096] at 0(%rsp)
+    movq    %rdx, %r12        # dst_ptr
+    movq    %rcx, %r13        # dst_cap
+    xorq    %r15, %r15        # written = 0
+    cmpq    $4095, %rsi
+    ja      .L_le_ret
+    leaq    4112(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_openat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    $(O_RDONLY | O_DIRECTORY | O_CLOEXEC), %rdx
+    xorq    %r10, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_le_ret
+    movq    %rax, %r14        # dirfd
+.L_le_read:
+    movq    $SYS_getdents64, %rax
+    movq    %r14, %rdi
+    movq    %rsp, %rsi
+    movq    $4096, %rdx
+    syscall
+    testq   %rax, %rax
+    jle     .L_le_close
+    movq    %rax, %rbx        # bytes read
+    xorq    %rcx, %rcx        # offset in dirents
+.L_le_ent:
+    cmpq    %rbx, %rcx
+    jae     .L_le_read
+    leaq    (%rsp, %rcx), %rdi
+    movzwl  16(%rdi), %eax    # d_reclen
+    pushq   %rax
+    pushq   %rcx
+    leaq    19(%rdi), %rsi    # d_name
+    cmpb    $'.', (%rsi)      # skip ".", "..", dotfiles
+    je      .L_le_skip
+    movq    %rsi, %rdi
+    pushq   %rsi
+    call    _fc_rt_strlen     # rax = name len
+    popq    %rsi
+    movq    %r15, %rdx
+    addq    %rax, %rdx
+    incq    %rdx              # need written + len + 1 ('\n')
+    cmpq    %r13, %rdx
+    ja      .L_le_skip
+    leaq    (%r12, %r15), %rdi
+    movq    %rax, %rcx
+    cld
+    rep movsb
+    movb    $'\n', (%rdi)
+    movq    %rdx, %r15
+.L_le_skip:
+    popq    %rcx
+    popq    %rax
+    addq    %rax, %rcx
+    jmp     .L_le_ent
+.L_le_close:
+    movq    $SYS_close, %rax
+    movq    %r14, %rdi
+    syscall
+.L_le_ret:
+    movq    %r15, %rax
     addq    $8208, %rsp
     popq    %r15
     popq    %r14

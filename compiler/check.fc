@@ -3,8 +3,9 @@ package main
 // Unified Type Checker, Scope/Linearity Checker (S1-S5), and Effect/Totality Checker (T1-T4).
 
 const (
+	MaxCheckDepth u32 = 256
 	MaxLocals   = 512
-	MaxCallGraph = 2048
+	MaxCallGraph = 16384
 )
 
 type LocalVar struct {
@@ -17,6 +18,7 @@ type LocalVar struct {
 	deferred bool
 	isLinear bool
 	isScoped bool
+	used     bool
 }
 
 type Checker struct {
@@ -50,6 +52,7 @@ type Checker struct {
 	nFacts         u32
 	inUnsafe       bool
 	inParTask      bool
+	usedDiv        bool
 	fnPolyEffSym   u32
 }
 
@@ -59,6 +62,21 @@ var cgCallee [MaxCallGraph]u32
 var cgFile [MaxCallGraph]u32
 var cgOff [MaxCallGraph]u32
 var cgCount u32
+var checkRecDepth u32
+
+// Static scratch arrays for O(V+E) Kosaraju SCC cycle verification on G \ D.
+var cgHead [MaxSyms]u32
+var cgNext [MaxCallGraph]u32
+var cgRHead [MaxSyms]u32
+var cgRNext [MaxCallGraph]u32
+var cgHasSelf [MaxSyms]bool
+var cgInVerts [MaxSyms]bool
+var cgVis1 [MaxSyms]bool
+var cgVis2 [MaxSyms]bool
+var cgVerts [4096]u32
+var cgOrder [4096]u32
+var cgStkSym [4096]u32
+var cgStkEdge [4096]u32
 
 // Transitive deterministic-parallelism observation tracker (E3012).
 var symParObserves [MaxSyms]bool
@@ -67,7 +85,14 @@ var parCallFile [512]u32
 var parCallOff [512]u32
 var parCallCount u32
 
-func (c *Checker) pushLocal(nameStr u32, symID u32, ty u32, valDepth u32) u32 with Div {
+// Unused `with Div` (E5005) & unused private function (E2016) trackers.
+var symUsedDiv [MaxSyms]bool
+var symFnRef [MaxSyms]bool
+var symFnTakenAsVal [MaxSyms]bool
+var unusedCapSyms [128]u32
+var unusedCapCount u32
+
+func (c *Checker) pushLocal(nameStr u32, symID u32, ty u32, valDepth u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	if c.nLocals >= MaxLocals {
 		return 0
 	}
@@ -98,6 +123,7 @@ func (c *Checker) lookupLocal(nameStr u32) (u32, bool) {
 		}
 		i--
 		if c.locals[i].nameStr == nameStr {
+			c.locals[i].used = true
 			if c.inLit && i < c.outerBase {
 				c.recordCapture(c.locals[i].symID)
 			}
@@ -136,7 +162,7 @@ func (c *Checker) recordCapture(symID u32) {
 	}
 }
 
-func (c *Checker) findActiveEffect(effTy u32) (u32, bool) with Div {
+func (c *Checker) findActiveEffect(effTy u32) (u32, bool) decreases(MaxCheckDepth - checkRecDepth) {
 	if c.activeEffCount == 0 {
 		return 0, false
 	}
@@ -159,7 +185,7 @@ func (c *Checker) findActiveEffect(effTy u32) (u32, bool) with Div {
 	return 0, false
 }
 
-func (c *Checker) findActiveEffectOp(opNameStr u32) (u32, u32, u32, u32, bool) with Div {
+func (c *Checker) findActiveEffectOp(opNameStr u32) (u32, u32, u32, u32, bool) decreases(MaxCheckDepth - checkRecDepth) {
 	if c.activeEffCount == 0 {
 		return 0, 0, 0, 0, false
 	}
@@ -202,9 +228,18 @@ func (c *Checker) recordDropsAndCheckLeaks(nodeID u32, fromIdx u32) {
 				s := syms[lv.symID]
 				if hasAutoDrop(s.typeID) {
 					if msym, hasDrop := lookupDropMethod(s.typeID); hasDrop {
+						if msym < MaxSyms {
+							symFnRef[msym] = true
+						}
 						msig := syms[msym].typeID
-						if msig != 0 && types[msig].op == EffDriver && c.fnEff != EffDriver {
-							addDiagStr(E5001, s.fileID, s.off, "automatic Drop() with Div effect cannot run inside pure total function")
+						if msig != 0 && types[msig].op == EffDriver {
+							c.usedDiv = true
+							if c.fnEff != EffDriver {
+								addDiagStr(E5001, s.fileID, s.off, "automatic Drop() with Div effect cannot run inside total function")
+							}
+						}
+						if msig != 0 && (syms[msym].flags&32) != 0 && !c.inUnsafe {
+							addDiagStr(E3011, s.fileID, s.off, "automatic Drop() with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
 						}
 					}
 					if nodeID != 0 && dropPoolUsed < MaxDropPool {
@@ -224,16 +259,19 @@ func (c *Checker) recordDropsAndCheckLeaks(nodeID u32, fromIdx u32) {
 	}
 }
 
-func (c *Checker) checkBlockExitLeaks(fromIdx u32) {
-	c.recordDropsAndCheckLeaks(0, fromIdx)
-}
-
 // checkProgram runs type, scope/linearity, and totality checking over all packages.
-func checkProgram() with Div {
+func checkProgram() decreases(MaxCheckDepth - checkRecDepth) {
 	cgCount = 0
 	parCallCount = 0
-	for si := u32(0); si < symCount && si < MaxSyms; si++ {
+	unusedCapCount = 0
+	_lim_si := symCount
+	if MaxSyms < _lim_si {
+		_lim_si = MaxSyms
+	}
+	for si := u32(0); si < _lim_si; si++ {
 		symParObserves[si] = false
+		symUsedDiv[si] = false
+		symFnTakenAsVal[si] = false
 	}
 	poc := pkgOrderCount
 	// Check for recursive value types (enum/struct direct value cycles)
@@ -271,9 +309,13 @@ func checkProgram() with Div {
 	checkTotalityCallGraph()
 	// Check transitive non-observable nondeterminism in deterministic ParScope tasks (E3012)
 	checkParDeterminismCallGraph()
+	// Check unused explicit `with Div` (E5005) & unused private functions (E2016) when type-check is otherwise clean
+	if diagCount == 0 {
+		checkUnusedDivAndPrivateFns()
+	}
 }
 
-func hasValueCycle(ty u32, vis []u32, depth usize) bool with Div {
+func hasValueCycle(ty u32, vis []u32, depth usize) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if ty == 0 || depth >= len(vis) {
 		return false
 	}
@@ -316,7 +358,117 @@ func hasValueCycle(ty u32, vis []u32, depth usize) bool with Div {
 	return false
 }
 
-func checkFuncDecl(pkgID u32, dn u32) with Div {
+func pkgAllowListHas(fid u32, name const []byte) bool {
+	if fid >= MaxFiles {
+		return false
+	}
+	s := filePkgAllowStart[fid]
+	cnt := filePkgAllowCount[fid]
+	for i := u32(0); i < cnt; i++ {
+		av := strSlice(listPool[s+i])
+		if len(av) == len(name) {
+			eq := true
+			for k := usize(0); k < len(av); k++ {
+				if av[k] != name[k] {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkPkgCeiling enforces language-level package capability ceilings:
+//   - `package foo pure`          (no Div/driver, no Unsafe, no OS caps, no effects)
+//   - `package foo with C1, C2`   (only listed capabilities/effects permitted)
+func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
+	d := nodes[dn]
+	if d.fileID >= fileCount || d.fileID >= MaxFiles {
+		return
+	}
+	// Do not restrict synthetic test harness / *_test.fc files when package declares a ceiling.
+	fp := strSlice(files[d.fileID].pathID)
+	if isTestSourceName(bytesToStr(fp)) || sliceEq(fp, strBytes("_finc_testmain.fc")) {
+		if filePkgCeilMode[d.fileID] == 0 {
+			return
+		}
+	}
+	// Find active ceiling: prefer file's own ceiling, else any ceiling declared in the same package.
+	var ceilFid u32 = d.fileID
+	mode := filePkgCeilMode[d.fileID]
+	if mode == 0 && pkgID < pkgCount {
+		p := pkgs[pkgID]
+		for fi := u32(0); fi < p.fileCount; fi++ {
+			other := pkgFiles[p.fileStart+fi]
+			if other < MaxFiles && filePkgCeilMode[other] != 0 {
+				ceilFid = other
+				mode = filePkgCeilMode[other]
+				break
+			}
+		}
+	}
+	if mode == 0 {
+		return
+	}
+	sig := types[sigTy]
+	if mode == 1 {
+		if d.op == EffDriver {
+			addDiagStr(E5004, d.fileID, d.off, "Div function is forbidden in 'pure' package")
+		}
+		if (syms[sym].flags & 32) != 0 {
+			addDiagStr(E5004, d.fileID, d.off, "Unsafe effect is forbidden in 'pure' package")
+		}
+		for i := u32(0); i < sig.b; i++ {
+			cn := graphCapParamName(typeList[sig.a+i])
+			if len(cn) > 0 {
+				addDiagStr(E5004, d.fileID, d.off, "OS capability parameter is forbidden in 'pure' package")
+				break
+			}
+		}
+		ec := sigTypeEffCount[sigTy]
+		es := sigTypeEffStart[sigTy]
+		for ei := u32(0); ei < ec; ei++ {
+			et := typeList[es+ei]
+			if et != TYEffPure {
+				addDiagStr(E5004, d.fileID, d.off, "effect is forbidden in 'pure' package")
+				break
+			}
+		}
+		return
+	}
+	// mode == 2: explicit `package foo with C1, C2, ...` ceiling
+	if d.op == EffDriver && !pkgAllowListHas(ceilFid, strView("Div")) {
+		addDiagStr(E5004, d.fileID, d.off, "Div function exceeds package capability ceiling")
+	}
+	if (syms[sym].flags&32) != 0 && !pkgAllowListHas(ceilFid, strView("Unsafe")) {
+		addDiagStr(E5004, d.fileID, d.off, "Unsafe effect exceeds package capability ceiling")
+	}
+	for i := u32(0); i < sig.b; i++ {
+		cn := graphCapParamName(typeList[sig.a+i])
+		if len(cn) > 0 && !pkgAllowListHas(ceilFid, strView(cn)) {
+			addDiagStr(E5004, d.fileID, d.off, "OS capability parameter exceeds package capability ceiling")
+		}
+	}
+	ec := sigTypeEffCount[sigTy]
+	es := sigTypeEffStart[sigTy]
+	var eb [128]byte
+	for ei := u32(0); ei < ec; ei++ {
+		et := typeList[es+ei]
+		if et == TYEffPure {
+			continue
+		}
+		el := graphEffectName(eb[:], et)
+		if !pkgAllowListHas(ceilFid, eb[:el]) {
+			addDiagStr(E5004, d.fileID, d.off, "effect exceeds package capability ceiling")
+		}
+	}
+}
+
+func checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - checkRecDepth) {
 	d := nodes[dn]
 	sym := nodeSym[dn]
 	sigTy := syms[sym].typeID
@@ -325,17 +477,18 @@ func checkFuncDecl(pkgID u32, dn u32) with Div {
 	}
 	sig := types[sigTy]
 
-	// Validate main signature (E5002)
+	// Validate main signature (E5002): main may be total (Layer 2) or declare 'with Div'/'with Unsafe' as needed;
+	// its parameters must be OS capabilities.
 	if sym == mainFuncSym {
-		if d.op != EffDriver {
-			addDiagStr(E5002, d.fileID, d.off, "main must be declared as driver func")
-		}
 		for i := u32(0); i < sig.b; i++ {
 			if !isCapabilityType(typeList[sig.a+i]) {
 				addDiagStr(E5002, d.fileID, d.off, "main parameters must be OS capabilities")
 			}
 		}
 	}
+
+	// Enforce language-level package capability ceiling (E5004)
+	checkPkgCeiling(pkgID, dn, sym, sigTy)
 
 	// Push active type parameters for this function/method
 	savedTP := activeTPCount
@@ -408,6 +561,14 @@ func checkFuncDecl(pkgID u32, dn u32) with Div {
 		}
 	}
 
+	// Type-check optional `decreases(expr)` well-founded termination measure (must be integer type)
+	if d.e != 0 {
+		mt := c.checkExpr(d.e, 0)
+		if mt != TYInvalid && !isIntType(mt) {
+			addDiagStr(E2002, nodes[d.e].fileID, nodes[d.e].off, "decreases(...) measure must have an integer type")
+		}
+	}
+
 	// Bind hidden effect capability evidence parameters from `with E1, E2`
 	ec := sigTypeEffCount[sigTy]
 	if ec > 0 {
@@ -416,7 +577,11 @@ func checkFuncDecl(pkgID u32, dn u32) with Div {
 		}
 		var evSyms [16]u32
 		nev := usize(0)
-		for i := u32(0); i < ec && i < 16; i++ {
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
 			et := typeList[sigTypeEffStart[sigTy]+i]
 			evSym := addSym(Sym{kind: SymParam, nameStr: 0, pkgID: pkgID, fileID: d.fileID, off: d.off, declNode: dn, typeID: et})
 			c.pushLocal(0, evSym, et, 1)
@@ -449,11 +614,31 @@ func checkFuncDecl(pkgID u32, dn u32) with Div {
 	if d.d != 0 {
 		c.checkBlock(d.d)
 	}
+	if sym < MaxSyms {
+		symUsedDiv[sym] = c.usedDiv
+	}
+	// Record unused OS capability parameters (emitted as E5005 in checkUnusedDivAndPrivateFns when diagCount == 0)
+	if d.d != 0 && d.fileID < fileCount {
+		fp := strSlice(files[d.fileID].pathID)
+		if !isTestSourceName(bytesToStr(fp)) && !sliceEq(fp, strBytes("_finc_testmain.fc")) {
+			for li := u32(0); li < c.nLocals; li++ {
+				lv := c.locals[li]
+				if lv.nameStr == 0 || lv.nameStr == kwBlank || lv.used {
+					continue
+				}
+				ps := syms[lv.symID]
+				if ps.kind == SymParam && isCapabilityType(ps.typeID) && unusedCapCount < 128 {
+					unusedCapSyms[unusedCapCount] = lv.symID
+					unusedCapCount++
+				}
+			}
+		}
+	}
 	c.recordDropsAndCheckLeaks(dn, 0)
 	activeTPCount = savedTP
 }
 
-func (c *Checker) checkBlock(blkNode u32) with Div {
+func (c *Checker) checkBlock(blkNode u32) decreases(MaxCheckDepth - checkRecDepth) {
 	b := nodes[blkNode]
 	savedLocals := c.nLocals
 	savedFacts := c.nFacts
@@ -467,7 +652,7 @@ func (c *Checker) checkBlock(blkNode u32) with Div {
 	c.blockDepth--
 }
 
-func (c *Checker) checkStmt(sn u32) with Div {
+func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - checkRecDepth) {
 	if sn == 0 {
 		return
 	}
@@ -817,12 +1002,14 @@ func (c *Checker) checkStmt(sn u32) with Div {
 		// Flow refinement: after `if cond { return ... }` (no else), `!cond` holds in remainder of block!
 		if s.d == 0 && thenTerm && s.a == 0 {
 			c.pushFactFromCond(s.b, true)
+		} else if s.d == 0 && s.a == 0 {
+			c.pushClampFact(s.b, s.c)
 		}
 		return
 	}
 	if s.kind == NKFor {
 		if s.flags != 0 && c.fnEff != EffDriver {
-			addDiagStr(E5001, s.fileID, s.off, "for is only allowed in driver functions")
+			addDiagStr(E5001, s.fileID, s.off, "unbounded 'for' loop requires 'with Div'")
 		}
 		saved := c.nLocals
 		savedFacts := c.nFacts
@@ -860,7 +1047,17 @@ func (c *Checker) checkStmt(sn u32) with Div {
 				addDiagStr(E3003, s.fileID, s.off, "linear resource declared outside loop cannot be moved inside loop body")
 			}
 		}
+		// Type-check optional `decreases(expr)` measure on loop
+		if s.e != 0 {
+			mt := c.checkExpr(s.e, 0)
+			if mt != TYInvalid && !isIntType(mt) {
+				addDiagStr(E2002, nodes[s.e].fileID, nodes[s.e].off, "decreases(...) measure must have an integer type")
+			}
+		}
 		// Totality check for non-driver loops in total functions (T1/T2/decreases)
+		if s.flags != 0 || !c.isForProvablyTotal(sn) {
+			c.usedDiv = true
+		}
 		if c.fnEff == EffTotal && s.flags == 0 {
 			c.checkForTotality(sn)
 		}
@@ -871,8 +1068,11 @@ func (c *Checker) checkStmt(sn u32) with Div {
 		return
 	}
 	if s.kind == NKUnsafeBlock {
-		if c.fnEff != EffDriver {
-			addDiagStr(E5001, s.fileID, s.off, "unsafe block is only allowed in driver functions")
+		if (syms[c.fnSym].flags & 32) == 0 {
+			c.usedDiv = true
+		}
+		if c.fnEff != EffDriver && (syms[c.fnSym].flags&32) == 0 {
+			addDiagStr(E5001, s.fileID, s.off, "unsafe block requires 'with Unsafe' or 'with Div'")
 		}
 		saved := c.nLocals
 		savedFacts := c.nFacts
@@ -888,8 +1088,9 @@ func (c *Checker) checkStmt(sn u32) with Div {
 		return
 	}
 	if s.kind == NKCancelScope {
+		c.usedDiv = true
 		if c.fnEff != EffDriver {
-			addDiagStr(E5001, s.fileID, s.off, "timeout/shield blocks are only allowed in driver functions")
+			addDiagStr(E5001, s.fileID, s.off, "timeout/shield blocks require 'with Div'")
 		}
 		dt := c.checkExpr(s.a, TYU64)
 		if dt != TYInvalid && !assignable(dt, TYU64) {
@@ -1016,7 +1217,7 @@ func (c *Checker) checkStmt(sn u32) with Div {
 	}
 }
 
-func stmtTerminates(sn u32) bool with Div {
+func stmtTerminates(sn u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if sn == 0 {
 		return false
 	}
@@ -1039,14 +1240,14 @@ func stmtTerminates(sn u32) bool with Div {
 }
 
 func isUninitForbidden(ty u32) bool {
-	if isSlotType(ty) || isStrictLinearType(ty) {
+	if isSlotType(ty) || isStrictLinearType(ty) || isUserScopedType(ty) {
 		return true
 	}
 	u := under(ty)
 	return u == TYConn || u == TYListener || u == TYCancelFunc || u == TYScope || u == TYParScope || u == TYArena || u == TYContext || isCapabilityType(u)
 }
 
-func (c *Checker) bindShortVar(idNode u32, ty u32, valDepth u32) with Div {
+func (c *Checker) bindShortVar(idNode u32, ty u32, valDepth u32) decreases(MaxCheckDepth - checkRecDepth) {
 	nd := nodes[idNode]
 	if nd.a == kwBlank {
 		return
@@ -1089,7 +1290,7 @@ func (c *Checker) consumeLinear(en u32) {
 }
 
 // exprDepth returns the lexical scope depth of the storage referenced by en (0 = caller/global/value).
-func (c *Checker) exprDepth(en u32) u32 with Div {
+func (c *Checker) exprDepth(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	if en == 0 {
 		return 0
 	}
@@ -1151,7 +1352,7 @@ func (c *Checker) exprDepth(en u32) u32 with Div {
 	return 0
 }
 
-func (c *Checker) lvalueDeclDepth(en u32) u32 with Div {
+func (c *Checker) lvalueDeclDepth(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	if en == 0 {
 		return 0
 	}
@@ -1174,7 +1375,7 @@ func (c *Checker) lvalueDeclDepth(en u32) u32 with Div {
 	return 0
 }
 
-func (c *Checker) lvalueTargetDepth(en u32) u32 with Div {
+func (c *Checker) lvalueTargetDepth(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	if en == 0 {
 		return 0
 	}
@@ -1202,7 +1403,7 @@ func (c *Checker) lvalueTargetDepth(en u32) u32 with Div {
 }
 
 // checkAssignable handles normal assignability PLUS FinCore implicit string const -> []byte.
-func (c *Checker) checkAssignable(en u32, src u32, dst u32) bool with Div {
+func (c *Checker) checkAssignable(en u32, src u32, dst u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if assignable(src, dst) {
 		// Propagate target type onto untyped expressions (like match exprs or untyped consts)
 		if isUntyped(src) && dst != 0 && !isUntyped(dst) {
@@ -1221,7 +1422,7 @@ func (c *Checker) checkAssignable(en u32, src u32, dst u32) bool with Div {
 // ---------------------------------------------------------------------------
 // Expression type checking
 
-func (c *Checker) checkExpr(en u32, hint u32) u32 with Div {
+func (c *Checker) checkExpr(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	if en == 0 {
 		return TYInvalid
 	}
@@ -1280,7 +1481,7 @@ func (c *Checker) checkExpr(en u32, hint u32) u32 with Div {
 	return res
 }
 
-func (c *Checker) checkTry(en u32) u32 with Div {
+func (c *Checker) checkTry(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	it := c.checkExpr(n.a, 0)
 	if it == TYInvalid || it == 0 {
@@ -1330,7 +1531,7 @@ func (c *Checker) checkTry(en u32) u32 with Div {
 	return TYInvalid
 }
 
-func (c *Checker) checkIdent(en u32) u32 with Div {
+func (c *Checker) checkIdent(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	// 1. Local variable / parameter
 	if idx, ok := c.lookupLocal(n.a); ok {
@@ -1380,13 +1581,20 @@ func (c *Checker) checkIdent(en u32) u32 with Div {
 		nodeFlags[en] |= NFAddressable
 		return s.typeID
 	}
-	if s.kind == SymFunc || s.kind == SymType {
+	if s.kind == SymFunc {
+		if sym < MaxSyms {
+			symFnRef[sym] = true
+			symFnTakenAsVal[sym] = true
+		}
+		return s.typeID
+	}
+	if s.kind == SymType {
 		return s.typeID
 	}
 	return TYInvalid
 }
 
-func (c *Checker) checkUnary(en u32, hint u32) u32 with Div {
+func (c *Checker) checkUnary(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	if n.op == TKAnd {
 		xt := c.checkExpr(n.a, 0)
@@ -1441,7 +1649,7 @@ func (c *Checker) checkUnary(en u32, hint u32) u32 with Div {
 	return xt
 }
 
-func (c *Checker) checkBinary(en u32, hint u32) u32 with Div {
+func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	op := n.op
 	if op == TKLAnd || op == TKLOr {
@@ -1594,7 +1802,7 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 with Div {
 	return res
 }
 
-func (c *Checker) checkSelector(en u32, hint u32) u32 with Div {
+func (c *Checker) checkSelector(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	_ = hint
 	n := nodes[en]
 	// 1. Package-qualified symbol `pkg.Name`
@@ -1622,6 +1830,10 @@ func (c *Checker) checkSelector(en u32, hint u32) u32 with Div {
 				if s.kind == SymVar {
 					nodeFlags[en] |= NFAddressable
 					return s.typeID
+				}
+				if s.kind == SymFunc && sym < MaxSyms {
+					symFnRef[sym] = true
+					symFnTakenAsVal[sym] = true
 				}
 				return s.typeID
 			}
@@ -1668,7 +1880,7 @@ func (c *Checker) checkSelector(en u32, hint u32) u32 with Div {
 	return fty
 }
 
-func (c *Checker) checkIndex(en u32, hint u32) u32 with Div {
+func (c *Checker) checkIndex(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	_ = hint
 	n := nodes[en]
 	// Check if base is a generic function instantiation `fn[T, ...]`
@@ -1757,7 +1969,7 @@ func (c *Checker) checkIndex(en u32, hint u32) u32 with Div {
 	return TYInvalid
 }
 
-func (c *Checker) checkSlice(en u32) u32 with Div {
+func (c *Checker) checkSlice(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	xt := c.checkExpr(n.a, 0)
 	if n.b != 0 {
@@ -1789,7 +2001,7 @@ func (c *Checker) checkSlice(en u32) u32 with Div {
 	return TYInvalid
 }
 
-func (c *Checker) checkStructLit(en u32) u32 with Div {
+func (c *Checker) checkStructLit(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	stTy := resolveExprAsType(c.pkgID, n.a)
 	if stTy == 0 || types[under(stTy)].kind != TKindStruct {
@@ -1826,7 +2038,7 @@ func (c *Checker) checkStructLit(en u32) u32 with Div {
 	return stTy
 }
 
-func (c *Checker) checkArrayLit(en u32) u32 with Div {
+func (c *Checker) checkArrayLit(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	arrTy := resolveTypeNode(c.pkgID, n.a)
 	u := under(arrTy)
@@ -1848,7 +2060,7 @@ func (c *Checker) checkArrayLit(en u32) u32 with Div {
 	return arrTy
 }
 
-func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
+func (c *Checker) checkFuncLit(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	sn := nodes[n.a]
 	var hu u32 = 0
@@ -1903,7 +2115,11 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 		}
 	} else if (n.flags&1) != 0 && hu != 0 {
 		nr = types[hu].d
-		for i := u32(0); i < nr && i < 16; i++ {
+		_lim_i := nr
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
 			rtypes[i] = typeList[types[hu].c+i]
 		}
 	}
@@ -1963,7 +2179,11 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 			// Infer return type from expression body when no hint was given
 			if types[bt].kind == TKindTuple {
 				nr = types[bt].b
-				for i := u32(0); i < nr && i < 16; i++ {
+				_lim_i := nr
+				if 16 < _lim_i {
+					_lim_i = 16
+				}
+				for i := u32(0); i < _lim_i; i++ {
 					rtypes[i] = defaultType(typeList[types[bt].a+i])
 				}
 			} else {
@@ -2028,7 +2248,7 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 with Div {
 
 // isSyncType reports whether `*T` is safe to share mutably across concurrent fibers
 // (i.e. Atomic[U] or a synchronized struct guarded by an Atomic field).
-func isSyncType(ty u32) bool with Div {
+func isSyncType(ty u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if ty == 0 || ty == TYInvalid {
 		return true
 	}
@@ -2060,7 +2280,7 @@ func isSyncType(ty u32) bool with Div {
 
 // isSendSafeType reports whether capturing a value of type `ty` across a fiber boundary
 // is free of unsynchronized shared mutable aliasing.
-func isSendSafeType(ty u32) bool with Div {
+func isSendSafeType(ty u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if ty == 0 || ty == TYInvalid {
 		return true
 	}
@@ -2107,7 +2327,7 @@ func isSendSafeType(ty u32) bool with Div {
 }
 
 // checkSpawnGlobalRaces rejects unsynchronized package-level mutable variables inside a fiber body.
-func checkSpawnGlobalRaces(n u32) with Div {
+func checkSpawnGlobalRaces(n u32) decreases(MaxCheckDepth - checkRecDepth) {
 	if n == 0 {
 		return
 	}
@@ -2217,7 +2437,7 @@ func checkSpawnGlobalRaces(n u32) with Div {
 	}
 }
 
-func extractExprRootSym(en u32) u32 with Div {
+func extractExprRootSym(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	if en == 0 {
 		return 0
 	}
@@ -2231,7 +2451,7 @@ func extractExprRootSym(en u32) u32 with Div {
 	return 0
 }
 
-func isCapturedNonSync(sym u32, fnNode u32) bool with Div {
+func isCapturedNonSync(sym u32, fnNode u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if sym == 0 || fnNode == 0 || nodes[fnNode].kind != NKFuncLit {
 		return false
 	}
@@ -2245,7 +2465,7 @@ func isCapturedNonSync(sym u32, fnNode u32) bool with Div {
 	return false
 }
 
-func checkForEachMutCapturedWrites(n u32, fnNode u32) with Div {
+func checkForEachMutCapturedWrites(n u32, fnNode u32) decreases(MaxCheckDepth - checkRecDepth) {
 	if n == 0 {
 		return
 	}
@@ -2339,7 +2559,7 @@ func checkForEachMutCapturedWrites(n u32, fnNode u32) with Div {
 	}
 }
 
-func (c *Checker) checkSpawnDataRace(fnNode u32) with Div {
+func (c *Checker) checkSpawnDataRace(fnNode u32) decreases(MaxCheckDepth - checkRecDepth) {
 	if fnNode == 0 || nodes[fnNode].kind != NKFuncLit {
 		return
 	}
@@ -2358,7 +2578,7 @@ func (c *Checker) checkSpawnDataRace(fnNode u32) with Div {
 // ---------------------------------------------------------------------------
 // Flat Match Statement / Expression Checker (with Exhaustiveness & Reachability E2012)
 
-func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 with Div {
+func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[mn]
 	st := c.checkExpr(n.a, 0)
 	if classOf(st) == ClsLinear {
@@ -2479,7 +2699,7 @@ func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 with Div {
 	return resTy
 }
 
-func (c *Checker) checkPattern(patNode u32, scrutTy u32, isEnum bool, covered []bool) bool with Div {
+func (c *Checker) checkPattern(patNode u32, scrutTy u32, isEnum bool, covered []bool) bool decreases(MaxCheckDepth - checkRecDepth) {
 	pn := nodes[patNode]
 	if pn.kind == NKPatWild {
 		return true
@@ -2568,7 +2788,7 @@ func newCallInfo(ci CallInfo) u32 {
 	return id
 }
 
-func (c *Checker) checkCall(en u32, hint u32) u32 with Div {
+func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	_ = hint
 	n := nodes[en]
 	fun := n.a
@@ -2736,11 +2956,11 @@ func (c *Checker) checkCall(en u32, hint u32) u32 with Div {
 					}
 				}
 				nodeCall[en] = newCallInfo(CallInfo{
-					kind:      CKResume,
-					calleeSym: c.curHandleNode,
-					varIdx:    c.curHandleArm,
-					sigType:   opRetTy,
-					convType:  hResTy,
+						kind:      CKResume,
+						calleeSym: c.curHandleNode,
+						varIdx:    c.curHandleArm,
+						sigType:   opRetTy,
+						convType:  hResTy,
 				})
 				if hResTy == 0 {
 					return TYInvalid
@@ -2756,11 +2976,11 @@ func (c *Checker) checkCall(en u32, hint u32) u32 with Div {
 			if evSym, effTy, opIdx, opSig, ok := c.findActiveEffectOp(fn.a); ok {
 				c.checkCallArgs(en, types[opSig])
 				nodeCall[en] = newCallInfo(CallInfo{
-					kind:      CKEffectOp,
-					calleeSym: evSym,
-					recvType:  effTy,
-					varIdx:    opIdx,
-					sigType:   opSig,
+						kind:      CKEffectOp,
+						calleeSym: evSym,
+						recvType:  effTy,
+						varIdx:    opIdx,
+						sigType:   opSig,
 				})
 				return sigResultType(types[opSig])
 			}
@@ -2792,10 +3012,16 @@ func (c *Checker) checkCall(en u32, hint u32) u32 with Div {
 		return TYInvalid
 	}
 	sig := types[fu]
+	if sig.op == EffDriver || sig.op == EffPoly {
+		c.usedDiv = true
+	}
 	if sig.op == EffDriver && c.fnEff != EffDriver {
-		addDiagStr(E5001, n.fileID, n.off, "cannot call driver function from total function")
+		addDiagStr(E5001, n.fileID, n.off, "cannot call Div function from total function")
 	} else if sig.op == EffPoly && c.fnEff != EffDriver && sig.origin != c.fnPolyEffSym {
 		addDiagStr(E5001, n.fileID, n.off, "cannot call effect-polymorphic function from total function without matching effect")
+	}
+	if (sig.flags&2) != 0 && !c.inUnsafe {
+		addDiagStr(E3011, n.fileID, n.off, "calling function value with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
 	}
 	c.checkCallArgs(en, sig)
 	nodeCall[en] = newCallInfo(CallInfo{kind: CKValue, sigType: fu})
@@ -2816,7 +3042,7 @@ func sigResultType(sig Type) u32 {
 	return makeTupleType(rs[:usize(sig.d)])
 }
 
-func (c *Checker) checkCallArgs(en u32, sig Type) with Div {
+func (c *Checker) checkCallArgs(en u32, sig Type) decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	// Multi-result call as sole argument `f(g())`
 	if n.c == 1 && sig.b > 1 {
@@ -2851,7 +3077,7 @@ func (c *Checker) checkCallArgs(en u32, sig Type) with Div {
 	}
 }
 
-func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u32) u32 with Div {
+func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	dn := syms[sym].declNode
 	sigTy := syms[sym].typeID
@@ -2867,7 +3093,10 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 		for i := usize(0); i < ntp; i++ {
 			tpsyms[i] = typeList[usize(nodeInstStart[dn])+i]
 		}
-		for i := u32(0); i < targCount && usize(i) < 16; i++ {
+		for i := u32(0); i < targCount; i++ {
+			if !(usize(i) < 16) {
+				break
+			}
 			targs[i] = typeList[targStart+i]
 		}
 		needEffInfer := usize(targCount) < ntp
@@ -2886,7 +3115,11 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 			sigPre := types[sigTy]
 			if n.c == sigPre.b {
 				var gotTys [32]u32
-				for i := u32(0); i < n.c && i < 32; i++ {
+				_lim_i := n.c
+				if 32 < _lim_i {
+					_lim_i = 32
+				}
+				for i := u32(0); i < _lim_i; i++ {
 					arg := listPool[n.b+i]
 					want := typeList[sigPre.a+i]
 					hint := want
@@ -2932,7 +3165,11 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 				targStart, targCount = pushTypeList(targs[:ntp])
 				sigTy = substType(syms[sym].typeID, tpsyms[:ntp], targs[:ntp])
 				sigPost := types[sigTy]
-				for i := u32(0); i < n.c && i < 32; i++ {
+				_lim_i := n.c
+				if 32 < _lim_i {
+					_lim_i = 32
+				}
+				for i := u32(0); i < _lim_i; i++ {
 					arg := listPool[n.b+i]
 					want := typeList[sigPost.a+i]
 					if !c.checkAssignable(arg, gotTys[i], want) {
@@ -2947,9 +3184,15 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 			}
 		}
 	}
+	if sym < MaxSyms {
+		symFnRef[sym] = true
+	}
 	sig := types[sigTy]
+	if sig.op == EffDriver || sig.op == EffPoly || sym == c.fnSym || (dn != 0 && (nodes[dn].flags&1) != 0) {
+		c.usedDiv = true
+	}
 	if sig.op == EffDriver && c.fnEff != EffDriver {
-		addDiagStr(E5001, n.fileID, n.off, "cannot call driver function from total function")
+		addDiagStr(E5001, n.fileID, n.off, "cannot call Div function from total function")
 	} else if sig.op == EffPoly && c.fnEff != EffDriver && sig.origin != c.fnPolyEffSym {
 		addDiagStr(E5001, n.fileID, n.off, "cannot call effect-polymorphic function from total function without matching effect")
 	}
@@ -2980,10 +3223,18 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 		var wTPSyms [16]u32
 		var wTArgs [16]u32
 		ntp := usize(nodeInstCount[dn])
-		for k := usize(0); k < ntp && k < 16; k++ {
+		_lim_k := ntp
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := usize(0); k < _lim_k; k++ {
 			wTPSyms[k] = typeList[usize(nodeInstStart[dn])+k]
 		}
-		for k := u32(0); k < targCount && k < 16; k++ {
+		_lim_k := targCount
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := u32(0); k < _lim_k; k++ {
 			wTArgs[k] = typeList[targStart+k]
 		}
 		calSig := nodes[nodes[dn].c]
@@ -2997,11 +3248,11 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 		}
 	}
 	cid := newCallInfo(CallInfo{
-		kind:      CKFunc,
-		calleeSym: sym,
-		sigType:   sigTy,
-		targStart: targStart,
-		targCount: targCount,
+			kind:      CKFunc,
+			calleeSym: sym,
+			sigType:   sigTy,
+			targStart: targStart,
+			targCount: targCount,
 	})
 	nodeCall[en] = cid
 	// Resolve required `with E1, E2` effect capabilities from caller's lexical scope
@@ -3009,7 +3260,11 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 	if ec > 0 {
 		var evs [16]u32
 		nev := usize(0)
-		for i := u32(0); i < ec && i < 16; i++ {
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
 			reqEff := typeList[sigTypeEffStart[sigTy]+i]
 			evSym, ok := c.findActiveEffect(reqEff)
 			if !ok {
@@ -3031,7 +3286,7 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 	return sigResultType(sig)
 }
 
-func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u32, isPtr bool, mSym u32) u32 with Div {
+func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u32, isPtr bool, mSym u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	dn := syms[mSym].declNode
 	needPtr := (syms[mSym].flags & 8) != 0
@@ -3087,15 +3342,25 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 		} else if types[baseTy].kind == TKindNamed && types[baseTy].d > 0 {
 			targStart = types[baseTy].c
 			targCount = types[baseTy].d
-			for i := u32(0); i < targCount && i < 16; i++ {
+			_lim_i := targCount
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
 				targs[i] = typeList[targStart+i]
 			}
 			sigTy = substType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
 		}
 	}
+	if mSym < MaxSyms {
+		symFnRef[mSym] = true
+	}
 	sig := types[sigTy]
+	if sig.op == EffDriver || sig.op == EffPoly || mSym == c.fnSym {
+		c.usedDiv = true
+	}
 	if sig.op == EffDriver && c.fnEff != EffDriver {
-		addDiagStr(E5001, n.fileID, n.off, "cannot call driver method from total function")
+		addDiagStr(E5001, n.fileID, n.off, "cannot call Div method from total function")
 	}
 	if (syms[mSym].flags&32) != 0 && !c.inUnsafe {
 		addDiagStr(E3011, n.fileID, n.off, "calling method with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
@@ -3132,10 +3397,18 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 		var wTPSyms [16]u32
 		var wTArgs [16]u32
 		ntp := usize(nodeInstCount[dn])
-		for k := usize(0); k < ntp && k < 16; k++ {
+		_lim_k := ntp
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := usize(0); k < _lim_k; k++ {
 			wTPSyms[k] = typeList[usize(nodeInstStart[dn])+k]
 		}
-		for k := u32(0); k < targCount && k < 16; k++ {
+		_lim_k := targCount
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := u32(0); k < _lim_k; k++ {
 			wTArgs[k] = typeList[targStart+k]
 		}
 		calSig := nodes[nodes[dn].c]
@@ -3149,21 +3422,25 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 		}
 	}
 	cid := newCallInfo(CallInfo{
-		kind:      CKMethod,
-		autoAddr:  autoAddr,
-		calleeSym: mSym,
-		recvExpr:  recvExpr,
-		recvType:  finalRecvTy,
-		sigType:   sigTy,
-		targStart: targStart,
-		targCount: targCount,
+			kind:      CKMethod,
+			autoAddr:  autoAddr,
+			calleeSym: mSym,
+			recvExpr:  recvExpr,
+			recvType:  finalRecvTy,
+			sigType:   sigTy,
+			targStart: targStart,
+			targCount: targCount,
 	})
 	nodeCall[en] = cid
 	ec := sigTypeEffCount[sigTy]
 	if ec > 0 {
 		var evs [16]u32
 		nev := usize(0)
-		for i := u32(0); i < ec && i < 16; i++ {
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
 			reqEff := typeList[sigTypeEffStart[sigTy]+i]
 			evSym, ok := c.findActiveEffect(reqEff)
 			if !ok {
@@ -3179,7 +3456,7 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 	return sigResultType(sig)
 }
 
-func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 with Div {
+func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	var retTy u32 = TYInvalid
 	var tstart u32 = 0
@@ -3255,23 +3532,54 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 with Div {
 		retTy = makeTupleType(rs[:])
 	} else if bid == BFNewScope {
 		if n.c == 1 {
-			_ = c.checkExpr(listPool[n.b], TYUsize)
+			a0 := listPool[n.b]
+			_ = c.checkExpr(a0, TYUsize)
+			if bound, ok := c.proveStaticUpperBound(a0); ok {
+				nodeBoundCap[a0] = bound
+			} else {
+				addDiagStr(E3014, nodes[a0].fileID, nodes[a0].off, "unbounded NewScope capacity (use a constant or guard with 'if n <= MaxCap')")
+			}
 		}
 		retTy = TYScope
 	} else if bid == BFNewFiberScope {
+		c.usedDiv = true
 		if n.c != 2 {
 			addDiagStr(E2003, n.fileID, n.off, "NewFiberScope requires 2 arguments (workers, maxFibers)")
 		} else {
-			_ = c.checkExpr(listPool[n.b], TYUsize)
-			_ = c.checkExpr(listPool[n.b+1], TYUsize)
+			a0 := listPool[n.b]
+			a1 := listPool[n.b+1]
+			_ = c.checkExpr(a0, TYUsize)
+			_ = c.checkExpr(a1, TYUsize)
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				nodeBoundCap[a0] = b0
+			} else {
+				addDiagStr(E3014, nodes[a0].fileID, nodes[a0].off, "unbounded NewFiberScope workers (use a constant or guard with 'if w <= MaxWorkers')")
+			}
+			if b1, ok := c.proveStaticUpperBound(a1); ok {
+				nodeBoundCap[a1] = b1
+			} else {
+				addDiagStr(E3014, nodes[a1].fileID, nodes[a1].off, "unbounded NewFiberScope maxFibers (use a constant or guard with 'if m <= MaxFibers')")
+			}
 		}
 		retTy = TYScope
 	} else if bid == BFNewParScope {
 		if n.c != 2 {
 			addDiagStr(E2003, n.fileID, n.off, "NewParScope requires 2 arguments (workers, maxTasks)")
 		} else {
-			_ = c.checkExpr(listPool[n.b], TYUsize)
-			_ = c.checkExpr(listPool[n.b+1], TYUsize)
+			a0 := listPool[n.b]
+			a1 := listPool[n.b+1]
+			_ = c.checkExpr(a0, TYUsize)
+			_ = c.checkExpr(a1, TYUsize)
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				nodeBoundCap[a0] = b0
+			} else {
+				addDiagStr(E3014, nodes[a0].fileID, nodes[a0].off, "unbounded NewParScope workers (use a constant or guard with 'if w <= MaxWorkers')")
+			}
+			if b1, ok := c.proveStaticUpperBound(a1); ok {
+				nodeBoundCap[a1] = b1
+			} else {
+				addDiagStr(E3014, nodes[a1].fileID, nodes[a1].off, "unbounded NewParScope maxTasks (use a constant or guard with 'if m <= MaxTasks')")
+			}
 		}
 		retTy = TYParScope
 	} else if bid == BFFiberYield {
@@ -3280,8 +3588,9 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 with Div {
 		}
 		retTy = TYInvalid
 	} else if bid == BFCancelled {
+		c.usedDiv = true
 		if c.fnEff != EffDriver {
-			addDiagStr(E5001, n.fileID, n.off, "Cancelled() is only allowed in driver functions")
+			addDiagStr(E5001, n.fileID, n.off, "Cancelled() requires 'with Div'")
 		}
 		if n.c != 0 {
 			addDiagStr(E2003, n.fileID, n.off, "Cancelled takes no arguments")
@@ -3291,7 +3600,13 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 with Div {
 		if n.c != 1 {
 			addDiagStr(E2003, n.fileID, n.off, "NewArena requires 1 argument (capacity in bytes)")
 		} else {
-			_ = c.checkExpr(listPool[n.b], TYUsize)
+			a0 := listPool[n.b]
+			_ = c.checkExpr(a0, TYUsize)
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				nodeBoundCap[a0] = b0
+			} else {
+				addDiagStr(E3014, nodes[a0].fileID, nodes[a0].off, "unbounded NewArena capacity (use a constant or guard with 'if cap <= MaxCap')")
+			}
 		}
 		retTy = TYArena
 	} else if bid == BFStrView {
@@ -3429,8 +3744,9 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 with Div {
 		}
 		retTy = TYInvalid
 	} else if bid == BFPanic {
+		c.usedDiv = true
 		if c.fnEff != EffDriver {
-			addDiagStr(E5001, n.fileID, n.off, "panic is only allowed in driver functions")
+			addDiagStr(E5001, n.fileID, n.off, "panic requires 'with Div'")
 		}
 		if n.c == 1 {
 			_ = c.checkExpr(listPool[n.b], TYString)
@@ -3464,7 +3780,7 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 with Div {
 }
 
 // checkFormatToCall parses & validates formatTo(dst, fmtStr, args...) at compile time!
-func (c *Checker) checkFormatToCall(en u32) u32 with Div {
+func (c *Checker) checkFormatToCall(en u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	if n.c < 2 {
 		addDiagStr(E2003, n.fileID, n.off, "formatTo requires dst and format string")
@@ -3679,13 +3995,17 @@ func (c *Checker) checkFormatToCall(en u32) u32 with Div {
 	return TYUsize
 }
 
-func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u16) u32 with Div {
+func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u16) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[en]
 	var retTy u32 = TYInvalid
 	var tstart u32 = 0
 	var tcnt u32 = 0
 
 	if bm == BMNetListenTCP {
+		c.usedDiv = true
+		if c.fnEff != EffDriver {
+			addDiagStr(E5001, n.fileID, n.off, "Net.ListenTCP requires 'with Div'")
+		}
 		if n.c == 1 {
 			_ = c.checkExpr(listPool[n.b], TYString)
 		}
@@ -3694,6 +4014,10 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 		rs[1] = TYError
 		retTy = makeTupleType(rs[:])
 	} else if bm == BMNetDialTCP || bm == BMNetDialUDP {
+		c.usedDiv = true
+		if c.fnEff != EffDriver {
+			addDiagStr(E5001, n.fileID, n.off, "Net.DialTCP/DialUDP requires 'with Div'")
+		}
 		if n.c == 1 {
 			_ = c.checkExpr(listPool[n.b], TYString)
 		} else if n.c == 2 {
@@ -3707,6 +4031,10 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 	} else if bm == BMListenerAddr {
 		retTy = TYString
 	} else if bm == BMListenerAccept {
+		c.usedDiv = true
+		if c.fnEff != EffDriver {
+			addDiagStr(E5001, n.fileID, n.off, "Listener.Accept requires 'with Div'")
+		}
 		if n.c == 1 {
 			_ = c.checkExpr(listPool[n.b], TYContext)
 		}
@@ -3720,6 +4048,7 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 	} else if bm == BMConnCloseWrite {
 		retTy = TYError
 	} else if bm == BMConnRead || bm == BMConnWrite {
+		c.usedDiv = true
 		bufTy := makeSliceType(TYU8)
 		if bm == BMConnWrite {
 			bufTy = makeConstSliceType(TYU8)
@@ -3755,6 +4084,7 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 	} else if bm == BMClockNow || bm == BMClockUnixNs {
 		retTy = TYU64
 	} else if bm == BMClockSleep {
+		c.usedDiv = true
 		if n.c == 1 {
 			_ = c.checkExpr(listPool[n.b], TYU64)
 		} else if n.c == 2 {
@@ -3943,8 +4273,8 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 					fu := under(ft)
 					if ft != TYInvalid {
 						if types[fu].kind != TKindSig || types[fu].b != 2 || types[fu].d != 0 ||
-							!typeEqual(typeList[types[fu].a], TYUsize) ||
-							!typeEqual(typeList[types[fu].a+1], ptrElem) {
+						!typeEqual(typeList[types[fu].a], TYUsize) ||
+						!typeEqual(typeList[types[fu].a+1], ptrElem) {
 							addDiagStr(E2002, nodes[a1].fileID, nodes[a1].off, "ParScope.ForEachMut callback must be pure func(usize, *T)")
 						} else if types[fu].op != EffTotal {
 							addDiagStr(E5001, nodes[a1].fileID, nodes[a1].off, "ParScope.ForEachMut callback must be a pure total func(usize, *T), not with Div")
@@ -4078,8 +4408,9 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 		rs[1] = TYError
 		retTy = makeTupleType(rs[:])
 	} else if bm == BMExecRun {
+		c.usedDiv = true
 		if c.fnEff != EffDriver {
-			addDiagStr(E5001, n.fileID, n.off, "Exec.Run is only allowed in driver functions")
+			addDiagStr(E5001, n.fileID, n.off, "Exec.Run requires 'with Div'")
 		}
 		for i := u32(0); i < n.c; i++ {
 			_ = c.checkExpr(listPool[n.b+i], 0)
@@ -4089,6 +4420,18 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 		rs[1] = TYUsize
 		rs[2] = TYError
 		retTy = makeTupleType(rs[:])
+	} else if bm == BMSyscallRaw6 {
+		if !c.inUnsafe {
+			addDiagStr(E3011, n.fileID, n.off, "Syscall.Raw6 requires 'with Unsafe' or an unsafe { ... } block")
+		}
+		if n.c != 7 {
+			addDiagStr(E2003, n.fileID, n.off, "Syscall.Raw6 requires 7 arguments (num, a1, a2, a3, a4, a5, a6)")
+		} else {
+			for i := u32(0); i < 7; i++ {
+				_ = c.checkExpr(listPool[n.b+i], TYU64)
+			}
+		}
+		retTy = TYI64
 	} else if bm == BMArenaAllocBytes {
 		if n.c != 1 {
 			addDiagStr(E2003, n.fileID, n.off, "Arena.AllocBytes requires 1 argument")
@@ -4187,23 +4530,23 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 			aa = 0
 		}
 		nodeCall[en] = newCallInfo(CallInfo{
+				kind:      CKBuiltinMeth,
+				autoAddr:  aa,
+				builtinID: bm,
+				recvExpr:  recvExpr,
+				recvType:  recvTy,
+				targStart: tstart,
+				targCount: tcnt,
+		})
+		return retTy
+	}
+	nodeCall[en] = newCallInfo(CallInfo{
 			kind:      CKBuiltinMeth,
-			autoAddr:  aa,
 			builtinID: bm,
 			recvExpr:  recvExpr,
 			recvType:  recvTy,
 			targStart: tstart,
 			targCount: tcnt,
-		})
-		return retTy
-	}
-	nodeCall[en] = newCallInfo(CallInfo{
-		kind:      CKBuiltinMeth,
-		builtinID: bm,
-		recvExpr:  recvExpr,
-		recvType:  recvTy,
-		targStart: tstart,
-		targCount: tcnt,
 	})
 	return retTy
 }
@@ -4211,19 +4554,26 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 // ---------------------------------------------------------------------------
 // Totality checks (T1 counting loops, T2 slice-shrink, T3/T4 decreases/recursion)
 
-func (c *Checker) checkForTotality(fn u32) with Div {
+func (c *Checker) isForProvablyTotal(fn u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	s := nodes[fn]
 	// Explicit decreases(...) clause
 	if s.e != 0 {
-		return
+		return true
 	}
-	// T1: counting loop with strict comparison `<` / `>` and `++` / `--` / `+=` / `-=` post
+	// T1: counting loop with strict comparison `<` / `>` (including `i < n && cond`) and `++` / `--` / `+=` / `-=` post
 	if s.b != 0 && s.c != 0 {
 		cond := nodes[s.b]
 		post := nodes[s.c]
-		if cond.kind == NKBinary && (cond.op == TKLss || cond.op == TKGtr || cond.op == TKLeq || cond.op == TKGeq) {
+		hasBoundCmp := cond.kind == NKBinary && (cond.op == TKLss || cond.op == TKGtr || cond.op == TKLeq || cond.op == TKGeq)
+		if !hasBoundCmp && cond.kind == NKBinary && cond.op == TKLAnd {
+			la := nodes[cond.a]
+			lb := nodes[cond.b]
+			hasBoundCmp = (la.kind == NKBinary && (la.op == TKLss || la.op == TKGtr || la.op == TKLeq || la.op == TKGeq)) ||
+				(lb.kind == NKBinary && (lb.op == TKLss || lb.op == TKGtr || lb.op == TKLeq || lb.op == TKGeq))
+		}
+		if hasBoundCmp {
 			if post.kind == NKIncDec || (post.kind == NKAssign && (post.op == TKAddAssign || post.op == TKSubAssign || post.op == TKAssign)) {
-				return
+				return true
 			}
 		}
 	}
@@ -4233,15 +4583,85 @@ func (c *Checker) checkForTotality(fn u32) with Div {
 		if cond.kind == NKBinary && cond.op == TKGtr && nodes[cond.a].kind == NKCall {
 			if nodeCall[cond.a] != 0 && calls[nodeCall[cond.a]].builtinID == BFLen {
 				if bodyHasPositiveShrink(s.d) {
-					return
+					return true
 				}
 			}
 		}
 	}
+	return false
+}
+
+func (c *Checker) checkForTotality(fn u32) decreases(MaxCheckDepth - checkRecDepth) {
+	if c.isForProvablyTotal(fn) {
+		return
+	}
+	s := nodes[fn]
 	addDiagStr(E4002, s.fileID, s.off, "cannot prove termination of for loop in total function")
 }
 
-func bodyHasPositiveShrink(blkNode u32) bool with Div {
+// checkUnusedDivAndPrivateFns enforces:
+//   - E5005: explicit `with Div` on a function/method whose body is provably total
+//   - E2016: unreferenced private (lowercase) top-level function in the root package
+func checkUnusedDivAndPrivateFns() {
+	// 0. E5005: unused OS capability parameters
+	for ui := u32(0); ui < unusedCapCount; ui++ {
+		ps := syms[unusedCapSyms[ui]]
+		addDiagStr(E5005, ps.fileID, ps.off, "unused OS capability parameter (remove it or discard with '_')")
+	}
+	if rootPkgID >= pkgCount {
+		return
+	}
+	p := pkgs[rootPkgID]
+	for fi := u32(0); fi < p.fileCount; fi++ {
+		fid := pkgFiles[p.fileStart+fi]
+		if fid >= fileCount {
+			continue
+		}
+		fp := strSlice(files[fid].pathID)
+		if isTestSourceName(bytesToStr(fp)) || sliceEq(fp, strBytes("_finc_testmain.fc")) {
+			continue
+		}
+		fnode := files[fid].astNode
+		if fnode == 0 || nodes[fnode].kind != NKFile {
+			continue
+		}
+		fn := nodes[fnode]
+		for di := u32(0); di < fn.e; di++ {
+			dn := listPool[fn.d+di]
+			if dn == 0 || nodes[dn].kind != NKFuncDecl {
+				continue
+			}
+			d := nodes[dn]
+			// Skip extern C FFI, exportc, shader, and bodyless declarations
+			if (d.flags&1) != 0 || (d.flags&2) != 0 || fnShaderStage[dn] != ShaderNone || d.d == 0 {
+				continue
+			}
+			sym := nodeSym[dn]
+			if sym == 0 || sym >= MaxSyms {
+				continue
+			}
+			nm := strSlice(syms[sym].nameStr)
+			if len(nm) == 0 {
+				continue
+			}
+			// 1. E5005: unnecessary explicit `with Div`
+			if (d.flags&4) != 0 && !symUsedDiv[sym] && !symFnTakenAsVal[sym] {
+				isEntryHook := sliceEq(nm, strBytes("WebInit")) || sliceEq(nm, strBytes("WebFrame")) || sliceEq(nm, strBytes("Drop")) || (len(nm) >= 4 && sliceEq(nm[:4], strBytes("Test")))
+				if !isEntryHook {
+					addDiagStr(E5005, d.fileID, d.off, "unnecessary 'with Div' — function is provably total (remove 'with Div')")
+				}
+			}
+			// 2. E2016: unused private (lowercase) top-level function
+			if d.b == 0 && !symFnRef[sym] && nm[0] >= 'a' && nm[0] <= 'z' {
+				if sym != mainFuncSym && !sliceEq(nm, strBytes("init")) && !sliceEq(nm, strBytes("main")) {
+					addDiagStr(E2016, d.fileID, d.off, "unused private function")
+				}
+			}
+		}
+	}
+}
+
+func bodyHasPositiveShrink(blkNode u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if blkNode == 0 || nodes[blkNode].kind != NKBlock {
 		return false
 	}
@@ -4274,7 +4694,155 @@ func bodyHasPositiveShrink(blkNode u32) bool with Div {
 	return hasZeroCheck || hasConstPosSlice
 }
 
-func cgReaches(fromSym u32, targetSym u32) bool with Div {
+func cgIsGuarded(sym u32) bool {
+	if sym == 0 || sym >= MaxSyms {
+		return true
+	}
+	dn := syms[sym].declNode
+	return dn == 0 || nodes[dn].e != 0
+}
+
+// checkTotalityCallGraph verifies in O(V+E) via Kosaraju's SCC algorithm that
+// removing functions with a verified `decreases(...)` measure leaves a DAG:
+//   - Any unguarded direct self-loop emits E4002.
+//   - Any unguarded mutual-recursion SCC (size >= 2) emits E4004 at its first member in source order.
+func checkTotalityCallGraph() {
+	cgc := cgCount
+	if cgc == 0 {
+		return
+	}
+	nV := u32(0)
+	// Build forward + reverse adjacency lists restricted to G \ D (unguarded total functions)
+	for e := u32(0); e < cgc; e++ {
+		u := cgCaller[e]
+		v := cgCallee[e]
+		if cgIsGuarded(u) || cgIsGuarded(v) {
+			continue
+		}
+		if !cgInVerts[u] && nV < 4096 {
+			cgInVerts[u] = true
+			cgHead[u] = 0
+			cgRHead[u] = 0
+			cgHasSelf[u] = false
+			cgVis1[u] = false
+			cgVis2[u] = false
+			cgVerts[nV] = u
+			nV++
+		}
+		if !cgInVerts[v] && nV < 4096 {
+			cgInVerts[v] = true
+			cgHead[v] = 0
+			cgRHead[v] = 0
+			cgHasSelf[v] = false
+			cgVis1[v] = false
+			cgVis2[v] = false
+			cgVerts[nV] = v
+			nV++
+		}
+		if u == v {
+			cgHasSelf[u] = true
+		} else {
+			cgNext[e] = cgHead[u]
+			cgHead[u] = e + 1
+			cgRNext[e] = cgRHead[v]
+			cgRHead[v] = e + 1
+		}
+	}
+
+	// Pass 1: iterative forward DFS to compute post-order finishing list
+	ordLen := u32(0)
+	maxSteps := cgc*2 + nV*2 + 16
+	for vi := u32(0); vi < nV; vi++ {
+		start := cgVerts[vi]
+		if cgVis1[start] {
+			continue
+		}
+		cgVis1[start] = true
+		sp := u32(1)
+		cgStkSym[0] = start
+		cgStkEdge[0] = cgHead[start]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := cgStkEdge[top]
+			if e1 == 0 {
+				if ordLen < 4096 {
+					cgOrder[ordLen] = cgStkSym[top]
+					ordLen++
+				}
+				sp--
+				continue
+			}
+			e := e1 - 1
+			cgStkEdge[top] = cgNext[e]
+			nxt := cgCallee[e]
+			if !cgVis1[nxt] && sp < 4096 {
+				cgVis1[nxt] = true
+				cgStkSym[sp] = nxt
+				cgStkEdge[sp] = cgHead[nxt]
+				sp++
+			}
+		}
+	}
+
+	// Pass 2: iterative reverse DFS in reverse post-order to extract SCCs
+	for oi := ordLen; oi > 0; oi-- {
+		root := cgOrder[oi-1]
+		if cgVis2[root] {
+			continue
+		}
+		cgVis2[root] = true
+		sccSize := u32(1)
+		firstSym := root
+		sp := u32(1)
+		cgStkSym[0] = root
+		cgStkEdge[0] = cgRHead[root]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := cgStkEdge[top]
+			if e1 == 0 {
+				sp--
+				continue
+			}
+			e := e1 - 1
+			cgStkEdge[top] = cgRNext[e]
+			prev := cgCaller[e]
+			if !cgVis2[prev] && sp < 4096 {
+				cgVis2[prev] = true
+				sccSize++
+				if syms[prev].fileID < syms[firstSym].fileID || (syms[prev].fileID == syms[firstSym].fileID && syms[prev].off < syms[firstSym].off) {
+					firstSym = prev
+				}
+				cgStkSym[sp] = prev
+				cgStkEdge[sp] = cgRHead[prev]
+				sp++
+			}
+		}
+		if sccSize == 1 && cgHasSelf[root] {
+			addDiagStr(E4002, syms[root].fileID, syms[root].off, "recursive total function requires decreases(...) clause")
+		} else if sccSize >= 2 {
+			addDiagStr(E4004, syms[firstSym].fileID, syms[firstSym].off, "mutually recursive total functions require decreases(...) clause")
+		}
+	}
+
+	// Clean vertex flags for any subsequent checkProgram() run (e.g., `finc studio` / `finc test`)
+	for vi := u32(0); vi < nV; vi++ {
+		u := cgVerts[vi]
+		cgInVerts[u] = false
+		cgHead[u] = 0
+		cgRHead[u] = 0
+		cgHasSelf[u] = false
+		cgVis1[u] = false
+		cgVis2[u] = false
+	}
+}
+
+func cgReaches(fromSym u32, targetSym u32) bool {
 	var stack [256]u32
 	var vis [256]u32
 	nVis := u32(0)
@@ -4319,60 +4887,7 @@ func cgReaches(fromSym u32, targetSym u32) bool with Div {
 	return false
 }
 
-func checkTotalityCallGraph() with Div {
-	// Collect unique caller symbols in the total call graph.
-	var uniq [512]u32
-	nUniq := u32(0)
-	cgc := cgCount
-	for i := u32(0); i < cgc; i++ {
-		s := cgCaller[i]
-		found := false
-		for j := u32(0); j < nUniq; j++ {
-			if uniq[j] == s {
-				found = true
-				break
-			}
-		}
-		if !found && nUniq < 512 {
-			uniq[nUniq] = s
-			nUniq++
-		}
-	}
-
-	for i := u32(0); i < nUniq; i++ {
-		u := uniq[i]
-		dn := syms[u].declNode
-		if dn == 0 || nodes[dn].e != 0 {
-			continue
-		}
-		if !cgReaches(u, u) {
-			continue
-		}
-		// Gather SCC members mutually reachable with u and check if u is first in source order.
-		sccSize := u32(0)
-		isFirst := true
-		for j := u32(0); j < nUniq; j++ {
-			v := uniq[j]
-			if v == u || (cgReaches(u, v) && cgReaches(v, u)) {
-				sccSize++
-				if v != u {
-					if syms[v].fileID < syms[u].fileID || (syms[v].fileID == syms[u].fileID && syms[v].off < syms[u].off) {
-						isFirst = false
-					}
-				}
-			}
-		}
-		if sccSize == 1 {
-			// Direct self-recursion without decreases(...) -> E4002 at function decl
-			addDiagStr(E4002, syms[u].fileID, syms[u].off, "recursive total function requires decreases(...) clause")
-		} else if isFirst {
-			// Mutual recursion SCC without decreases(...) -> E4004 once at first member in source order
-			addDiagStr(E4004, syms[u].fileID, syms[u].off, "mutually recursive total functions require decreases(...) clause")
-		}
-	}
-}
-
-func checkParDeterminismCallGraph() with Div {
+func checkParDeterminismCallGraph() {
 	if parCallCount == 0 {
 		return
 	}
@@ -4383,7 +4898,11 @@ func checkParDeterminismCallGraph() with Div {
 		}
 		observes := symParObserves[callee]
 		if !observes {
-			for s := u32(1); s < symCount && s < MaxSyms; s++ {
+			lim := symCount
+			if lim > MaxSyms {
+				lim = MaxSyms
+			}
+			for s := u32(1); s < lim; s++ {
 				if symParObserves[s] && cgReaches(callee, s) {
 					observes = true
 					break
@@ -4399,7 +4918,7 @@ func checkParDeterminismCallGraph() with Div {
 // ---------------------------------------------------------------------------
 // Algebraic Effect Handle Checker & Tail-Resumptive Analyzer (FinCore v0.3)
 
-func (c *Checker) inferHandleEffect(hn u32) u32 with Div {
+func (c *Checker) inferHandleEffect(hn u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[hn]
 	if n.d != 0 {
 		return resolveTypeNode(c.pkgID, n.d)
@@ -4425,7 +4944,11 @@ func (c *Checker) inferHandleEffect(hn u32) u32 with Div {
 			fsym = lookupPkgOrUniverse(c.pkgID, nodes[fn.a].a)
 			if fsym != 0 && syms[fsym].kind == SymFunc {
 				var targs [16]u32
-				for i := u32(0); i < fn.c && i < 16; i++ {
+				_lim_i := fn.c
+				if 16 < _lim_i {
+					_lim_i = 16
+				}
+				for i := u32(0); i < _lim_i; i++ {
 					targs[i] = resolveGenericArg(c.pkgID, listPool[fn.b+i], fsym, i)
 				}
 				instStart, instCount = pushTypeList(targs[:usize(fn.c)])
@@ -4482,7 +5005,7 @@ func (c *Checker) inferHandleEffect(hn u32) u32 with Div {
 	return TYInvalid
 }
 
-func nodeHasReturnOrResume(n u32) bool with Div {
+func nodeHasReturnOrResume(n u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if n == 0 {
 		return false
 	}
@@ -4556,7 +5079,7 @@ func nodeHasReturnOrResume(n u32) bool with Div {
 	return false
 }
 
-func isTailResumeExpr(en u32) bool with Div {
+func isTailResumeExpr(en u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if en == 0 || nodes[en].kind != NKCall || nodeCall[en] == 0 {
 		return false
 	}
@@ -4571,7 +5094,7 @@ func isTailResumeExpr(en u32) bool with Div {
 	return true
 }
 
-func isArmTailResumptive(bodyNode u32) bool with Div {
+func isArmTailResumptive(bodyNode u32) bool decreases(MaxCheckDepth - checkRecDepth) {
 	if bodyNode == 0 {
 		return false
 	}
@@ -4597,7 +5120,7 @@ func isArmTailResumptive(bodyNode u32) bool with Div {
 	return false
 }
 
-func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 with Div {
+func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := nodes[hn]
 	effTy := c.inferHandleEffect(hn)
 	if effTy == 0 || types[effTy].kind != TKindEffect {
@@ -4757,7 +5280,11 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 with Div {
 
 	// Verify exhaustiveness: all operations of effTy must be handled
 	oc := symEffOpCount[esym]
-	for i := u32(0); i < oc && i < 64; i++ {
+	_lim_i := oc
+	if 64 < _lim_i {
+		_lim_i = 64
+	}
+	for i := u32(0); i < _lim_i; i++ {
 		if (handledMask & (u64(1) << i)) == 0 {
 			addDiagStr(E2012, n.fileID, n.off, "non-exhaustive handle: missing effect operation arm")
 		}

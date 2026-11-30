@@ -1,0 +1,228 @@
+package main
+
+// Living Artifact Model:
+//   - 4-node service topology (Gateway -> Auth -> Ledger -> Audit)
+//   - Sub-millisecond deterministic simulation via `std/sim` + `sim.TraceBuf`
+//   - Stratified Datalog least-fixed-point reachability verifier (Layer-2 total)
+//   - Exception-only "Dark Cockpit" attention board via `std/attention.Board`
+
+import (
+	"std/attention"
+	"std/sim"
+)
+
+const (
+	NodeGateway u32 = 0
+	NodeAuth    u32 = 1
+	NodeLedger  u32 = 2
+	NodeAudit   u32 = 3
+
+	LensArchitecture u32 = 0
+	LensTimeline     u32 = 1
+	LensMatrix       u32 = 2
+
+	StratDirect       u32 = 0
+	StratBackpressure u32 = 1
+	StratLoadShed     u32 = 2
+)
+
+type StrategyMetrics struct {
+	P99Ms      u64
+	Faults     u64
+	Throughput u64
+}
+
+type StudioModel struct {
+	Seed           u64
+	LoadRps        i32 // 10..100
+	ChaosPermille  i32 // 0..450
+	BudgetMs       i32 // 15..90
+	ActiveLens     u32 // 0=Arch, 1=Timeline, 2=Matrix
+	SelectedNode   u32 // 0..3
+	Strategy       u32 // 0=Direct, 1=Backpressure, 2=LoadShed
+	AgentBConflict bool // Simulates parallel Agent B adding Ledger -> Audit(Exec) edge
+	Phase          f32  // Live 60 FPS animation phase (0..1)
+
+	// Derived live state from std/sim + Datalog fixed-point + std/attention
+	SimP99Ms         u64
+	SimAvgMs         u64
+	SimFaults        u64
+	SimCompleted     u64
+	PolicyTension    bool // True when Datalog proves Ledger transitively reaches Exec
+	LatencyViolation bool
+	Trace            sim.TraceBuf
+	Cockpit          attention.Board
+	StratMetrics     [3]StrategyMetrics
+}
+
+var studio StudioModel
+
+func initStudioModel() with Div {
+	studio.Seed = 2026
+	studio.LoadRps = 40
+	studio.ChaosPermille = 80
+	studio.BudgetMs = 70
+	studio.ActiveLens = LensArchitecture
+	studio.SelectedNode = NodeLedger
+	studio.Strategy = StratDirect
+	studio.AgentBConflict = false
+	studio.Phase = 0.0
+	recomputeStudio()
+}
+
+// checkDatalogPolicy computes the least fixed point of the transitive closure
+// `Reaches(a, b) :- Calls(a, b) | Reaches(a, k), Calls(k, b)` in Layer-2 total
+// FinCore (bounded 4-node adjacency matrix, zero GC, Wasm32 + x86_64 native).
+// Policy: NodeLedger MUST NOT transitively reach any node holding `Exec` (NodeAudit).
+func checkDatalogPolicy(agentBConflict bool) bool {
+	var reach [4][4]bool
+	reach[0][1] = true // Gateway -> Auth
+	reach[0][2] = true // Gateway -> Ledger
+	reach[1][2] = true // Auth -> Ledger
+	if agentBConflict {
+		// Parallel Agent B silently introduced a hidden call from Ledger -> Audit (Exec)!
+		reach[2][3] = true
+	}
+	for k := usize(0); k < 4; k++ {
+		for i := usize(0); i < 4; i++ {
+			if reach[i][k] {
+				for j := usize(0); j < 4; j++ {
+					if reach[k][j] {
+						reach[i][j] = true
+					}
+				}
+			}
+		}
+	}
+	return reach[2][3]
+}
+
+func simulateForStrategy(seed u64, loadRps i32, chaosP i32, strat u32, recordTrace bool) StrategyMetrics with Div {
+	effChaos := u32(chaosP)
+	baseComputeNs := u64(3_000_000) + u64(loadRps)*u64(220_000)
+	maxNetDelayNs := u64(4_000_000) + u64(loadRps)*u64(280_000)
+	maxRetries := u32(2)
+
+	if strat == StratBackpressure {
+		maxNetDelayNs = (maxNetDelayNs * 70) / 100
+		if effChaos > 40 {
+			effChaos = (effChaos * 75) / 100
+		}
+		maxRetries = 3
+	} else if strat == StratLoadShed {
+		baseComputeNs = (baseComputeNs * 65) / 100
+		maxNetDelayNs = (maxNetDelayNs * 55) / 100
+		if effChaos > 20 {
+			effChaos = (effChaos * 50) / 100
+		}
+		maxRetries = 1
+	}
+
+	sim.EnterChaos(seed, effChaos, maxNetDelayNs)
+	if recordTrace {
+		studio.Trace.Reset(sim.DefaultStartMonoNs)
+	}
+
+	var maxLatNs u64 = 0
+	var faults u64 = 0
+	var completed u64 = 0
+	nReqs := u32(8)
+	var curNs u64 = sim.DefaultStartMonoNs
+
+	for r := u32(0); r < nReqs; r++ {
+		reqStart := curNs
+		var reqID u32 = 0
+		if recordTrace {
+			reqID = studio.Trace.Record(0, NodeGateway, sim.TraceReq, curNs, 1_500_000, u64(r+1), false)
+		}
+		curNs += 1_500_000
+
+		authDur := u64(1_200_000) + (sim.NextGlobalU64() % 1_500_000)
+		var authID u32 = 0
+		if recordTrace {
+			authID = studio.Trace.Record(reqID, NodeAuth, sim.TraceCompute, curNs, authDur, 1, false)
+		}
+		curNs += authDur
+
+		delivered := false
+		parent := authID
+		for attempt := u32(0); attempt <= maxRetries; attempt++ {
+			hopDur := baseComputeNs + (sim.NextGlobalU64() % maxNetDelayNs)
+			faulted := sim.InjectFault()
+			if faulted {
+				faults++
+				if recordTrace {
+					parent = studio.Trace.Record(parent, NodeLedger, sim.TraceDrop, curNs, hopDur, u64(attempt+1), true)
+				}
+				curNs += hopDur + 4_000_000
+				if recordTrace {
+					parent = studio.Trace.Record(parent, NodeLedger, sim.TraceRetry, curNs, 3_000_000, u64(attempt+1), false)
+				}
+				curNs += 3_000_000
+			} else {
+				if recordTrace {
+					parent = studio.Trace.Record(parent, NodeLedger, sim.TraceNetSend, curNs, hopDur, u64(attempt+1), false)
+				}
+				curNs += hopDur
+				delivered = true
+				break
+			}
+		}
+
+		if delivered {
+			completed++
+			if studio.AgentBConflict && recordTrace {
+				_ = studio.Trace.Record(parent, NodeAudit, sim.TraceAlert, curNs, 2_000_000, 1, true)
+			}
+		}
+		totalReqNs := curNs - reqStart
+		if totalReqNs > maxLatNs {
+			maxLatNs = totalReqNs
+		}
+		curNs += 2_000_000
+	}
+
+	sim.ExitChaos()
+
+	p99Ms := maxLatNs / 1_000_000
+	tp := (completed * u64(loadRps)) / u64(nReqs)
+	if strat == StratLoadShed {
+		tp = (tp * 88) / 100
+	}
+	return StrategyMetrics{
+		P99Ms:      p99Ms,
+		Faults:     faults,
+		Throughput: tp,
+	}
+}
+
+// recomputeStudio runs all three background verifiers (std/sim, Datalog policy,
+// std/attention) in < 1 millisecond and updates the living artifact state.
+func recomputeStudio() with Div {
+	studio.Cockpit.Reset()
+
+	studio.StratMetrics[StratDirect] = simulateForStrategy(studio.Seed, studio.LoadRps, studio.ChaosPermille, StratDirect, studio.Strategy == StratDirect)
+	studio.StratMetrics[StratBackpressure] = simulateForStrategy(studio.Seed, studio.LoadRps, studio.ChaosPermille, StratBackpressure, studio.Strategy == StratBackpressure)
+	studio.StratMetrics[StratLoadShed] = simulateForStrategy(studio.Seed, studio.LoadRps, studio.ChaosPermille, StratLoadShed, studio.Strategy == StratLoadShed)
+
+	active := studio.StratMetrics[studio.Strategy]
+	studio.SimP99Ms = active.P99Ms
+	studio.SimAvgMs = studio.Trace.AvgDurNs() / 1_000_000
+	studio.SimFaults = active.Faults
+	studio.SimCompleted = active.Throughput
+
+	studio.LatencyViolation = studio.SimP99Ms > u64(studio.BudgetMs)
+	if studio.LatencyViolation {
+		_ = studio.Cockpit.RaiseInvariant(NodeLedger, strView("Ledger p99 exceeds latency budget"), studio.SimP99Ms, u64(studio.BudgetMs))
+		_ = studio.Cockpit.RaiseFork(NodeLedger, strView("Choose mitigation: Backpressure vs Load-Shed"), 2)
+	} else {
+		studio.Cockpit.RecordPass()
+	}
+
+	studio.PolicyTension = checkDatalogPolicy(studio.AgentBConflict)
+	if studio.PolicyTension {
+		_ = studio.Cockpit.RaiseInvariant(NodeAudit, strView("Datalog: Ledger transitively reaches Audit(Exec)"), 1, 0)
+	} else {
+		studio.Cockpit.RecordPass()
+	}
+}

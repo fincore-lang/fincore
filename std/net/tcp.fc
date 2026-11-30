@@ -1,0 +1,269 @@
+// Package net implements a 100% pure-FinCore Linux TCP stack over the single
+// root `Syscall` capability, user-defined `scoped type`, and `linear type` —
+// zero compiler knowledge of Net, Listener, Conn, sockets, or TCP!
+//
+// Safety invariants enforced automatically by FinCore's general type system:
+//   - `Net` is a `scoped type`: cannot be global (E3001), cannot escape (E3002), cannot be forged (E2005)
+//   - `Listener` and `Conn` are `linear type`: must be closed exactly once (E3005 on leak, E3003 on double close)
+//   - All blocking I/O methods declare `with Div`: total functions cannot call them (E5001)
+package net with Syscall, Div, Unsafe
+
+const (
+	sysRead        u64 = 0
+	sysWrite       u64 = 1
+	sysClose       u64 = 3
+	sysSocket      u64 = 41
+	sysConnect     u64 = 42
+	sysSendTo      u64 = 44
+	sysRecvFrom    u64 = 45
+	sysBind        u64 = 49
+	sysListen      u64 = 50
+	sysGetSockName u64 = 51
+	sysSetSockOpt  u64 = 54
+	sysAccept4     u64 = 288
+
+	afInet       u64 = 2
+	sockStream   u64 = 1
+	sockNonblock u64 = 0x800
+	sockCloexec  u64 = 0x80000
+	solSocket    u64 = 1
+	soReuseAddr  u64 = 2
+	msgDontWait  u64 = 0x40
+	errAgain     i64 = 11
+)
+
+scoped type Net struct {
+	sys Syscall
+}
+
+linear type Listener struct {
+	sys  Syscall
+	fd   i32
+	port u16
+}
+
+linear type Conn struct {
+	sys Syscall
+	fd  i32
+}
+
+func FromSyscall(sys Syscall) Net {
+	return Net{sys: sys}
+}
+
+func makeLoopbackSockaddr(port u16) [16]byte {
+	var sa [16]byte
+	// sin_family = AF_INET (2, little-endian u16)
+	sa[0] = 2
+	sa[1] = 0
+	// sin_port (big-endian u16)
+	sa[2] = byte(port >> 8)
+	sa[3] = byte(port & 0xff)
+	// sin_addr = 127.0.0.1
+	sa[4] = 127
+	sa[5] = 0
+	sa[6] = 0
+	sa[7] = 1
+	return sa
+}
+
+// ListenLoopback binds and listens on 127.0.0.1:<port> (pass 0 for kernel-assigned ephemeral port).
+// Local kernel setup only — never blocks on a remote peer (Layer-2 total `with Unsafe`, no `Div`).
+func (n Net) listenLoopbackFlags(port u16, extraFlags u64) (Listener, i64) with Unsafe {
+	var fd i64 = 0
+	unsafe {
+		fd = n.sys.Raw6(sysSocket, afInet, sockStream|sockCloexec|extraFlags, 0, 0, 0, 0)
+	}
+	if fd < 0 {
+		return Listener{sys: n.sys, fd: -1, port: 0}, -fd
+	}
+	var one i32 = 1
+	unsafe {
+		_ = n.sys.Raw6(sysSetSockOpt, u64(fd), solSocket, soReuseAddr, ptrAddr(&one), 4, 0)
+	}
+	sa := makeLoopbackSockaddr(port)
+	var bres i64 = 0
+	unsafe {
+		bres = n.sys.Raw6(sysBind, u64(fd), ptrAddr(&sa[0]), 16, 0, 0, 0)
+	}
+	if bres < 0 {
+		unsafe {
+			_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
+		}
+		return Listener{sys: n.sys, fd: -1, port: 0}, -bres
+	}
+	var lres i64 = 0
+	unsafe {
+		lres = n.sys.Raw6(sysListen, u64(fd), 16, 0, 0, 0, 0)
+	}
+	if lres < 0 {
+		unsafe {
+			_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
+		}
+		return Listener{sys: n.sys, fd: -1, port: 0}, -lres
+	}
+	var bound [16]byte
+	var blen u32 = 16
+	unsafe {
+		_ = n.sys.Raw6(sysGetSockName, u64(fd), ptrAddr(&bound[0]), ptrAddr(&blen), 0, 0, 0)
+	}
+	actualPort := (u16(bound[2]) << 8) | u16(bound[3])
+	return Listener{sys: n.sys, fd: i32(fd), port: actualPort}, 0
+}
+
+func (n Net) ListenLoopback(port u16) (Listener, i64) with Unsafe {
+	return n.listenLoopbackFlags(port, 0)
+}
+
+// ListenLoopbackNonblock binds a non-blocking TCP listener for total `TryAccept()` loops (ZERO `Div`).
+func (n Net) ListenLoopbackNonblock(port u16) (Listener, i64) with Unsafe {
+	return n.listenLoopbackFlags(port, sockNonblock)
+}
+
+func (l const *Listener) Port() u16 {
+	return l.port
+}
+
+// TryAccept polls a non-blocking listener without blocking (returns ok=false on EAGAIN — ZERO `Div`!).
+func (l const *Listener) TryAccept() (Conn, bool, i64) with Unsafe {
+	var cfd i64 = 0
+	unsafe {
+		cfd = l.sys.Raw6(sysAccept4, u64(l.fd), 0, 0, sockCloexec|sockNonblock, 0, 0)
+	}
+	if cfd < 0 {
+		e := -cfd
+		if e == errAgain {
+			return Conn{sys: l.sys, fd: -1}, false, 0
+		}
+		return Conn{sys: l.sys, fd: -1}, false, e
+	}
+	return Conn{sys: l.sys, fd: i32(cfd)}, true, 0
+}
+
+// Accept blocks until a peer connects — inherently unbounded wait, hence `with Div`.
+func (l const *Listener) Accept() (Conn, i64) with Div {
+	var cfd i64 = 0
+	unsafe {
+		cfd = l.sys.Raw6(sysAccept4, u64(l.fd), 0, 0, sockCloexec, 0, 0)
+	}
+	if cfd < 0 {
+		return Conn{sys: l.sys, fd: -1}, -cfd
+	}
+	return Conn{sys: l.sys, fd: i32(cfd)}, 0
+}
+
+func (l Listener) Close() i64 with Unsafe {
+	if l.fd < 0 {
+		return 0
+	}
+	var res i64 = 0
+	unsafe {
+		res = l.sys.Raw6(sysClose, u64(l.fd), 0, 0, 0, 0, 0)
+	}
+	if res < 0 {
+		return -res
+	}
+	return 0
+}
+
+func (n Net) DialLoopback(port u16) (Conn, i64) with Div {
+	var fd i64 = 0
+	unsafe {
+		fd = n.sys.Raw6(sysSocket, afInet, sockStream|sockCloexec, 0, 0, 0, 0)
+	}
+	if fd < 0 {
+		return Conn{sys: n.sys, fd: -1}, -fd
+	}
+	sa := makeLoopbackSockaddr(port)
+	var cres i64 = 0
+	unsafe {
+		cres = n.sys.Raw6(sysConnect, u64(fd), ptrAddr(&sa[0]), 16, 0, 0, 0)
+	}
+	if cres < 0 {
+		unsafe {
+			_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
+		}
+		return Conn{sys: n.sys, fd: -1}, -cres
+	}
+	return Conn{sys: n.sys, fd: i32(fd)}, 0
+}
+
+func (c const *Conn) Write(buf const []byte) (usize, i64) with Div {
+	if c.fd < 0 || len(buf) == 0 {
+		return 0, 0
+	}
+	var w i64 = 0
+	unsafe {
+		w = c.sys.Raw6(sysWrite, u64(c.fd), slicePtr(buf), u64(len(buf)), 0, 0, 0)
+	}
+	if w < 0 {
+		return 0, -w
+	}
+	return usize(w), 0
+}
+
+func (c const *Conn) Read(buf []byte) (usize, i64) with Div {
+	if c.fd < 0 || len(buf) == 0 {
+		return 0, 0
+	}
+	var r i64 = 0
+	unsafe {
+		r = c.sys.Raw6(sysRead, u64(c.fd), slicePtr(buf), u64(len(buf)), 0, 0, 0)
+	}
+	if r < 0 {
+		return 0, -r
+	}
+	return usize(r), 0
+}
+
+// TryWrite performs a non-blocking MSG_DONTWAIT socket send (ZERO `Div` — returns ok=false on EAGAIN).
+func (c const *Conn) TryWrite(buf const []byte) (usize, bool, i64) with Unsafe {
+	if c.fd < 0 || len(buf) == 0 {
+		return 0, true, 0
+	}
+	var w i64 = 0
+	unsafe {
+		w = c.sys.Raw6(sysSendTo, u64(c.fd), slicePtr(buf), u64(len(buf)), msgDontWait, 0, 0)
+	}
+	if w < 0 {
+		e := -w
+		if e == errAgain {
+			return 0, false, 0
+		}
+		return 0, false, e
+	}
+	return usize(w), true, 0
+}
+
+// TryRead performs a non-blocking MSG_DONTWAIT socket receive (ZERO `Div` — returns ok=false on EAGAIN).
+func (c const *Conn) TryRead(buf []byte) (usize, bool, i64) with Unsafe {
+	if c.fd < 0 || len(buf) == 0 {
+		return 0, true, 0
+	}
+	var r i64 = 0
+	unsafe {
+		r = c.sys.Raw6(sysRecvFrom, u64(c.fd), slicePtr(buf), u64(len(buf)), msgDontWait, 0, 0)
+	}
+	if r < 0 {
+		e := -r
+		if e == errAgain {
+			return 0, false, 0
+		}
+		return 0, false, e
+	}
+	return usize(r), true, 0
+}
+
+func (c Conn) Close() i64 with Unsafe {
+	if c.fd < 0 {
+		return 0
+	}
+	var res i64 = 0
+	unsafe {
+		res = c.sys.Raw6(sysClose, u64(c.fd), 0, 0, 0, 0, 0)
+	}
+	if res < 0 {
+		return -res
+	}
+	return 0
+}

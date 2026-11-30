@@ -1,0 +1,193 @@
+package attention
+
+import (
+	"std/proto"
+	"std/testing"
+)
+
+// A pure background verifier that stays silent when invariants hold and
+// invokes `effect Attention` only on the three Dark Cockpit triggers.
+func verifyNodeBudget(nodeID u32, latencyMs u64, limitMs u64, ambiguous bool) u64 with Attention {
+	res := GuardBudget(nodeID, "p99_latency_ms", latencyMs, limitMs)
+	target := latencyMs
+	match res {
+		Resolution.Accept -> {
+			target = latencyMs
+		}
+		Resolution.Adjust(v) -> {
+			target = v
+		}
+		Resolution.Abort -> {
+			return 0
+		}
+	}
+	if ambiguous {
+		strategy := criticalFork(nodeID, "backpressure_vs_shed", 2)
+		if strategy == 1 {
+			extra := clarify(nodeID, "shed_threshold_pct")
+			target += extra
+		}
+	}
+	return target
+}
+
+func TestDarkCockpitQuietWhenInvariantsHold(t *testing.T) {
+	var cp Cockpit[8]
+	cp.Reset()
+
+	out := handle verifyNodeBudget(10, 12, 50, false) {
+		invariantBroken(node, rule, actual, limit) -> {
+			_, _ = cp.RaiseInvariant(node, strView(rule), actual, limit)
+			resume(Resolution.Abort)
+		}
+		criticalFork(node, title, choices) -> {
+			_, _ = cp.RaiseFork(node, strView(title), choices)
+			resume(0)
+		}
+		clarify(node, q) -> {
+			_, _ = cp.RaiseClarify(node, strView(q))
+			resume(0)
+		}
+	}
+	cp.RecordPass()
+
+	if out != 12 {
+		t.Error("expected untouched budget value 12")
+	}
+	if !cp.IsQuiet() {
+		t.Error("cockpit must remain dark/quiet when all invariants hold")
+	}
+	if cp.TotalRaised.Load() != 0 {
+		t.Error("zero alerts should be raised when within bounds")
+	}
+}
+
+// Shared test state in static storage so cooperative fibers share the same
+// lock-free Cockpit instance without capturing copies by value.
+var testCockpit Cockpit[8]
+var testFinalResult Atomic[u64]
+
+func TestDarkCockpitFiberSuspendAndLinearResume(t *testing.T) with Div {
+	testCockpit.Reset()
+	testFinalResult.Store(0)
+
+	// Two cooperative fibers inside a bounded FiberScope:
+	//   Fiber 1: Autonomous background verifier hits a violated invariant, a
+	//            critical fork, and a clarification question. Each time it
+	//            suspends cleanly and waits for human resolution, then resumes
+	//            its linear one-shot continuation exactly once.
+	//   Fiber 2: Simulated human architect inspecting ONLY pending pins on the
+	//            living artifact and resolving them.
+	scope fs := NewFiberScope(2, 4) {
+		fs.Go(func() with Div {
+				out := handle verifyNodeBudget(42, 120, 50, true) {
+					invariantBroken(node, rule, actual, limit) -> {
+						slot, ok := testCockpit.RaiseInvariant(node, strView(rule), actual, limit)
+						res := Resolution.Abort
+						if ok {
+							_, _ = testCockpit.WaitResolution(slot)
+							res = testCockpit.DecodeResolution(slot)
+						}
+						resume(res)
+					}
+					criticalFork(node, title, choices) -> {
+						slot, ok := testCockpit.RaiseFork(node, strView(title), choices)
+						choice := u64(0)
+						if ok {
+							choice, _ = testCockpit.WaitResolution(slot)
+						}
+						resume(u32(choice))
+					}
+					clarify(node, q) -> {
+						slot, ok := testCockpit.RaiseClarify(node, strView(q))
+						ans := u64(0)
+						if ok {
+							ans, _ = testCockpit.WaitResolution(slot)
+						}
+						resume(ans)
+					}
+				}
+				testFinalResult.Store(out)
+		})
+
+		fs.Go(func() with Div {
+				resolved := u32(0)
+				for resolved < 3 {
+					slot, has := testCockpit.FirstPending()
+					if !has {
+						FiberYield()
+						continue
+					}
+					kind := testCockpit.Alerts[slot].Kind
+					if kind == KindInvariant {
+						// Architect adjusts latency target to 45 ms
+						_ = testCockpit.ResolveInvariant(slot, 1, 45)
+					} else if kind == KindFork {
+						// Architect picks strategy 1 (load shedding)
+						_ = testCockpit.ResolveValue(slot, 1)
+					} else if kind == KindClarify {
+						// Architect specifies threshold +5
+						_ = testCockpit.ResolveValue(slot, 5)
+					}
+					resolved++
+				}
+		})
+	}
+
+	if testFinalResult.Load() != 50 {
+		t.Error("expected resumed result 45 + 5 = 50")
+	}
+	if !testCockpit.IsQuiet() {
+		t.Error("cockpit must return to quiet state after all pins resolved")
+	}
+	if testCockpit.TotalRaised.Load() != 3 {
+		t.Error("expected exactly 3 raised attention events (invariant, fork, clarify)")
+	}
+}
+
+// Compile-time linear session type for typed Agent <-> Living Artifact proposals:
+// Agent sends proposed memory budget -> Artifact checks and offers Accept (Left) or Escalate (Right).
+type AgentProto = proto.Send[u64, proto.Offer[proto.Recv[u64, proto.End], proto.Recv[u64, proto.End]]]
+type ArtifactProto = proto.Recv[u64, proto.Choose[proto.Send[u64, proto.End], proto.Send[u64, proto.End]]]
+
+func TestSessionTypedAgentEscalation(t *testing.T) with Div {
+	var pipe proto.Pipe
+	agentCh, artCh := proto.Pair[AgentProto, ArtifactProto](&pipe)
+	var outcome Atomic[u64]
+
+	scope s := NewFiberScope(2, 4) {
+		s.Go(func() with Div {
+				// Agent proposes 96 KiB (over 64 KiB budget -> triggers Dark Cockpit escalation)
+				c1 := agentCh.SendU64(96)
+				match c1.Offer() {
+					Left(okCh) -> {
+						approved, done := okCh.RecvU64()
+						outcome.Store(approved)
+						done.Close()
+					}
+					Right(escCh) -> {
+						revised, done := escCh.RecvU64()
+						outcome.Store(1000 + revised)
+						done.Close()
+					}
+				}
+		})
+		s.Go(func() with Div {
+				proposed, s1 := artCh.RecvU64()
+				if proposed <= 64 {
+					s2 := s1.SelectLeft()
+					s3 := s2.SendU64(proposed)
+					s3.Close()
+				} else {
+					// Escalate to architect -> revised cap 60 KiB
+					s2 := s1.SelectRight()
+					s3 := s2.SendU64(60)
+					s3.Close()
+				}
+		})
+	}
+
+	if outcome.Load() != 1060 {
+		t.Error("expected escalated session outcome 1060")
+	}
+}

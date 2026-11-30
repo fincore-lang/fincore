@@ -1,0 +1,226 @@
+// Package lens provides a Layer-2 total, zero-GC, zero-ambient-authority
+// command protocol for Ephemeral ("Just-in-Time") UIs in FinCore.
+//
+// Because a lens projection is a pure total function:
+//   func project(model const *Model, f *lens.Frame)
+// the FinCore compiler statically guarantees:
+//   1. Provable termination (cannot hang the UI thread)
+//   2. Bounded memory (fixed command & text arenas, zero malloc/GC)
+//   3. Zero ambient authority (cannot touch Net, FS, Exec, or Env)
+//
+// The same Frame output can be unit-tested headlessly on native x86_64 or
+// rendered at 60 FPS through `--target=web` (WebGPU/Canvas2D + ephemeral DOM controls).
+package lens pure
+
+const (
+	CmdRect    u8 = 1 // Filled rectangle (mode 0)
+	CmdBevel   u8 = 2 // Bevelled tile/card (mode 1)
+	CmdOutline u8 = 3 // Stroked frame (mode 2)
+	CmdLine    u8 = 4 // Causal edge / connector line
+	CmdText    u8 = 5 // Crisp label anchored at (X, Y)
+	CmdSlider  u8 = 6 // Ephemeral just-in-time slider control (ID, Min, Max, Val)
+	CmdButton  u8 = 7 // Ephemeral action button (ID, accent color)
+	CmdBadge   u8 = 8 // Dark Cockpit status/alert pill
+)
+
+// Interactive event kinds emitted by the `--target=web` host (`fc_web_poll_event`).
+const (
+	EvKeyDown u32 = 3
+	EvKeyUp   u32 = 4
+	EvSlider  u32 = 7 // key = control ID, val = new slider value
+	EvButton  u32 = 8 // key = control ID, val = 1
+	EvClick   u32 = 9 // key = x * 1000, val = y * 1000 (normalized 0..1000)
+)
+
+const (
+	MaxFrameCmds usize = 256
+	MaxTextArena usize = 8192
+)
+
+type WebEvent struct {
+	Kind u32
+	Key  u32
+	Val  u32
+	Ok   bool
+}
+
+type Cmd struct {
+	Kind    u8
+	Flags   u8 // bit0=alert/pulse, bit1=bold/large
+	ID      u32
+	X       f32
+	Y       f32
+	W       f32 // or X2 for CmdLine
+	H       f32 // or Y2 for CmdLine
+	R       f32
+	G       f32
+	B       f32
+	MinVal  i32
+	MaxVal  i32
+	CurVal  i32
+	TextOff u32
+	TextLen u32
+}
+
+// Frame is a bounded, reusable, zero-allocation ephemeral UI command buffer
+// (100% compatible with both native x86_64 and WebAssembly 1.0).
+type Frame struct {
+	ClearR       f32
+	ClearG       f32
+	ClearB       f32
+	Cmds         [256]Cmd
+	Count        usize
+	ControlCount usize
+	AlertCount   usize
+	TextBuf      [8192]byte
+	TextLen      usize
+	lastOff      u32
+	lastLen      u32
+}
+
+func (f *Frame) Begin(r f32, g f32, b f32) {
+	f.ClearR = r
+	f.ClearG = g
+	f.ClearB = b
+	f.Count = 0
+	f.ControlCount = 0
+	f.AlertCount = 0
+	f.TextLen = 0
+	f.lastOff = 0
+	f.lastLen = 0
+}
+
+func (f *Frame) internText(src const []byte) {
+	n := len(src)
+	if n == 0 || f.TextLen >= MaxTextArena {
+		f.lastOff = 0
+		f.lastLen = 0
+		return
+	}
+	avail := MaxTextArena - f.TextLen
+	if n > avail {
+		n = avail
+	}
+	off := f.TextLen
+	for i := usize(0); i < n; i++ {
+		f.TextBuf[off+i] = src[i]
+	}
+	f.TextLen += n
+	f.lastOff = u32(off)
+	f.lastLen = u32(n)
+}
+
+func (f *Frame) push(c Cmd) bool {
+	if f.Count >= MaxFrameCmds {
+		return false
+	}
+	f.Cmds[f.Count] = c
+	f.Count++
+	return true
+}
+
+func (f *Frame) Rect(x f32, y f32, w f32, h f32, r f32, g f32, b f32) {
+	_ = f.push(Cmd{Kind: CmdRect, X: x, Y: y, W: w, H: h, R: r, G: g, B: b})
+}
+
+func (f *Frame) Bevel(x f32, y f32, w f32, h f32, r f32, g f32, b f32) {
+	_ = f.push(Cmd{Kind: CmdBevel, X: x, Y: y, W: w, H: h, R: r, G: g, B: b})
+}
+
+func (f *Frame) Outline(x f32, y f32, w f32, h f32, r f32, g f32, b f32) {
+	_ = f.push(Cmd{Kind: CmdOutline, X: x, Y: y, W: w, H: h, R: r, G: g, B: b})
+}
+
+func (f *Frame) Line(x1 f32, y1 f32, x2 f32, y2 f32, r f32, g f32, b f32, alert bool) {
+	var fl u8 = 0
+	if alert {
+		fl = 1
+	}
+	_ = f.push(Cmd{Kind: CmdLine, Flags: fl, X: x1, Y: y1, W: x2, H: y2, R: r, G: g, B: b})
+}
+
+func (f *Frame) Text(x f32, y f32, label const []byte, r f32, g f32, b f32, bold bool) {
+	f.internText(label)
+	var fl u8 = 0
+	if bold {
+		fl = 2
+	}
+	_ = f.push(Cmd{Kind: CmdText, Flags: fl, X: x, Y: y, R: r, G: g, B: b, TextOff: f.lastOff, TextLen: f.lastLen})
+}
+
+// Slider registers a just-in-time interactive slider control in the ephemeral deck.
+func (f *Frame) Slider(id u32, label const []byte, minV i32, maxV i32, curV i32) {
+	f.internText(label)
+	if f.push(Cmd{
+			Kind: CmdSlider, ID: id,
+			MinVal: minV, MaxVal: maxV, CurVal: curV,
+			TextOff: f.lastOff, TextLen: f.lastLen,
+	}) {
+		f.ControlCount++
+	}
+}
+
+// Button registers a just-in-time action button (e.g. switch lens or resolve Dark Cockpit alert).
+func (f *Frame) Button(id u32, label const []byte, r f32, g f32, b f32, isAlert bool) {
+	f.internText(label)
+	var fl u8 = 0
+	if isAlert {
+		fl = 1
+	}
+	if f.push(Cmd{
+			Kind: CmdButton, Flags: fl, ID: id,
+			R: r, G: g, B: b,
+			TextOff: f.lastOff, TextLen: f.lastLen,
+	}) {
+		f.ControlCount++
+		if isAlert {
+			f.AlertCount++
+		}
+	}
+}
+
+// Badge displays a quiet status indicator or a highlighted Dark Cockpit alert pill.
+func (f *Frame) Badge(label const []byte, r f32, g f32, b f32, isAlert bool) {
+	f.internText(label)
+	var fl u8 = 0
+	if isAlert {
+		fl = 1
+	}
+	if f.push(Cmd{
+			Kind: CmdBadge, Flags: fl,
+			R: r, G: g, B: b,
+			TextOff: f.lastOff, TextLen: f.lastLen,
+	}) {
+		if isAlert {
+			f.AlertCount++
+		}
+	}
+}
+
+// NodeBox draws an architectural artifact node with automatic Dark Cockpit
+// visual emphasis (calm muted border when healthy, illuminated coral/amber when alert).
+func (f *Frame) NodeBox(x f32, y f32, w f32, h f32, title const []byte, subtitle const []byte, alert bool, selected bool) {
+	if alert {
+		f.Rect(x, y, w, h, 0.24, 0.08, 0.12)
+		f.Outline(x, y, w, h, 0.98, 0.34, 0.36)
+		f.Text(x+0.015, y+0.042, title, 1.0, 0.88, 0.88, true)
+		f.Text(x+0.015, y+0.092, subtitle, 1.0, 0.62, 0.58, false)
+	} else if selected {
+		f.Rect(x, y, w, h, 0.08, 0.16, 0.28)
+		f.Outline(x, y, w, h, 0.10, 0.86, 0.98)
+		f.Text(x+0.015, y+0.042, title, 0.90, 0.97, 1.0, true)
+		f.Text(x+0.015, y+0.092, subtitle, 0.58, 0.88, 0.98, false)
+	} else {
+		f.Rect(x, y, w, h, 0.08, 0.105, 0.17)
+		f.Outline(x, y, w, h, 0.24, 0.34, 0.52)
+		f.Text(x+0.015, y+0.042, title, 0.88, 0.92, 0.98, true)
+		f.Text(x+0.015, y+0.092, subtitle, 0.58, 0.68, 0.84, false)
+	}
+}
+
+// HitRect checks whether a normalized click `(px1000, py1000)` landed inside `(x, y, w, h)`.
+func HitRect(px1000 u32, py1000 u32, x f32, y f32, w f32, h f32) bool {
+	px := f32(px1000) / f32(1000.0)
+	py := f32(py1000) / f32(1000.0)
+	return px >= x && px <= x+w && py >= y && py <= y+h
+}

@@ -1,0 +1,363 @@
+// Package attention implements the "Dark Cockpit" (exception-driven attention)
+// architecture for autonomous agents operating over a shared living artifact.
+//
+// Core principle: when autonomous background fibers operate within bounds, the
+// cockpit stays completely quiet (IsQuiet() == true). Human attention is
+// surfaced ONLY on the three canonical exception events:
+//   1. Violated invariant  (invariantBroken) — budget, rule, latency, or policy
+//   2. Critical fork       (criticalFork)    — value/strategy trade-off choice
+//   3. Missing context     (clarify)         — scoped question pinned to a node
+//
+// Synchronization uses lock-free Atomic[u64] slots so background fibers in a
+// multicore `NewFiberScope` can raise alerts, cooperatively suspend via
+// `FiberYield()`, and resume their linear one-shot continuation `resume`
+// exactly once when the human resolves the pin on the live artifact.
+package attention
+
+// AlertKind identifies which of the three Dark Cockpit triggers fired.
+const (
+	KindInvariant u8 = 1
+	KindFork      u8 = 2
+	KindClarify   u8 = 3
+)
+
+// AlertState tracks the lifecycle of an attention pin on an artifact node.
+const (
+	StateEmpty    u64 = 0
+	StatePending  u64 = 1
+	StateResolved u64 = 2
+)
+
+// Resolution encodes the human or policy decision returned to a suspended agent.
+type Resolution enum {
+	Accept
+	Adjust(u64)
+	Abort
+}
+
+// Attention is the canonical Dark Cockpit algebraic effect.
+// Any background agent/checker declaring `with Attention` cannot spam logs;
+// it may only interrupt the human via these three structured channels.
+effect Attention {
+	invariantBroken(node u32, rule string, actual u64, limit u64) Resolution
+	criticalFork(node u32, title string, choiceCount u32) u32
+	clarify(node u32, question string) u64
+}
+
+// Alert is a fixed-size, zero-allocation attention pin anchored to a specific
+// node of the living artifact (`NodeID`).
+type Alert struct {
+	ID          u32
+	NodeID      u32
+	Kind        u8
+	ChoiceCount u32
+	Actual      u64
+	Limit       u64
+	State       Atomic[u64] // StateEmpty | StatePending | StateResolved
+	Decision    Atomic[u64] // KindInvariant: 0=Accept,1=Adjust,2=Abort; Fork: choiceIdx; Clarify: answer
+	AdjustVal   Atomic[u64]
+	Label       [64]byte
+	LabelLen    usize
+}
+
+// Cockpit[N] is a bounded, zero-GC, lock-free Dark Cockpit board holding at
+// most N pinned exceptions across a living artifact.
+type Cockpit[N usize] struct {
+	Alerts       [N]Alert
+	Count        Atomic[u64]
+	PendingCount Atomic[u64]
+	TotalRaised  Atomic[u64]
+	TotalQuiet   Atomic[u64]
+	NextID       Atomic[u64]
+	Signal       Atomic[u64]
+}
+
+func (c *Cockpit[N]) Reset() {
+	c.Count.Store(0)
+	c.PendingCount.Store(0)
+	c.TotalRaised.Store(0)
+	c.TotalQuiet.Store(0)
+	c.NextID.Store(1)
+	c.Signal.Store(0)
+	for i := usize(0); i < N; i++ {
+		c.Alerts[i].State.Store(StateEmpty)
+		c.Alerts[i].Decision.Store(0)
+		c.Alerts[i].AdjustVal.Store(0)
+	}
+}
+
+// IsQuiet reports true when no invariant, fork, or clarification demands
+// human attention ("dark cockpit" steady state).
+func (c *Cockpit[N]) IsQuiet() bool {
+	return c.PendingCount.Load() == 0
+}
+
+// RecordPass notes a silent background check that satisfied its invariants.
+func (c *Cockpit[N]) RecordPass() {
+	_ = c.TotalQuiet.Add(1)
+}
+
+func copyLabel(dst []byte, src const []byte) usize {
+	n := len(src)
+	if n > len(dst) {
+		n = len(dst)
+	}
+	for i := usize(0); i < n; i++ {
+		dst[i] = src[i]
+	}
+	return n
+}
+
+func (c *Cockpit[N]) allocSlot() (usize, bool) {
+	cur := usize(c.Count.Load())
+	if cur < N {
+		next := usize(c.Count.Add(1))
+		if next > 0 && next <= N {
+			return next - 1, true
+		}
+		c.Count.Store(u64(N))
+	}
+	// Reuse oldest resolved slot if full (bounded ring behavior, zero alloc).
+	for i := usize(0); i < N; i++ {
+		if c.Alerts[i].State.Load() == StateResolved {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// RaiseInvariant pins a violated invariant onto `nodeID`.
+func (c *Cockpit[N]) RaiseInvariant(nodeID u32, rule const []byte, actual u64, limit u64) (usize, bool) {
+	idx, ok := c.allocSlot()
+	if !ok {
+		return 0, false
+	}
+	id := u32(c.NextID.Add(1))
+	c.Alerts[idx].ID = id
+	c.Alerts[idx].NodeID = nodeID
+	c.Alerts[idx].Kind = KindInvariant
+	c.Alerts[idx].ChoiceCount = 0
+	c.Alerts[idx].Actual = actual
+	c.Alerts[idx].Limit = limit
+	c.Alerts[idx].LabelLen = copyLabel(c.Alerts[idx].Label[:], rule)
+	c.Alerts[idx].Decision.Store(0)
+	c.Alerts[idx].AdjustVal.Store(0)
+	c.Alerts[idx].State.Store(StatePending)
+	_ = c.PendingCount.Add(1)
+	_ = c.TotalRaised.Add(1)
+	_ = c.Signal.Add(1)
+	return idx, true
+}
+
+// RaiseFork pins a strategic trade-off fork onto `nodeID`.
+func (c *Cockpit[N]) RaiseFork(nodeID u32, title const []byte, choiceCount u32) (usize, bool) {
+	idx, ok := c.allocSlot()
+	if !ok {
+		return 0, false
+	}
+	id := u32(c.NextID.Add(1))
+	c.Alerts[idx].ID = id
+	c.Alerts[idx].NodeID = nodeID
+	c.Alerts[idx].Kind = KindFork
+	c.Alerts[idx].ChoiceCount = choiceCount
+	c.Alerts[idx].Actual = 0
+	c.Alerts[idx].Limit = 0
+	c.Alerts[idx].LabelLen = copyLabel(c.Alerts[idx].Label[:], title)
+	c.Alerts[idx].Decision.Store(0)
+	c.Alerts[idx].AdjustVal.Store(0)
+	c.Alerts[idx].State.Store(StatePending)
+	_ = c.PendingCount.Add(1)
+	_ = c.TotalRaised.Add(1)
+	_ = c.Signal.Add(1)
+	return idx, true
+}
+
+// RaiseClarify pins a targeted ambiguity question onto `nodeID`.
+func (c *Cockpit[N]) RaiseClarify(nodeID u32, question const []byte) (usize, bool) {
+	idx, ok := c.allocSlot()
+	if !ok {
+		return 0, false
+	}
+	id := u32(c.NextID.Add(1))
+	c.Alerts[idx].ID = id
+	c.Alerts[idx].NodeID = nodeID
+	c.Alerts[idx].Kind = KindClarify
+	c.Alerts[idx].ChoiceCount = 0
+	c.Alerts[idx].Actual = 0
+	c.Alerts[idx].Limit = 0
+	c.Alerts[idx].LabelLen = copyLabel(c.Alerts[idx].Label[:], question)
+	c.Alerts[idx].Decision.Store(0)
+	c.Alerts[idx].AdjustVal.Store(0)
+	c.Alerts[idx].State.Store(StatePending)
+	_ = c.PendingCount.Add(1)
+	_ = c.TotalRaised.Add(1)
+	_ = c.Signal.Add(1)
+	return idx, true
+}
+
+// ResolveInvariant resolves a pending KindInvariant alert.
+// `mode`: 0=Accept, 1=Adjust(adjustVal), 2=Abort.
+func (c *Cockpit[N]) ResolveInvariant(slot usize, mode u64, adjustVal u64) bool {
+	if slot >= N || c.Alerts[slot].State.Load() != StatePending {
+		return false
+	}
+	c.Alerts[slot].Decision.Store(mode)
+	c.Alerts[slot].AdjustVal.Store(adjustVal)
+	c.Alerts[slot].State.Store(StateResolved)
+	p := c.PendingCount.Load()
+	if p > 0 {
+		c.PendingCount.Store(p - 1)
+	}
+	_ = c.Signal.Add(1)
+	return true
+}
+
+// ResolveValue resolves a pending KindFork (choice index) or KindClarify (answer).
+func (c *Cockpit[N]) ResolveValue(slot usize, value u64) bool {
+	if slot >= N || c.Alerts[slot].State.Load() != StatePending {
+		return false
+	}
+	c.Alerts[slot].Decision.Store(value)
+	c.Alerts[slot].State.Store(StateResolved)
+	p := c.PendingCount.Load()
+	if p > 0 {
+		c.PendingCount.Store(p - 1)
+	}
+	_ = c.Signal.Add(1)
+	return true
+}
+
+// HasPendingForNode reports whether `nodeID` currently requires human attention.
+func (c *Cockpit[N]) HasPendingForNode(nodeID u32) bool {
+	cnt := usize(c.Count.Load())
+	if cnt > N {
+		cnt = N
+	}
+	for i := usize(0); i < cnt; i++ {
+		if c.Alerts[i].State.Load() == StatePending && c.Alerts[i].NodeID == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// FirstPending returns the slot index of the first unresolved alert.
+func (c *Cockpit[N]) FirstPending() (usize, bool) {
+	cnt := usize(c.Count.Load())
+	if cnt > N {
+		cnt = N
+	}
+	for i := usize(0); i < cnt; i++ {
+		if c.Alerts[i].State.Load() == StatePending {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// DecodeResolution converts a resolved invariant slot into a typed Resolution.
+func (c *Cockpit[N]) DecodeResolution(slot usize) Resolution {
+	if slot >= N {
+		return Resolution.Abort
+	}
+	d := c.Alerts[slot].Decision.Load()
+	if d == 0 {
+		return Resolution.Accept
+	}
+	if d == 1 {
+		return Resolution.Adjust(c.Alerts[slot].AdjustVal.Load())
+	}
+	return Resolution.Abort
+}
+
+// WaitResolution cooperatively yields the current fiber inside a NewFiberScope
+// until the human (or supervisor fiber) resolves `slot`, then returns its value.
+func (c *Cockpit[N]) WaitResolution(slot usize) (u64, u64) with Div {
+	if slot >= N {
+		return 2, 0
+	}
+	for c.Alerts[slot].State.Load() == StatePending {
+		FiberYield()
+	}
+	return c.Alerts[slot].Decision.Load(), c.Alerts[slot].AdjustVal.Load()
+}
+
+// GuardBudget checks `actual <= limit`. If satisfied, stays completely silent;
+// otherwise raises `invariantBroken` through `effect Attention`.
+func GuardBudget(node u32, rule string, actual u64, limit u64) Resolution with Attention {
+	if actual <= limit {
+		return Resolution.Accept
+	}
+	return invariantBroken(node, rule, actual, limit)
+}
+
+// Board is a concrete 8-slot Dark Cockpit board (single-value methods) that
+// compiles natively to both Linux/Win64 AND WebAssembly 1.0 (`--target=web`).
+const MaxBoardAlerts usize = 8
+
+type Board struct {
+	Alerts       [8]Alert
+	Count        usize
+	PendingCount u64
+	TotalRaised  u64
+	TotalQuiet   u64
+	NextID       u32
+}
+
+func (b *Board) Reset() {
+	b.Count = 0
+	b.PendingCount = 0
+	b.TotalRaised = 0
+	b.TotalQuiet = 0
+	b.NextID = 1
+	for i := usize(0); i < MaxBoardAlerts; i++ {
+		b.Alerts[i].State.Store(StateEmpty)
+	}
+}
+
+func (b *Board) IsQuiet() bool {
+	return b.PendingCount == 0
+}
+
+func (b *Board) RecordPass() {
+	b.TotalQuiet++
+}
+
+func (b *Board) RaiseInvariant(nodeID u32, rule const []byte, actual u64, limit u64) u32 {
+	if b.Count >= MaxBoardAlerts {
+		return 0
+	}
+	idx := b.Count
+	b.Count++
+	id := b.NextID
+	b.NextID++
+	b.Alerts[idx].ID = id
+	b.Alerts[idx].NodeID = nodeID
+	b.Alerts[idx].Kind = KindInvariant
+	b.Alerts[idx].Actual = actual
+	b.Alerts[idx].Limit = limit
+	b.Alerts[idx].LabelLen = copyLabel(b.Alerts[idx].Label[:], rule)
+	b.Alerts[idx].State.Store(StatePending)
+	b.PendingCount++
+	b.TotalRaised++
+	return id
+}
+
+func (b *Board) RaiseFork(nodeID u32, title const []byte, choiceCount u32) u32 {
+	if b.Count >= MaxBoardAlerts {
+		return 0
+	}
+	idx := b.Count
+	b.Count++
+	id := b.NextID
+	b.NextID++
+	b.Alerts[idx].ID = id
+	b.Alerts[idx].NodeID = nodeID
+	b.Alerts[idx].Kind = KindFork
+	b.Alerts[idx].ChoiceCount = choiceCount
+	b.Alerts[idx].LabelLen = copyLabel(b.Alerts[idx].Label[:], title)
+	b.Alerts[idx].State.Store(StatePending)
+	b.PendingCount++
+	b.TotalRaised++
+	return id
+}
