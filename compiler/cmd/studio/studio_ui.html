@@ -494,6 +494,13 @@ function runDatalogQuery(queryStr) {
 let transCaps = null;
 let activeAlerts = [];
 
+function fmtBytes(n) {
+  if (!n || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function evaluateDarkCockpit() {
   activeAlerts = [];
   if (!snap) return;
@@ -506,6 +513,13 @@ function evaluateDarkCockpit() {
       kind: 'error', severity: 'crit',
       title: `${e.code} in ${shortName(e.file)}:${e.line}`,
       detail: e.message, file: e.file, line: e.line
+    });
+  }
+  if (snap.memory && snap.memory.fiber_overflow) {
+    activeAlerts.push({
+      kind: 'error', severity: 'crit',
+      title: `E3013: Fiber Stack Overflow Risk`,
+      detail: `Max fiber WCSE stack ${fmtBytes(snap.memory.max_fiber_stack)} exceeds ${fmtBytes(snap.memory.fiber_limit)} limit`
     });
   }
   // 2. Real static arena headroom (>70% warn, >88% crit)
@@ -775,7 +789,86 @@ function renderPanelView() {
   if (!snap) return;
 
   if (activeLens === 'arena') {
-    let h = `<div class="secTitle">REAL COMPILER STATIC ARENA HIGH-WATER MARKS (ZERO GC / ZERO MALLOC)</div><div class="arenaGrid">`;
+    let h = '';
+    if (snap.memory) {
+      const m = snap.memory;
+      const staticData = m.bss + m.data;
+      const scopedScopes = m.peak_fiber_scopes + m.peak_thread_scopes;
+      let stackBadge = 'EXACT DAG', stackColor = 'var(--green)';
+      if (m.edge_overflow) { stackBadge = 'CALL GRAPH OVERFLOW'; stackColor = 'var(--amber)'; }
+      else if (m.main_cyclic) { stackBadge = 'UNBOUNDED: RECURSIVE'; stackColor = 'var(--amber)'; }
+      else if (m.main_indirect) { stackBadge = 'INDIRECT CALL'; stackColor = 'var(--amber)'; }
+      else if (m.main_bounded_rec) { stackBadge = 'BOUNDED RECURSION (decreases)'; stackColor = 'var(--cyan)'; }
+
+      const certLabel = m.exact_bound ? 'EXACT STATIC BOUND' : 'LOWER BOUND (recursive / indirect / dynamic)';
+      const certColor = m.exact_bound ? 'var(--green)' : 'var(--amber)';
+      const plus = m.exact_bound ? '' : '+';
+      const stackPlus = (m.main_cyclic || m.main_indirect || m.edge_overflow) ? '+' : '';
+
+      h += `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div class="secTitle" style="margin:0">PROGRAM STATIC MEMORY &amp; WCSE CERTIFICATE (finc mem)</div>
+        <span class="pill" style="border-color:${certColor};color:${certColor};font-weight:700">${certLabel}</span>
+      </div>
+      <div class="arenaGrid" style="grid-template-columns:repeat(auto-fill,minmax(215px,1fr))">
+        <div class="arenaCard" style="border-color:${certColor}">
+          <div class="statVal" style="color:${certColor}">${fmtBytes(m.total_worst_case)}${plus}</div>
+          <div class="statLbl">Total Worst-Case RAM (${m.total_worst_case.toLocaleString()} B)</div>
+        </div>
+        <div class="arenaCard" style="border-color:${stackColor}">
+          <div class="statVal" style="color:${stackColor}">${fmtBytes(m.main_max_stack)}${stackPlus}</div>
+          <div class="statLbl">Main Max Stack (WCSE) · ${stackBadge}</div>
+        </div>
+        <div class="arenaCard">
+          <div class="statVal" style="color:var(--cyan)">${fmtBytes(staticData)}</div>
+          <div class="statLbl">Static .bss + .data (${staticData.toLocaleString()} B)</div>
+        </div>
+        <div class="arenaCard">
+          <div class="statVal">${fmtBytes(m.rodata)}</div>
+          <div class="statLbl">Static .rodata / embeds (${m.rodata.toLocaleString()} B)</div>
+        </div>
+        <div class="arenaCard">
+          <div class="statVal" style="color:${m.has_dynamic_scope?'var(--amber)':'var(--fg)'}">${fmtBytes(m.peak_arena)}</div>
+          <div class="statLbl">Peak Scoped Arenas${m.has_dynamic_scope?' (dynamic/recursive!)':''}</div>
+        </div>
+        <div class="arenaCard">
+          <div class="statVal">${fmtBytes(scopedScopes)}</div>
+          <div class="statLbl">Peak Fiber / Thread Scopes (mmap)</div>
+        </div>`;
+      if (m.fiber_count > 0) {
+        const fColor = m.fiber_overflow ? 'var(--red)' : (m.fiber_cyclic ? 'var(--amber)' : 'var(--green)');
+        const fStatus = m.fiber_overflow ? 'OVERFLOW RISK (E3013)' : (m.fiber_cyclic ? 'UNBOUNDED' : 'SAFE');
+        h += `<div class="arenaCard" style="border-color:${fColor}">
+          <div class="statVal" style="color:${fColor}">${fmtBytes(m.max_fiber_stack)} / ${fmtBytes(m.fiber_limit)}</div>
+          <div class="statLbl">Max Fiber Stack (${fStatus} · ${m.fiber_count} entrypoints)</div>
+        </div>`;
+      }
+      h += `</div>`;
+
+      // Top Stack Frame Hotspots
+      const hotFrames = snap.functions.filter(f => (f.frame_bytes || 0) > 0).sort((a, b) => b.frame_bytes - a.frame_bytes).slice(0, 12);
+      if (hotFrames.length > 0) {
+        const maxFb = hotFrames[0].frame_bytes || 1;
+        h += `<div class="secTitle">TOP FUNCTION STACK FRAMES (OWN FRAME · CUMULATIVE WCSE)</div>
+        <div class="fnList" style="max-height:290px;margin-bottom:14px">`;
+        for (const f of hotFrames) {
+          const wPct = Math.max(2, Math.min(100, (f.frame_bytes / maxFb) * 100));
+          h += `<div class="fnItem" onclick="inspectFn(${f.id})" style="gap:10px">
+            <span class="fnName" style="flex:1">${f.name} <span style="color:var(--muted);font-size:10px">(${shortName(f.file)}:${f.line})</span></span>
+            <div style="width:90px;height:6px;background:var(--border);border-radius:3px;overflow:hidden"><div style="width:${wPct.toFixed(1)}%;height:100%;background:var(--cyan)"></div></div>
+            <span class="pill" style="min-width:68px;text-align:right">${fmtBytes(f.frame_bytes)}</span>
+            <span class="pill" style="min-width:86px;text-align:right;color:var(--muted)" title="Cumulative WCSE stack">∑ ${fmtBytes(f.wcse_stack || f.frame_bytes)}</span>
+            <span class="tag ${f.layer}">${f.layer}</span>
+          </div>`;
+        }
+        h += `</div>`;
+      }
+    } else {
+      h += `<div class="arenaCard" style="margin-bottom:14px;color:var(--muted)">
+        <strong>Program Static Memory &amp; WCSE Certificate unavailable</strong> — requires 0 compile errors and a root <code>main</code> entry point.
+      </div>`;
+    }
+
+    h += `<div class="secTitle">COMPILER INTERNAL ARENA HIGH-WATER MARKS (ZERO GC / ZERO MALLOC)</div><div class="arenaGrid">`;
     for (const a of snap.arenas) {
       const pct = a.cap > 0 ? (a.used / a.cap) * 100 : 0;
       const cls = pct >= 88 ? 'crit' : (pct >= 70 ? 'warn' : '');
@@ -800,11 +893,10 @@ function renderPanelView() {
     </div>`;
 
     h += `<div class="secTitle">LANGUAGE-ENFORCED TYPE &amp; CAPABILITY INVARIANTS (COMPILE-TIME)</div><div style="display:flex;flex-direction:column;gap:8px">
-      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E5001 / E3011: Orthogonal Div (termination) vs Unsafe (raw memory/syscalls) + O(V+E) Kosaraju SCC totality</span><span class="tag total">ENFORCED BY COMPILER</span></div>
-      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E3014: All NewArena / NewScope / NewFiberScope / NewParScope capacities statically bounded</span><span class="tag total">ENFORCED BY COMPILER</span></div>
-      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E5004: Package capability ceilings (package foo pure / package foo with ...)</span><span class="tag total">ENFORCED BY COMPILER</span></div>
-      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E5005: Unnecessary 'with Div' &amp; unused OS capability parameters rejected</span><span class="tag total">ENFORCED BY COMPILER</span></div>
-      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E2006 / E2016: Package import cycles &amp; unused private functions rejected</span><span class="tag total">ENFORCED BY COMPILER</span></div>
+      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E5001 / E3011: Orthogonal Div (termination) vs Unsafe (raw memory/FFI) + O(V+E) Kosaraju SCC totality</span><span class="tag total">ENFORCED BY COMPILER</span></div>
+      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E3013 / E3014: O(V+E) WCSE stack proofs (DAG + constant decreases) &amp; bounded arena/scope capacities</span><span class="tag total">ENFORCED BY COMPILER</span></div>
+      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E5004 / E5005: Package capability ceilings (pure / with ...) &amp; unused Div / capability rejection</span><span class="tag total">ENFORCED BY COMPILER</span></div>
+      <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E2006 / E2016 / E2017: Package import cycles, unused privates &amp; cross-package export visibility</span><span class="tag total">ENFORCED BY COMPILER</span></div>
       <div class="arenaCard" style="display:flex;justify-content:space-between;align-items:center"><span>E2005 / E3001 / E3002: User-defined scoped type &amp; linear type non-escape / non-forgeability</span><span class="tag total">ENFORCED BY COMPILER</span></div>`;
     const sealed = snap.files.filter(f => f.ceiling && f.ceiling.length > 0);
     for (const sf of sealed) {
@@ -920,7 +1012,10 @@ function renderPanelView() {
         h += `<div class="arenaCard" style="margin-bottom:14px;border-color:var(--cyan)">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
             <strong style="color:var(--cyan);font-size:13px">${fn.name}</strong>
-            <span class="tag ${fn.layer}">${fn.layer}</span>
+            <span style="display:flex;gap:6px;align-items:center">
+              ${fn.frame_bytes ? `<span class="pill">frame ${fmtBytes(fn.frame_bytes)} · ∑ ${fmtBytes(fn.wcse_stack || fn.frame_bytes)}</span>` : ''}
+              <span class="tag ${fn.layer}">${fn.layer}</span>
+            </span>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
             <div><div class="secTitle">UPSTREAM CALLERS (${callers.length})</div><div class="fnList">${callers.map(c=>`<div class="fnItem" onclick="inspectFn(${c.id})"><span class="fnName">${c.name}</span><span class="tag ${c.layer}">${c.layer}</span></div>`).join('') || '<span style="color:var(--muted)">entry / root</span>'}</div></div>
@@ -933,6 +1028,7 @@ function renderPanelView() {
       <div class="fnItem" onclick="inspectFn(${f.id})">
         <span class="fnName">${f.name} <span style="color:var(--muted);font-size:10px">(${shortName(f.file)}:${f.line})</span></span>
         <span style="display:flex;gap:5px;align-items:center">
+          ${f.frame_bytes ? `<span class="pill">${fmtBytes(f.frame_bytes)}</span>` : ''}
           ${f.bounds_proven ? `<span class="pill">✓${f.bounds_proven}</span>` : ''}
           <span class="tag ${f.layer}">${f.layer}</span>
         </span>
@@ -1009,7 +1105,7 @@ async function selectFile(fid, focusLine) {
   // Functions
   h += `<div><div class="secTitle">FUNCTIONS (${fns.length})</div><div class="fnList">`;
   for (const fn of fns) {
-    h += `<div class="fnItem" onclick="loadSource(${fid}, ${fn.line})"><span class="fnName">${fn.name.replace(/^main\./,'')}</span><span class="tag ${fn.layer}">${fn.layer} :${fn.line}</span></div>`;
+    h += `<div class="fnItem" onclick="loadSource(${fid}, ${fn.line})"><span class="fnName">${fn.name.replace(/^main\./,'')}</span><span style="display:flex;gap:5px;align-items:center">${fn.frame_bytes ? `<span class="pill" title="Own stack frame">${fmtBytes(fn.frame_bytes)}</span>` : ''}<span class="tag ${fn.layer}">${fn.layer} :${fn.line}</span></span></div>`;
   }
   h += `</div></div>`;
 
@@ -1060,6 +1156,15 @@ function renderOverviewInspector() {
     <div class="statBox"><div class="statVal" style="color:var(--purple)">${divFns}</div><div class="statLbl">Div / Driver</div></div>
     <div class="statBox"><div class="statVal">${prfTot}</div><div class="statLbl">Bounds Proven</div></div>
   </div>`;
+  if (snap.memory) {
+    const m = snap.memory;
+    const mc = m.exact_bound ? 'var(--green)' : 'var(--amber)';
+    h += `<div class="statGrid" style="cursor:pointer" onclick="switchLens('arena')" title="Open Memory &amp; WCSE Certificate">
+      <div class="statBox"><div class="statVal" style="color:${mc};font-size:14px">${fmtBytes(m.total_worst_case)}${m.exact_bound?'':'+'}</div><div class="statLbl">Worst-Case RAM</div></div>
+      <div class="statBox"><div class="statVal" style="color:var(--cyan);font-size:14px">${fmtBytes(m.main_max_stack)}${(m.main_cyclic||m.main_indirect||m.edge_overflow)?'+':''}</div><div class="statLbl">Main Stack (WCSE)</div></div>
+      <div class="statBox"><div class="statVal" style="font-size:14px">${fmtBytes(m.bss + m.data)}</div><div class="statLbl">Static .bss/.data</div></div>
+    </div>`;
+  }
 
   if (activeAlerts.length > 0) {
     h += `<div><div class="secTitle">ACTIVE DARK COCKPIT EXCEPTIONS (${activeAlerts.length})</div>`;
@@ -1100,7 +1205,8 @@ function renderOverviewInspector() {
 function updateMetaBar() {
   if (!snap) return;
   document.getElementById('targetLbl').textContent = snap.target;
-  document.getElementById('metaStats').textContent = `${snap.files.length} files · ${snap.functions.length} fns · ${snap.calls.length} edges · ${snap.check_ms}ms`;
+  const memStr = snap.memory ? ` · RAM ${fmtBytes(snap.memory.total_worst_case)}${snap.memory.exact_bound?'':'+'}` : '';
+  document.getElementById('metaStats').textContent = `${snap.files.length} files · ${snap.functions.length} fns · ${snap.calls.length} edges${memStr} · ${snap.check_ms}ms`;
   document.getElementById('metaRev').textContent = `rev ${snap.revision}`;
   if (baseline) {
     const df = snap.functions.length - baseline.functions.length;
