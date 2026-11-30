@@ -43,8 +43,14 @@ type FnGen struct {
 	targs       [16]u32
 	nTP         u32
 
-	frameUsed   u64 // bytes below saved %rbx/%r12 (-16(%rbp))
-	abi         CallABI
+	frameUsed     u64 // bytes below saved %rbx/%r12 (-16(%rbp))
+	maxFrame      u64 // high-water mark of frameUsed across lexical/statement reuse
+	pinFrame      u64 // lowest frameUsed that cannot be rewound past (closure envs, scopes, defers)
+	reuseLo       [64]u64
+	reuseHi       [64]u64
+	nReuse        u32
+	reuseOverflow bool
+	abi           CallABI
 	RecvType    u32
 	params      [32]u32
 	nParams     u32
@@ -127,7 +133,88 @@ func (f *FnGen) allocLocal(size u64, align u64) i64 {
 	}
 	top := types.AlignUp64Safe(16+f.frameUsed+size, align)
 	f.frameUsed = top - 16
+	if f.frameUsed > f.maxFrame {
+		f.maxFrame = f.frameUsed
+	}
 	return -i64(top)
+}
+
+func (f *FnGen) pinCurrentFrame() {
+	if f.frameUsed > f.pinFrame {
+		f.pinFrame = f.frameUsed
+	}
+}
+
+func (f *FnGen) rewindFrame(mark u64) {
+	if f.hasHandle {
+		return
+	}
+	if mark < f.pinFrame {
+		mark = f.pinFrame
+	}
+	if f.frameUsed > mark {
+		lo := mark
+		hi := f.frameUsed
+		if f.nReuse > 0 {
+			last := f.nReuse - 1
+			if lo <= f.reuseHi[last] && f.reuseLo[last] <= hi {
+				if lo < f.reuseLo[last] {
+					f.reuseLo[last] = lo
+				}
+				if hi > f.reuseHi[last] {
+					f.reuseHi[last] = hi
+				}
+				f.frameUsed = mark
+				return
+			}
+		}
+		if f.nReuse < 64 {
+			f.reuseLo[f.nReuse] = lo
+			f.reuseHi[f.nReuse] = hi
+			f.nReuse++
+		} else {
+			f.reuseOverflow = true
+		}
+		f.frameUsed = mark
+	}
+}
+
+// stmtCanRewindBlock reports whether an inner block's local stack slots can safely
+// be reclaimed on exit (no unsafe raw ptrAddr escapes, defers, scopes, closures, or handles).
+func stmtCanRewindBlock(sn u32) bool decreases(MaxCodegenDepth - codegenRecDepth) {
+	if sn == 0 {
+		return true
+	}
+	n := syntax.Nodes[sn]
+	k := n.Kind
+	if k == syntax.NKUnsafeBlock || k == syntax.NKDefer || k == syntax.NKScope || k == syntax.NKCancelScope ||
+		k == syntax.NKHandleStmt || k == syntax.NKHandleExpr || k == syntax.NKFuncLit {
+		return false
+	}
+	if k == syntax.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			if !stmtCanRewindBlock(syntax.ListPool[n.A+i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if k == syntax.NKIf {
+		return stmtCanRewindBlock(n.A) && stmtCanRewindBlock(n.C) && stmtCanRewindBlock(n.D)
+	}
+	if k == syntax.NKFor {
+		return stmtCanRewindBlock(n.A) && stmtCanRewindBlock(n.C) && stmtCanRewindBlock(n.D)
+	}
+	if k == syntax.NKMatchStmt {
+		for i := u32(0); i < n.C; i++ {
+			arm := syntax.Nodes[syntax.ListPool[n.B+i]]
+			if !stmtCanRewindBlock(arm.B) {
+				return false
+			}
+		}
+		return true
+	}
+	return true
 }
 
 var varOffMap [types.MaxSyms]i64
@@ -410,6 +497,11 @@ func emitMonoFunc(monoIdx u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 	} else {
 		f.prescanStmt(bodyNode)
 	}
+	// Pin named locals/scopes/defers below f.pinFrame; expression temporaries allocate above and rewind per statement.
+	if f.maxFrame > f.frameUsed {
+		f.frameUsed = f.maxFrame
+	}
+	f.pinCurrentFrame()
 
 	// Emit body into MInst stream
 	mResetFunc()
@@ -501,23 +593,45 @@ func (f *FnGen) prescanStmt(n u32) decreases(MaxCodegenDepth - codegenRecDepth) 
 	if nd.Kind == syntax.NKIf {
 		f.prescanStmt(nd.A)
 		f.prescanExpr(nd.B)
-		f.prescanStmt(nd.C)
-		f.prescanStmt(nd.D)
+		if !f.hasHandle && stmtCanRewindBlock(nd.C) && stmtCanRewindBlock(nd.D) {
+			bmark := f.frameUsed
+			f.prescanStmt(nd.C)
+			f.rewindFrame(bmark)
+			f.prescanStmt(nd.D)
+			f.rewindFrame(bmark)
+		} else {
+			f.prescanStmt(nd.C)
+			f.prescanStmt(nd.D)
+		}
 		return
 	}
 	if nd.Kind == syntax.NKFor {
-		f.prescanStmt(nd.A)
-		f.prescanExpr(nd.B)
-		f.prescanStmt(nd.C)
-		f.prescanStmt(nd.D)
+		if !f.hasHandle && stmtCanRewindBlock(n) {
+			bmark := f.frameUsed
+			f.prescanStmt(nd.A)
+			f.prescanExpr(nd.B)
+			f.prescanStmt(nd.C)
+			f.prescanStmt(nd.D)
+			f.rewindFrame(bmark)
+		} else {
+			f.prescanStmt(nd.A)
+			f.prescanExpr(nd.B)
+			f.prescanStmt(nd.C)
+			f.prescanStmt(nd.D)
+		}
 		return
 	}
 	if nd.Kind == syntax.NKMatchStmt {
 		f.prescanExpr(nd.A)
+		canRew := !f.hasHandle && stmtCanRewindBlock(n)
+		bmark := f.frameUsed
 		for i := u32(0); i < nd.C; i++ {
 			arm := syntax.Nodes[syntax.ListPool[nd.B+i]]
 			f.prescanPat(arm.A)
 			f.prescanStmt(arm.B)
+			if canRew {
+				f.rewindFrame(bmark)
+			}
 		}
 		return
 	}
@@ -724,10 +838,10 @@ func (f *FnGen) findDeferIdx(stmtNode u32) (u32, bool) {
 }
 
 func (f *FnGen) emitFinishedFunc() decreases(MaxCodegenDepth - codegenRecDepth) {
-	frameBytes := types.AlignUp64Safe(f.frameUsed, 16)
+	frameBytes := types.AlignUp64Safe(f.maxFrame, 16)
 	var cands [32]i64
 	nc := usize(0)
-	if !f.hasHandle {
+	if !f.hasHandle && !f.reuseOverflow {
 		for i := u32(0); i < f.nVars; i++ {
 			if !(nc < 32) {
 				break
@@ -739,8 +853,22 @@ func (f *FnGen) emitFinishedFunc() decreases(MaxCodegenDepth - codegenRecDepth) 
 			ty := f.symType(f.varSyms[i])
 			u := types.Under(ty)
 			if u == types.TYI64 || u == types.TYU64 || u == types.TYInt || u == types.TYUsize || types.Types[u].Kind == types.TKindPtr {
-				cands[nc] = off
-				nc++
+				candHi := u64(-off) - 16
+				candLo := u64(0)
+				if candHi >= 8 {
+					candLo = candHi - 8
+				}
+				overlaps := false
+				for ri := u32(0); ri < f.nReuse; ri++ {
+					if candLo < f.reuseHi[ri] && f.reuseLo[ri] < candHi {
+						overlaps = true
+						break
+					}
+				}
+				if !overlaps {
+					cands[nc] = off
+					nc++
+				}
 			}
 		}
 	}
@@ -992,9 +1120,15 @@ func (f *FnGen) emitScopeCleanupTo(targetDepth u32) decreases(MaxCodegenDepth - 
 }
 
 func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
-	if sn == 0 {
+	if sn == 0 || codegenRecDepth >= MaxCodegenDepth {
 		return
 	}
+	codegenRecDepth++
+	f.emitStmtInner(sn)
+	codegenRecDepth--
+}
+
+func (f *FnGen) emitStmtInner(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 	s := syntax.Nodes[sn]
 	if EmitDebugInfo && s.Kind != syntax.NKBlock && s.FileID < pool.FileCount {
 		ln, col := pool.OffsetToLineCol(s.FileID, s.Off)
@@ -1016,7 +1150,9 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 			ty := f.symType(sym)
 			sz, _ := types.LayoutOf(ty)
 			if d.C != 0 {
+				mark := f.frameUsed
 				f.emitExprTo(d.C, off, ty)
+				f.rewindFrame(mark)
 			} else {
 				f.emitZero(off, sz)
 			}
@@ -1024,11 +1160,15 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 		return
 	}
 	if s.Kind == syntax.NKShortDecl {
+		mark := f.frameUsed
 		f.emitShortDecl(sn)
+		f.rewindFrame(mark)
 		return
 	}
 	if s.Kind == syntax.NKAssign {
+		mark := f.frameUsed
 		f.emitAssign(sn)
+		f.rewindFrame(mark)
 		return
 	}
 	if s.Kind == syntax.NKIncDec {
@@ -1046,6 +1186,7 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 				}
 			}
 		}
+		mark := f.frameUsed
 		addrSlot := f.allocLocal(8, 8)
 		f.emitAddr(s.A)
 		miMovRF(8, MRax, addrSlot)
@@ -1059,10 +1200,13 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 		f.emitMaskScalar(ty)
 		miMovFR(8, addrSlot, MRdx)
 		f.emitStoreScalarReg(MRdx, ty)
+		f.rewindFrame(mark)
 		return
 	}
 	if s.Kind == syntax.NKExprStmt {
+		mark := f.frameUsed
 		f.emitExprDiscard(s.A)
+		f.rewindFrame(mark)
 		return
 	}
 	if s.Kind == syntax.NKIf {
@@ -1071,7 +1215,9 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 		}
 		elseLbl := freshLabel()
 		endLbl := freshLabel()
+		condMark := f.frameUsed
 		f.emitScalar(s.B, types.TYBool)
+		f.rewindFrame(condMark)
 		miTestRR(1, MRax, MRax)
 		if s.D != 0 {
 			miJcc(MCCE, elseLbl)
@@ -1101,7 +1247,9 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 		}
 		miLblFlag(condLbl, 1)
 		if s.B != 0 {
+			condMark := f.frameUsed
 			f.emitScalar(s.B, types.TYBool)
+			f.rewindFrame(condMark)
 			miTestRR(1, MRax, MRax)
 			miJcc(MCCE, endLbl)
 		}
@@ -1226,6 +1374,7 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 			f.emitHandleDispReturn(sn)
 			return
 		}
+		retMark := f.frameUsed
 		if s.B == 1 && f.nResults > 1 {
 			var dsts [16]i64
 			for i := u32(0); i < f.nResults; i++ {
@@ -1245,6 +1394,7 @@ func (f *FnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 				f.emitExprTo(syntax.ListPool[s.A+i], retOff, f.results[i])
 			}
 		}
+		f.rewindFrame(retMark)
 		f.emitNodeDrops(sn)
 		miJmp(f.epilogueLbl)
 		return
@@ -1499,17 +1649,21 @@ func (f *FnGen) emitCompoundAssign(sn u32) decreases(MaxCodegenDepth - codegenRe
 // Flat Match Statement / Expression codegen
 
 func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	mmark := f.frameUsed
 	n := syntax.Nodes[mn]
 	st := f.typeOf(n.A)
 	su := types.Under(st)
 	sz, al := types.LayoutOf(st)
 	scrutOff := f.allocLocal(sz, al)
+	smark := f.frameUsed
 	f.emitExprTo(n.A, scrutOff, st)
+	f.rewindFrame(smark)
 
 	endLbl := freshLabel()
 	for i := u32(0); i < n.C; i++ {
 		armNode := syntax.ListPool[n.B+i]
 		arm := syntax.Nodes[armNode]
+		armMark := f.frameUsed
 		bodyLbl := freshLabel()
 		nextLbl := freshLabel()
 		f.emitMatchPatCheck(arm.A, scrutOff, st, su, bodyLbl, nextLbl)
@@ -1525,10 +1679,12 @@ func (f *FnGen) emitMatch(mn u32, isExpr bool, dstOff i64, wantTy u32) decreases
 			}
 		}
 		f.emitNodeDrops(armNode)
+		f.rewindFrame(armMark)
 		miJmp(endLbl)
 		miLbl(nextLbl)
 	}
 	miLbl(endLbl)
+	f.rewindFrame(mmark)
 }
 
 func (f *FnGen) emitMatchPatCheck(patNode u32, scrutOff i64, scrutTy u32, scrutUnder u32, hitLbl u32, missLbl u32) decreases(MaxCodegenDepth - codegenRecDepth) {

@@ -11,7 +11,7 @@ import (
 const (
 	MaxCheckDepth u32 = 256
 	MaxLocals   = 512
-	MaxCallGraph = 16384
+	MaxCallGraph = 65536
 )
 
 type LocalVar struct {
@@ -68,6 +68,9 @@ var cgCallee [MaxCallGraph]u32
 var cgFile [MaxCallGraph]u32
 var cgOff [MaxCallGraph]u32
 var cgCount u32
+var cgOverflow bool
+var cgDupHead [types.MaxSyms]u32
+var cgDupNext [MaxCallGraph]u32
 var checkRecDepth u32
 
 // Static scratch arrays for O(V+E) Kosaraju SCC cycle verification on G \ D.
@@ -97,6 +100,10 @@ var symFnRef [types.MaxSyms]bool
 var symFnTakenAsVal [types.MaxSyms]bool
 var unusedCapSyms [128]u32
 var unusedCapCount u32
+
+// Per-package used capability/effect tracker for `package foo with ...` (E5005).
+var pkgUsedCapStr [types.MaxPkgs][32]u32
+var pkgUsedCapCount [types.MaxPkgs]u32
 
 func (c *Checker) pushLocal(nameStr u32, symID u32, ty u32, valDepth u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	if c.nLocals >= MaxLocals {
@@ -268,8 +275,12 @@ func (c *Checker) recordDropsAndCheckLeaks(nodeID u32, fromIdx u32) {
 // checkProgram runs type, scope/linearity, and totality checking over all packages.
 func CheckProgram() decreases(MaxCheckDepth - checkRecDepth) {
 	cgCount = 0
+	cgOverflow = false
 	parCallCount = 0
 	unusedCapCount = 0
+	for pi := u32(0); pi < types.MaxPkgs; pi++ {
+		pkgUsedCapCount[pi] = 0
+	}
 	_lim_si := types.SymCount
 	if types.MaxSyms < _lim_si {
 		_lim_si = types.MaxSyms
@@ -278,6 +289,7 @@ func CheckProgram() decreases(MaxCheckDepth - checkRecDepth) {
 		symParObserves[si] = false
 		symUsedDiv[si] = false
 		symFnTakenAsVal[si] = false
+		cgDupHead[si] = 0
 	}
 	poc := types.PkgOrderCount
 	// Check for recursive value types (enum/struct direct value cycles)
@@ -305,8 +317,16 @@ func CheckProgram() decreases(MaxCheckDepth - checkRecDepth) {
 			fn := syntax.Nodes[pool.Files[fid].AstNode]
 			for di := u32(0); di < fn.E; di++ {
 				dn := syntax.ListPool[fn.D+di]
-				if syntax.Nodes[dn].Kind == syntax.NKFuncDecl && (syntax.Nodes[dn].Flags&1) == 0 {
-					checkFuncDecl(pid, dn)
+				if syntax.Nodes[dn].Kind == syntax.NKFuncDecl {
+					if (syntax.Nodes[dn].Flags & 1) != 0 {
+						sym := types.NodeSym[dn]
+						sigTy := types.Syms[sym].TypeID
+						if sigTy != 0 && types.Types[sigTy].Kind == types.TKindSig {
+							checkPkgCeiling(pid, dn, sym, sigTy)
+						}
+					} else {
+						checkFuncDecl(pid, dn)
+					}
 				}
 			}
 		}
@@ -360,6 +380,36 @@ func hasValueCycle(ty u32, vis []u32, depth usize) bool decreases(MaxCheckDepth 
 			}
 		}
 		return false
+	}
+	return false
+}
+
+func recordPkgCapUsed(pkgID u32, name string) {
+	if pkgID >= types.MaxPkgs || len(name) == 0 {
+		return
+	}
+	sid := pool.InternStr(name)
+	cnt := pkgUsedCapCount[pkgID]
+	for i := u32(0); i < cnt; i++ {
+		if pkgUsedCapStr[pkgID][i] == sid {
+			return
+		}
+	}
+	if cnt < 32 {
+		pkgUsedCapStr[pkgID][cnt] = sid
+		pkgUsedCapCount[pkgID] = cnt + 1
+	}
+}
+
+func pkgUsedCapHas(pkgID u32, sid u32) bool {
+	if pkgID >= types.MaxPkgs {
+		return false
+	}
+	cnt := pkgUsedCapCount[pkgID]
+	for i := u32(0); i < cnt; i++ {
+		if pkgUsedCapStr[pkgID][i] == sid {
+			return true
+		}
 	}
 	return false
 }
@@ -422,6 +472,9 @@ func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
 	}
 	sig := types.Types[sigTy]
 	if mode == 1 {
+		if (d.Flags & 1) != 0 {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern C FFI is forbidden in 'pure' package")
+		}
 		if d.Op == syntax.EffDriver {
 			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Div function is forbidden in 'pure' package")
 		}
@@ -447,16 +500,44 @@ func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
 		return
 	}
 	// mode == 2: explicit `package foo with C1, C2, ...` ceiling
-	if d.Op == syntax.EffDriver && !pkgAllowListHas(ceilFid, strView("Div")) {
-		pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Div function exceeds package capability ceiling")
+	if (d.Flags & 1) != 0 {
+		if d.Op == syntax.EffDriver {
+			recordPkgCapUsed(pkgID, "Div")
+			if !pkgAllowListHas(ceilFid, strView("Div")) {
+				pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern Div function exceeds package capability ceiling")
+			}
+		}
+		hasUnsafe := pkgAllowListHas(ceilFid, strView("Unsafe"))
+		hasDiv := pkgAllowListHas(ceilFid, strView("Div"))
+		if !hasUnsafe && !hasDiv {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern C FFI requires Unsafe or Div in package capability ceiling")
+		}
+		if hasUnsafe {
+			recordPkgCapUsed(pkgID, "Unsafe")
+		} else if hasDiv {
+			recordPkgCapUsed(pkgID, "Div")
+		}
+		return
 	}
-	if (types.Syms[sym].Flags&32) != 0 && !pkgAllowListHas(ceilFid, strView("Unsafe")) {
-		pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Unsafe effect exceeds package capability ceiling")
+	if d.Op == syntax.EffDriver {
+		recordPkgCapUsed(pkgID, "Div")
+		if !pkgAllowListHas(ceilFid, strView("Div")) {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Div function exceeds package capability ceiling")
+		}
+	}
+	if (types.Syms[sym].Flags & 32) != 0 {
+		recordPkgCapUsed(pkgID, "Unsafe")
+		if !pkgAllowListHas(ceilFid, strView("Unsafe")) {
+			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "Unsafe effect exceeds package capability ceiling")
+		}
 	}
 	for i := u32(0); i < sig.B; i++ {
 		cn := types.GraphCapParamName(types.TypeList[sig.A+i])
-		if len(cn) > 0 && !pkgAllowListHas(ceilFid, strView(cn)) {
-			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "OS capability parameter exceeds package capability ceiling")
+		if len(cn) > 0 {
+			recordPkgCapUsed(pkgID, cn)
+			if !pkgAllowListHas(ceilFid, strView(cn)) {
+				pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "OS capability parameter exceeds package capability ceiling")
+			}
 		}
 	}
 	ec := types.SigTypeEffCount[sigTy]
@@ -468,6 +549,7 @@ func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
 			continue
 		}
 		el := types.GraphEffectName(eb[:], et)
+		recordPkgCapUsed(pkgID, bytesToStr(eb[:el]))
 		if !pkgAllowListHas(ceilFid, eb[:el]) {
 			pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "effect exceeds package capability ceiling")
 		}
@@ -658,10 +740,53 @@ func (c *Checker) checkBlock(blkNode u32) decreases(MaxCheckDepth - checkRecDept
 	c.blockDepth--
 }
 
+func recordTotalityCallEdge(caller u32, callee u32, fileID u32, off u32) {
+	if caller >= types.MaxSyms || callee >= types.MaxSyms {
+		return
+	}
+	// Deduplicate (caller, callee) in O(outdegree) via 1-based adjacency list.
+	e := cgDupHead[caller]
+	for step := u32(0); step < MaxCallGraph; step++ {
+		if e == 0 {
+			break
+		}
+		if cgCallee[e-1] == callee {
+			return
+		}
+		e = cgDupNext[e-1]
+	}
+	if cgCount >= MaxCallGraph {
+		if !cgOverflow {
+			cgOverflow = true
+			pool.AddDiagStr(pool.E4004, fileID, off, "totality call graph capacity exceeded — cannot prove recursion freedom")
+		}
+		return
+	}
+	idx := cgCount
+	cgCaller[idx] = caller
+	cgCallee[idx] = callee
+	cgFile[idx] = fileID
+	cgOff[idx] = off
+	cgDupNext[idx] = cgDupHead[caller]
+	cgDupHead[caller] = idx + 1
+	cgCount++
+}
+
 func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - checkRecDepth) {
 	if sn == 0 {
 		return
 	}
+	if checkRecDepth >= MaxCheckDepth {
+		s := syntax.Nodes[sn]
+		pool.AddDiagStr(pool.E2002, s.FileID, s.Off, "maximum type-checking nesting depth exceeded")
+		return
+	}
+	checkRecDepth++
+	c.checkStmtInner(sn)
+	checkRecDepth--
+}
+
+func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - checkRecDepth) {
 	s := syntax.Nodes[sn]
 	if s.Kind == syntax.NKBlock {
 		c.checkBlock(sn)
@@ -1074,6 +1199,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - checkRecDepth) {
 		return
 	}
 	if s.Kind == syntax.NKUnsafeBlock {
+		recordPkgCapUsed(c.PkgID, "Unsafe")
 		if (types.Syms[c.fnSym].Flags & 32) == 0 {
 			c.usedDiv = true
 		}
@@ -1433,6 +1559,11 @@ func (c *Checker) checkExpr(en u32, hint u32) u32 decreases(MaxCheckDepth - chec
 		return types.TYInvalid
 	}
 	n := syntax.Nodes[en]
+	if checkRecDepth >= MaxCheckDepth {
+		pool.AddDiagStr(pool.E2002, n.FileID, n.Off, "maximum type-checking nesting depth exceeded")
+		return types.TYInvalid
+	}
+	checkRecDepth++
 	var res u32 = types.TYInvalid
 
 	if n.Kind == syntax.NKIntLit {
@@ -1483,6 +1614,7 @@ func (c *Checker) checkExpr(en u32, hint u32) u32 decreases(MaxCheckDepth - chec
 		res = resolveTypeNode(c.PkgID, n.A)
 	}
 
+	checkRecDepth--
 	types.NodeType[en] = res
 	return res
 }
@@ -3222,7 +3354,7 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 		symFnRef[sym] = true
 	}
 	sig := types.Types[sigTy]
-	if sig.Op == syntax.EffDriver || sig.Op == syntax.EffPoly || sym == c.fnSym || (dn != 0 && (syntax.Nodes[dn].Flags&1) != 0) {
+	if sig.Op == syntax.EffDriver || sig.Op == syntax.EffPoly || sym == c.fnSym {
 		c.usedDiv = true
 	}
 	if sig.Op == syntax.EffDriver && c.fnEff != syntax.EffDriver {
@@ -3236,12 +3368,8 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 		pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling function with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
 	}
 	// Record call graph edge for totality check
-	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal && cgCount < MaxCallGraph {
-		cgCaller[cgCount] = c.fnSym
-		cgCallee[cgCount] = sym
-		cgFile[cgCount] = n.FileID
-		cgOff[cgCount] = n.Off
-		cgCount++
+	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal {
+		recordTotalityCallEdge(c.fnSym, sym, n.FileID, n.Off)
 	}
 	if c.inParTask && parCallCount < 512 {
 		parCallCallee[parCallCount] = sym
@@ -3399,12 +3527,8 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 	if (types.Syms[mSym].Flags&32) != 0 && !c.inUnsafe {
 		pool.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling method with Unsafe effect requires unsafe { ... } or 'with Unsafe'")
 	}
-	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal && cgCount < MaxCallGraph {
-		cgCaller[cgCount] = c.fnSym
-		cgCallee[cgCount] = mSym
-		cgFile[cgCount] = n.FileID
-		cgOff[cgCount] = n.Off
-		cgCount++
+	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal {
+		recordTotalityCallEdge(c.fnSym, mSym, n.FileID, n.Off)
 	}
 	if types.IsParAccType(baseTy) && pool.SliceEq(pool.StrSlice(types.Syms[mSym].NameStr), strBytes("Get")) {
 		if c.inParTask {
@@ -3973,12 +4097,8 @@ func (c *Checker) checkFormatToCall(en u32) u32 decreases(MaxCheckDepth - checkR
 						item.Kind = types.FmtMethod
 						item.MethSym = mSym
 						item.ArgType = at
-						if c.fnEff == syntax.EffTotal && msig.Op == syntax.EffTotal && cgCount < MaxCallGraph {
-							cgCaller[cgCount] = c.fnSym
-							cgCallee[cgCount] = mSym
-							cgFile[cgCount] = n.FileID
-							cgOff[cgCount] = n.Off
-							cgCount++
+						if c.fnEff == syntax.EffTotal && msig.Op == syntax.EffTotal {
+							recordTotalityCallEdge(c.fnSym, mSym, n.FileID, n.Off)
 						}
 					} else {
 						pool.AddDiagStr(pool.E2002, syntax.Nodes[argNode].FileID, syntax.Nodes[argNode].Off, "Format method must have signature func (T) Format([]byte) usize")
@@ -4633,8 +4753,79 @@ func (c *Checker) checkForTotality(fn u32) decreases(MaxCheckDepth - checkRecDep
 	pool.AddDiagStr(pool.E4002, s.FileID, s.Off, "cannot prove termination of for loop in total function")
 }
 
+// checkUnusedPkgCeilings enforces E5005 for unused capabilities/effects declared
+// in an explicit `package foo with C1, C2` ceiling.
+func checkUnusedPkgCeilings() {
+	poc := types.PkgOrderCount
+	for pi := u32(0); pi < poc; pi++ {
+		pid := types.PkgOrder[pi]
+		if pid >= types.MaxPkgs {
+			continue
+		}
+		p := types.Pkgs[pid]
+		var reported [32]u32
+		var nRep u32 = 0
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			fid := types.PkgFiles[p.FileStart+fi]
+			if fid >= pool.FileCount || fid >= pool.MaxFiles {
+				continue
+			}
+			fp := pool.StrSlice(pool.Files[fid].PathID)
+			if isTestSourceName(bytesToStr(fp)) || pool.SliceEq(fp, strBytes("_finc_testmain.fc")) {
+				continue
+			}
+			if syntax.FilePkgCeilMode[fid] != 2 {
+				continue
+			}
+			st := syntax.FilePkgAllowStart[fid]
+			cnt := syntax.FilePkgAllowCount[fid]
+			for ci := u32(0); ci < cnt; ci++ {
+				capStrID := syntax.ListPool[st+ci]
+				if pkgUsedCapHas(pid, capStrID) {
+					continue
+				}
+				seen := false
+				for ri := u32(0); ri < nRep; ri++ {
+					if reported[ri] == capStrID {
+						seen = true
+						break
+					}
+				}
+				if seen {
+					continue
+				}
+				if nRep < 32 {
+					reported[nRep] = capStrID
+					nRep++
+				}
+				var mb [192]byte
+				var ml usize = 0
+				p1 := strBytes("unused capability/effect '")
+				copy(mb[ml:ml+len(p1)], p1)
+				ml += len(p1)
+				cn := pool.StrSlice(capStrID)
+				if ml+len(cn) < 120 {
+					copy(mb[ml:ml+len(cn)], cn)
+					ml += len(cn)
+				}
+				p2 := strBytes("' in package 'with' ceiling (remove it or use 'pure')")
+				if ml+len(p2) <= len(mb) {
+					copy(mb[ml:ml+len(p2)], p2)
+					ml += len(p2)
+				}
+				var diagOff u32 = 0
+				if pool.Files[fid].AstNode != 0 {
+					diagOff = syntax.Nodes[pool.Files[fid].AstNode].Off
+				}
+				pool.AddDiagStr(pool.E5005, fid, diagOff, bytesToStr(mb[:ml]))
+			}
+		}
+	}
+}
+
 // checkUnusedDivAndPrivateFns enforces:
 //   - E5005: explicit `with Div` on a function/method whose body is provably total
+//   - E5005: unused OS capability parameters and unused package `with` ceiling entries
 //   - E2016: unreferenced private (lowercase) top-level function in the root package
 func checkUnusedDivAndPrivateFns() {
 	// 0. E5005: unused OS capability parameters
@@ -4642,6 +4833,8 @@ func checkUnusedDivAndPrivateFns() {
 		ps := types.Syms[unusedCapSyms[ui]]
 		pool.AddDiagStr(pool.E5005, ps.FileID, ps.Off, "unused OS capability parameter (remove it or discard with '_')")
 	}
+	// 0b. E5005: unused capabilities/effects in explicit `package foo with ...` ceilings
+	checkUnusedPkgCeilings()
 	if types.RootPkgID >= types.PkgCount {
 		return
 	}

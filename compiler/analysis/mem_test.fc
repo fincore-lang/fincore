@@ -1,0 +1,132 @@
+package analysis
+
+import (
+	"std/testing"
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"finc/sema"
+	"finc/codegen"
+)
+
+func runMemAnalysisOnSrc(t *testing.T, name string, src string) MemReport {
+	pool.PoolInit()
+	syntax.LexerInit()
+	syntax.AstInit()
+	types.TypesInit()
+	sema.ValsInit()
+	types.SetTargetArch(types.TargetX86_64)
+	codegen.DirectBinMode = false
+
+	srcBytes := strBytes(src)
+	off := pool.SrcUsed
+	for i := usize(0); i < len(srcBytes); i++ {
+		pool.SrcBuf[usize(off)+i] = srcBytes[i]
+	}
+	pool.SrcUsed += u32(len(srcBytes))
+	fid := pool.AddSourceFile(strBytes(name), off, u32(len(srcBytes)))
+	syntax.LexFile(fid)
+	_ = syntax.ParseFile(fid)
+
+	types.PkgCount = 0
+	types.PkgFileCount = 0
+	types.PkgOrderCount = 0
+	types.PkgSymCount = 0
+	types.MainFuncSym = 0
+	sema.UniSymCount = 0
+	sema.FileImportCount = 0
+	for i := usize(0); i < sema.PkgSymHashSize; i++ {
+		sema.PkgSymHashVal[i] = 0
+	}
+	sema.InitUniverse()
+	pid := types.PkgCount
+	types.PkgCount++
+	types.Pkgs[pid] = types.Pkg{
+		ImportPathStr: pool.InternStr("main"),
+		NameStr:       pool.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	types.PkgFiles[0] = fid
+	types.PkgFileCount = 1
+	types.PkgOrder[0] = pid
+	types.PkgOrderCount = 1
+	types.RootPkgID = pid
+	sema.RegisterPkgDecls(pid)
+	sema.ResolvePkgSignatures(pid)
+	sema.CheckProgram()
+	t.AssertEqUint(u64(pool.DiagCount), 0, "test program typechecks cleanly")
+	ok := codegen.GenerateProgramAsm()
+	t.Assert(ok, "GenerateProgramAsm succeeded")
+	return AnalyzeProgramMemory()
+}
+
+func TestWCSEBoundedRecursion(t *testing.T) {
+	src := "package main\n" +
+		"const MaxD u32 = 16\n" +
+		"func sumDown(d u32) u64 decreases(MaxD - d) {\n" +
+		"    if d >= MaxD { return 0 }\n" +
+		"    var buf [16]u64\n" +
+		"    buf[0] = u64(d)\n" +
+		"    return buf[0] + sumDown(d + 1)\n" +
+		"}\n" +
+		"func main() {\n" +
+		"    _ = sumDown(0)\n" +
+		"}\n"
+	rep := runMemAnalysisOnSrc(t, "bounded_rec.fc", src)
+	t.Assert(rep.MainBoundedRec, "constant decreases recursion sets MainBoundedRec")
+	t.Assert(!rep.MainCyclic, "constant decreases recursion is not unbounded MainCyclic")
+	t.Assert(rep.ExactBound, "bounded recursion produces ExactBound")
+	t.Assert(rep.MainMaxStack >= 17*128, "bounded recursion multiplies cycle frame by K+1")
+}
+
+func TestWCSEMatchExprAndRecursiveScope(t *testing.T) {
+	srcMatch := "package main\n" +
+		"func alloc4k() usize {\n" +
+		"    scope a := NewArena(4096) {\n" +
+		"        return a.Cap()\n" +
+		"    }\n" +
+		"}\n" +
+		"func pick(k u32) usize {\n" +
+		"    return match k {\n" +
+		"        0 -> alloc4k()\n" +
+		"        _ -> 0\n" +
+		"    }\n" +
+		"}\n" +
+		"func main() {\n" +
+		"    _ = pick(0)\n" +
+		"}\n"
+	rep1 := runMemAnalysisOnSrc(t, "match_scope.fc", srcMatch)
+	t.AssertEqUint(rep1.PeakArenaBytes, 4096, "NKMatchExpr arm tracks nested Arena peak")
+	t.Assert(rep1.ExactBound, "non-recursive NKMatchExpr Arena has ExactBound")
+
+	srcRecScope := "package main\n" +
+		"const MaxD u32 = 8\n" +
+		"func recArena(d u32) usize decreases(MaxD - d) {\n" +
+		"    if d >= MaxD { return 0 }\n" +
+		"    scope a := NewArena(4096) {\n" +
+		"        return a.Cap() + recArena(d + 1)\n" +
+		"    }\n" +
+		"}\n" +
+		"func main() {\n" +
+		"    _ = recArena(0)\n" +
+		"}\n"
+	rep2 := runMemAnalysisOnSrc(t, "rec_scope.fc", srcRecScope)
+	t.Assert(rep2.HasDynamicScope, "recursive Arena inside live scope marks HasDynamicScope")
+	t.Assert(!rep2.ExactBound, "recursive Arena cannot claim ExactBound")
+}
+
+func TestWCSEUnboundedDivRecursion(t *testing.T) {
+	src := "package main\n" +
+		"func spin(n u32) u32 with Div {\n" +
+		"    if n == 0 { return 0 }\n" +
+		"    return 1 + spin(n - 1)\n" +
+		"}\n" +
+		"func main() with Div {\n" +
+		"    _ = spin(10)\n" +
+		"}\n"
+	rep := runMemAnalysisOnSrc(t, "div_rec.fc", src)
+	t.Assert(rep.MainCyclic, "unbounded Div recursion marks MainCyclic")
+	t.Assert(!rep.ExactBound, "unbounded Div recursion is not ExactBound")
+}

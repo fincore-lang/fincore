@@ -30,11 +30,24 @@ const (
 	SlotStackSize       u64 = 262144 // scope.s SLOT_STACK_SIZE (256 KiB per thread)
 )
 
-// Per-monoItem WCSE memoization tables
-var memDfsColor [codegen.MaxMonoItems]u8 // 0=unvisited, 1=visiting, 2=done
+// Per-monoItem WCSE tables (O(V+E) iterative Kosaraju SCC + bounded-recursion DP)
 var monoMaxStack [codegen.MaxMonoItems]u64
 var monoStackCyclic [codegen.MaxMonoItems]bool
+var monoStackBoundedRec [codegen.MaxMonoItems]bool
 var monoStackIndirect [codegen.MaxMonoItems]bool
+
+var memVis1 [codegen.MaxMonoItems]bool
+var memSccID [codegen.MaxMonoItems]u32
+var memOrder [codegen.MaxMonoItems]u32
+var memStkNode [codegen.MaxMonoItems]u32
+var memStkEdge [codegen.MaxMonoItems]u32
+var memRevHead [codegen.MaxMonoItems]u32
+var memRevNext [codegen.MaxMemEdges]u32
+var memRevTo [codegen.MaxMemEdges]u32
+var memSccMembers [codegen.MaxMonoItems]u32
+var memSccStart [codegen.MaxMonoItems]u32
+var memSccSize [codegen.MaxMonoItems]u32
+var memScopeDepth u32
 
 type MemReport struct {
 	BssBytes         u64
@@ -42,65 +55,260 @@ type MemReport struct {
 	RodataBytes      u64
 	MainMaxStack     u64
 	MainCyclic       bool
+	MainBoundedRec   bool
 	MainIndirect     bool
 	MaxFiberStack    u64
 	MaxFiberMonoIdx  u32
 	FiberCount       u32
 	FiberOverflow    bool
 	FiberCyclic      bool
+	FiberBoundedRec  bool
 	FiberIndirect    bool
 	PeakArenaBytes   u64
 	PeakFiberScopes  u64
 	PeakThreadScopes u64
 	HasDynamicScope  bool
+	EdgeOverflow     bool
 	TotalWorstCase   u64
 	ExactBound       bool
 }
 
-func memComputeWCSE(mi u32) decreases(MaxMemWalkDepth - memWalkDepth) {
+// monoDecreasesBound returns a constant upper bound K for a function whose
+// `decreases(...)` clause is `K - v` (or directly bounded by constant K).
+func monoDecreasesBound(mi u32) (u64, bool) {
 	if mi >= codegen.MonoCount || mi >= codegen.MaxMonoItems {
+		return 0, false
+	}
+	it := codegen.MonoItems[mi]
+	if it.FuncSym == 0 || it.FuncSym >= types.MaxSyms {
+		return 0, false
+	}
+	dn := types.Syms[it.FuncSym].DeclNode
+	if dn == 0 || syntax.Nodes[dn].Kind != syntax.NKFuncDecl {
+		return 0, false
+	}
+	decExpr := syntax.Nodes[dn].E
+	if decExpr == 0 {
+		return 0, false
+	}
+	if syntax.Nodes[decExpr].Kind == syntax.NKBinary && syntax.Nodes[decExpr].Op == syntax.TKSub {
+		if k, ok := sema.MemConstU64(syntax.Nodes[decExpr].A); ok && k > 0 {
+			return k, true
+		}
+	}
+	if k, ok := sema.MemConstU64(decExpr); ok && k > 0 {
+		return k, true
+	}
+	return 0, false
+}
+
+// memComputeAllWCSE runs iterative O(V+E) Kosaraju SCC + bottom-up DP over the
+// monomorphized call graph, computing exact stack bounds on DAGs and provable
+// upper bounds `(K + 1) * stepStack + maxExit` on constant-`decreases` cycles.
+func memComputeAllWCSE(mc u32) {
+	if mc == 0 {
 		return
 	}
-	if memDfsColor[mi] == 2 {
-		return
+	for i := u32(0); i < mc; i++ {
+		monoMaxStack[i] = 0
+		monoStackCyclic[i] = false
+		monoStackBoundedRec[i] = false
+		monoStackIndirect[i] = false
+		memVis1[i] = false
+		memSccID[i] = 0
+		memRevHead[i] = 0
 	}
-	if memDfsColor[mi] == 1 {
-		monoStackCyclic[mi] = true
-		return
-	}
-	memDfsColor[mi] = 1
-	bestChild := u64(0)
-	cyclic := false
-	indirect := codegen.MonoHasIndirect[mi]
+	// Build reverse adjacency list for Kosaraju Pass 2 (1-based edge indices).
 	ec := codegen.MemEdgeCount
-	for e := u32(0); e < ec; e++ {
-		if codegen.MemEdgeFrom[e] != mi {
-			continue
-		}
-		callee := codegen.MemEdgeTo[e]
-		if callee >= codegen.MonoCount || callee >= codegen.MaxMonoItems {
-			continue
-		}
-		if memDfsColor[callee] == 1 {
-			cyclic = true
-			continue
-		}
-		memComputeWCSE(callee)
-		if monoStackCyclic[callee] {
-			cyclic = true
-		}
-		if monoStackIndirect[callee] {
-			indirect = true
-		}
-		cand := codegen.MemEdgeArgBytes[e] + monoMaxStack[callee]
-		if cand > bestChild {
-			bestChild = cand
+	if ec >= codegen.MaxMemEdges {
+		ec = codegen.MaxMemEdges - 1
+	}
+	for e := u32(1); e <= ec; e++ {
+		u := codegen.MemEdgeFrom[e]
+		v := codegen.MemEdgeTo[e]
+		if u < mc && v < mc {
+			memRevTo[e] = u
+			memRevNext[e] = memRevHead[v]
+			memRevHead[v] = e
 		}
 	}
-	monoMaxStack[mi] = codegen.MonoFrameBytes[mi] + bestChild
-	monoStackCyclic[mi] = cyclic
-	monoStackIndirect[mi] = indirect
-	memDfsColor[mi] = 2
+
+	// Pass 1: iterative DFS on forward graph -> finish order in memOrder[0..ordLen].
+	ordLen := u32(0)
+	for start := u32(0); start < mc; start++ {
+		if memVis1[start] {
+			continue
+		}
+		memVis1[start] = true
+		sp := u32(1)
+		memStkNode[0] = start
+		memStkEdge[0] = codegen.MemEdgeHead[start]
+		for step := u32(0); step < codegen.MaxMemEdges+codegen.MaxMonoItems*2; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			u := memStkNode[top]
+			e := memStkEdge[top]
+			if e == 0 {
+				sp--
+				if ordLen < codegen.MaxMonoItems {
+					memOrder[ordLen] = u
+					ordLen++
+				}
+				continue
+			}
+			memStkEdge[top] = codegen.MemEdgeNext[e]
+			v := codegen.MemEdgeTo[e]
+			if v < mc && !memVis1[v] {
+				memVis1[v] = true
+				if sp < codegen.MaxMonoItems {
+					memStkNode[sp] = v
+					memStkEdge[sp] = codegen.MemEdgeHead[v]
+					sp++
+				}
+			}
+		}
+	}
+
+	// Pass 2: iterative DFS on reverse graph in reverse finish order -> SCCs in
+	// topological order (source SCCs get smaller sccID; sink SCCs get larger sccID).
+	numSCC := u32(0)
+	memPos := u32(0)
+	for oi := ordLen; oi > 0; oi-- {
+		root := memOrder[oi-1]
+		if memSccID[root] != 0 {
+			continue
+		}
+		cid := numSCC + 1
+		memSccStart[numSCC] = memPos
+		memSccID[root] = cid
+		sp := u32(1)
+		memStkNode[0] = root
+		memStkEdge[0] = memRevHead[root]
+		if memPos < codegen.MaxMonoItems {
+			memSccMembers[memPos] = root
+			memPos++
+		}
+		for step := u32(0); step < codegen.MaxMemEdges+codegen.MaxMonoItems*2; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e := memStkEdge[top]
+			if e == 0 {
+				sp--
+				continue
+			}
+			memStkEdge[top] = memRevNext[e]
+			v := memRevTo[e]
+			if v < mc && memSccID[v] == 0 {
+				memSccID[v] = cid
+				if memPos < codegen.MaxMonoItems {
+					memSccMembers[memPos] = v
+					memPos++
+				}
+				if sp < codegen.MaxMonoItems {
+					memStkNode[sp] = v
+					memStkEdge[sp] = memRevHead[v]
+					sp++
+				}
+			}
+		}
+		memSccSize[numSCC] = memPos - memSccStart[numSCC]
+		numSCC++
+	}
+
+	// Pass 3: Bottom-up DP over condensed SCC DAG (from sink SCCs to source SCCs).
+	for ci := numSCC; ci > 0; ci-- {
+		c := ci - 1
+		cid := c + 1
+		st := memSccStart[c]
+		sz := memSccSize[c]
+
+		hasCycle := sz > 1
+		maxExit := u64(0)
+		exitCyclic := false
+		exitBounded := false
+		sccIndirect := false
+		stepStack := u64(0)
+		allBounded := true
+		maxK := u64(0)
+
+		for miIdx := u32(0); miIdx < sz; miIdx++ {
+			u := memSccMembers[st+miIdx]
+			if codegen.MonoHasIndirect[u] {
+				sccIndirect = true
+			}
+			if k, ok := monoDecreasesBound(u); ok {
+				if k > maxK {
+					maxK = k
+				}
+			} else {
+				allBounded = false
+			}
+			maxInArg := u64(0)
+			e := codegen.MemEdgeHead[u]
+			for step := u32(0); step < codegen.MaxMemEdges; step++ {
+				if e == 0 {
+					break
+				}
+				v := codegen.MemEdgeTo[e]
+				if v < mc {
+					if memSccID[v] == cid {
+						hasCycle = true
+						if codegen.MemEdgeArgBytes[e] > maxInArg {
+							maxInArg = codegen.MemEdgeArgBytes[e]
+						}
+					} else {
+						if monoStackCyclic[v] {
+							exitCyclic = true
+						}
+						if monoStackBoundedRec[v] {
+							exitBounded = true
+						}
+						if monoStackIndirect[v] {
+							sccIndirect = true
+						}
+						cand := codegen.MemEdgeArgBytes[e] + monoMaxStack[v]
+						if cand > maxExit {
+							maxExit = cand
+						}
+					}
+				}
+				e = codegen.MemEdgeNext[e]
+			}
+			stepStack += codegen.MonoFrameBytes[u] + maxInArg
+		}
+
+		if !hasCycle {
+			u := memSccMembers[st]
+			monoMaxStack[u] = codegen.MonoFrameBytes[u] + maxExit
+			monoStackCyclic[u] = exitCyclic
+			monoStackBoundedRec[u] = exitBounded
+			monoStackIndirect[u] = sccIndirect
+		} else if allBounded && maxK > 0 {
+			// Every vertex in this recursive SCC carries a constant `decreases(K - v)` bound.
+			// `(maxK + 1) * stepStack + maxExit` is a sound worst-case stack upper bound.
+			sccStack := (maxK+1)*stepStack + maxExit
+			for miIdx := u32(0); miIdx < sz; miIdx++ {
+				u := memSccMembers[st+miIdx]
+				monoMaxStack[u] = sccStack
+				monoStackCyclic[u] = exitCyclic
+				monoStackBoundedRec[u] = true
+				monoStackIndirect[u] = sccIndirect
+			}
+		} else {
+			sccStack := stepStack + maxExit
+			for miIdx := u32(0); miIdx < sz; miIdx++ {
+				u := memSccMembers[st+miIdx]
+				monoMaxStack[u] = sccStack
+				monoStackCyclic[u] = true
+				monoStackBoundedRec[u] = exitBounded
+				monoStackIndirect[u] = sccIndirect
+			}
+		}
+	}
 }
 
 // Exact mmap byte formula matching runtime/linux_amd64/fiber.s:_fc_rt_fscope_new
@@ -180,7 +388,12 @@ func memWalkExprPeaks(en u32) ScopePeaks decreases(MaxMemWalkDepth - memWalkDept
 			ci := types.Calls[types.NodeCall[en]]
 			if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && ci.CalleeSym != 0 && ci.CalleeSym < types.MaxSyms {
 				st := memScopeState[ci.CalleeSym]
-				if st == 2 {
+				if st == 1 {
+					// Recursive call while inside a live lexical scope can stack scopes unboundedly.
+					if memScopeDepth > 0 {
+						p.Dynamic = true
+					}
+				} else if st == 2 {
 					p = maxPeaks(p, memScopeCache[ci.CalleeSym])
 				} else if st == 0 {
 					dn := types.Syms[ci.CalleeSym].DeclNode
@@ -210,10 +423,60 @@ func memWalkExprPeaks(en u32) ScopePeaks decreases(MaxMemWalkDepth - memWalkDept
 	if n.Kind == syntax.NKUnary || n.Kind == syntax.NKSelector || n.Kind == syntax.NKTry {
 		return memWalkExprPeaks(n.A)
 	}
+	if n.Kind == syntax.NKIndex {
+		p := memWalkExprPeaks(n.A)
+		for i := u32(0); i < n.C; i++ {
+			p = maxPeaks(p, memWalkExprPeaks(syntax.ListPool[n.B+i]))
+		}
+		return p
+	}
+	if n.Kind == syntax.NKSlice {
+		p := memWalkExprPeaks(n.A)
+		p = maxPeaks(p, memWalkExprPeaks(n.B))
+		p = maxPeaks(p, memWalkExprPeaks(n.C))
+		p = maxPeaks(p, memWalkExprPeaks(n.D))
+		return p
+	}
+	if n.Kind == syntax.NKStructLit {
+		var p ScopePeaks
+		for i := u32(0); i < n.C; i++ {
+			p = maxPeaks(p, memWalkExprPeaks(syntax.Nodes[syntax.ListPool[n.B+i]].B))
+		}
+		return p
+	}
+	if n.Kind == syntax.NKArrayLit {
+		var p ScopePeaks
+		for i := u32(0); i < n.C; i++ {
+			p = maxPeaks(p, memWalkExprPeaks(syntax.ListPool[n.B+i]))
+		}
+		return p
+	}
 	if n.Kind == syntax.NKMatchExpr {
 		p := memWalkExprPeaks(n.A)
 		for i := u32(0); i < n.C; i++ {
-			p = maxPeaks(p, memWalkStmtPeaks(syntax.Nodes[syntax.ListPool[n.B+i]].B))
+			armBody := syntax.Nodes[syntax.ListPool[n.B+i]].B
+			if armBody != 0 && syntax.Nodes[armBody].Kind == syntax.NKBlock {
+				p = maxPeaks(p, memWalkStmtPeaks(armBody))
+			} else {
+				p = maxPeaks(p, memWalkExprPeaks(armBody))
+			}
+		}
+		return p
+	}
+	if n.Kind == syntax.NKHandleExpr {
+		var p ScopePeaks
+		if n.A != 0 && syntax.Nodes[n.A].Kind == syntax.NKBlock {
+			p = memWalkStmtPeaks(n.A)
+		} else {
+			p = memWalkExprPeaks(n.A)
+		}
+		for i := u32(0); i < n.C; i++ {
+			armBody := syntax.Nodes[syntax.ListPool[n.B+i]].D
+			if armBody != 0 && syntax.Nodes[armBody].Kind == syntax.NKBlock {
+				p = maxPeaks(p, memWalkStmtPeaks(armBody))
+			} else {
+				p = maxPeaks(p, memWalkExprPeaks(armBody))
+			}
 		}
 		return p
 	}
@@ -262,7 +525,9 @@ func memWalkStmtPeaks(sn u32) ScopePeaks decreases(MaxMemWalkDepth - memWalkDept
 				}
 			}
 		}
+		memScopeDepth++
 		inner := memWalkStmtPeaks(s.C)
+		memScopeDepth--
 		return addPeaks(own, inner)
 	}
 	if s.Kind == syntax.NKIf {
@@ -336,19 +601,12 @@ func AnalyzeProgramMemory() MemReport decreases(MaxMemWalkDepth - memWalkDepth) 
 	if mc > codegen.MaxMonoItems {
 		mc = codegen.MaxMonoItems
 	}
-	for i := u32(0); i < mc; i++ {
-		memDfsColor[i] = 0
-		monoMaxStack[i] = 0
-		monoStackCyclic[i] = false
-		monoStackIndirect[i] = false
-	}
-	for i := u32(0); i < mc; i++ {
-		memComputeWCSE(i)
-	}
+	memComputeAllWCSE(mc)
 
 	if codegen.MemHasMain && codegen.MemMainMonoIdx < codegen.MaxMonoItems {
 		r.MainMaxStack = monoMaxStack[codegen.MemMainMonoIdx]
 		r.MainCyclic = monoStackCyclic[codegen.MemMainMonoIdx]
+		r.MainBoundedRec = monoStackBoundedRec[codegen.MemMainMonoIdx]
 		r.MainIndirect = monoStackIndirect[codegen.MemMainMonoIdx]
 	}
 
@@ -363,6 +621,9 @@ func AnalyzeProgramMemory() MemReport decreases(MaxMemWalkDepth - memWalkDepth) 
 		}
 		if monoStackCyclic[i] {
 			r.FiberCyclic = true
+		}
+		if monoStackBoundedRec[i] {
+			r.FiberBoundedRec = true
 		}
 		if monoStackIndirect[i] {
 			r.FiberIndirect = true
@@ -379,6 +640,7 @@ func AnalyzeProgramMemory() MemReport decreases(MaxMemWalkDepth - memWalkDepth) 
 	for si := u32(0); si < sc; si++ {
 		memScopeState[si] = 0
 	}
+	memScopeDepth = 0
 	if types.MainFuncSym != 0 && types.MainFuncSym < types.MaxSyms {
 		dn := types.Syms[types.MainFuncSym].DeclNode
 		if dn != 0 && syntax.Nodes[dn].D != 0 {
@@ -401,7 +663,8 @@ func AnalyzeProgramMemory() MemReport decreases(MaxMemWalkDepth - memWalkDepth) 
 		r.TotalWorstCase = r.BssBytes + r.DataBytes + r.RodataBytes + r.MainMaxStack +
 		r.PeakArenaBytes + r.PeakFiberScopes + r.PeakThreadScopes
 	}
-	r.ExactBound = !r.MainCyclic && !r.MainIndirect && !r.FiberCyclic && !r.HasDynamicScope && !r.FiberOverflow
+	r.EdgeOverflow = codegen.MemEdgeOverflow
+	r.ExactBound = !r.MainCyclic && !r.MainIndirect && !r.FiberCyclic && !r.HasDynamicScope && !r.FiberOverflow && !r.EdgeOverflow
 	return r
 }
 
