@@ -1,0 +1,119 @@
+package datalog
+
+import "std/testing"
+
+func TestDBSPZSetAndBilinearJoin(t *testing.T) {
+	// Verify DBSP Bilinear Join law:
+	//   I(Δ(A ⋈ B)) == I(A) ⋈ I(B) under inserts, duplicates, and -1 retractions!
+	var intA Integral1[32, u64]
+	var intB Integral2[32, u64, u64]
+	var intJoin Integral1[32, u64]
+	intA.Reset()
+	intB.Reset()
+	intJoin.Reset()
+
+	// Step 1: A = {1:+1, 2:+1}, B = {(1,10):+1, (2,20):+1}
+	var dA ZSet1[32, u64]
+	var dB ZSet2[32, u64, u64]
+	var dOut ZSet1[32, u64]
+	dA.Reset()
+	dB.Reset()
+	_ = dA.Add(1, 1)
+	_ = dA.Add(2, 1)
+	_ = dB.Add(1, 10, 1)
+	_ = dB.Add(2, 20, 1)
+	IncJoin12[32, 32, 32, 32, 32, u64, u64](&intA.State, &dA, &intB.State, &dB, &dOut)
+	intA.Step(&dA)
+	intB.Step(&dB)
+	intJoin.Step(&dOut)
+	t.AssertEqInt(intJoin.State.Weight(10), 1, "step 1: 10 derived with weight +1")
+	t.AssertEqInt(intJoin.State.Weight(20), 1, "step 1: 20 derived with weight +1")
+
+	// Step 2: add edge (1, 20):+1 -> 20 now has 2 derivation paths (weight 2!)
+	dA.Reset()
+	dB.Reset()
+	_ = dB.Add(1, 20, 1)
+	IncJoin12[32, 32, 32, 32, 32, u64, u64](&intA.State, &dA, &intB.State, &dB, &dOut)
+	intA.Step(&dA)
+	intB.Step(&dB)
+	intJoin.Step(&dOut)
+	t.AssertEqInt(dOut.Weight(20), 1, "step 2 delta emits (20, +1)")
+	t.AssertEqInt(intJoin.State.Weight(20), 2, "step 2 integral: 20 has multiplicity 2")
+
+	// Step 3: retract A(2):-1 -> 20 drops from weight 2 to weight 1 (STILL present via A(1)!)
+	dA.Reset()
+	dB.Reset()
+	_ = dA.Add(2, -1)
+	IncJoin12[32, 32, 32, 32, 32, u64, u64](&intA.State, &dA, &intB.State, &dB, &dOut)
+	intA.Step(&dA)
+	intB.Step(&dB)
+	intJoin.Step(&dOut)
+	t.AssertEqInt(dOut.Weight(20), -1, "step 3 delta emits (20, -1)")
+	t.AssertEqInt(intJoin.State.Weight(20), 1, "step 3 integral: 20 survives with weight 1")
+
+	// Step 4: retract B(1, 20):-1 -> 20 drops from 1 to 0 and vanishes!
+	dA.Reset()
+	dB.Reset()
+	_ = dB.Add(1, 20, -1)
+	IncJoin12[32, 32, 32, 32, 32, u64, u64](&intA.State, &dA, &intB.State, &dB, &dOut)
+	intA.Step(&dA)
+	intB.Step(&dB)
+	intJoin.Step(&dOut)
+	t.AssertEqInt(dOut.Weight(20), -1, "step 4 delta emits (20, -1)")
+	t.Assert(!intJoin.State.Has(20), "step 4 integral: 20 fully retracted")
+	t.AssertEqInt(intJoin.State.Weight(10), 1, "step 4 integral: 10 untouched")
+}
+
+func TestDBSPFraudRingWindowAndRetraction(t *testing.T) {
+	// Live Streaming Datalog Fraud Ring:
+	//   transfer(From, To)  <- SlidingWindow(window = 5000ms)
+	//   tainted(X)          :- sanctioned(X)
+	//   tainted(Y)          :- tainted(X), transfer(X, Y)
+	//   alert(Acc)          :- tainted(Acc), !whitelisted(Acc)
+	var win SlidingWindow2[32, u64, u64]
+	var reach IncReach[32, 32, u64]
+	var anti IncAntiJoin1[32, u64]
+	var alerts Integral1[32, u64]
+	win.Reset()
+	reach.Reset()
+	anti.Reset()
+	alerts.Reset()
+
+	var dSeeds ZSet1[32, u64]
+	var dEdges ZSet2[32, u64, u64]
+	var dTainted ZSet1[32, u64]
+	var dWhite ZSet1[32, u64]
+	var dAlerts ZSet1[32, u64]
+
+	// t=1000: sanction account 100; whitelist account 100; transfers 100->200->300
+	dSeeds.Reset()
+	dEdges.Reset()
+	dWhite.Reset()
+	_ = dSeeds.Add(100, 1)
+	_ = dWhite.Add(100, 1)
+	_ = win.Insert(1000, 100, 200, &dEdges)
+	_ = win.Insert(2000, 200, 300, &dEdges)
+
+	reach.Step(&dSeeds, &dEdges, &dTainted)
+	anti.Step(&dTainted, &dWhite, &dAlerts)
+	alerts.Step(&dAlerts)
+
+	t.Assert(!alerts.State.Has(100), "100 is whitelisted -> no alert")
+	t.Assert(alerts.State.Has(200), "200 tainted via 100->200 -> alert!")
+	t.Assert(alerts.State.Has(300), "300 tainted transitively 100->200->300 -> alert!")
+
+	// t=6000 (window=5000ms): transfer 100->200 (t=1000) EXPIRES (-1 retraction!)
+	// Both 200 and 300 must be AUTOMATICALLY retracted from alerts!
+	dSeeds.Reset()
+	dEdges.Reset()
+	dWhite.Reset()
+	exp := win.AdvanceWatermark(6000, 5000, &dEdges)
+	t.AssertEqUint(u64(exp), 1, "1 transfer expired at t=6000")
+	reach.Step(&dSeeds, &dEdges, &dTainted)
+	anti.Step(&dTainted, &dWhite, &dAlerts)
+	alerts.Step(&dAlerts)
+
+	t.AssertEqInt(dAlerts.Weight(200), -1, "200 alert retracted (-1)")
+	t.AssertEqInt(dAlerts.Weight(300), -1, "300 alert retracted (-1)")
+	t.AssertEqUint(u64(alerts.State.Len()), 0, "all expired fraud alerts cleanly retracted")
+}

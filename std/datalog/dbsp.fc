@@ -1,0 +1,506 @@
+// Incremental Streaming Datalog (DBSP / Z-Sets — Budiu et al., VLDB 2023)
+// in 100% Layer-2 Total, zero-GC, zero-malloc FinCore.
+//
+// Every streaming relation is represented as a Z-Set: a bounded map from tuples
+// to signed integer weights `w: i64` (+1 insert, -1 delete / window expiration,
+// +amount incremental aggregate). Entries whose weight sums to 0 are compacted
+// automatically so Z-Sets form an exact Abelian group (Z, +, 0, -).
+//
+// Core incremental operators:
+//   - ZSet1[N, K], ZSet2[N, A, B]      : Abelian Z-Set relations & deltas
+//   - Integral1 / Integral2            : Stateful DBSP integrator I(ΔS) + exact Δdistinct
+//   - IncJoin12 / IncJoin22            : Bilinear incremental join Δ(A⋈B) = ΔA⋈B + A⋈ΔB + ΔA⋈ΔB
+//   - IncAntiJoin1                     : Incremental stratified negation A(x), !B(x)
+//   - SlidingWindow2                   : Event-time sliding window emitting automatic -1 retractions
+//   - IncReach                         : Incremental recursive reachability under +1 and -1 deltas
+package datalog
+
+type ZEntry1[K Equal] struct {
+	Key    K
+	Weight i64
+}
+
+// ZSet1[N, K] is a bounded unary Z-Set (tuple -> signed weight, zero-compacted).
+type ZSet1[N usize, K Equal] struct {
+	Entries  [N]ZEntry1[K]
+	Count    usize
+	Overflow bool
+}
+
+func (z *ZSet1[N, K]) Reset() {
+	z.Count = 0
+	z.Overflow = false
+}
+
+func (z const *ZSet1[N, K]) Len() usize {
+	return z.Count
+}
+
+func (z const *ZSet1[N, K]) Weight(k K) i64 {
+	for i := usize(0); i < z.Count; i++ {
+		if z.Entries[i].Key == k {
+			return z.Entries[i].Weight
+		}
+	}
+	return 0
+}
+
+func (z const *ZSet1[N, K]) Has(k K) bool {
+	return z.Weight(k) > 0
+}
+
+// Add adds `delta` to `k`'s weight; removes `k` if its resulting weight is 0.
+func (z *ZSet1[N, K]) Add(k K, delta i64) bool {
+	if delta == 0 {
+		return true
+	}
+	for i := usize(0); i < z.Count; i++ {
+		if z.Entries[i].Key == k {
+			nw := z.Entries[i].Weight + delta
+			if nw == 0 {
+				z.Count--
+				if i < z.Count {
+					z.Entries[i] = z.Entries[z.Count]
+				}
+			} else {
+				z.Entries[i].Weight = nw
+			}
+			return true
+		}
+	}
+	if z.Count >= N {
+		z.Overflow = true
+		return false
+	}
+	z.Entries[z.Count] = ZEntry1[K]{Key: k, Weight: delta}
+	z.Count++
+	return true
+}
+
+func (z *ZSet1[N, K]) AddSet(other const *ZSet1[N, K]) bool {
+	ok := true
+	for i := usize(0); i < other.Count; i++ {
+		if !z.Add(other.Entries[i].Key, other.Entries[i].Weight) {
+			ok = false
+		}
+	}
+	return ok
+}
+
+func (z *ZSet1[N, K]) Negate() {
+	for i := usize(0); i < z.Count; i++ {
+		z.Entries[i].Weight = -z.Entries[i].Weight
+	}
+}
+
+// Distinct projects a Z-Set to set semantics (`w > 0 -> +1`, `w <= 0 -> omitted`).
+func (z const *ZSet1[N, K]) Distinct(out *ZSet1[N, K]) {
+	out.Reset()
+	for i := usize(0); i < z.Count; i++ {
+		if z.Entries[i].Weight > 0 {
+			_ = out.Add(z.Entries[i].Key, 1)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Binary Z-Set: R(A, B) -> weight i64
+
+type ZEntry2[A Equal, B Equal] struct {
+	A      A
+	B      B
+	Weight i64
+}
+
+type ZSet2[N usize, A Equal, B Equal] struct {
+	Entries  [N]ZEntry2[A, B]
+	Count    usize
+	Overflow bool
+}
+
+func (z *ZSet2[N, A, B]) Reset() {
+	z.Count = 0
+	z.Overflow = false
+}
+
+func (z const *ZSet2[N, A, B]) Len() usize {
+	return z.Count
+}
+
+func (z const *ZSet2[N, A, B]) Weight(a A, b B) i64 {
+	for i := usize(0); i < z.Count; i++ {
+		if z.Entries[i].A == a && z.Entries[i].B == b {
+			return z.Entries[i].Weight
+		}
+	}
+	return 0
+}
+
+func (z const *ZSet2[N, A, B]) Has(a A, b B) bool {
+	return z.Weight(a, b) > 0
+}
+
+func (z *ZSet2[N, A, B]) Add(a A, b B, delta i64) bool {
+	if delta == 0 {
+		return true
+	}
+	for i := usize(0); i < z.Count; i++ {
+		if z.Entries[i].A == a && z.Entries[i].B == b {
+			nw := z.Entries[i].Weight + delta
+			if nw == 0 {
+				z.Count--
+				if i < z.Count {
+					z.Entries[i] = z.Entries[z.Count]
+				}
+			} else {
+				z.Entries[i].Weight = nw
+			}
+			return true
+		}
+	}
+	if z.Count >= N {
+		z.Overflow = true
+		return false
+	}
+	z.Entries[z.Count] = ZEntry2[A, B]{A: a, B: b, Weight: delta}
+	z.Count++
+	return true
+}
+
+func (z *ZSet2[N, A, B]) AddSet(other const *ZSet2[N, A, B]) bool {
+	ok := true
+	for i := usize(0); i < other.Count; i++ {
+		if !z.Add(other.Entries[i].A, other.Entries[i].B, other.Entries[i].Weight) {
+			ok = false
+		}
+	}
+	return ok
+}
+
+// ---------------------------------------------------------------------------
+// DBSP Stateful Integrator & Exact O(|Δ|) Incremental Distinct
+
+// Integral1 maintains `State = sum_{t} delta_t` and computes exact Δ(distinct(State)).
+type Integral1[N usize, K Equal] struct {
+	State ZSet1[N, K]
+}
+
+func (ig *Integral1[N, K]) Reset() {
+	ig.State.Reset()
+}
+
+func (ig *Integral1[N, K]) Step(delta const *ZSet1[N, K]) {
+	_ = ig.State.AddSet(delta)
+}
+
+// StepDistinct updates `ig.State += delta` and writes the exact set-semantics
+// output delta `Δ(distinct(State))` (+1 on 0->positive, -1 on positive->0) into `outDelta`.
+func (ig *Integral1[N, K]) StepDistinct(delta const *ZSet1[N, K], outDelta *ZSet1[N, K]) {
+	outDelta.Reset()
+	for i := usize(0); i < delta.Count; i++ {
+		k := delta.Entries[i].Key
+		dw := delta.Entries[i].Weight
+		oldW := ig.State.Weight(k)
+		newW := oldW + dw
+		_ = ig.State.Add(k, dw)
+		if oldW <= 0 && newW > 0 {
+			_ = outDelta.Add(k, 1)
+		} else if oldW > 0 && newW <= 0 {
+			_ = outDelta.Add(k, -1)
+		}
+	}
+}
+
+type Integral2[N usize, A Equal, B Equal] struct {
+	State ZSet2[N, A, B]
+}
+
+func (ig *Integral2[N, A, B]) Reset() {
+	ig.State.Reset()
+}
+
+func (ig *Integral2[N, A, B]) Step(delta const *ZSet2[N, A, B]) {
+	_ = ig.State.AddSet(delta)
+}
+
+func (ig *Integral2[N, A, B]) StepDistinct(delta const *ZSet2[N, A, B], outDelta *ZSet2[N, A, B]) {
+	outDelta.Reset()
+	for i := usize(0); i < delta.Count; i++ {
+		a := delta.Entries[i].A
+		b := delta.Entries[i].B
+		dw := delta.Entries[i].Weight
+		oldW := ig.State.Weight(a, b)
+		newW := oldW + dw
+		_ = ig.State.Add(a, b, dw)
+		if oldW <= 0 && newW > 0 {
+			_ = outDelta.Add(a, b, 1)
+		} else if oldW > 0 && newW <= 0 {
+			_ = outDelta.Add(a, b, -1)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// DBSP Bilinear Incremental Joins: Δ(A ⋈ B) = ΔA⋈B_prev + A_prev⋈ΔB + ΔA⋈ΔB
+
+// IncJoin12 incrementally maintains `out(y) :- A(x), B(x, y)`.
+// Pass `prevA` and `prevB` BEFORE applying `deltaA` and `deltaB`.
+func IncJoin12[NA usize, NDA usize, NB usize, NDB usize, NO usize, X Equal, Y Equal](
+	prevA const *ZSet1[NA, X],
+	deltaA const *ZSet1[NDA, X],
+	prevB const *ZSet2[NB, X, Y],
+	deltaB const *ZSet2[NDB, X, Y],
+	outDelta *ZSet1[NO, Y],
+) {
+	outDelta.Reset()
+	// 1. ΔA ⋈ B_prev
+	for i := usize(0); i < deltaA.Count; i++ {
+		ea := deltaA.Entries[i]
+		for j := usize(0); j < prevB.Count; j++ {
+			eb := prevB.Entries[j]
+			if ea.Key == eb.A {
+				_ = outDelta.Add(eb.B, ea.Weight*eb.Weight)
+			}
+		}
+	}
+	// 2. A_prev ⋈ ΔB
+	for i := usize(0); i < prevA.Count; i++ {
+		ea := prevA.Entries[i]
+		for j := usize(0); j < deltaB.Count; j++ {
+			eb := deltaB.Entries[j]
+			if ea.Key == eb.A {
+				_ = outDelta.Add(eb.B, ea.Weight*eb.Weight)
+			}
+		}
+	}
+	// 3. ΔA ⋈ ΔB
+	for i := usize(0); i < deltaA.Count; i++ {
+		ea := deltaA.Entries[i]
+		for j := usize(0); j < deltaB.Count; j++ {
+			eb := deltaB.Entries[j]
+			if ea.Key == eb.A {
+				_ = outDelta.Add(eb.B, ea.Weight*eb.Weight)
+			}
+		}
+	}
+}
+
+// IncJoin22 incrementally maintains `out(a, c) :- A(a, b), B(b, c)`.
+func IncJoin22[NA usize, NDA usize, NB usize, NDB usize, NO usize, A Equal, B Equal, C Equal](
+	prevA const *ZSet2[NA, A, B],
+	deltaA const *ZSet2[NDA, A, B],
+	prevB const *ZSet2[NB, B, C],
+	deltaB const *ZSet2[NDB, B, C],
+	outDelta *ZSet2[NO, A, C],
+) {
+	outDelta.Reset()
+	for i := usize(0); i < deltaA.Count; i++ {
+		ea := deltaA.Entries[i]
+		for j := usize(0); j < prevB.Count; j++ {
+			eb := prevB.Entries[j]
+			if ea.B == eb.A {
+				_ = outDelta.Add(ea.A, eb.B, ea.Weight*eb.Weight)
+			}
+		}
+	}
+	for i := usize(0); i < prevA.Count; i++ {
+		ea := prevA.Entries[i]
+		for j := usize(0); j < deltaB.Count; j++ {
+			eb := deltaB.Entries[j]
+			if ea.B == eb.A {
+				_ = outDelta.Add(ea.A, eb.B, ea.Weight*eb.Weight)
+			}
+		}
+	}
+	for i := usize(0); i < deltaA.Count; i++ {
+		ea := deltaA.Entries[i]
+		for j := usize(0); j < deltaB.Count; j++ {
+			eb := deltaB.Entries[j]
+			if ea.B == eb.A {
+				_ = outDelta.Add(ea.A, eb.B, ea.Weight*eb.Weight)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// DBSP Incremental Stratified Negation: out(x) :- A(x), !B(x)
+
+type IncAntiJoin1[N usize, K Equal] struct {
+	A Integral1[N, K]
+	B Integral1[N, K]
+}
+
+func (aj *IncAntiJoin1[N, K]) Reset() {
+	aj.A.Reset()
+	aj.B.Reset()
+}
+
+// Step updates both A and B with deltas and emits the exact set-semantics delta
+// of `out(x) :- A(x), !B(x)` (+1 when x enters A\B, -1 when x leaves A\B).
+func (aj *IncAntiJoin1[N, K]) Step(
+	deltaA const *ZSet1[N, K],
+	deltaB const *ZSet1[N, K],
+	outDelta *ZSet1[N, K],
+) {
+	outDelta.Reset()
+	// Collect candidate keys touched by either deltaA or deltaB
+	var touched ZSet1[N, K]
+	touched.Reset()
+	for i := usize(0); i < deltaA.Count; i++ {
+		_ = touched.Add(deltaA.Entries[i].Key, 1)
+	}
+	for i := usize(0); i < deltaB.Count; i++ {
+		if !touched.Has(deltaB.Entries[i].Key) {
+			_ = touched.Add(deltaB.Entries[i].Key, 1)
+		}
+	}
+	// Snapshot prior membership, apply deltas, emit exact +/-1 diff
+	for i := usize(0); i < touched.Count; i++ {
+		k := touched.Entries[i].Key
+		wasIn := aj.A.State.Has(k) && !aj.B.State.Has(k)
+		_ = aj.A.State.Add(k, deltaA.Weight(k))
+		_ = aj.B.State.Add(k, deltaB.Weight(k))
+		nowIn := aj.A.State.Has(k) && !aj.B.State.Has(k)
+		if !wasIn && nowIn {
+			_ = outDelta.Add(k, 1)
+		} else if wasIn && !nowIn {
+			_ = outDelta.Add(k, -1)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// DBSP Event-Time Sliding Window (emits automatic -1 retractions on expiration)
+
+type WindowEv2[A Equal, B Equal] struct {
+	TsMs   u64
+	A      A
+	B      B
+	Active bool
+}
+
+type SlidingWindow2[MaxEvs usize, A Equal, B Equal] struct {
+	Evs       [MaxEvs]WindowEv2[A, B]
+	Count     usize
+	Watermark u64
+	Overflow  bool
+}
+
+func (w *SlidingWindow2[MaxEvs, A, B]) Reset() {
+	w.Count = 0
+	w.Watermark = 0
+	w.Overflow = false
+}
+
+// Insert records an event at `tsMs` and appends `(a, b, +1)` to `deltaOut`.
+func (w *SlidingWindow2[MaxEvs, A, B]) Insert(tsMs u64, a A, b B, deltaOut *ZSet2[MaxEvs, A, B]) bool {
+	if w.Count >= MaxEvs {
+		w.Overflow = true
+		return false
+	}
+	w.Evs[w.Count] = WindowEv2[A, B]{TsMs: tsMs, A: a, B: b, Active: true}
+	w.Count++
+	if tsMs > w.Watermark {
+		w.Watermark = tsMs
+	}
+	_ = deltaOut.Add(a, b, 1)
+	return true
+}
+
+// AdvanceWatermark expires all events with `tsMs + windowMs <= nowMs`,
+// emitting exact `(a, b, -1)` retractions into `deltaOut` and compacting the buffer.
+func (w *SlidingWindow2[MaxEvs, A, B]) AdvanceWatermark(nowMs u64, windowMs u64, deltaOut *ZSet2[MaxEvs, A, B]) usize {
+	if nowMs > w.Watermark {
+		w.Watermark = nowMs
+	}
+	var expired usize = 0
+	keep := usize(0)
+	for i := usize(0); i < w.Count; i++ {
+		ev := w.Evs[i]
+		if ev.TsMs+windowMs <= w.Watermark {
+			_ = deltaOut.Add(ev.A, ev.B, -1)
+			expired++
+		} else {
+			w.Evs[keep] = ev
+			keep++
+		}
+	}
+	w.Count = keep
+	return expired
+}
+
+// ---------------------------------------------------------------------------
+// DBSP Incremental Recursive Reachability (under BOTH +1 and -1 deltas!)
+//
+// Maintains:
+//   reach(X) :- seed(X)
+//   reach(Y) :- reach(X), edge(X, Y)
+// emitting exact `Δreach` (+1 newly reachable, -1 no longer reachable when a
+// seed is removed or a windowed edge expires!).
+
+type IncReach[NV usize, NE usize, T Equal] struct {
+	Seeds  Integral1[NV, T]
+	Edges  Integral2[NE, T, T]
+	Output ZSet1[NV, T] // current exact set of reachable nodes (weight 1)
+}
+
+func (ir *IncReach[NV, NE, T]) Reset() {
+	ir.Seeds.Reset()
+	ir.Edges.Reset()
+	ir.Output.Reset()
+}
+
+// Step applies `deltaSeeds` and `deltaEdges` (+1/-1) and emits the exact
+// incremental `outDelta` (+1/-1) of `reach(X)`.
+func (ir *IncReach[NV, NE, T]) Step(
+	deltaSeeds const *ZSet1[NV, T],
+	deltaEdges const *ZSet2[NE, T, T],
+	outDelta *ZSet1[NV, T],
+) {
+	outDelta.Reset()
+	if deltaSeeds.Count == 0 && deltaEdges.Count == 0 {
+		return
+	}
+	ir.Seeds.Step(deltaSeeds)
+	ir.Edges.Step(deltaEdges)
+
+	// Recompute exact least fixed point over current positive Seeds & Edges
+	// (bounded by NV iterations — 100% Layer-2 Total!), then differentiate against ir.Output.
+	var nextReach ZSet1[NV, T]
+	nextReach.Reset()
+	for i := usize(0); i < ir.Seeds.State.Count; i++ {
+		if ir.Seeds.State.Entries[i].Weight > 0 {
+			_ = nextReach.Add(ir.Seeds.State.Entries[i].Key, 1)
+		}
+	}
+	for iter := usize(0); iter < NV; iter++ {
+		changed := false
+		for ei := usize(0); ei < ir.Edges.State.Count; ei++ {
+			e := ir.Edges.State.Entries[ei]
+			if e.Weight > 0 && nextReach.Has(e.A) && !nextReach.Has(e.B) {
+				if nextReach.Add(e.B, 1) {
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// Exact diff: outDelta = nextReach - ir.Output
+	for i := usize(0); i < nextReach.Count; i++ {
+		k := nextReach.Entries[i].Key
+		if !ir.Output.Has(k) {
+			_ = outDelta.Add(k, 1)
+		}
+	}
+	for i := usize(0); i < ir.Output.Count; i++ {
+		k := ir.Output.Entries[i].Key
+		if !nextReach.Has(k) {
+			_ = outDelta.Add(k, -1)
+		}
+	}
+	ir.Output = nextReach
+}
