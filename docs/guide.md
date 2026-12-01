@@ -127,8 +127,7 @@ Builtins `cstr(s string) u64`, `ptrAddr(p *T) u64`, and `slicePtr(s []T) u64` pa
 | `std/time` | Zero-GC UTC calendar (`Clock.UnixNs()`, `DateTime`, RFC 3339 format/parse, RFC 7231 HTTP-date) |
 | `std/flag` | Go-style zero-GC CLI flag parser over `Env` (`Bool`, `Uint`, `Int`, `String`, `--`, positional args, `WriteUsage`) |
 | `std/rand` | Layer-2 total PRNG (`Xorshift64*`, `Intn`, Fisher-Yates `Shuffle`) |
-| `std/sql` | Driver-agnostic zero-GC SQL core (`Param` enum, zero-copy `Row`, `RowBuf`, `Result`, `DBError` SQLSTATE) |
-| `std/pg` | Pure-FinCore PostgreSQL v3.0 wire-protocol driver (`SCRAM-SHA-256`/MD5/cleartext/trust, pipelined Extended Query, scoped `Open` & `WithTx`) |
+| `std/sql` | Driver-agnostic zero-GC SQL core (`Param` enum, zero-copy `Row`, `RowBuf`, `Result`, `DBError` SQLSTATE; pair with [`github.com/fincore-lang/pg`](https://github.com/fincore-lang/pg)) |
 | `std/encoding/hex` | Zero-alloc hexadecimal `Encode` / `Decode` (`EncodedLen`, `DecodedLen`) |
 | `std/encoding/base64` | Zero-alloc RFC 4648 base64 `Encode` / `Decode` (`EncodedLen`, `DecodedLen`) |
 | `std/crypto/sha256` | Layer-2 total FIPS 180-4 SHA-256 (`Sum256` one-shot + streaming `Hasher`) |
