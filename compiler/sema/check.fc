@@ -1,4 +1,4 @@
-package sema with FS, Env
+package sema with FS, Env, Globals
 
 import (
 	"finc/pool"
@@ -96,6 +96,8 @@ var parCallCount u32
 
 // Unused `with Div` (E5005) & unused private function (E2016) trackers.
 var symUsedDiv [types.MaxSyms]bool
+var symUsesGlobals [types.MaxSyms]bool
+var symDirectGlobals [types.MaxSyms]bool
 var symFnRef [types.MaxSyms]bool
 var symFnTakenAsVal [types.MaxSyms]bool
 var unusedCapSyms [128]u32
@@ -288,6 +290,8 @@ func CheckProgram() decreases(MaxCheckDepth - checkRecDepth) {
 	for si := u32(0); si < _lim_si; si++ {
 		symParObserves[si] = false
 		symUsedDiv[si] = false
+		symUsesGlobals[si] = false
+		symDirectGlobals[si] = false
 		symFnTakenAsVal[si] = false
 		cgDupHead[si] = 0
 	}
@@ -317,7 +321,9 @@ func CheckProgram() decreases(MaxCheckDepth - checkRecDepth) {
 			fn := syntax.Nodes[pool.Files[fid].AstNode]
 			for di := u32(0); di < fn.E; di++ {
 				dn := syntax.ListPool[fn.D+di]
-				if syntax.Nodes[dn].Kind == syntax.NKFuncDecl {
+				if syntax.Nodes[dn].Kind == syntax.NKVarDecl {
+					checkPkgVarCeiling(pid, dn, true)
+				} else if syntax.Nodes[dn].Kind == syntax.NKFuncDecl {
 					if (syntax.Nodes[dn].Flags & 1) != 0 {
 						sym := types.NodeSym[dn]
 						sigTy := types.Syms[sym].TypeID
@@ -335,6 +341,8 @@ func CheckProgram() decreases(MaxCheckDepth - checkRecDepth) {
 	checkTotalityCallGraph()
 	// Check transitive non-observable nondeterminism in deterministic ParScope tasks (E3012)
 	checkParDeterminismCallGraph()
+	// Propagate and enforce direct/transitive mutable global state access (E5004/E5005)
+	checkGlobalsCallGraph(true)
 	// Check unused explicit `with Div` (E5005) & unused private functions (E2016) when type-check is otherwise clean
 	if pool.DiagCount == 0 {
 		checkUnusedDivAndPrivateFns()
@@ -438,24 +446,18 @@ func pkgAllowListHas(fid u32, name const []byte) bool {
 	return false
 }
 
-// checkPkgCeiling enforces language-level package capability ceilings:
-//   - `package foo pure`          (no Div/driver, no Unsafe, no OS caps, no effects)
-//   - `package foo with C1, C2`   (only listed capabilities/effects permitted)
-func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
-	d := syntax.Nodes[dn]
-	if d.FileID >= pool.FileCount || d.FileID >= pool.MaxFiles {
-		return
+func findPkgCeiling(pkgID u32, fileID u32) (u32, u8) {
+	if fileID >= pool.FileCount || fileID >= pool.MaxFiles {
+		return 0, 0
 	}
-	// Do not restrict synthetic test harness / *_test.fc files when package declares a ceiling.
-	fp := pool.StrSlice(pool.Files[d.FileID].PathID)
+	fp := pool.StrSlice(pool.Files[fileID].PathID)
 	if isTestSourceName(bytesToStr(fp)) || pool.SliceEq(fp, strBytes("_finc_testmain.fc")) {
-		if syntax.FilePkgCeilMode[d.FileID] == 0 {
-			return
+		if syntax.FilePkgCeilMode[fileID] == 0 {
+			return 0, 0
 		}
 	}
-	// Find active ceiling: prefer file's own ceiling, else any ceiling declared in the same package.
-	var ceilFid u32 = d.FileID
-	mode := syntax.FilePkgCeilMode[d.FileID]
+	var ceilFid u32 = fileID
+	mode := syntax.FilePkgCeilMode[fileID]
 	if mode == 0 && pkgID < types.PkgCount {
 		p := types.Pkgs[pkgID]
 		for fi := u32(0); fi < p.FileCount; fi++ {
@@ -467,6 +469,95 @@ func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
 			}
 		}
 	}
+	return ceilFid, mode
+}
+
+func checkPkgVarCeiling(pkgID u32, dn u32, enforce bool) {
+	d := syntax.Nodes[dn]
+	recordPkgCapUsed(pkgID, "Globals")
+	if !enforce {
+		return
+	}
+	ceilFid, mode := findPkgCeiling(pkgID, d.FileID)
+	if mode == 1 {
+		pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "package-level mutable 'var' is forbidden in 'pure' package")
+	} else if mode == 2 && !pkgAllowListHas(ceilFid, strView("Globals")) {
+		pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "package-level mutable 'var' requires 'Globals' in package capability ceiling")
+	}
+}
+
+func checkGlobalsCallGraph(enforce bool) {
+	// Transitive closure over the call graph: if callee accesses mutable globals, caller does too.
+	for pass := u32(0); pass < 256; pass++ {
+		changed := false
+		for e := u32(0); e < cgCount; e++ {
+			u := cgCaller[e]
+			v := cgCallee[e]
+			if u < types.MaxSyms && v < types.MaxSyms && symUsesGlobals[v] && !symUsesGlobals[u] {
+				symUsesGlobals[u] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	poc := types.PkgOrderCount
+	for i := u32(0); i < poc; i++ {
+		pid := types.PkgOrder[i]
+		p := types.Pkgs[pid]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			fid := types.PkgFiles[p.FileStart+fi]
+			if fid >= pool.FileCount || fid >= pool.MaxFiles {
+				continue
+			}
+			fnode := pool.Files[fid].AstNode
+			if fnode == 0 || syntax.Nodes[fnode].Kind != syntax.NKFile {
+				continue
+			}
+			fn := syntax.Nodes[fnode]
+			for di := u32(0); di < fn.E; di++ {
+				dn := syntax.ListPool[fn.D+di]
+				if dn == 0 || syntax.Nodes[dn].Kind != syntax.NKFuncDecl {
+					continue
+				}
+				d := syntax.Nodes[dn]
+				if (d.Flags & 1) != 0 {
+					continue
+				}
+				sym := types.NodeSym[dn]
+				if sym == 0 || sym >= types.MaxSyms || !symUsesGlobals[sym] {
+					continue
+				}
+				recordPkgCapUsed(pid, "Globals")
+				if !enforce {
+					continue
+				}
+				ceilFid, mode := findPkgCeiling(pid, d.FileID)
+				if mode == 1 {
+					if symDirectGlobals[sym] {
+						pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "accessing mutable global variable is forbidden in 'pure' package")
+					} else {
+						pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "calling function that accesses mutable global state is forbidden in 'pure' package")
+					}
+				} else if mode == 2 && !pkgAllowListHas(ceilFid, strView("Globals")) {
+					if symDirectGlobals[sym] {
+						pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "accessing mutable global variable requires 'Globals' in package capability ceiling")
+					} else {
+						pool.AddDiagStr(pool.E5004, d.FileID, d.Off, "calling function that accesses mutable global state requires 'Globals' in package capability ceiling")
+					}
+				}
+			}
+		}
+	}
+}
+
+// checkPkgCeiling enforces language-level package capability ceilings:
+//   - `package foo pure`          (no Div/driver, no Unsafe, no Globals, no OS caps, no effects)
+//   - `package foo with C1, C2`   (only listed capabilities/effects permitted)
+func checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
+	d := syntax.Nodes[dn]
+	ceilFid, mode := findPkgCeiling(pkgID, d.FileID)
 	if mode == 0 {
 		return
 	}
@@ -1720,6 +1811,10 @@ func (c *Checker) checkIdent(en u32) u32 decreases(MaxCheckDepth - checkRecDepth
 		return s.TypeID
 	}
 	if s.Kind == types.SymVar {
+		if c.fnSym != 0 && c.fnSym < types.MaxSyms {
+			symUsesGlobals[c.fnSym] = true
+			symDirectGlobals[c.fnSym] = true
+		}
 		types.NodeFlags[en] |= types.NFAddressable
 		return s.TypeID
 	}
@@ -1974,6 +2069,10 @@ func (c *Checker) checkSelector(en u32, hint u32) u32 decreases(MaxCheckDepth - 
 					return s.TypeID
 				}
 				if s.Kind == types.SymVar {
+					if c.fnSym != 0 && c.fnSym < types.MaxSyms {
+						symUsesGlobals[c.fnSym] = true
+						symDirectGlobals[c.fnSym] = true
+					}
 					types.NodeFlags[en] |= types.NFAddressable
 					return s.TypeID
 				}
