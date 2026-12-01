@@ -1,5 +1,6 @@
 // Compile-time monomorphized struct JSON Marshal/Unmarshal (`json.MarshalStruct`,
-// `json.UnmarshalStruct`) powered by Go-style `json:"name,omitempty"` struct tags.
+// `json.UnmarshalStruct`, `json.UnmarshalTaggedStruct`) powered by Go-style
+// `json:"name,omitempty"` struct tags.
 // 100% safe (zero unsafe), zero heap allocations, Layer-2 provably total.
 package json
 
@@ -35,7 +36,7 @@ func copyKey(dst []byte, src const []byte) usize {
 	return n
 }
 
-func resolveJSONKey[T any](p const *T, idx usize, dst []byte) (usize, bool, bool) {
+func resolveJSONKey[T any](p const *T, idx usize, dst []byte, taggedOnly bool) (usize, bool, bool) {
 	if tagVal, hasTag := core.TagGet(fieldTag(p, idx), "json"); hasTag {
 		namePart, oe, skip := parseJSONTag(tagVal)
 		if skip {
@@ -46,17 +47,22 @@ func resolveJSONKey[T any](p const *T, idx usize, dst []byte) (usize, bool, bool
 		}
 		return copyKey(dst, strView(fieldName(p, idx))), oe, false
 	}
+	if taggedOnly {
+		return 0, false, true
+	}
 	return copyKey(dst, strView(fieldName(p, idx))), false, false
 }
 
 // MarshalStruct encodes any struct `*T` into `b` using `json:"name,omitempty"` tags.
+// Supports bool, signed/unsigned ints, f32/f64, string/[]byte/[N]byte, and fixed arrays
+// of scalars or fixed-byte strings (`[N][M]byte`, `[N]string`).
 func MarshalStruct[T any, N usize](b *Builder[N], v const *T) {
 	b.BeginObject()
 	nf := fieldCount(v)
-	var strTmp [512]byte
+	var strTmp [4096]byte
 	var keyBuf [128]byte
 	for i := usize(0); i < nf; i++ {
-		kn, omitEmpty, skip := resolveJSONKey[T](v, i, keyBuf[:])
+		kn, omitEmpty, skip := resolveJSONKey[T](v, i, keyBuf[:], false)
 		if skip {
 			continue
 		}
@@ -80,6 +86,12 @@ func MarshalStruct[T any, N usize](b *Builder[N], v const *T) {
 				continue
 			}
 			b.FieldUint(keyStr, uv)
+		} else if core.IsFloatKind(k) {
+			fv := fieldGetF64(v, i)
+			if omitEmpty && fv == f64(0) {
+				continue
+			}
+			b.FieldFloat(keyStr, fv)
 		} else if core.IsBytesKind(k) {
 			sn := fieldReadBytes(v, i, strTmp[:])
 			if omitEmpty && sn == 0 {
@@ -97,6 +109,11 @@ func MarshalStruct[T any, N usize](b *Builder[N], v const *T) {
 					b.ElemInt(i64(fieldGetElemU64(v, i, j)))
 				} else if core.IsUnsignedKind(ek) {
 					b.ElemUint(fieldGetElemU64(v, i, j))
+				} else if core.IsFloatKind(ek) {
+					b.ElemFloat(fieldGetElemF64(v, i, j))
+				} else if core.IsBytesKind(ek) {
+					en := fieldReadElemBytes(v, i, j, strTmp[:])
+					b.ElemBytes(strTmp[:en])
 				}
 			}
 			b.EndArray()
@@ -105,15 +122,93 @@ func MarshalStruct[T any, N usize](b *Builder[N], v const *T) {
 	b.EndObject()
 }
 
-// UnmarshalStruct decodes a JSON object into `*T` using `json:"name"` tags.
-// Fixed `[N]byte` fields receive unescaped copies; `string`/`const []byte` fields receive
-// zero-copy slices when no escapes are present.
-func UnmarshalStruct[T any](doc const []byte, dst *T) error {
+func unmarshalArrayField[T any](raw const []byte, dst *T, fidx usize, unescBuf []byte) error {
+	n := len(raw)
+	if n < 2 || raw[0] != '[' || raw[n-1] != ']' {
+		return ErrParse
+	}
+	ek := fieldElemKind(dst, fidx)
+	al := fieldLen(dst, fidx)
+	elemCap := fieldElemLen(dst, fidx)
+	pos := usize(1)
+	end := n - 1
+	elemIdx := usize(0)
+	for step := usize(0); step < n; step++ {
+		pos = skipWS(raw[:end], pos)
+		if pos >= end {
+			break
+		}
+		vs, ve, vnxt, ok := scanValue(raw[:end], pos)
+		if !ok {
+			return ErrParse
+		}
+		if elemIdx >= al {
+			return ErrParse
+		}
+		ev := raw[vs:ve]
+		if ek == core.KindBool {
+			if strings.EqualStr(ev, "true") {
+				fieldSetElemU64(dst, fidx, elemIdx, 1)
+			} else if strings.EqualStr(ev, "false") {
+				fieldSetElemU64(dst, fidx, elemIdx, 0)
+			} else {
+				return ErrParse
+			}
+		} else if core.IsSignedKind(ek) {
+			iv, iok := strings.ParseInt(ev)
+			if !iok {
+				return ErrParse
+			}
+			fieldSetElemU64(dst, fidx, elemIdx, u64(iv))
+		} else if core.IsUnsignedKind(ek) {
+			uv, uok := strings.ParseUint(ev)
+			if !uok {
+				return ErrParse
+			}
+			fieldSetElemU64(dst, fidx, elemIdx, uv)
+		} else if core.IsFloatKind(ek) {
+			fv, fok := strings.ParseFloat(ev)
+			if !fok {
+				return ErrParse
+			}
+			fieldSetElemF64(dst, fidx, elemIdx, fv)
+		} else if core.IsBytesKind(ek) {
+			if len(ev) < 2 || ev[0] != '"' || ev[len(ev)-1] != '"' {
+				return ErrParse
+			}
+			inner := ev[1 : len(ev)-1]
+			if ek == core.KindByteArray {
+				un, uok := UnescapeIntoChecked(unescBuf, inner)
+				if !uok || un > elemCap {
+					return ErrParse
+				}
+				fieldWriteElemBytes(dst, fidx, elemIdx, unescBuf[:un])
+			} else {
+				if _, hasEsc := strings.IndexByte(inner, '\\'); hasEsc {
+					return ErrParse
+				}
+				fieldWriteElemBytes(dst, fidx, elemIdx, inner)
+			}
+		}
+		elemIdx++
+		pos = skipWS(raw[:end], vnxt)
+		if pos < end {
+			if raw[pos] == ',' {
+				pos++
+			} else {
+				return ErrParse
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalStructImpl[T any](doc const []byte, dst *T, taggedOnly bool) error {
 	nf := fieldCount(dst)
-	var unescBuf [512]byte
+	var unescBuf [4096]byte
 	var keyBuf [128]byte
 	for i := usize(0); i < nf; i++ {
-		kn, _, skip := resolveJSONKey[T](dst, i, keyBuf[:])
+		kn, _, skip := resolveJSONKey[T](dst, i, keyBuf[:], taggedOnly)
 		if skip {
 			continue
 		}
@@ -131,16 +226,47 @@ func UnmarshalStruct[T any](doc const []byte, dst *T) error {
 			if uv, ok := GetUint(doc, keyStr); ok {
 				fieldSetU64(dst, i, uv)
 			}
+		} else if core.IsFloatKind(k) {
+			if fv, ok := GetFloat(doc, keyStr); ok {
+				fieldSetF64(dst, i, fv)
+			}
 		} else if core.IsBytesKind(k) {
 			if rawS, ok := GetString(doc, keyStr); ok {
 				if k == core.KindByteArray {
-					un := UnescapeInto(unescBuf[:], rawS)
+					un, uok := UnescapeIntoChecked(unescBuf[:], rawS)
+					if !uok || un > fieldLen(dst, i) {
+						return ErrParse
+					}
 					fieldWriteBytes(dst, i, unescBuf[:un])
 				} else {
+					if _, hasEsc := strings.IndexByte(rawS, '\\'); hasEsc {
+						return ErrParse
+					}
 					fieldWriteBytes(dst, i, rawS)
+				}
+			}
+		} else if k == core.KindArray {
+			if rawA, ok := GetRaw(doc, keyStr); ok {
+				if err := unmarshalArrayField[T](rawA, dst, i, unescBuf[:]); err != nil {
+					return err
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// UnmarshalStruct decodes a JSON object into `*T` using `json:"name"` tags (falling
+// back to the Go/FinCore field name when untagged). Fixed `[N]byte` fields receive
+// unescaped copies with overflow checks; `string`/`const []byte` fields receive
+// zero-copy views (returning ErrParse if the JSON string contains escapes).
+func UnmarshalStruct[T any](doc const []byte, dst *T) error {
+	return unmarshalStructImpl[T](doc, dst, false)
+}
+
+// UnmarshalTaggedStruct decodes a JSON object into `*T`, touching ONLY fields that
+// carry an explicit non-`-` `json:"..."` struct tag. Used by `http.BindRequest` so
+// JSON bodies can never overwrite `path:"..."`, `query:"..."`, or `header:"..."` fields.
+func UnmarshalTaggedStruct[T any](doc const []byte, dst *T) error {
+	return unmarshalStructImpl[T](doc, dst, true)
 }

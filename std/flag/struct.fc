@@ -3,11 +3,15 @@
 //
 // Define flags as a plain FinCore struct with `flag:"long,short"` and `usage:"..."` tags:
 //   type BuildOpts struct {
-//       Out    [256]byte `flag:"out,o" usage:"output binary path"`
-//       Debug  bool      `flag:"g" usage:"emit debug info"`
-//       Fuel   u64       `flag:"comptime-fuel" usage:"comptime fuel budget"`
+//       Out      [256]byte     `flag:"out,o" usage:"output binary path"`
+//       Debug    bool          `flag:"g" usage:"emit debug info"`
+//       Fuel     u64           `flag:"comptime-fuel" usage:"comptime fuel budget"`
+//       LinkLibs [32][64]byte  `flag:"l" usage:"link native library (-l<lib>)"`
+//       Defines  [64][256]byte `flag:"define,D" usage:"override const (KEY=VAL)"`
 //   }
 //
+// Fixed-array fields (`[N][M]byte`, `[N]u64`, `[N]i64`, `[N]f64`, `[N]bool`) automatically
+// act as repeatable flags, appending each occurrence in order.
 // Zero reflection metadata bloat, zero heap allocations, 100% Layer-2 total.
 package flag
 
@@ -17,11 +21,10 @@ import (
 )
 
 const (
-	MaxMultiItems usize = 64
-	MaxMultiLen   usize = 256
+	MaxStructFields usize = 64
 )
 
-// ParseResult holds positional args, post-`--` args, repeated `-l`/`-D` values, and `--help` state.
+// ParseResult holds positional args, post-`--` args, per-field repeat counts, and `--help` state.
 type ParseResult struct {
 	Pos          [MaxPositional]posArg
 	NumPos       usize
@@ -30,16 +33,7 @@ type ParseResult struct {
 	HelpWanted   bool
 	UnknownArg   [MaxStrValLen]byte
 	UnknownLen   usize
-
-	// Built-in repeated collectors for compiler/tool flags (`-l<lib>`, `--define=K=V` / `-DK=V`)
-	LinkLibs     [32][64]byte
-	LinkLibLens  [32]usize
-	NumLinkLibs  usize
-	Defines      [MaxMultiItems][MaxMultiLen]byte
-	DefineLens   [MaxMultiItems]usize
-	NumDefines   usize
-	AllowLinks   bool
-	AllowDefines bool
+	FieldCounts  [MaxStructFields]usize
 }
 
 func (r const *ParseResult) PosBytes(i usize) const []byte {
@@ -56,18 +50,11 @@ func (r const *ParseResult) AfterDashBytes(i usize) const []byte {
 	return r.AfterDash[i].buf[:r.AfterDash[i].len]
 }
 
-func (r const *ParseResult) LinkLibBytes(i usize) const []byte {
-	if i >= r.NumLinkLibs {
-		return r.LinkLibs[0][:0]
+func (r const *ParseResult) FieldCount(fieldIdx usize) usize {
+	if fieldIdx >= MaxStructFields {
+		return 0
 	}
-	return r.LinkLibs[i][:r.LinkLibLens[i]]
-}
-
-func (r const *ParseResult) DefineBytes(i usize) const []byte {
-	if i >= r.NumDefines {
-		return r.Defines[0][:0]
-	}
-	return r.Defines[i][:r.DefineLens[i]]
+	return r.FieldCounts[fieldIdx]
 }
 
 func (r *ParseResult) addPos(a const []byte) {
@@ -81,34 +68,6 @@ func (r *ParseResult) addAfterDash(a const []byte) {
 	if r.NumAfterDash < MaxPositional {
 		r.AfterDash[r.NumAfterDash].len = copyToBuf(r.AfterDash[r.NumAfterDash].buf[:], a)
 		r.NumAfterDash++
-	}
-}
-
-func (r *ParseResult) addLinkLib(lib const []byte) {
-	if r.NumLinkLibs < 32 && len(lib) > 0 {
-		n := len(lib)
-		if n > 64 {
-			n = 64
-		}
-		for i := usize(0); i < n; i++ {
-			r.LinkLibs[r.NumLinkLibs][i] = lib[i]
-		}
-		r.LinkLibLens[r.NumLinkLibs] = n
-		r.NumLinkLibs++
-	}
-}
-
-func (r *ParseResult) addDefine(kv const []byte) {
-	if r.NumDefines < MaxMultiItems && len(kv) > 0 {
-		n := len(kv)
-		if n > MaxMultiLen {
-			n = MaxMultiLen
-		}
-		for i := usize(0); i < n; i++ {
-			r.Defines[r.NumDefines][i] = kv[i]
-		}
-		r.DefineLens[r.NumDefines] = n
-		r.NumDefines++
 	}
 }
 
@@ -151,7 +110,7 @@ func matchStructField[T any](opts const *T, isLong bool, name const []byte, shor
 	return 0, false
 }
 
-func assignStructField[T any](opts *T, idx usize, val const []byte) error {
+func assignStructField[T any](opts *T, idx usize, val const []byte, res *ParseResult) error {
 	k := fieldKind(opts, idx)
 	if k == core.KindBool {
 		if strings.EqualFoldStr(val, "true") || strings.EqualStr(val, "1") {
@@ -180,8 +139,65 @@ func assignStructField[T any](opts *T, idx usize, val const []byte) error {
 		fieldSetI64(opts, idx, v)
 		return nil
 	}
+	if core.IsFloatKind(k) {
+		v, ok := strings.ParseFloat(val)
+		if !ok {
+			return ErrParse
+		}
+		fieldSetF64(opts, idx, v)
+		return nil
+	}
 	if core.IsBytesKind(k) {
+		if k == core.KindByteArray && len(val) > fieldLen(opts, idx) {
+			return ErrParse
+		}
 		fieldWriteBytes(opts, idx, val)
+		return nil
+	}
+	if k == core.KindArray {
+		if idx >= MaxStructFields {
+			return ErrParse
+		}
+		slot := res.FieldCounts[idx]
+		if slot >= fieldLen(opts, idx) {
+			return ErrParse
+		}
+		ek := fieldElemKind(opts, idx)
+		if core.IsBytesKind(ek) {
+			if ek == core.KindByteArray && len(val) > fieldElemLen(opts, idx) {
+				return ErrParse
+			}
+			fieldWriteElemBytes(opts, idx, slot, val)
+		} else if core.IsUnsignedKind(ek) {
+			v, ok := strings.ParseUint(val)
+			if !ok {
+				return ErrParse
+			}
+			fieldSetElemU64(opts, idx, slot, v)
+		} else if core.IsSignedKind(ek) {
+			v, ok := strings.ParseInt(val)
+			if !ok {
+				return ErrParse
+			}
+			fieldSetElemU64(opts, idx, slot, u64(v))
+		} else if core.IsFloatKind(ek) {
+			v, ok := strings.ParseFloat(val)
+			if !ok {
+				return ErrParse
+			}
+			fieldSetElemF64(opts, idx, slot, v)
+		} else if ek == core.KindBool {
+			if strings.EqualFoldStr(val, "true") || strings.EqualStr(val, "1") {
+				fieldSetElemU64(opts, idx, slot, 1)
+			} else if strings.EqualFoldStr(val, "false") || strings.EqualStr(val, "0") {
+				fieldSetElemU64(opts, idx, slot, 0)
+			} else {
+				return ErrParse
+			}
+		} else {
+			return ErrParse
+		}
+		res.FieldCounts[idx] = slot + 1
 		return nil
 	}
 	return ErrParse
@@ -193,8 +209,9 @@ func ParseStruct[T any](opts *T, args const []string, res *ParseResult) error {
 	res.NumAfterDash = 0
 	res.HelpWanted = false
 	res.UnknownLen = 0
-	res.NumLinkLibs = 0
-	res.NumDefines = 0
+	for fi := usize(0); fi < MaxStructFields; fi++ {
+		res.FieldCounts[fi] = 0
+	}
 
 	afterDash := false
 	skipNext := false
@@ -223,31 +240,6 @@ func ParseStruct[T any](opts *T, args const []string, res *ParseResult) error {
 			continue
 		}
 
-		// Built-in repeated `-l<lib>` support when enabled
-		if res.AllowLinks && len(a) > 2 && a[0] == '-' && a[1] == 'l' {
-			res.addLinkLib(a[2:])
-			continue
-		}
-		// Built-in repeated `--define=K=V`, `--define K=V`, `-DK=V`, `-D K=V` support when enabled
-		if res.AllowDefines {
-			if len(a) > 9 && strings.EqualStr(a[:9], "--define=") {
-				res.addDefine(a[9:])
-				continue
-			}
-			if strings.EqualStr(a, "--define") || strings.EqualStr(a, "-D") {
-				if i+1 >= n {
-					return ErrParse
-				}
-				res.addDefine(strView(args[i+1]))
-				skipNext = true
-				continue
-			}
-			if len(a) > 2 && a[0] == '-' && a[1] == 'D' {
-				res.addDefine(a[2:])
-				continue
-			}
-		}
-
 		var fidx usize = 0
 		var found bool = false
 		var hasInline bool = false
@@ -273,12 +265,22 @@ func ParseStruct[T any](opts *T, args const []string, res *ParseResult) error {
 				if !found {
 					fidx, found = matchStructField[T](opts, true, rest[:eqPos], 0)
 				}
-				hasInline = true
-				inlineVal = rest[eqPos+1:]
+				if found {
+					hasInline = true
+					inlineVal = rest[eqPos+1:]
+				} else {
+					// Short flag with attached value containing `=` (e.g. `-DMode=fast`)
+					if sf, sok := matchStructField[T](opts, false, rest[:1], rest[0]); sok && fieldKind(opts, sf) != core.KindBool {
+						fidx = sf
+						found = true
+						hasInline = true
+						inlineVal = rest[1:]
+					}
+				}
 			} else {
 				fidx, found = matchStructField[T](opts, true, rest, 0)
 				if !found {
-					// Short flag with attached value (e.g. `-oout`)
+					// Short flag with attached value (e.g. `-oout`, `-lvulkan`)
 					if sf, sok := matchStructField[T](opts, false, rest[:1], rest[0]); sok && fieldKind(opts, sf) != core.KindBool {
 						fidx = sf
 						found = true
@@ -299,7 +301,7 @@ func ParseStruct[T any](opts *T, args const []string, res *ParseResult) error {
 			continue
 		}
 		if hasInline {
-			if err := assignStructField[T](opts, fidx, inlineVal); err != nil {
+			if err := assignStructField[T](opts, fidx, inlineVal, res); err != nil {
 				return err
 			}
 			continue
@@ -307,7 +309,7 @@ func ParseStruct[T any](opts *T, args const []string, res *ParseResult) error {
 		if i+1 >= n {
 			return ErrParse
 		}
-		if err := assignStructField[T](opts, fidx, strView(args[i+1])); err != nil {
+		if err := assignStructField[T](opts, fidx, strView(args[i+1]), res); err != nil {
 			return err
 		}
 		skipNext = true
@@ -322,8 +324,9 @@ func ParseEnv[T any](env Env, startArg usize, opts *T, res *ParseResult) error {
 		res.NumPos = 0
 		res.NumAfterDash = 0
 		res.HelpWanted = false
-		res.NumLinkLibs = 0
-		res.NumDefines = 0
+		for fi := usize(0); fi < MaxStructFields; fi++ {
+			res.FieldCounts[fi] = 0
+		}
 		return nil
 	}
 	var args [64]string
