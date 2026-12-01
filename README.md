@@ -22,8 +22,8 @@ Read the full language manifesto, mathematical foundations, and roadmap in [`VIS
 - **Zero External Toolchain (8 Targets Built-In):**
   - **Linux x86-64 ELF64** (static & zero-gcc dynamic linker + native DWARF v4 `-g` debug info)
   - **Windows x86-64 PE32+** (cross-compiled `.exe` directly from Linux, zero MinGW/MSVC, with 4 KiB guard-page stack probing)
-  - **RP2040 / ARM Cortex-M0+ Thumb-2** (native `.uf2` images + WCSE 264 KiB SRAM budget verifier)
-  - **AVR / ATmega32U4** (native Intel `.hex` + built-in `finc flash` AVR109 serial uploader)
+  - **RP2040 / ARM Cortex-M0+ Thumb-2** (native `.uf2` images + WCSE 264 KiB SRAM budget verifier; board drivers in [`fincore-lang/rp2040`](https://github.com/fincore-lang/rp2040))
+  - **AVR / ATmega32U4** (native Intel `.hex` codegen; board drivers in [`fincore-lang/avr`](https://github.com/fincore-lang/avr), standalone uploader in [`fincore-lang/flash`](https://github.com/fincore-lang/flash))
   - **WebAssembly 1.0 + WASI** (`.wasm`)
   - **GPU Shaders & WebGPU** (`--target=spirv` SPIR-V 1.3, `--target=wgsl`, `--target=web` self-contained WebGPU+WASM HTML5 bundle)
   - **Live Native CPU + GPU Hot-Reload** (`--hot-reload`, `--hot-patch`, `finc watch --live`)
