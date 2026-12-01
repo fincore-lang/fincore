@@ -1,0 +1,643 @@
+package codegen
+
+import (
+	"std/testing"
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"finc/sema"
+)
+
+// Minimal bit-accurate ATmega32U4 virtual machine for executing and verifying
+// compiled `AvrFlashBuf` images in-process with zero external dependencies.
+type AvrVM struct {
+	r    [32]u8
+	mem  [4096]u8 // 0x00..0x1F regs, 0x20..0xFF IO/SFR, 0x100..0xAFF SRAM
+	pc   u32      // word address (byte offset = pc * 2)
+	sp   u16
+	sreg u8 // bit0=C, bit1=Z, bit2=N, bit3=V, bit4=S
+}
+
+func (vm *AvrVM) readMem(addr u16) u8 {
+	if addr < 32 {
+		return vm.r[addr]
+	}
+	if addr == 0x5D {
+		return u8(vm.sp & 0xFF)
+	}
+	if addr == 0x5E {
+		return u8((vm.sp >> 8) & 0xFF)
+	}
+	if addr == 0x5F {
+		return vm.sreg
+	}
+	if usize(addr) < len(vm.mem) {
+		return vm.mem[addr]
+	}
+	return 0
+}
+
+func (vm *AvrVM) writeMem(addr u16, v u8) {
+	if addr < 32 {
+		vm.r[addr] = v
+		return
+	}
+	if addr == 0x5D {
+		vm.sp = (vm.sp & 0xFF00) | u16(v)
+		return
+	}
+	if addr == 0x5E {
+		vm.sp = (vm.sp & 0x00FF) | (u16(v) << 8)
+		return
+	}
+	if addr == 0x5F {
+		vm.sreg = v
+		return
+	}
+	if usize(addr) < len(vm.mem) {
+		vm.mem[addr] = v
+	}
+}
+
+func (vm *AvrVM) push(v u8) {
+	vm.writeMem(vm.sp, v)
+	vm.sp--
+}
+
+func (vm *AvrVM) pop() u8 {
+	vm.sp++
+	return vm.readMem(vm.sp)
+}
+
+func (vm *AvrVM) setFlag(bit u8, on bool) {
+	if on {
+		vm.sreg |= u8(1) << bit
+	} else {
+		vm.sreg &= ^(u8(1) << bit)
+	}
+}
+
+func (vm *AvrVM) getFlag(bit u8) bool {
+	return (vm.sreg & (u8(1) << bit)) != 0
+}
+
+func (vm *AvrVM) updateNZS(res u8, vFlag bool) {
+	n := (res & 0x80) != 0
+	vm.setFlag(AVRBitZ, res == 0)
+	vm.setFlag(AVRBitN, n)
+	vm.setFlag(AVRBitV, vFlag)
+	vm.setFlag(AVRBitS, n != vFlag)
+}
+
+func (vm *AvrVM) updateSubFlags(d u8, r u8, res u8, withCarry bool) {
+	d7 := (d & 0x80) != 0
+	r7 := (r & 0x80) != 0
+	res7 := (res & 0x80) != 0
+	c := (!d7 && r7) || (r7 && res7) || (res7 && !d7)
+	v := (d7 && !r7 && !res7) || (!d7 && r7 && res7)
+	vm.setFlag(AVRBitC, c)
+	if withCarry {
+		vm.setFlag(AVRBitZ, res == 0 && vm.getFlag(AVRBitZ))
+	} else {
+		vm.setFlag(AVRBitZ, res == 0)
+	}
+	vm.setFlag(AVRBitN, res7)
+	vm.setFlag(AVRBitV, v)
+	vm.setFlag(AVRBitS, res7 != v)
+}
+
+func (vm *AvrVM) updateAddFlags(d u8, r u8, res u8) {
+	d7 := (d & 0x80) != 0
+	r7 := (r & 0x80) != 0
+	res7 := (res & 0x80) != 0
+	c := (d7 && r7) || (r7 && !res7) || (!res7 && d7)
+	v := (d7 && r7 && !res7) || (!d7 && !r7 && res7)
+	vm.setFlag(AVRBitC, c)
+	vm.updateNZS(res, v)
+}
+
+func (vm *AvrVM) run(maxSteps u32) (bool, u16) {
+	vm.pc = 0
+	vm.sp = u16(AVRSramTop)
+	for step := u32(0); step < maxSteps; step++ {
+		boff := vm.pc * 2
+		if boff+2 > AvrPos {
+			return false, 0xFFFF
+		}
+		w := avrReadU16(boff)
+		vm.pc++
+
+		// Self-jump halt loop (`rjmp .-2` = 0xCFFF)
+		if w == 0xCFFF {
+			return true, 0
+		}
+		// Fixed 16-bit instructions
+		if w == 0x0000 || w == 0x95A8 { // NOP / WDR
+			continue
+		}
+		if w == 0x94F8 { // CLI
+			vm.setFlag(7, false)
+			continue
+		}
+		if w == 0x9478 { // SEI
+			vm.setFlag(7, true)
+			continue
+		}
+		if w == 0x9508 || w == 0x9518 { // RET / RETI
+			hi := u16(vm.pop())
+			lo := u16(vm.pop())
+			vm.pc = u32((hi << 8) | lo)
+			continue
+		}
+		if w == 0x9509 { // ICALL (Z = word address)
+			retPC := u16(vm.pc)
+			vm.push(u8(retPC & 0xFF))
+			vm.push(u8((retPC >> 8) & 0xFF))
+			vm.pc = u32(u16(vm.r[30]) | (u16(vm.r[31]) << 8))
+			continue
+		}
+
+		// 32-bit JMP (1001 010k kkkk 110k) and CALL (1001 010k kkkk 111k)
+		if (w&0xFE0E) == 0x940C || (w&0xFE0E) == 0x940E {
+			w2 := avrReadU16(vm.pc * 2)
+			vm.pc++
+			target := (u32((w>>4)&0x1F) << 17) | (u32(w&1) << 16) | u32(w2)
+			if (w & 0x0002) != 0 { // CALL
+				retPC := u16(vm.pc)
+				vm.push(u8(retPC & 0xFF))
+				vm.push(u8((retPC >> 8) & 0xFF))
+			}
+			vm.pc = target
+			continue
+		}
+		// 32-bit LDS / STS
+		if (w&0xFE0F) == 0x9000 || (w&0xFE0F) == 0x9200 {
+			addr := avrReadU16(vm.pc * 2)
+			vm.pc++
+			reg := u8((w >> 4) & 0x1F)
+			if (w & 0x0200) == 0 {
+				vm.r[reg] = vm.readMem(addr)
+			} else {
+				vm.writeMem(addr, vm.r[reg])
+			}
+			continue
+		}
+
+		top4 := w & 0xF000
+		if top4 == 0xC000 { // RJMP
+			rel := i32(w & 0x0FFF)
+			if (rel & 0x0800) != 0 {
+				rel -= 0x1000
+			}
+			vm.pc = u32(i32(vm.pc) + rel)
+			continue
+		}
+		if top4 == 0xE000 { // LDI Rd(16..31), K
+			d := u8(16 + ((w >> 4) & 0x0F))
+			k := u8(((w >> 4) & 0xF0) | (w & 0x0F))
+			vm.r[d] = k
+			continue
+		}
+		if top4 == 0x3000 || top4 == 0x4000 || top4 == 0x5000 || top4 == 0x7000 {
+			d := u8(16 + ((w >> 4) & 0x0F))
+			k := u8(((w >> 4) & 0xF0) | (w & 0x0F))
+			dv := vm.r[d]
+			if top4 == 0x3000 { // CPI
+				vm.updateSubFlags(dv, k, dv-k, false)
+			} else if top4 == 0x5000 { // SUBI
+				res := dv - k
+				vm.r[d] = res
+				vm.updateSubFlags(dv, k, res, false)
+			} else if top4 == 0x4000 { // SBCI
+				var cin u8 = 0
+				if vm.getFlag(AVRBitC) {
+					cin = 1
+				}
+				res := dv - k - cin
+				vm.r[d] = res
+				vm.updateSubFlags(dv, k, res, true)
+			} else { // ANDI
+				res := dv & k
+				vm.r[d] = res
+				vm.updateNZS(res, false)
+			}
+			continue
+		}
+		if (w & 0xF000) == 0xB000 { // IN / OUT
+			reg := u8((w >> 4) & 0x1F)
+			a := u16(((w >> 5) & 0x30) | (w & 0x0F))
+			if (w & 0x0800) == 0 {
+				vm.r[reg] = vm.readMem(0x20 + a)
+			} else {
+				vm.writeMem(0x20+a, vm.r[reg])
+			}
+			continue
+		}
+		if (w & 0xF800) == 0xF000 { // BRBS / BRBC
+			bit := u8(w & 0x07)
+			rel := i32((w >> 3) & 0x7F)
+			if (rel & 0x40) != 0 {
+				rel -= 0x80
+			}
+			isBC := (w & 0x0400) != 0
+			fl := vm.getFlag(bit)
+			if (!isBC && fl) || (isBC && !fl) {
+				vm.pc = u32(i32(vm.pc) + rel)
+			}
+			continue
+		}
+		if (w & 0xFF00) == 0x0100 { // MOVW
+			d := u8(((w >> 4) & 0x0F) * 2)
+			r := u8((w & 0x0F) * 2)
+			vm.r[d] = vm.r[r]
+			vm.r[d+1] = vm.r[r+1]
+			continue
+		}
+		if (w&0xFF00) == 0x9600 || (w&0xFF00) == 0x9700 { // ADIW / SBIW
+			pair := u8(24 + ((w >> 4) & 3)*2)
+			k := u16(((w >> 2) & 0x30) | (w & 0x0F))
+			val := u16(vm.r[pair]) | (u16(vm.r[pair+1]) << 8)
+			var res u16 = 0
+			if (w & 0x0100) == 0 {
+				res = val + k
+				vm.setFlag(AVRBitC, res < val)
+				vm.setFlag(AVRBitV, (val&0x8000) == 0 && (res&0x8000) != 0)
+			} else {
+				res = val - k
+				vm.setFlag(AVRBitC, res > val)
+				vm.setFlag(AVRBitV, (val&0x8000) != 0 && (res&0x8000) == 0)
+			}
+			vm.r[pair] = u8(res & 0xFF)
+			vm.r[pair+1] = u8((res >> 8) & 0xFF)
+			vm.setFlag(AVRBitZ, res == 0)
+			n := (res & 0x8000) != 0
+			vm.setFlag(AVRBitN, n)
+			vm.setFlag(AVRBitS, n != vm.getFlag(AVRBitV))
+			continue
+		}
+		// LDD / STD with Y or Z (10q0 qqsd dddd yqqq)
+		if (w & 0xD000) == 0x8000 {
+			q := u16(((w >> 8) & 0x20) | ((w >> 7) & 0x18) | (w & 0x07))
+			reg := u8((w >> 4) & 0x1F)
+			isStore := (w & 0x0200) != 0
+			isY := (w & 0x0008) != 0
+			var base u16 = 0
+			if isY {
+				base = u16(vm.r[28]) | (u16(vm.r[29]) << 8)
+			} else {
+				base = u16(vm.r[30]) | (u16(vm.r[31]) << 8)
+			}
+			if isStore {
+				vm.writeMem(base+q, vm.r[reg])
+			} else {
+				vm.r[reg] = vm.readMem(base + q)
+			}
+			continue
+		}
+		// PUSH / POP / LD Z+ / ST Z+ / ST X / ST X+
+		if (w & 0xFE0F) == 0x920F { // PUSH
+			vm.push(vm.r[(w>>4)&0x1F])
+			continue
+		}
+		if (w & 0xFE0F) == 0x900F { // POP
+			vm.r[(w>>4)&0x1F] = vm.pop()
+			continue
+		}
+		if (w & 0xFE0F) == 0x9001 { // LD Rd, Z+
+			z := u16(vm.r[30]) | (u16(vm.r[31]) << 8)
+			vm.r[(w>>4)&0x1F] = vm.readMem(z)
+			z++
+			vm.r[30] = u8(z & 0xFF)
+			vm.r[31] = u8((z >> 8) & 0xFF)
+			continue
+		}
+		if (w & 0xFE0F) == 0x9201 { // ST Z+, Rr
+			z := u16(vm.r[30]) | (u16(vm.r[31]) << 8)
+			vm.writeMem(z, vm.r[(w>>4)&0x1F])
+			z++
+			vm.r[30] = u8(z & 0xFF)
+			vm.r[31] = u8((z >> 8) & 0xFF)
+			continue
+		}
+		if (w&0xFE0F) == 0x920C || (w&0xFE0F) == 0x920D { // ST X / ST X+
+			x := u16(vm.r[26]) | (u16(vm.r[27]) << 8)
+			vm.writeMem(x, vm.r[(w>>4)&0x1F])
+			if (w & 1) != 0 {
+				x++
+				vm.r[26] = u8(x & 0xFF)
+				vm.r[27] = u8((x >> 8) & 0xFF)
+			}
+			continue
+		}
+		// Unary ops (0x9400..0x95FF)
+		if (w & 0xFE00) == 0x9400 {
+			d := u8((w >> 4) & 0x1F)
+			sub := w & 0x0F
+			dv := vm.r[d]
+			if sub == 0 { // COM
+				res := ^dv
+				vm.r[d] = res
+				vm.setFlag(AVRBitC, true)
+				vm.updateNZS(res, false)
+				continue
+			}
+			if sub == 3 { // INC
+				res := dv + 1
+				vm.r[d] = res
+				vm.updateNZS(res, dv == 0x7F)
+				continue
+			}
+			if sub == 5 { // ASR
+				c := (dv & 1) != 0
+				res := (dv & 0x80) | (dv >> 1)
+				vm.r[d] = res
+				n := (res & 0x80) != 0
+				vm.setFlag(AVRBitC, c)
+				vm.updateNZS(res, n != c)
+				continue
+			}
+			if sub == 6 { // LSR
+				c := (dv & 1) != 0
+				res := dv >> 1
+				vm.r[d] = res
+				vm.setFlag(AVRBitC, c)
+				vm.updateNZS(res, c)
+				continue
+			}
+			if sub == 7 { // ROR
+				var oldC u8 = 0
+				if vm.getFlag(AVRBitC) {
+					oldC = 0x80
+				}
+				c := (dv & 1) != 0
+				res := oldC | (dv >> 1)
+				vm.r[d] = res
+				n := (res & 0x80) != 0
+				vm.setFlag(AVRBitC, c)
+				vm.updateNZS(res, n != c)
+				continue
+			}
+			if sub == 0x0A { // DEC
+				res := dv - 1
+				vm.r[d] = res
+				vm.updateNZS(res, dv == 0x80)
+				continue
+			}
+		}
+
+		// Two-register ALU ops (0x0400..0x2FFF)
+		op6 := w & 0xFC00
+		d := u8((w >> 4) & 0x1F)
+		r := u8(((w >> 5) & 0x10) | (w & 0x0F))
+		dv := vm.r[d]
+		rv := vm.r[r]
+		if op6 == 0x0C00 { // ADD
+			res := dv + rv
+			vm.r[d] = res
+			vm.updateAddFlags(dv, rv, res)
+			continue
+		}
+		if op6 == 0x1C00 { // ADC
+			var cin u8 = 0
+			if vm.getFlag(AVRBitC) {
+				cin = 1
+			}
+			res := dv + rv + cin
+			vm.r[d] = res
+			vm.updateAddFlags(dv, rv, res)
+			continue
+		}
+		if op6 == 0x1800 { // SUB
+			res := dv - rv
+			vm.r[d] = res
+			vm.updateSubFlags(dv, rv, res, false)
+			continue
+		}
+		if op6 == 0x0800 { // SBC
+			var cin u8 = 0
+			if vm.getFlag(AVRBitC) {
+				cin = 1
+			}
+			res := dv - rv - cin
+			vm.r[d] = res
+			vm.updateSubFlags(dv, rv, res, true)
+			continue
+		}
+		if op6 == 0x1400 { // CP
+			vm.updateSubFlags(dv, rv, dv-rv, false)
+			continue
+		}
+		if op6 == 0x0400 { // CPC
+			var cin u8 = 0
+			if vm.getFlag(AVRBitC) {
+				cin = 1
+			}
+			vm.updateSubFlags(dv, rv, dv-rv-cin, true)
+			continue
+		}
+		if op6 == 0x2000 { // AND
+			res := dv & rv
+			vm.r[d] = res
+			vm.updateNZS(res, false)
+			continue
+		}
+		if op6 == 0x2400 { // EOR
+			res := dv ^ rv
+			vm.r[d] = res
+			vm.updateNZS(res, false)
+			continue
+		}
+		if op6 == 0x2800 { // OR
+			res := dv | rv
+			vm.r[d] = res
+			vm.updateNZS(res, false)
+			continue
+		}
+		if op6 == 0x2C00 { // MOV
+			vm.r[d] = rv
+			continue
+		}
+		return false, w
+	}
+	return false, 0xFFFE
+}
+
+func avrCompileTestSrc(env Env, src string) bool {
+	pool.PoolInit()
+	syntax.LexerInit()
+	syntax.AstInit()
+	types.TypesInit()
+	sema.ValsInit()
+	sema.ResolveInit(env)
+	types.SetTargetArch(types.TargetAVR)
+
+	sb := strBytes(src)
+	copy(pool.SrcBuf[:len(sb)], sb)
+	pool.SrcUsed = u32(len(sb))
+	fid := pool.AddSourceFile(strBytes("avr_vm_case.fc"), 0, u32(len(sb)))
+	syntax.LexFile(fid)
+	_ = syntax.ParseFile(fid)
+	types.PkgCount = 0
+	types.PkgFileCount = 0
+	types.PkgOrderCount = 0
+	types.MainFuncSym = 0
+	sema.UniSymCount = 0
+	sema.FileImportCount = 0
+	sema.InitUniverse()
+	pid := types.PkgCount
+	types.PkgCount++
+	types.Pkgs[pid] = types.Pkg{
+		ImportPathStr: pool.InternStr("main"),
+		NameStr:       pool.InternStr("main"),
+		FileStart:     types.PkgFileCount,
+		FileCount:     1,
+	}
+	types.PkgFiles[types.PkgFileCount] = fid
+	types.PkgFileCount++
+	types.PkgOrder[0] = pid
+	types.PkgOrderCount = 1
+	types.RootPkgID = pid
+	if pool.DiagCount != 0 {
+		types.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	sema.RegisterPkgDecls(pid)
+	sema.ResolvePkgSignatures(pid)
+	sema.CheckProgram()
+	if pool.DiagCount != 0 {
+		types.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	ok := GenerateAVR()
+	types.SetTargetArch(types.TargetX86_64)
+	return ok
+}
+
+func TestAVRUnifiedLanguageExecution(t *testing.T, env Env) {
+	src := "package main with Unsafe\n" +
+		"type Opt enum { None; Some(i16) }\n" +
+		"type BigBox struct { pad [70]u8; acc i16 }\n" +
+		"func (b *BigBox) bump(d i16) { b.acc += d }\n" +
+		"type MiniChan struct { val i16; full bool; open bool }\n" +
+		"func (c *MiniChan) TryRecv() (i16, bool, bool) {\n" +
+		"  if c.full { v := c.val; c.full = false; return v, true, true }\n" +
+		"  return 0, false, c.open\n" +
+		"}\n" +
+		"func testMatch(x i16) i16 {\n" +
+		"  var o Opt = Opt.None\n" +
+		"  if x > 0 { o = Opt.Some(x * 10) }\n" +
+		"  r := match o { Opt.None -> 7; Opt.Some(v) -> v + 1 }\n" +
+		"  match x { 1 | 2 -> { return r + 100 }; _ -> { return r } }\n" +
+		"  return r\n" +
+		"}\n" +
+		"func stepDefer(out *i16, digit i16) { *out = *out * 10 + digit }\n" +
+		"func testDefer(out *i16) i16 {\n" +
+		"  defer stepDefer(out, 1)\n" +
+		"  defer stepDefer(out, 2)\n" +
+		"  *out = 5\n" +
+		"  return *out\n" +
+		"}\n" +
+		"func mayFail(v i16) (i16, error) {\n" +
+		"  if v < 0 { return 0, ErrIO }\n" +
+		"  return v * 3, nil\n" +
+		"}\n" +
+		"func tryChain(v i16) (i16, error) {\n" +
+		"  a := mayFail(v)?\n" +
+		"  b := mayFail(a + 1)?\n" +
+		"  return b, nil\n" +
+		"}\n" +
+		"func testTry(v i16) i16 {\n" +
+		"  res, err := tryChain(v)\n" +
+		"  if err != nil { return -9 }\n" +
+		"  return res\n" +
+		"}\n" +
+		"func testSelect(initVal i16) i16 {\n" +
+		"  var c1 MiniChan; c1.open = true\n" +
+		"  var c2 MiniChan; c2.open = true\n" +
+		"  if initVal > 0 { c2.val = initVal; c2.full = true }\n" +
+		"  var out i16 = 0\n" +
+		"  select {\n" +
+		"  case v, ok := <-c1: if ok { out = v + 100 }\n" +
+		"  case v, ok := <-c2: if ok { out = v + 200 }\n" +
+		"  default: out = 42\n" +
+		"  }\n" +
+		"  return out\n" +
+		"}\n" +
+		"func testSlice() u8 {\n" +
+		"  arr := [5]u8{10, 20, 30, 40, 50}\n" +
+		"  s := arr[1:4]\n" +
+		"  return s[0] + s[2] + u8(len(s))\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"  var box BigBox\n" +
+		"  box.bump(15)\n" +
+		"  box.bump(27)\n" +
+		"  var dOut i16 = 0\n" +
+		"  dRet := testDefer(&dOut)\n" +
+		"  unsafe {\n" +
+		"    mmioWrite8(0x80, u8(box.acc + i16(box.pad[69])))\n" + // 42
+		"    mmioWrite8(0x81, u8(testMatch(0)))\n" +               // 7
+		"    mmioWrite8(0x82, u8(testMatch(2)))\n" +               // 121
+		"    mmioWrite8(0x83, u8(testMatch(5)))\n" +               // 51
+		"    mmioWrite8(0x84, u8(dRet))\n" +                       // 5
+		"    mmioWrite8(0x85, u8(dOut & 0xFF))\n" +                // 521 & 0xFF = 9
+		"    mmioWrite8(0x86, u8((dOut >> 8) & 0xFF))\n" +         // 521 >> 8 = 2
+		"    mmioWrite8(0x87, u8(testTry(4)))\n" +                 // 39
+		"    mmioWrite8(0x88, u8(testTry(-1) + 20))\n" +           // 11
+		"    mmioWrite8(0x89, u8(testSelect(0)))\n" +              // 42
+		"    mmioWrite8(0x8A, u8(testSelect(7)))\n" +              // 207
+		"    mmioWrite8(0x8B, testSlice())\n" +                    // 20 + 40 + 3 = 63
+		"  }\n" +
+		"}\n"
+
+	ok := avrCompileTestSrc(env, src)
+	t.Assert(ok, "unified FinCore program compiles cleanly to ATmega32U4")
+	if !ok {
+		return
+	}
+	var vm AvrVM
+	halted, badOp := vm.run(200000)
+	t.AssertEqUint(u64(badOp), 0, "AVR VM decoded all instructions cleanly")
+	t.Assert(halted, "AVR VM executed main() to halt cleanly")
+	t.AssertEqUint(u64(vm.mem[0x80]), 42, "BigBox >64B zero-init + pointer method")
+	t.AssertEqUint(u64(vm.mem[0x81]), 7, "enum match None")
+	t.AssertEqUint(u64(vm.mem[0x82]), 121, "enum match Some + OR pattern")
+	t.AssertEqUint(u64(vm.mem[0x83]), 51, "enum match Some + wildcard")
+	t.AssertEqUint(u64(vm.mem[0x84]), 5, "defer runs after return value evaluation")
+	deferFinal := u16(vm.mem[0x85]) | (u16(vm.mem[0x86]) << 8)
+	t.AssertEqUint(u64(deferFinal), 521, "defer LIFO order: 5 -> 52 -> 521")
+	t.AssertEqUint(u64(vm.mem[0x87]), 39, "try (?) success chain")
+	t.AssertEqUint(u64(vm.mem[0x88]), 11, "try (?) error propagation")
+	t.AssertEqUint(u64(vm.mem[0x89]), 42, "select default arm")
+	t.AssertEqUint(u64(vm.mem[0x8A]), 207, "select ready recv arm")
+	t.AssertEqUint(u64(vm.mem[0x8B]), 63, "slice arr[1:4] + len + indexing")
+}
+
+func TestAVRCodeSizeInvariants(t *testing.T, env Env) {
+	smallSrc := "package main with Unsafe\nfunc main() with Unsafe { var a [32]u8; unsafe { mmioWrite8(0x80, a[31]) } }\n"
+	bigSrc := "package main with Unsafe\nfunc main() with Unsafe { var a [240]u8; unsafe { mmioWrite8(0x80, a[239]) } }\n"
+	ok1 := avrCompileTestSrc(env, smallSrc)
+	t.Assert(ok1, "small AVR zero-init compiles")
+	posSmall := AvrPos
+	ok2 := avrCompileTestSrc(env, bigSrc)
+	t.Assert(ok2, "big AVR zero-init compiles")
+	posBig := AvrPos
+	var diff u32 = 0
+	if posBig > posSmall {
+		diff = posBig - posSmall
+	}
+	t.Assert(diff <= 16, "AVR zero-init is O(1) in array size (no linear unroll)")
+}
+
+func TestAVRE6001NoSilentDrop(t *testing.T, env Env) {
+	src := "package main\n" +
+		"effect Ping { ping() u8 }\n" +
+		"func f() u8 with Ping { return ping() }\n" +
+		"func main() { handle f() { ping() -> { resume(1) } } }\n"
+	ok := avrCompileTestSrc(env, src)
+	t.Assert(!ok, "unsupported handle on AVR must fail instead of silently skipping")
+	t.Assert(pool.DiagCount > 0, "E6001 diagnostic emitted")
+	if pool.DiagCount > 0 {
+		t.AssertEqUint(u64(pool.Diags[0].Code), u64(pool.E6001), "diagnostic code is E6001")
+	}
+}

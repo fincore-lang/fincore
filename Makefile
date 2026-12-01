@@ -15,7 +15,7 @@ DEFINE_VERSION := --define=finc/version.Current=$(VERSION)
 
 export CGO_ENABLED ?= 0
 
-.PHONY: all build finc0 finc-seed update-seed finc1 finc bootstrap test vet fmt fmt-check lint test-corpus test-examples integration ci clean help
+.PHONY: all build finc0 finc-seed update-seed finc1 finc bootstrap test test-compiler vet fmt fmt-check lint test-corpus test-examples integration ci clean help
 
 all: vet test build finc ## vet, test, build finc0 and self-hosted finc
 
@@ -95,7 +95,12 @@ test-examples: finc ## compile all examples/*.fc and versioned examples/v0{3,4,5
 integration: finc0 ## run end-to-end native TCP echo + corpus integration tests
 	FINC0=$$(pwd)/$(FINC0) $(GO) test -count=1 -v ./testdata/integration/
 
-ci: lint test build test-corpus test-examples integration bootstrap ## full CI + self-hosting fixed-point pipeline
+test-compiler: finc ## run native FinCore compiler unit tests (codegen, AVR VM, RP2040 Emu, Wasm32, sema)
+	@set -eo pipefail; for p in ./compiler/codegen ./compiler/analysis ./compiler/sema ./compiler/cmd/build; do \
+	  FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC) test -v "$$p"; \
+	done
+
+ci: lint test build test-corpus test-compiler test-examples integration bootstrap ## full CI + self-hosting fixed-point pipeline
 
 clean: ## remove build outputs
 	rm -rf $(BIN)

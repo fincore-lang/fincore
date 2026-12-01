@@ -768,3 +768,155 @@ func TestRP2040NativeThumbUF2AndEmulation(t *testing.T) with Div {
 	// Restore default target for any subsequent tests
 	types.SetTargetArch(types.TargetX86_64)
 }
+
+func TestRP2040UnifiedLanguageAndGuard(t *testing.T, env Env) with Div {
+	pool.PoolInit()
+	syntax.LexerInit()
+	syntax.AstInit()
+	types.TypesInit()
+	sema.ValsInit()
+	sema.ResolveInit(env)
+	types.PkgCount = 0
+	types.PkgFileCount = 0
+	types.PkgOrderCount = 0
+	types.MainFuncSym = 0
+	sema.TestMode = false
+	types.SetTargetArch(types.TargetRP2040)
+
+	src := "package main with Unsafe\n" +
+		"type Opt enum { None; Some(i32) }\n" +
+		"type MiniChan struct { val i32; full bool; open bool }\n" +
+		"func (c *MiniChan) TryRecv() (i32, bool, bool) {\n" +
+		"  if c.full { v := c.val; c.full = false; return v, true, true }\n" +
+		"  return 0, false, c.open\n" +
+		"}\n" +
+		"func stepDefer(out *i32, d i32) { *out = *out * 10 + d }\n" +
+		"func runDefer(out *i32) i32 {\n" +
+		"  defer stepDefer(out, 1)\n" +
+		"  defer stepDefer(out, 2)\n" +
+		"  *out = 5\n" +
+		"  return *out\n" +
+		"}\n" +
+		"func testMatch(x i32) i32 {\n" +
+		"  var o Opt = Opt.Some(x * 10)\n" +
+		"  r := match o { Opt.None -> 7; Opt.Some(v) -> v + 1 }\n" +
+		"  match x { 1 | 2 -> { return r + 100 }; _ -> { return r } }\n" +
+		"  return r\n" +
+		"}\n" +
+		"func testSelect(initVal i32) i32 {\n" +
+		"  var c1 MiniChan; c1.open = true\n" +
+		"  var c2 MiniChan; c2.open = true\n" +
+		"  if initVal > 0 { c2.val = initVal; c2.full = true }\n" +
+		"  var out i32 = 0\n" +
+		"  select {\n" +
+		"  case v, ok := <-c1: if ok { out = v + 100 }\n" +
+		"  case v, ok := <-c2: if ok { out = v + 200 }\n" +
+		"  default: out = 42\n" +
+		"  }\n" +
+		"  return out\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"  var dOut i32 = 0\n" +
+		"  dRet := runDefer(&dOut)\n" +
+		"  m := testMatch(2)\n" +
+		"  s0 := testSelect(0)\n" +
+		"  s7 := testSelect(7)\n" +
+		"  // 5 + 521 + 121 + 42 + 207 = 896\n" +
+		"  unsafe { mmioWrite32(0x50000000, u32(dRet + dOut + m + s0 + s7)) }\n" +
+		"}\n"
+
+	sb := strBytes(src)
+	copy(pool.SrcBuf[:len(sb)], sb)
+	pool.SrcUsed = u32(len(sb))
+	fid := pool.AddSourceFile(strBytes("rp2040_unified.fc"), 0, u32(len(sb)))
+	syntax.LexFile(fid)
+	_ = syntax.ParseFile(fid)
+	pid := types.PkgCount
+	types.PkgCount++
+	types.Pkgs[pid] = types.Pkg{
+		ImportPathStr: pool.InternStr("main"),
+		NameStr:       pool.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	types.PkgFiles[0] = fid
+	types.PkgFileCount = 1
+	types.PkgOrder[0] = pid
+	types.PkgOrderCount = 1
+	types.RootPkgID = pid
+	sema.RegisterPkgDecls(pid)
+	sema.ResolvePkgSignatures(pid)
+	sema.CheckProgram()
+	t.AssertEqUint(u64(pool.DiagCount), 0, "RP2040 unified program typechecks")
+	ok := codegen.GenerateRP2040Image()
+	t.Assert(ok, "RP2040 unified program generates UF2")
+	if ok {
+		var emu RP2040Emu
+		numBlocks := codegen.ThUF2Len / 512
+		for b := usize(0); b < numBlocks; b++ {
+			boff := b * 512
+			for k := usize(0); k < 256; k++ {
+				if b*256+k < len(emu.flash) {
+					emu.flash[b*256+k] = codegen.ThUF2Buf[boff+32+k]
+				}
+			}
+		}
+		emu.regs[13] = 0x20041F00
+		emu.regs[14] = 0
+		emu.regs[15] = codegen.RP2040FlashBase
+		for step := u32(0); step < 200000; step++ {
+			if emu.halted {
+				break
+			}
+			emu.step()
+		}
+		t.Assert(emu.halted, "RP2040 unified firmware reached WFI cleanly")
+		t.AssertEqUint(u64(emu.resultReg), 896, "RP2040 defer LIFO + match OR + select = 896")
+	}
+
+	// Verify E6001 no-silent-drop on RP2040
+	pool.PoolInit()
+	syntax.LexerInit()
+	syntax.AstInit()
+	types.TypesInit()
+	sema.ValsInit()
+	sema.ResolveInit(env)
+	types.PkgCount = 0
+	types.PkgFileCount = 0
+	types.PkgOrderCount = 0
+	types.MainFuncSym = 0
+	sema.TestMode = false
+	types.SetTargetArch(types.TargetRP2040)
+	badSrc := "package main\neffect Ping { ping() i32 }\nfunc f() i32 with Ping { return ping() }\nfunc main() { handle f() { ping() -> { resume(1) } } }\n"
+	bsb := strBytes(badSrc)
+	copy(pool.SrcBuf[:len(bsb)], bsb)
+	pool.SrcUsed = u32(len(bsb))
+	bfid := pool.AddSourceFile(strBytes("rp2040_guard.fc"), 0, u32(len(bsb)))
+	syntax.LexFile(bfid)
+	_ = syntax.ParseFile(bfid)
+	bpid := types.PkgCount
+	types.PkgCount++
+	types.Pkgs[bpid] = types.Pkg{
+		ImportPathStr: pool.InternStr("main"),
+		NameStr:       pool.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	types.PkgFiles[0] = bfid
+	types.PkgFileCount = 1
+	types.PkgOrder[0] = bpid
+	types.PkgOrderCount = 1
+	types.RootPkgID = bpid
+	sema.RegisterPkgDecls(bpid)
+	sema.ResolvePkgSignatures(bpid)
+	sema.CheckProgram()
+	badOk := codegen.GenerateRP2040Image()
+	t.Assert(!badOk, "unsupported handle on RP2040 fails cleanly")
+	t.Assert(pool.DiagCount > 0, "RP2040 emitted E6001 diagnostic")
+	if pool.DiagCount > 0 {
+		t.AssertEqUint(u64(pool.Diags[0].Code), u64(pool.E6001), "RP2040 diagnostic code is E6001")
+	}
+	types.SetTargetArch(types.TargetX86_64)
+}

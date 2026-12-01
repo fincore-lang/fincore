@@ -79,3 +79,116 @@ func TestZeroToolchainWasm32(t *testing.T, env Env) with Div {
 	t.Assert(pool.BytesContains(blob, strBytes("Add")), "contains Add export")
 	types.SetTargetArch(types.TargetX86_64)
 }
+
+func wasmCompileTestSrc(env Env, src string) bool {
+	pool.PoolInit()
+	syntax.LexerInit()
+	syntax.AstInit()
+	types.TypesInit()
+	sema.ValsInit()
+	sema.ResolveInit(env)
+	types.PkgCount = 0
+	types.PkgFileCount = 0
+	types.PkgOrderCount = 0
+	types.MainFuncSym = 0
+	sema.TestMode = false
+	types.SetTargetArch(types.TargetWasm32)
+
+	sb := strBytes(src)
+	copy(pool.SrcBuf[:len(sb)], sb)
+	pool.SrcUsed = u32(len(sb))
+	fid := pool.AddSourceFile(strBytes("wasm_unified_case.fc"), 0, u32(len(sb)))
+	syntax.LexFile(fid)
+	_ = syntax.ParseFile(fid)
+
+	pid := types.PkgCount
+	types.PkgCount++
+	types.Pkgs[pid] = types.Pkg{
+		ImportPathStr: pool.InternStr("main"),
+		NameStr:       pool.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	types.PkgFiles[0] = fid
+	types.PkgFileCount = 1
+	types.PkgOrder[0] = pid
+	types.PkgOrderCount = 1
+	types.RootPkgID = pid
+	if pool.DiagCount != 0 {
+		types.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	sema.RegisterPkgDecls(pid)
+	sema.ResolvePkgSignatures(pid)
+	sema.CheckProgram()
+	if pool.DiagCount != 0 {
+		types.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	ok := GenerateWasm32()
+	types.SetTargetArch(types.TargetX86_64)
+	return ok
+}
+
+func TestWasm32UnifiedLanguageFeatures(t *testing.T, env Env) {
+	src := "package main\n" +
+		"type Opt enum { None; Some(i32) }\n" +
+		"type MiniChan struct { val i32; full bool; open bool }\n" +
+		"func (c *MiniChan) TryRecv() (i32, bool, bool) {\n" +
+		"  if c.full { v := c.val; c.full = false; return v, true, true }\n" +
+		"  return 0, false, c.open\n" +
+		"}\n" +
+		"func stepDefer(p *i32, d i32) { *p = *p * 10 + d }\n" +
+		"func mayFail(v i32) (i32, error) { if v < 0 { return 0, ErrIO }; return v * 3, nil }\n" +
+		"func tryChain(v i32) (i32, error) { a := mayFail(v)?; b := mayFail(a + 1)?; return b, nil }\n" +
+		"func RunAll(x i32) i32 {\n" +
+		"  var o Opt = Opt.Some(x * 10)\n" +
+		"  r := match o { Opt.None -> 7; Opt.Some(v) -> v + 1 }\n" +
+		"  var dOut i32 = 5\n" +
+		"  defer stepDefer(&dOut, 1)\n" +
+		"  defer stepDefer(&dOut, 2)\n" +
+		"  res, err := tryChain(x)\n" +
+		"  if err != nil { return -9 }\n" +
+		"  var c MiniChan; c.open = true; c.val = res; c.full = true\n" +
+		"  var sOut i32 = 0\n" +
+		"  select {\n" +
+		"  case v, ok := <-c: if ok { sOut = v }\n" +
+		"  default: sOut = 42\n" +
+		"  }\n" +
+		"  return r + sOut\n" +
+		"}\n" +
+		"func main() {}\n"
+	ok := wasmCompileTestSrc(env, src)
+	t.Assert(ok && WasmOutLen >= 64, "Wasm32 compiles match + defer + try + select cleanly")
+	t.AssertEqUint(u64(pool.DiagCount), 0, "Wasm32 unified features emit 0 diagnostics")
+}
+
+func TestWasm32CodeSizeInvariants(t *testing.T, env Env) {
+	smallSrc := "package main\nfunc F() i32 { var a [32]byte; return i32(a[31]) }\nfunc main() {}\n"
+	bigSrc := "package main\nfunc F() i32 { var a [512]byte; return i32(a[511]) }\nfunc main() {}\n"
+	ok1 := wasmCompileTestSrc(env, smallSrc)
+	t.Assert(ok1, "small Wasm32 zero-init compiles")
+	lenSmall := WasmOutLen
+	ok2 := wasmCompileTestSrc(env, bigSrc)
+	t.Assert(ok2, "big Wasm32 zero-init compiles")
+	lenBig := WasmOutLen
+	var diff usize = 0
+	if lenBig > lenSmall {
+		diff = lenBig - lenSmall
+	}
+	t.Assert(diff <= 32, "Wasm32 zero-init is O(1) in array size (no linear unroll)")
+}
+
+func TestWasm32E6001NoSilentDrop(t *testing.T, env Env) {
+	src := "package main\n" +
+		"effect Ping { ping() i32 }\n" +
+		"func f() i32 with Ping { return ping() }\n" +
+		"func main() { handle f() { ping() -> { resume(1) } } }\n"
+	ok := wasmCompileTestSrc(env, src)
+	t.Assert(!ok, "unsupported handle on Wasm32 must fail instead of silently skipping")
+	t.Assert(pool.DiagCount > 0, "E6001 diagnostic emitted")
+	if pool.DiagCount > 0 {
+		t.AssertEqUint(u64(pool.Diags[0].Code), u64(pool.E6001), "diagnostic code is E6001")
+	}
+}

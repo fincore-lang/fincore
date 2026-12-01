@@ -50,6 +50,9 @@ type ThFnGen struct {
 	envSaveOff  u32
 	hasEnvSave  bool
 
+	defers      [16]AvrDeferEntry
+	nDefers     u32
+
 	loops       [MaxFnLoops]LoopCtx
 	nLoops      u32
 	epilogueLbl u32
@@ -874,6 +877,7 @@ func (f *ThFnGen) emitExprTo(en u32, dstOff u32, wantTy u32) decreases(MaxCodege
 		f.emitFuncLit(en, dstOff)
 		return
 	}
+	codegenUnsupported("rp2040/thumb", en)
 }
 
 func (f *ThFnGen) emitUnary(en u32, dstOff u32, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
@@ -1658,6 +1662,11 @@ func (f *ThFnGen) emitMatch(mn u32, isExpr bool, dstOff u32, wantTy u32) decreas
 		arm := syntax.Nodes[armNode]
 		nextLbl := thNewLabel()
 		f.emitMatchPatCheck(arm.A, scrutOff, st, su, nextLbl)
+		if arm.C != 0 {
+			f.emitScalar(arm.C, types.TYBool)
+			thCmpImm(0, 0)
+			thBcc(ThCondEQ, nextLbl)
+		}
 		if isExpr {
 			f.emitExprTo(arm.B, dstOff, wantTy)
 		} else {
@@ -1677,6 +1686,18 @@ func (f *ThFnGen) emitMatch(mn u32, isExpr bool, dstOff u32, wantTy u32) decreas
 func (f *ThFnGen) emitMatchPatCheck(pn u32, scrutOff u32, st u32, su u32, failLbl u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 	p := syntax.Nodes[pn]
 	if p.Kind == syntax.NKPatWild {
+		return
+	}
+	if p.Kind == syntax.NKPatOr {
+		hitLbl := thNewLabel()
+		for oi := u32(0); oi < p.B; oi++ {
+			nextOr := thNewLabel()
+			f.emitMatchPatCheck(syntax.ListPool[p.A+oi], scrutOff, st, su, nextOr)
+			thB(hitLbl)
+			thBindLabel(nextOr)
+		}
+		thB(failLbl)
+		thBindLabel(hitLbl)
 		return
 	}
 	if p.Kind == syntax.NKPatLit {
@@ -2222,6 +2243,264 @@ func (f *ThFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) 
 		}
 		return
 	}
+	if s.Kind == syntax.NKDefer {
+		callNode := s.A
+		cid := types.NodeCall[callNode]
+		if cid != 0 && f.nDefers < 16 {
+			ci := types.Calls[cid]
+			cn := syntax.Nodes[callNode]
+			sig := types.Types[f.subst(ci.SigType)]
+			var de AvrDeferEntry
+			de.deferNode = sn
+			de.callNode = callNode
+			de.activeOff = f.allocLocal(4, 4)
+			if ci.Kind == types.CKMethod {
+				de.hasRecv = true
+				de.recvTy = f.subst(ci.RecvType)
+				rsz, ral := types.LayoutOf(de.recvTy)
+				de.recvOff = f.allocLocal(rsz, ral)
+				if ci.AutoAddr != 0 {
+					f.emitAddr(ci.RecvExpr)
+					thStoreFrame32(0, de.recvOff, 2)
+				} else {
+					f.emitExprTo(ci.RecvExpr, de.recvOff, de.recvTy)
+				}
+			}
+			_lim_a := cn.C
+			if sig.B < _lim_a {
+				_lim_a = sig.B
+			}
+			if 8 < _lim_a {
+				_lim_a = 8
+			}
+			de.nArgs = _lim_a
+			for ai := u32(0); ai < _lim_a; ai++ {
+				pt := f.subst(types.TypeList[sig.A+ai])
+				asz, aal := types.LayoutOf(pt)
+				de.argTypes[ai] = pt
+				de.argOffs[ai] = f.allocLocal(asz, aal)
+				f.emitExprTo(syntax.ListPool[cn.B+ai], de.argOffs[ai], pt)
+			}
+			thMovImm(0, 1)
+			thStoreFrame32(0, de.activeOff, 2)
+			f.defers[f.nDefers] = de
+			f.nDefers++
+		}
+		return
+	}
+	if s.Kind == syntax.NKScope {
+		sym := types.NodeSym[sn]
+		if sym != 0 && s.B != 0 {
+			off := f.ensureLocal(sym)
+			st := types.NodeType[sn]
+			if st == 0 {
+				st = types.TYScope
+			}
+			f.emitExprTo(s.B, off, st)
+		}
+		f.emitBlock(s.C)
+		return
+	}
+	if s.Kind == syntax.NKSelect {
+		f.emitSelect(sn)
+		return
+	}
+	codegenUnsupported("rp2040/thumb", sn)
+}
+
+func (f *ThFnGen) emitAllDefers() decreases(MaxCodegenDepth - codegenRecDepth) {
+	if f.nDefers == 0 {
+		return
+	}
+	for i := f.nDefers; i > 0; i-- {
+		de := f.defers[i-1]
+		skipLbl := thNewLabel()
+		thLoadFrame32(0, de.activeOff)
+		thCmpImm(0, 0)
+		thBcc(ThCondEQ, skipLbl)
+		thMovImm(0, 0)
+		thStoreFrame32(0, de.activeOff, 2)
+		cid := types.NodeCall[de.callNode]
+		if cid != 0 {
+			ci := types.Calls[cid]
+			if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
+				var ta [16]u32
+				_lim_t := ci.TargCount
+				if 16 < _lim_t {
+					_lim_t = 16
+				}
+				for ti := u32(0); ti < _lim_t; ti++ {
+					ta[ti] = f.subst(types.TypeList[ci.TargStart+ti])
+				}
+				mi := requestFunc(ci.CalleeSym, ta[:usize(ci.TargCount)])
+				calleeLbl := thGetMonoLbl(mi)
+				sigTy := f.subst(ci.SigType)
+				sig := types.Types[sigTy]
+				var rty u32 = 0
+				if de.hasRecv {
+					rty = de.recvTy
+				}
+				var ptypes [32]u32
+				_lim_p := sig.B
+				if 32 < _lim_p {
+					_lim_p = 32
+				}
+				for pi := u32(0); pi < _lim_p; pi++ {
+					ptypes[pi] = f.subst(types.TypeList[sig.A+pi])
+				}
+				var rtypes [16]u32
+				_lim_r := sig.D
+				if 16 < _lim_r {
+					_lim_r = 16
+				}
+				for ri := u32(0); ri < _lim_r; ri++ {
+					rtypes[ri] = f.subst(types.TypeList[sig.C+ri])
+				}
+				cabi := computeCallABI(rty, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+				memRecordCallEdge(f.monoIdx, mi, cabi.totalSize)
+				tot := u32(cabi.totalSize)
+				if tot > 0 {
+					thSubSP(tot)
+					if de.hasRecv {
+						rsz, _ := types.LayoutOf(de.recvTy)
+						thMovReg(0, 13)
+						if cabi.recvOff > 0 {
+							thLoadU32(1, u32(cabi.recvOff))
+							thAddReg(0, 0, 1)
+						}
+						thEmitCopyLocalToReg(0, de.recvOff, rsz)
+					}
+					for ai := u32(0); ai < de.nArgs; ai++ {
+						asz, _ := types.LayoutOf(de.argTypes[ai])
+						thMovReg(0, 13)
+						if cabi.argOffs[ai] > 0 {
+							thLoadU32(1, u32(cabi.argOffs[ai]))
+							thAddReg(0, 0, 1)
+						}
+						thEmitCopyLocalToReg(0, de.argOffs[ai], asz)
+					}
+				}
+				thBL(calleeLbl)
+				if tot > 0 {
+					thAddSP(tot)
+				}
+			}
+		}
+		thBindLabel(skipLbl)
+	}
+}
+
+func (f *ThFnGen) emitSelect(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	s := syntax.Nodes[sn]
+	var chanArms [16]u32
+	nChan := u32(0)
+	var defArmNode u32 = 0
+	for i := u32(0); i < s.B; i++ {
+		an := syntax.ListPool[s.A+i]
+		arm := syntax.Nodes[an]
+		if arm.Op == syntax.SelDefault {
+			defArmNode = an
+		} else if arm.Op == syntax.SelCancelled {
+			// Single-core Thumb without ambient cancellation
+		} else if nChan < 16 {
+			chanArms[nChan] = an
+			nChan++
+		}
+	}
+	pollLbl := thNewLabel()
+	doneLbl := thNewLabel()
+	mark := f.frameUsed
+	gotOff := f.allocLocal(1, 1)
+	openOff := f.allocLocal(1, 1)
+	errOff := f.allocLocal(8, 8)
+	thBindLabel(pollLbl)
+	for i := u32(0); i < nChan; i++ {
+		arm := syntax.Nodes[chanArms[i]]
+		nextArmLbl := thNewLabel()
+		bodyLbl := thNewLabel()
+		if arm.Op == syntax.SelRecv {
+			var dsts [3]u32
+			var dts [3]u32
+			tu := f.typeOf(arm.A)
+			t0 := f.subst(types.TypeList[types.Types[tu].A])
+			dts[0] = t0
+			dts[1] = types.TYBool
+			dts[2] = types.TYBool
+			sz0, al0 := types.LayoutOf(t0)
+			dsts[0] = f.allocLocal(sz0, al0)
+			if arm.C >= 1 {
+				b0 := syntax.ListPool[arm.B]
+				if types.NodeSym[b0] != 0 {
+					dsts[0] = f.ensureLocal(types.NodeSym[b0])
+				}
+			}
+			gOff := gotOff
+			if arm.C >= 2 {
+				b1 := syntax.ListPool[arm.B+1]
+				if types.NodeSym[b1] != 0 {
+					gOff = f.ensureLocal(types.NodeSym[b1])
+				}
+			}
+			dsts[1] = gOff
+			dsts[2] = openOff
+			f.emitMultiCallTo(arm.A, dsts[:3], dts[:3], true)
+			thLoadScalarLocal(gOff, types.TYBool)
+			thCmpImm(0, 0)
+			thBcc(ThCondNE, bodyLbl)
+			thLoadScalarLocal(openOff, types.TYBool)
+			thCmpImm(0, 0)
+			thBcc(ThCondEQ, bodyLbl)
+			thB(nextArmLbl)
+		} else if arm.Op == syntax.SelSend {
+			var dsts [2]u32
+			var dts [2]u32
+			dts[0] = types.TYBool
+			dts[1] = types.TYError
+			dsts[0] = gotOff
+			eOff := errOff
+			hasErrBind := false
+			if arm.C >= 1 {
+				b0 := syntax.ListPool[arm.B]
+				if types.NodeSym[b0] != 0 {
+					eOff = f.ensureLocal(types.NodeSym[b0])
+					hasErrBind = true
+				}
+			}
+			dsts[1] = eOff
+			f.emitMultiCallTo(arm.A, dsts[:2], dts[:2], true)
+			thLoadScalarLocal(gotOff, types.TYBool)
+			thCmpImm(0, 0)
+			thBcc(ThCondNE, bodyLbl)
+			if hasErrBind {
+				thLoadFrame32(0, eOff)
+				thCmpImm(0, 0)
+				thBcc(ThCondNE, bodyLbl)
+			}
+			thB(nextArmLbl)
+		} else {
+			thB(nextArmLbl)
+		}
+		thBindLabel(bodyLbl)
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.emitBlock(arm.D)
+		} else {
+			f.emitStmt(arm.D)
+		}
+		thB(doneLbl)
+		thBindLabel(nextArmLbl)
+	}
+	if defArmNode != 0 {
+		defArm := syntax.Nodes[defArmNode]
+		if syntax.Nodes[defArm.D].Kind == syntax.NKBlock {
+			f.emitBlock(defArm.D)
+		} else {
+			f.emitStmt(defArm.D)
+		}
+	} else {
+		thB(pollLbl)
+	}
+	thBindLabel(doneLbl)
+	f.rewindFrame(mark)
 }
 
 // ---------------------------------------------------------------------------
@@ -2376,8 +2655,9 @@ func emitThumbMonoFunc(monoIdx u32) decreases(MaxCodegenDepth - codegenRecDepth)
 		}
 	}
 
-	// Epilogue: `mov sp, r5; pop {r4, r5, r6, r7, pc}`
+	// Epilogue: run defers, then `mov sp, r5; pop {r4, r5, r6, r7, pc}`
 	thBindLabel(f.epilogueLbl)
+	f.emitAllDefers()
 	thMovReg(13, 5)
 	thPop(0xF0, true)
 	thFlushLitPool(false)
@@ -2515,6 +2795,9 @@ func GenerateRP2040Image() bool decreases(MaxCodegenDepth - codegenRecDepth) {
 	}
 	thBindLabel(thLblDataFlashEnd)
 
+	if pool.DiagCount > 0 {
+		return false
+	}
 	if !thResolveFixups() {
 		return false
 	}

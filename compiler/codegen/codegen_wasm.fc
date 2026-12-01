@@ -245,10 +245,29 @@ var wasmSretLocal u32
 var wasmCurHasSret bool
 var wasmCurRetFcTy u32
 var wasmCurRetValTy u8
+var wasmCurRetCount u32
+var wasmCurRetTypes [16]u32
+var wasmCurRetOffs [16]u32
+var wasmCurRetTotal u32
 var wasmBlockDepth u32
 var wasmLoopBreakDepth [16]u32
 var wasmLoopContDepth [16]u32
 var wasmLoopCount usize
+var wasmAddrTaken [types.MaxSyms]bool
+
+type WasmDeferEntry struct {
+	activeLocal u32
+	callNode    u32
+	hasRecv     bool
+	recvTy      u32
+	recvOff     u32
+	nArgs       u32
+	argOffs     [8]u32
+	argTypes    [8]u32
+}
+
+var wasmDefers [32]WasmDeferEntry
+var wasmDeferCount usize
 
 // Helper byte / LEB128 writers
 func wPushB(buf []byte, ln *usize, b byte) {
@@ -792,45 +811,214 @@ func wasmAllocLocalSlot(sym u32, fcTy u32, forceMem bool) usize decreases(MaxCod
 	return idx
 }
 
-// Emit byte-for-byte memcpy from srcAddr (in wasmTmpI32B) to dstAddr (in wasmTmpI32A) for fixed size.
-func wasmEmitMemCopyConst(size u64) {
-	var p u64 = 0
-	for step := u64(0); step < 4096; step++ {
-		if p >= size {
-			break
-		}
-		if p+8 <= size {
-			wEmitB(WOpLocalGet)
-			wEmitUleb(u64(wasmTmpI32A))
-			wEmitB(WOpLocalGet)
-			wEmitUleb(u64(wasmTmpI32B))
-			wEmitB(WOpI64Load)
-			wEmitMemArg(0, u32(p))
-			wEmitB(WOpI64Store)
-			wEmitMemArg(0, u32(p))
-			p += 8
-		} else if p+4 <= size {
-			wEmitB(WOpLocalGet)
-			wEmitUleb(u64(wasmTmpI32A))
-			wEmitB(WOpLocalGet)
-			wEmitUleb(u64(wasmTmpI32B))
-			wEmitB(WOpI32Load)
-			wEmitMemArg(0, u32(p))
-			wEmitB(WOpI32Store)
-			wEmitMemArg(0, u32(p))
-			p += 4
-		} else {
-			wEmitB(WOpLocalGet)
-			wEmitUleb(u64(wasmTmpI32A))
-			wEmitB(WOpLocalGet)
-			wEmitUleb(u64(wasmTmpI32B))
-			wEmitB(WOpI32Load8U)
-			wEmitMemArg(0, u32(p))
-			wEmitB(WOpI32Store8)
-			wEmitMemArg(0, u32(p))
-			p++
-		}
+func wasmRetTupleLayout(sigTy u32) (u32, [16]u32) {
+	var offs [16]u32
+	sig := types.Types[sigTy]
+	var cur u32 = 0
+	_lim := sig.D
+	if 16 < _lim {
+		_lim = 16
 	}
+	for i := u32(0); i < _lim; i++ {
+		rt := types.TypeList[sig.C+i]
+		sz, al := types.LayoutOf(rt)
+		a := u32(al)
+		if a < 4 {
+			a = 4
+		}
+		if a > 0 {
+			rem := cur % a
+			if rem != 0 {
+				cur += a - rem
+			}
+		}
+		offs[i] = cur
+		s := u32(sz)
+		if s == 0 {
+			s = 4
+		}
+		cur += s
+	}
+	return cur, offs
+}
+
+// Emit O(1)-code-size zero-initialization at fp + frameOff for `size` bytes.
+func wasmEmitMemZero(frameOff u32, size u64) {
+	if size == 0 {
+		return
+	}
+	if size <= 32 {
+		var p u64 = 0
+		for step := u64(0); step < 32; step++ {
+			if p >= size {
+				break
+			}
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			if p+8 <= size {
+				wEmitB(WOpI64Const)
+				wEmitSleb(0)
+				wEmitB(WOpI64Store)
+				wEmitMemArg(0, frameOff+u32(p))
+				p += 8
+			} else if p+4 <= size {
+				wEmitB(WOpI32Const)
+				wEmitSleb(0)
+				wEmitB(WOpI32Store)
+				wEmitMemArg(0, frameOff+u32(p))
+				p += 4
+			} else {
+				wEmitB(WOpI32Const)
+				wEmitSleb(0)
+				wEmitB(WOpI32Store8)
+				wEmitMemArg(0, frameOff+u32(p))
+				p++
+			}
+		}
+		return
+	}
+	// Compact Wasm 1.0 loop: zero 4 bytes/iter if multiple of 4, else 1 byte/iter
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmFpLocal))
+	if frameOff > 0 {
+		wEmitB(WOpI32Const)
+		wEmitSleb(i64(frameOff))
+		wEmitB(WOpI32Add)
+	}
+	wEmitB(WOpLocalTee)
+	wEmitUleb(u64(wasmTmpI32A))
+	wEmitB(WOpI32Const)
+	wEmitSleb(i64(size))
+	wEmitB(WOpI32Add)
+	wEmitB(WOpLocalSet)
+	wEmitUleb(u64(wasmTmpI32B))
+	stride := i64(1)
+	if (size & 3) == 0 {
+		stride = 4
+	}
+	wEmitB(WOpLoop)
+	wEmitB(0x40)
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32A))
+	wEmitB(WOpI32Const)
+	wEmitSleb(0)
+	if stride == 4 {
+		wEmitB(WOpI32Store)
+		wEmitMemArg(0, 0)
+	} else {
+		wEmitB(WOpI32Store8)
+		wEmitMemArg(0, 0)
+	}
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32A))
+	wEmitB(WOpI32Const)
+	wEmitSleb(stride)
+	wEmitB(WOpI32Add)
+	wEmitB(WOpLocalTee)
+	wEmitUleb(u64(wasmTmpI32A))
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32B))
+	wEmitB(WOpI32LtU)
+	wEmitB(WOpBrIf)
+	wEmitUleb(0)
+	wEmitB(WOpEnd)
+}
+
+// Emit O(1)-code-size memcpy from srcAddr (wasmTmpI32B) to dstAddr (wasmTmpI32A) for fixed size.
+func wasmEmitMemCopyConst(size u64) {
+	if size == 0 {
+		return
+	}
+	if size <= 32 {
+		var p u64 = 0
+		for step := u64(0); step < 32; step++ {
+			if p >= size {
+				break
+			}
+			if p+8 <= size {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32A))
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32B))
+				wEmitB(WOpI64Load)
+				wEmitMemArg(0, u32(p))
+				wEmitB(WOpI64Store)
+				wEmitMemArg(0, u32(p))
+				p += 8
+			} else if p+4 <= size {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32A))
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32B))
+				wEmitB(WOpI32Load)
+				wEmitMemArg(0, u32(p))
+				wEmitB(WOpI32Store)
+				wEmitMemArg(0, u32(p))
+				p += 4
+			} else {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32A))
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32B))
+				wEmitB(WOpI32Load8U)
+				wEmitMemArg(0, u32(p))
+				wEmitB(WOpI32Store8)
+				wEmitMemArg(0, u32(p))
+				p++
+			}
+		}
+		return
+	}
+	// Compact Wasm 1.0 loop: tmpC = remaining bytes
+	wEmitB(WOpI32Const)
+	wEmitSleb(i64(size))
+	wEmitB(WOpLocalSet)
+	wEmitUleb(u64(wasmTmpI32C))
+	stride := i64(1)
+	if (size & 3) == 0 {
+		stride = 4
+	}
+	wEmitB(WOpLoop)
+	wEmitB(0x40)
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32A))
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32B))
+	if stride == 4 {
+		wEmitB(WOpI32Load)
+		wEmitMemArg(0, 0)
+		wEmitB(WOpI32Store)
+		wEmitMemArg(0, 0)
+	} else {
+		wEmitB(WOpI32Load8U)
+		wEmitMemArg(0, 0)
+		wEmitB(WOpI32Store8)
+		wEmitMemArg(0, 0)
+	}
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32A))
+	wEmitB(WOpI32Const)
+	wEmitSleb(stride)
+	wEmitB(WOpI32Add)
+	wEmitB(WOpLocalSet)
+	wEmitUleb(u64(wasmTmpI32A))
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32B))
+	wEmitB(WOpI32Const)
+	wEmitSleb(stride)
+	wEmitB(WOpI32Add)
+	wEmitB(WOpLocalSet)
+	wEmitUleb(u64(wasmTmpI32B))
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmTmpI32C))
+	wEmitB(WOpI32Const)
+	wEmitSleb(stride)
+	wEmitB(WOpI32Sub)
+	wEmitB(WOpLocalTee)
+	wEmitUleb(u64(wasmTmpI32C))
+	wEmitB(WOpBrIf)
+	wEmitUleb(0)
+	wEmitB(WOpEnd)
 }
 
 func wasmEmitLoadScalarAt(ty u32, off u32) {
@@ -987,6 +1175,32 @@ func wasmScanAddrTaken(nid u32, addrTaken []bool) decreases(MaxCodegenDepth - co
 		wasmScanAddrTaken(n.A, addrTaken)
 		wasmScanAddrTaken(n.B, addrTaken)
 		wasmScanAddrTaken(n.C, addrTaken)
+		return
+	}
+	if n.Kind == syntax.NKMatchStmt || n.Kind == syntax.NKMatchExpr {
+		wasmScanAddrTaken(n.A, addrTaken)
+		for i := u32(0); i < n.C; i++ {
+			arm := syntax.Nodes[syntax.ListPool[n.B+i]]
+			wasmScanAddrTaken(arm.B, addrTaken)
+			wasmScanAddrTaken(arm.C, addrTaken)
+		}
+		return
+	}
+	if n.Kind == syntax.NKDefer || n.Kind == syntax.NKTry {
+		wasmScanAddrTaken(n.A, addrTaken)
+		return
+	}
+	if n.Kind == syntax.NKScope {
+		wasmScanAddrTaken(n.B, addrTaken)
+		wasmScanAddrTaken(n.C, addrTaken)
+		return
+	}
+	if n.Kind == syntax.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			arm := syntax.Nodes[syntax.ListPool[n.A+i]]
+			wasmScanAddrTaken(arm.A, addrTaken)
+			wasmScanAddrTaken(arm.D, addrTaken)
+		}
 		return
 	}
 }
@@ -1277,6 +1491,11 @@ func wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth - codegenRec
 				}
 				return
 			}
+			if v.Kind == sema.VKErr {
+				wEmitB(WOpI64Const)
+				wEmitSleb(i64(v.A))
+				return
+			}
 			if v.Kind == sema.VKFloat {
 				if vt == WasmValF32 {
 					wEmitB(WOpF32Const)
@@ -1399,7 +1618,12 @@ func wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth - codegenRec
 					}
 					return
 				}
-				if v.Kind == sema.VKFloat {
+				if v.Kind == sema.VKErr {
+				wEmitB(WOpI64Const)
+				wEmitSleb(i64(v.A))
+				return
+			}
+			if v.Kind == sema.VKFloat {
 					if vt == WasmValF32 {
 						wEmitB(WOpF32Const)
 						wPushU32LE(wasmCurBody[:], &wasmCurBodyLen, pool.F64BitsToF32Bits(v.U64Val))
@@ -1671,6 +1895,24 @@ func wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth - codegenRec
 		wasmEmitCall(en, 0, targetTy, true)
 		return
 	}
+	if n.Kind == syntax.NKMatchExpr {
+		et := types.NodeType[en]
+		if targetTy != 0 && !types.IsUntyped(targetTy) {
+			et = targetTy
+		}
+		sz, al := types.LayoutOf(et)
+		resOff := wasmAllocFrame(sz, al)
+		wasmEmitMatch(en, true, resOff, et)
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		wasmEmitLoadScalarAt(et, resOff)
+		return
+	}
+	if n.Kind == syntax.NKTry {
+		wasmEmitTry(en, 0, targetTy, true, false)
+		return
+	}
+	codegenUnsupported("wasm32", en)
 	wEmitB(WOpI32Const)
 	wEmitSleb(0)
 }
@@ -1710,17 +1952,8 @@ func wasmEmitExprToMem(en u32, dstOff u32, targetTy u32) decreases(MaxCodegenDep
 		return
 	}
 	if n.Kind == syntax.NKStructLit {
-		st := types.Types[u]
 		sz, _ := types.LayoutOf(et)
-		// Zero destination first
-		for p := u64(0); p < sz; p += 4 {
-			wEmitB(WOpLocalGet)
-			wEmitUleb(u64(wasmFpLocal))
-			wEmitB(WOpI32Const)
-			wEmitSleb(0)
-			wEmitB(WOpI32Store)
-			wEmitMemArg(2, dstOff+u32(p))
-		}
+		wasmEmitMemZero(dstOff, sz)
 		for i := u32(0); i < n.C; i++ {
 			fi := syntax.Nodes[syntax.ListPool[n.B+i]]
 			fidx, fty, ok := types.FindStructField(et, fi.A)
@@ -1729,27 +1962,39 @@ func wasmEmitExprToMem(en u32, dstOff u32, targetTy u32) decreases(MaxCodegenDep
 				wasmEmitExprToMem(fi.B, dstOff+u32(foff), fty)
 			}
 		}
-		_ = st
 		return
 	}
 	if n.Kind == syntax.NKArrayLit {
+		sz, _ := types.LayoutOf(et)
+		wasmEmitMemZero(dstOff, sz)
 		elemTy := types.Types[u].A
 		esz, _ := types.LayoutOf(elemTy)
-		alen := types.Types[u].LenVal
-		for i := u64(0); i < alen; i++ {
-			if i < u64(n.C) {
-				wasmEmitExprToMem(syntax.ListPool[n.B+u32(i)], dstOff+u32(i*esz), elemTy)
-			} else {
-				for p := u64(0); p < esz; p += 4 {
-					wEmitB(WOpLocalGet)
-					wEmitUleb(u64(wasmFpLocal))
-					wEmitB(WOpI32Const)
-					wEmitSleb(0)
-					wEmitB(WOpI32Store)
-					wEmitMemArg(2, dstOff+u32(i*esz+p))
-				}
-			}
+		for i := u32(0); i < n.C; i++ {
+			wasmEmitExprToMem(syntax.ListPool[n.B+i], dstOff+u32(u64(i)*esz), elemTy)
 		}
+		return
+	}
+	if n.Kind == syntax.NKSelector && (types.NodeFlags[en]&types.NFVariantSel) != 0 {
+		eu := types.Under(et)
+		tagSize, totalSize, _ := types.EnumLayout(eu)
+		wasmEmitMemZero(dstOff, totalSize)
+		wasmEmitEnumTagStore(dstOff, tagSize, types.NodeSelIdx[en])
+		return
+	}
+	if types.Types[u].Kind == types.TKindEnum && types.NodeVal[en] != 0 && sema.Vals[types.NodeVal[en]].Kind == sema.VKEnum {
+		vid := types.NodeVal[en]
+		tagSize, totalSize, _ := types.EnumLayout(u)
+		wasmEmitMemZero(dstOff, totalSize)
+		vidx := sema.Vals[vid].A
+		wasmEmitEnumTagStore(dstOff, tagSize, vidx)
+		return
+	}
+	if n.Kind == syntax.NKMatchExpr {
+		wasmEmitMatch(en, true, dstOff, et)
+		return
+	}
+	if n.Kind == syntax.NKTry {
+		wasmEmitTry(en, dstOff, et, false, false)
 		return
 	}
 	if n.Kind == syntax.NKSlice {
@@ -1871,6 +2116,23 @@ func wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool) decreases(M
 		return
 	}
 	ci := types.Calls[cid]
+
+	if ci.Kind == types.CKVariant {
+		eu := types.Under(ci.VarType)
+		tagSize, totalSize, _ := types.EnumLayout(eu)
+		wasmEmitMemZero(dstOff, totalSize)
+		wasmEmitEnumTagStore(dstOff, tagSize, ci.VarIdx)
+		vr := types.Variants[types.Types[eu].A+ci.VarIdx]
+		_lim_i := vr.PayCount
+		if n.C < _lim_i {
+			_lim_i = n.C
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			po := u32(types.EnumPayloadOffset(eu, ci.VarIdx, i))
+			wasmEmitExprToMem(syntax.ListPool[n.B+i], dstOff+po, types.TypeList[vr.PayStart+i])
+		}
+		return
+	}
 
 	if ci.Kind == types.CKConv {
 		src := syntax.ListPool[n.B]
@@ -2582,6 +2844,653 @@ func wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool) decreases(M
 	}
 }
 
+func wasmEmitEnumTagStore(baseOff u32, tagSize u64, vidx u32) {
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmFpLocal))
+	wEmitB(WOpI32Const)
+	wEmitSleb(i64(vidx))
+	if tagSize == 1 {
+		wEmitB(WOpI32Store8)
+		wEmitMemArg(0, baseOff)
+	} else if tagSize == 2 {
+		wEmitB(WOpI32Store16)
+		wEmitMemArg(1, baseOff)
+	} else {
+		wEmitB(WOpI32Store)
+		wEmitMemArg(2, baseOff)
+	}
+}
+
+func wasmEmitEnumTagLoad(baseOff u32, tagSize u64) {
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(wasmFpLocal))
+	if tagSize == 1 {
+		wEmitB(WOpI32Load8U)
+		wEmitMemArg(0, baseOff)
+	} else if tagSize == 2 {
+		wEmitB(WOpI32Load16U)
+		wEmitMemArg(1, baseOff)
+	} else {
+		wEmitB(WOpI32Load)
+		wEmitMemArg(2, baseOff)
+	}
+}
+
+func wasmEmitStoreLocalFromMem(sym u32, fcTy u32, srcFrameOff u32) {
+	if sym == 0 {
+		return
+	}
+	lidx, exists := wasmLookupLocal(sym)
+	if !exists {
+		at := usize(sym) < len(wasmAddrTaken) && wasmAddrTaken[usize(sym)]
+		lidx = wasmAllocLocalSlot(sym, fcTy, at)
+	}
+	lv := wasmLocals[lidx]
+	if lv.inMemory {
+		sz, _ := types.LayoutOf(fcTy)
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		if lv.frameOff > 0 {
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(lv.frameOff))
+			wEmitB(WOpI32Add)
+		}
+		wEmitB(WOpLocalSet)
+		wEmitUleb(u64(wasmTmpI32A))
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		if srcFrameOff > 0 {
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(srcFrameOff))
+			wEmitB(WOpI32Add)
+		}
+		wEmitB(WOpLocalSet)
+		wEmitUleb(u64(wasmTmpI32B))
+		wasmEmitMemCopyConst(sz)
+	} else {
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		wasmEmitLoadScalarAt(fcTy, srcFrameOff)
+		wEmitB(WOpLocalSet)
+		wEmitUleb(u64(lv.localIdx))
+	}
+}
+
+func wasmEmitMultiCallToMem(en u32, retBaseOff u32) (u32, [16]u32, bool) decreases(MaxCodegenDepth - codegenRecDepth) {
+	var emptyOffs [16]u32
+	n := syntax.Nodes[en]
+	cid := types.NodeCall[en]
+	if cid == 0 {
+		return 0, emptyOffs, false
+	}
+	ci := types.Calls[cid]
+	if ci.Kind != types.CKFunc && ci.Kind != types.CKMethod {
+		return 0, emptyOffs, false
+	}
+	fidx, feIdx, ok := wasmLookupFuncIdx(ci.CalleeSym)
+	if !ok {
+		return 0, emptyOffs, false
+	}
+	sig := types.Types[ci.SigType]
+	_, offs := wasmRetTupleLayout(ci.SigType)
+	if ci.Kind == types.CKMethod {
+		if wasmIsScalar(ci.RecvType) {
+			if ci.AutoAddr != 0 {
+				_ = wasmEmitAddr(ci.RecvExpr)
+			} else {
+				wasmEmitScalar(ci.RecvExpr, ci.RecvType)
+			}
+		} else {
+			rsz, ral := types.LayoutOf(ci.RecvType)
+			roff := wasmAllocFrame(rsz, ral)
+			wasmEmitExprToMem(ci.RecvExpr, roff, ci.RecvType)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			if roff > 0 {
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(roff))
+				wEmitB(WOpI32Add)
+			}
+		}
+	}
+	_lim_i := n.C
+	if sig.B < _lim_i {
+		_lim_i = sig.B
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		pt := types.TypeList[sig.A+i]
+		arg := syntax.ListPool[n.B+i]
+		if wasmIsScalar(pt) {
+			wasmEmitScalar(arg, pt)
+		} else {
+			asz, aal := types.LayoutOf(pt)
+			aoff := wasmAllocFrame(asz, aal)
+			wasmEmitExprToMem(arg, aoff, pt)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			if aoff > 0 {
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(aoff))
+				wEmitB(WOpI32Add)
+			}
+		}
+	}
+	if wasmFuncs[feIdx].hasSret {
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		if retBaseOff > 0 {
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(retBaseOff))
+			wEmitB(WOpI32Add)
+		}
+	}
+	wEmitB(WOpCall)
+	wEmitUleb(u64(fidx))
+	if sig.D == 1 && !wasmFuncs[feIdx].hasSret {
+		// Scalar single-return stored into retBaseOff
+		rt0 := types.TypeList[sig.C]
+		tmp := wasmNewTemp(wasmValType(rt0))
+		wEmitB(WOpLocalSet)
+		wEmitUleb(u64(tmp))
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(tmp))
+		wasmEmitStoreScalarAt(rt0, retBaseOff)
+	}
+	return sig.D, offs, true
+}
+
+func wasmEmitAllDefers() decreases(MaxCodegenDepth - codegenRecDepth) {
+	if wasmDeferCount == 0 {
+		return
+	}
+	for i := wasmDeferCount; i > 0; i-- {
+		de := wasmDefers[i-1]
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(de.activeLocal))
+		wEmitB(WOpIf)
+		wEmitB(0x40)
+		wasmBlockDepth++
+		// Clear flag before calling to prevent double execution
+		wEmitB(WOpI32Const)
+		wEmitSleb(0)
+		wEmitB(WOpLocalSet)
+		wEmitUleb(u64(de.activeLocal))
+		cid := types.NodeCall[de.callNode]
+		if cid != 0 {
+			ci := types.Calls[cid]
+			if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
+				if fidx, feIdx, ok := wasmLookupFuncIdx(ci.CalleeSym); ok {
+					sig := types.Types[ci.SigType]
+					if de.hasRecv {
+						if wasmIsScalar(de.recvTy) {
+							wEmitB(WOpLocalGet)
+							wEmitUleb(u64(wasmFpLocal))
+							wasmEmitLoadScalarAt(de.recvTy, de.recvOff)
+						} else {
+							wEmitB(WOpLocalGet)
+							wEmitUleb(u64(wasmFpLocal))
+							if de.recvOff > 0 {
+								wEmitB(WOpI32Const)
+								wEmitSleb(i64(de.recvOff))
+								wEmitB(WOpI32Add)
+							}
+						}
+					}
+					for ai := u32(0); ai < de.nArgs; ai++ {
+						if wasmIsScalar(de.argTypes[ai]) {
+							wEmitB(WOpLocalGet)
+							wEmitUleb(u64(wasmFpLocal))
+							wasmEmitLoadScalarAt(de.argTypes[ai], de.argOffs[ai])
+						} else {
+							wEmitB(WOpLocalGet)
+							wEmitUleb(u64(wasmFpLocal))
+							if de.argOffs[ai] > 0 {
+								wEmitB(WOpI32Const)
+								wEmitSleb(i64(de.argOffs[ai]))
+								wEmitB(WOpI32Add)
+							}
+						}
+					}
+					if wasmFuncs[feIdx].hasSret {
+						rtot, _ := wasmRetTupleLayout(ci.SigType)
+						discardOff := wasmAllocFrame(u64(rtot), 8)
+						wEmitB(WOpLocalGet)
+						wEmitUleb(u64(wasmFpLocal))
+						if discardOff > 0 {
+							wEmitB(WOpI32Const)
+							wEmitSleb(i64(discardOff))
+							wEmitB(WOpI32Add)
+						}
+					}
+					wEmitB(WOpCall)
+					wEmitUleb(u64(fidx))
+					if sig.D >= 1 && !wasmFuncs[feIdx].hasSret {
+						wEmitB(WOpDrop)
+					}
+				}
+			}
+		}
+		wEmitB(WOpEnd)
+		wasmBlockDepth--
+	}
+}
+
+func wasmEmitTryEarlyReturn(errLoc u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	wEmitB(WOpLocalGet)
+	wEmitUleb(u64(errLoc))
+	wEmitB(WOpI64Const)
+	wEmitSleb(0)
+	wEmitB(WOpI64Ne)
+	wEmitB(WOpIf)
+	wEmitB(0x40)
+	wasmBlockDepth++
+	if wasmCurRetCount == 1 && !wasmCurHasSret {
+		wasmEmitAllDefers()
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(errLoc))
+		wasmEmitEpilogue()
+		wEmitB(WOpReturn)
+	} else if wasmCurRetCount >= 2 {
+		// Zero all non-error return slots in sret, then store error into last slot
+		for ri := u32(0); ri+1 < wasmCurRetCount; ri++ {
+			rsz, _ := types.LayoutOf(wasmCurRetTypes[ri])
+			// Zero sret + wasmCurRetOffs[ri]
+			for z := u64(0); z < rsz; z += 4 {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmSretLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(0)
+				if z+4 <= rsz {
+					wEmitB(WOpI32Store)
+					wEmitMemArg(0, wasmCurRetOffs[ri]+u32(z))
+				} else {
+					wEmitB(WOpI32Store8)
+					wEmitMemArg(0, wasmCurRetOffs[ri]+u32(z))
+				}
+			}
+		}
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmSretLocal))
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(errLoc))
+		wEmitB(WOpI64Store)
+		wEmitMemArg(3, wasmCurRetOffs[wasmCurRetCount-1])
+		wasmEmitAllDefers()
+		wasmEmitEpilogue()
+		wEmitB(WOpReturn)
+	}
+	wEmitB(WOpEnd)
+	wasmBlockDepth--
+}
+
+func wasmEmitTry(en u32, dstOff u32, targetTy u32, wantScalar bool, isDiscard bool) decreases(MaxCodegenDepth - codegenRecDepth) {
+	inner := syntax.Nodes[en].A
+	innerTy := types.NodeType[inner]
+	if innerTy == 0 {
+		if wantScalar {
+			wasmEmitZero(targetTy)
+		}
+		return
+	}
+	errLoc := wasmNewTemp(WasmValI64)
+	if types.Types[innerTy].Kind == types.TKindTuple && types.Types[innerTy].B >= 2 {
+		// Multi-return (T, error) call
+		cid := types.NodeCall[inner]
+		if cid == 0 {
+			if wantScalar {
+				wasmEmitZero(targetTy)
+			}
+			return
+		}
+		sigTy := types.Calls[cid].SigType
+		rtot, _ := wasmRetTupleLayout(sigTy)
+		retBuf := wasmAllocFrame(u64(rtot), 8)
+		nRet, roffs, ok := wasmEmitMultiCallToMem(inner, retBuf)
+		if !ok || nRet < 2 {
+			if wantScalar {
+				wasmEmitZero(targetTy)
+			}
+			return
+		}
+		// Load error (last slot)
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		wEmitB(WOpI64Load)
+		wEmitMemArg(3, retBuf+roffs[nRet-1])
+		wEmitB(WOpLocalSet)
+		wEmitUleb(u64(errLoc))
+		wasmEmitTryEarlyReturn(errLoc)
+		if isDiscard {
+			return
+		}
+		valTy := types.TypeList[types.Types[innerTy].A]
+		if wantScalar {
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			wasmEmitLoadScalarAt(valTy, retBuf+roffs[0])
+			if targetTy != 0 && !types.IsUntyped(targetTy) {
+				wasmEmitConv(valTy, targetTy)
+			}
+		} else {
+			sz, _ := types.LayoutOf(valTy)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			if dstOff > 0 {
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(dstOff))
+				wEmitB(WOpI32Add)
+			}
+			wEmitB(WOpLocalSet)
+			wEmitUleb(u64(wasmTmpI32A))
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			if retBuf+roffs[0] > 0 {
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(retBuf + roffs[0]))
+				wEmitB(WOpI32Add)
+			}
+			wEmitB(WOpLocalSet)
+			wEmitUleb(u64(wasmTmpI32B))
+			wasmEmitMemCopyConst(sz)
+		}
+		return
+	}
+	// Single-return `error`
+	wasmEmitScalar(inner, types.TYError)
+	wEmitB(WOpLocalSet)
+	wEmitUleb(u64(errLoc))
+	wasmEmitTryEarlyReturn(errLoc)
+	if wantScalar && !isDiscard {
+		wasmEmitZero(targetTy)
+	}
+}
+
+func wasmEmitMatchPatTest(pn u32, scrutOff u32, scrutLoc u32, scrutInMem bool, st u32, su u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	p := syntax.Nodes[pn]
+	if p.Kind == syntax.NKPatWild {
+		wEmitB(WOpI32Const)
+		wEmitSleb(1)
+		return
+	}
+	if p.Kind == syntax.NKPatOr {
+		if p.B == 0 {
+			wEmitB(WOpI32Const)
+			wEmitSleb(0)
+			return
+		}
+		wasmEmitMatchPatTest(syntax.ListPool[p.A], scrutOff, scrutLoc, scrutInMem, st, su)
+		for oi := u32(1); oi < p.B; oi++ {
+			wasmEmitMatchPatTest(syntax.ListPool[p.A+oi], scrutOff, scrutLoc, scrutInMem, st, su)
+			wEmitB(WOpI32Or)
+		}
+		return
+	}
+	if p.Kind == syntax.NKPatLit {
+		if types.NodeVal[p.A] != 0 {
+			v := sema.Vals[types.NodeVal[p.A]]
+			vt := wasmValType(st)
+			if scrutInMem {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wasmEmitLoadScalarAt(st, scrutOff)
+			} else {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(scrutLoc))
+			}
+			if vt == WasmValI64 {
+				wEmitB(WOpI64Const)
+				if v.Kind == sema.VKBool {
+					wEmitSleb(i64(v.A))
+				} else {
+					wEmitSleb(i64(v.U64Val))
+				}
+				wEmitB(WOpI64Eq)
+			} else {
+				wEmitB(WOpI32Const)
+				if v.Kind == sema.VKBool {
+					wEmitSleb(i64(v.A))
+				} else {
+					wEmitSleb(i64(i32(v.U64Val)))
+				}
+				wEmitB(WOpI32Eq)
+			}
+			return
+		}
+		wEmitB(WOpI32Const)
+		wEmitSleb(1)
+		return
+	}
+	if p.Kind == syntax.NKPatCtor {
+		vidx := types.NodeSelIdx[pn]
+		tagSize, _, _ := types.EnumLayout(su)
+		wasmEmitEnumTagLoad(scrutOff, tagSize)
+		wEmitB(WOpI32Const)
+		wEmitSleb(i64(vidx))
+		wEmitB(WOpI32Eq)
+		return
+	}
+	wEmitB(WOpI32Const)
+	wEmitSleb(0)
+}
+
+func wasmEmitMatchPatBinds(pn u32, scrutOff u32, su u32) {
+	p := syntax.Nodes[pn]
+	if p.Kind != syntax.NKPatCtor {
+		return
+	}
+	vidx := types.NodeSelIdx[pn]
+	vr := types.Variants[types.Types[su].A+vidx]
+	_lim_bi := p.C
+	if vr.PayCount < _lim_bi {
+		_lim_bi = vr.PayCount
+	}
+	for bi := u32(0); bi < _lim_bi; bi++ {
+		bn := syntax.ListPool[p.B+bi]
+		if syntax.Nodes[bn].A != syntax.KwBlank && types.NodeSym[bn] != 0 {
+			po := u32(types.EnumPayloadOffset(su, vidx, bi))
+			pty := types.TypeList[vr.PayStart+bi]
+			wasmEmitStoreLocalFromMem(types.NodeSym[bn], pty, scrutOff+po)
+		}
+	}
+}
+
+func wasmEmitMatch(mn u32, isExpr bool, dstOff u32, wantTy u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	n := syntax.Nodes[mn]
+	st := types.NodeType[n.A]
+	su := types.Under(st)
+	var scrutOff u32 = 0
+	var scrutLoc u32 = 0
+	scrutInMem := !wasmIsScalar(st)
+	if scrutInMem {
+		sz, al := types.LayoutOf(st)
+		scrutOff = wasmAllocFrame(sz, al)
+		wasmEmitExprToMem(n.A, scrutOff, st)
+	} else {
+		scrutLoc = wasmNewTemp(wasmValType(st))
+		wasmEmitScalar(n.A, st)
+		wEmitB(WOpLocalSet)
+		wEmitUleb(u64(scrutLoc))
+	}
+
+	wEmitB(WOpBlock)
+	wEmitB(0x40)
+	wasmBlockDepth++
+	endD := wasmBlockDepth
+	for i := u32(0); i < n.C; i++ {
+		armNode := syntax.ListPool[n.B+i]
+		arm := syntax.Nodes[armNode]
+		wasmEmitMatchPatTest(arm.A, scrutOff, scrutLoc, scrutInMem, st, su)
+		wEmitB(WOpIf)
+		wEmitB(0x40)
+		wasmBlockDepth++
+		wasmEmitMatchPatBinds(arm.A, scrutOff, su)
+		if arm.C != 0 {
+			wasmEmitScalar(arm.C, types.TYBool)
+			wEmitB(WOpIf)
+			wEmitB(0x40)
+			wasmBlockDepth++
+		}
+		if isExpr {
+			wasmEmitExprToMem(arm.B, dstOff, wantTy)
+		} else if syntax.Nodes[arm.B].Kind == syntax.NKBlock {
+			wasmEmitBlock(arm.B, wasmAddrTaken[:])
+		} else {
+			wasmEmitStmt(arm.B, wasmAddrTaken[:])
+		}
+		wEmitB(WOpBr)
+		wEmitUleb(u64(wasmBlockDepth - endD))
+		if arm.C != 0 {
+			wEmitB(WOpEnd)
+			wasmBlockDepth--
+		}
+		wEmitB(WOpEnd)
+		wasmBlockDepth--
+	}
+	wEmitB(WOpEnd)
+	wasmBlockDepth--
+}
+
+func wasmEmitSelectArm(armNode u32, doneDepth u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	arm := syntax.Nodes[armNode]
+	callNode := arm.A
+	cid := types.NodeCall[callNode]
+	if cid == 0 {
+		return
+	}
+	sigTy := types.Calls[cid].SigType
+	rtot, _ := wasmRetTupleLayout(sigTy)
+	retBuf := wasmAllocFrame(u64(rtot), 8)
+	nRet, roffs, ok := wasmEmitMultiCallToMem(callNode, retBuf)
+	if !ok {
+		return
+	}
+	if arm.Op == syntax.SelRecv && nRet >= 3 {
+		tu := types.NodeType[callNode]
+		valTy := types.TypeList[types.Types[tu].A]
+		// Ready if got != 0 || open == 0
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		wasmEmitLoadScalarAt(types.TYBool, retBuf+roffs[1])
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		wasmEmitLoadScalarAt(types.TYBool, retBuf+roffs[2])
+		wEmitB(WOpI32Eqz)
+		wEmitB(WOpI32Or)
+		wEmitB(WOpIf)
+		wEmitB(0x40)
+		wasmBlockDepth++
+		if arm.C >= 1 {
+			b0 := syntax.ListPool[arm.B]
+			if syntax.Nodes[b0].A != syntax.KwBlank && types.NodeSym[b0] != 0 {
+				wasmEmitStoreLocalFromMem(types.NodeSym[b0], valTy, retBuf+roffs[0])
+			}
+		}
+		if arm.C >= 2 {
+			b1 := syntax.ListPool[arm.B+1]
+			if syntax.Nodes[b1].A != syntax.KwBlank && types.NodeSym[b1] != 0 {
+				wasmEmitStoreLocalFromMem(types.NodeSym[b1], types.TYBool, retBuf+roffs[1])
+			}
+		}
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			wasmEmitBlock(arm.D, wasmAddrTaken[:])
+		} else {
+			wasmEmitStmt(arm.D, wasmAddrTaken[:])
+		}
+		wEmitB(WOpBr)
+		wEmitUleb(u64(wasmBlockDepth - doneDepth))
+		wEmitB(WOpEnd)
+		wasmBlockDepth--
+		return
+	}
+	if arm.Op == syntax.SelSend && nRet >= 2 {
+		hasErrBind := false
+		var errSym u32 = 0
+		if arm.C >= 1 {
+			b0 := syntax.ListPool[arm.B]
+			if syntax.Nodes[b0].A != syntax.KwBlank && types.NodeSym[b0] != 0 {
+				hasErrBind = true
+				errSym = types.NodeSym[b0]
+			}
+		}
+		wEmitB(WOpLocalGet)
+		wEmitUleb(u64(wasmFpLocal))
+		wasmEmitLoadScalarAt(types.TYBool, retBuf+roffs[0])
+		if hasErrBind {
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			wEmitB(WOpI64Load)
+			wEmitMemArg(3, retBuf+roffs[1])
+			wEmitB(WOpI64Const)
+			wEmitSleb(0)
+			wEmitB(WOpI64Ne)
+			wEmitB(WOpI32Or)
+		}
+		wEmitB(WOpIf)
+		wEmitB(0x40)
+		wasmBlockDepth++
+		if hasErrBind {
+			wasmEmitStoreLocalFromMem(errSym, types.TYError, retBuf+roffs[1])
+		}
+		if syntax.Nodes[arm.D].Kind == syntax.NKBlock {
+			wasmEmitBlock(arm.D, wasmAddrTaken[:])
+		} else {
+			wasmEmitStmt(arm.D, wasmAddrTaken[:])
+		}
+		wEmitB(WOpBr)
+		wEmitUleb(u64(wasmBlockDepth - doneDepth))
+		wEmitB(WOpEnd)
+		wasmBlockDepth--
+	}
+}
+
+func wasmEmitSelect(sn u32) decreases(MaxCodegenDepth - codegenRecDepth) {
+	s := syntax.Nodes[sn]
+	var chanArms [32]u32
+	nChan := u32(0)
+	var defArmNode u32 = 0
+	for i := u32(0); i < s.B; i++ {
+		an := syntax.ListPool[s.A+i]
+		arm := syntax.Nodes[an]
+		if arm.Op == syntax.SelDefault {
+			defArmNode = an
+		} else if arm.Op == syntax.SelCancelled {
+			// Single-threaded Wasm without ambient cancel: never fires unless cancelled
+		} else if nChan < 32 {
+			chanArms[nChan] = an
+			nChan++
+		}
+	}
+	wEmitB(WOpBlock)
+	wEmitB(0x40)
+	wasmBlockDepth++
+	doneD := wasmBlockDepth
+	wEmitB(WOpLoop)
+	wEmitB(0x40)
+	wasmBlockDepth++
+	for i := u32(0); i < nChan; i++ {
+		wasmEmitSelectArm(chanArms[i], doneD)
+	}
+	if defArmNode != 0 {
+		defArm := syntax.Nodes[defArmNode]
+		if syntax.Nodes[defArm.D].Kind == syntax.NKBlock {
+			wasmEmitBlock(defArm.D, wasmAddrTaken[:])
+		} else {
+			wasmEmitStmt(defArm.D, wasmAddrTaken[:])
+		}
+		wEmitB(WOpBr)
+		wEmitUleb(u64(wasmBlockDepth - doneD))
+	} else {
+		wEmitB(WOpBr)
+		wEmitUleb(0)
+	}
+	wEmitB(WOpEnd) // end loop
+	wasmBlockDepth--
+	wEmitB(WOpEnd) // end done block
+	wasmBlockDepth--
+}
+
 func wasmEmitEpilogue() {
 	if wasmFrameSize > 0 {
 		wEmitB(WOpLocalGet)
@@ -2630,14 +3539,7 @@ func wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDepth - codegenR
 					wasmEmitExprToMem(d.C, lv.frameOff, ty)
 				} else {
 					sz, _ := types.LayoutOf(ty)
-					for p := u64(0); p < sz; p += 4 {
-						wEmitB(WOpLocalGet)
-						wEmitUleb(u64(wasmFpLocal))
-						wEmitB(WOpI32Const)
-						wEmitSleb(0)
-						wEmitB(WOpI32Store)
-						wEmitMemArg(2, lv.frameOff+u32(p))
-					}
+					wasmEmitMemZero(lv.frameOff, sz)
 				}
 			} else if d.C != 0 {
 				wasmEmitScalar(d.C, ty)
@@ -2648,6 +3550,33 @@ func wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDepth - codegenR
 		return
 	}
 	if s.Kind == syntax.NKShortDecl {
+		if s.B > 1 && s.D == 1 {
+			rn := syntax.ListPool[s.C]
+			cid := types.NodeCall[rn]
+			if cid != 0 {
+				rtot, _ := wasmRetTupleLayout(types.Calls[cid].SigType)
+				retBuf := wasmAllocFrame(u64(rtot), 8)
+				nRet, roffs, ok := wasmEmitMultiCallToMem(rn, retBuf)
+				if ok {
+					_lim := s.B
+					if nRet < _lim {
+						_lim = nRet
+					}
+					for i := u32(0); i < _lim; i++ {
+						ln := syntax.ListPool[s.A+i]
+						if syntax.Nodes[ln].A == syntax.KwBlank || types.NodeSym[ln] == 0 {
+							continue
+						}
+						lty := types.NodeType[ln]
+						if lty == 0 {
+							lty = types.TypeList[types.Types[types.Calls[cid].SigType].C+i]
+						}
+						wasmEmitStoreLocalFromMem(types.NodeSym[ln], lty, retBuf+roffs[i])
+					}
+					return
+				}
+			}
+		}
 		_lim_i := s.B
 		if s.D < _lim_i {
 			_lim_i = s.D
@@ -2713,6 +3642,57 @@ func wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDepth - codegenR
 				wasmEmitStoreScalarAt(ty, 0)
 			}
 			return
+		}
+		if s.B > 1 && s.D == 1 {
+			rn := syntax.ListPool[s.C]
+			cid := types.NodeCall[rn]
+			if cid != 0 {
+				rtot, _ := wasmRetTupleLayout(types.Calls[cid].SigType)
+				retBuf := wasmAllocFrame(u64(rtot), 8)
+				nRet, roffs, ok := wasmEmitMultiCallToMem(rn, retBuf)
+				if ok {
+					_lim := s.B
+					if nRet < _lim {
+						_lim = nRet
+					}
+					for i := u32(0); i < _lim; i++ {
+						ln := syntax.ListPool[s.A+i]
+						if syntax.Nodes[ln].Kind == syntax.NKIdent && syntax.Nodes[ln].A == syntax.KwBlank {
+							continue
+						}
+						lty := types.NodeType[ln]
+						if syntax.Nodes[ln].Kind == syntax.NKIdent && types.NodeSym[ln] != 0 {
+							if _, found := wasmLookupLocal(types.NodeSym[ln]); found {
+								wasmEmitStoreLocalFromMem(types.NodeSym[ln], lty, retBuf+roffs[i])
+								continue
+							}
+						}
+						if wasmIsScalar(lty) {
+							if wasmEmitAddr(ln) {
+								wEmitB(WOpLocalGet)
+								wEmitUleb(u64(wasmFpLocal))
+								wasmEmitLoadScalarAt(lty, retBuf+roffs[i])
+								wasmEmitStoreScalarAt(lty, 0)
+							}
+						} else if wasmEmitAddr(ln) {
+							wEmitB(WOpLocalSet)
+							wEmitUleb(u64(wasmTmpI32A))
+							wEmitB(WOpLocalGet)
+							wEmitUleb(u64(wasmFpLocal))
+							if retBuf+roffs[i] > 0 {
+								wEmitB(WOpI32Const)
+								wEmitSleb(i64(retBuf + roffs[i]))
+								wEmitB(WOpI32Add)
+							}
+							wEmitB(WOpLocalSet)
+							wEmitUleb(u64(wasmTmpI32B))
+							sz, _ := types.LayoutOf(lty)
+							wasmEmitMemCopyConst(sz)
+						}
+					}
+					return
+				}
+			}
 		}
 		_lim_i := s.B
 		if s.D < _lim_i {
@@ -2884,6 +3864,73 @@ func wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDepth - codegenR
 		return
 	}
 	if s.Kind == syntax.NKReturn {
+		if wasmCurRetCount >= 2 {
+			if s.B == 1 {
+				// Forwarding a multi-return call directly into sret
+				rn := syntax.ListPool[s.A]
+				tmpOff := wasmAllocFrame(u64(wasmCurRetTotal), 8)
+				_, _, ok := wasmEmitMultiCallToMem(rn, tmpOff)
+				if ok {
+					wEmitB(WOpLocalGet)
+					wEmitUleb(u64(wasmSretLocal))
+					wEmitB(WOpLocalSet)
+					wEmitUleb(u64(wasmTmpI32A))
+					wEmitB(WOpLocalGet)
+					wEmitUleb(u64(wasmFpLocal))
+					if tmpOff > 0 {
+						wEmitB(WOpI32Const)
+						wEmitSleb(i64(tmpOff))
+						wEmitB(WOpI32Add)
+					}
+					wEmitB(WOpLocalSet)
+					wEmitUleb(u64(wasmTmpI32B))
+					wasmEmitMemCopyConst(u64(wasmCurRetTotal))
+				}
+			} else {
+				_lim_r := s.B
+				if wasmCurRetCount < _lim_r {
+					_lim_r = wasmCurRetCount
+				}
+				for ri := u32(0); ri < _lim_r; ri++ {
+					rv := syntax.ListPool[s.A+ri]
+					rty := wasmCurRetTypes[ri]
+					roff := wasmCurRetOffs[ri]
+					if wasmIsScalar(rty) {
+						wEmitB(WOpLocalGet)
+						wEmitUleb(u64(wasmSretLocal))
+						wasmEmitScalar(rv, rty)
+						wasmEmitStoreScalarAt(rty, roff)
+					} else {
+						sz, al := types.LayoutOf(rty)
+						tmpOff := wasmAllocFrame(sz, al)
+						wasmEmitExprToMem(rv, tmpOff, rty)
+						wEmitB(WOpLocalGet)
+						wEmitUleb(u64(wasmSretLocal))
+						if roff > 0 {
+							wEmitB(WOpI32Const)
+							wEmitSleb(i64(roff))
+							wEmitB(WOpI32Add)
+						}
+						wEmitB(WOpLocalSet)
+						wEmitUleb(u64(wasmTmpI32A))
+						wEmitB(WOpLocalGet)
+						wEmitUleb(u64(wasmFpLocal))
+						if tmpOff > 0 {
+							wEmitB(WOpI32Const)
+							wEmitSleb(i64(tmpOff))
+							wEmitB(WOpI32Add)
+						}
+						wEmitB(WOpLocalSet)
+						wEmitUleb(u64(wasmTmpI32B))
+						wasmEmitMemCopyConst(sz)
+					}
+				}
+			}
+			wasmEmitAllDefers()
+			wasmEmitEpilogue()
+			wEmitB(WOpReturn)
+			return
+		}
 		if s.B >= 1 && wasmCurRetFcTy != 0 {
 			rv := syntax.ListPool[s.A]
 			if wasmCurHasSret {
@@ -2904,22 +3951,114 @@ func wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDepth - codegenR
 				wEmitB(WOpLocalSet)
 				wEmitUleb(u64(wasmTmpI32B))
 				wasmEmitMemCopyConst(sz)
+				wasmEmitAllDefers()
 				wasmEmitEpilogue()
 				wEmitB(WOpReturn)
 				return
 			}
-			wasmEmitScalar(rv, wasmCurRetFcTy)
+			if wasmDeferCount > 0 {
+				retTmp := wasmNewTemp(wasmCurRetValTy)
+				wasmEmitScalar(rv, wasmCurRetFcTy)
+				wEmitB(WOpLocalSet)
+				wEmitUleb(u64(retTmp))
+				wasmEmitAllDefers()
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(retTmp))
+			} else {
+				wasmEmitScalar(rv, wasmCurRetFcTy)
+			}
 			wasmEmitEpilogue()
 			wEmitB(WOpReturn)
 			return
 		}
+		wasmEmitAllDefers()
 		wasmEmitEpilogue()
 		wEmitB(WOpReturn)
 		return
 	}
+	if s.Kind == syntax.NKMatchStmt {
+		wasmEmitMatch(sn, false, 0, 0)
+		return
+	}
+	if s.Kind == syntax.NKDefer {
+		callNode := s.A
+		cid := types.NodeCall[callNode]
+		if cid != 0 && wasmDeferCount < len(wasmDefers) {
+			ci := types.Calls[cid]
+			cn := syntax.Nodes[callNode]
+			sig := types.Types[ci.SigType]
+			var de WasmDeferEntry
+			de.activeLocal = wasmNewTemp(WasmValI32)
+			de.callNode = callNode
+			if ci.Kind == types.CKMethod {
+				de.hasRecv = true
+				de.recvTy = ci.RecvType
+				rsz, ral := types.LayoutOf(ci.RecvType)
+				de.recvOff = wasmAllocFrame(rsz, ral)
+				if ci.AutoAddr != 0 {
+					wEmitB(WOpLocalGet)
+					wEmitUleb(u64(wasmFpLocal))
+					_ = wasmEmitAddr(ci.RecvExpr)
+					wasmEmitStoreScalarAt(ci.RecvType, de.recvOff)
+				} else {
+					wasmEmitExprToMem(ci.RecvExpr, de.recvOff, ci.RecvType)
+				}
+			}
+			_lim_a := cn.C
+			if sig.B < _lim_a {
+				_lim_a = sig.B
+			}
+			if 8 < _lim_a {
+				_lim_a = 8
+			}
+			de.nArgs = _lim_a
+			for ai := u32(0); ai < _lim_a; ai++ {
+				pt := types.TypeList[sig.A+ai]
+				asz, aal := types.LayoutOf(pt)
+				aoff := wasmAllocFrame(asz, aal)
+				de.argOffs[ai] = aoff
+				de.argTypes[ai] = pt
+				wasmEmitExprToMem(syntax.ListPool[cn.B+ai], aoff, pt)
+			}
+			wEmitB(WOpI32Const)
+			wEmitSleb(1)
+			wEmitB(WOpLocalSet)
+			wEmitUleb(u64(de.activeLocal))
+			wasmDefers[wasmDeferCount] = de
+			wasmDeferCount++
+		}
+		return
+	}
+	if s.Kind == syntax.NKScope {
+		sym := types.NodeSym[sn]
+		if sym != 0 && s.B != 0 {
+			st := types.NodeType[sn]
+			if st == 0 {
+				st = types.TYScope
+			}
+			at := usize(sym) < len(wasmAddrTaken) && wasmAddrTaken[usize(sym)]
+			lidx := wasmAllocLocalSlot(sym, st, at)
+			lv := wasmLocals[lidx]
+			if lv.inMemory {
+				wasmEmitExprToMem(s.B, lv.frameOff, st)
+			} else {
+				wasmEmitScalar(s.B, st)
+				wEmitB(WOpLocalSet)
+				wEmitUleb(u64(lv.localIdx))
+			}
+		}
+		wasmEmitBlock(s.C, addrTaken)
+		return
+	}
+	if s.Kind == syntax.NKSelect {
+		wasmEmitSelect(sn)
+		return
+	}
 	if s.Kind == syntax.NKExprStmt {
 		et := types.NodeType[s.A]
-		if syntax.Nodes[s.A].Kind == syntax.NKCall {
+		if syntax.Nodes[s.A].Kind == syntax.NKTry {
+			wasmEmitTry(s.A, 0, et, false, true)
+		} else if syntax.Nodes[s.A].Kind == syntax.NKCall {
 			wasmEmitCall(s.A, 0, et, false)
 		} else if et != 0 && wasmIsScalar(et) {
 			wasmEmitScalar(s.A, et)
@@ -2927,6 +4066,7 @@ func wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDepth - codegenR
 		}
 		return
 	}
+	codegenUnsupported("wasm32", sn)
 }
 
 func wasmEmitCompoundOp(op u8, ovt u8, uns bool) {
@@ -3005,20 +4145,37 @@ func wasmCompileFunc(feIdx usize) decreases(MaxCodegenDepth - codegenRecDepth) {
 	sn := syntax.Nodes[d.C]
 	sig := types.Types[types.Syms[sym].TypeID]
 
-	var addrTaken [types.MaxSyms]bool
-	wasmScanAddrTaken(d.D, addrTaken[:])
+	sc := usize(types.SymCount)
+	if sc > len(wasmAddrTaken) {
+		sc = len(wasmAddrTaken)
+	}
+	for si := usize(0); si < sc; si++ {
+		wasmAddrTaken[si] = false
+	}
+	wasmScanAddrTaken(d.D, wasmAddrTaken[:])
 
 	wasmCurBodyLen = 0
 	wasmLocalCount = 0
 	wasmFrameSize = 0
 	wasmBlockDepth = 0
 	wasmLoopCount = 0
+	wasmDeferCount = 0
 	wasmCurHasSret = fe.hasSret
 	wasmCurRetFcTy = 0
 	wasmCurRetValTy = 0
+	wasmCurRetCount = sig.D
+	wasmCurRetTotal = 0
 	if sig.D >= 1 {
 		wasmCurRetFcTy = types.TypeList[sig.C]
 		wasmCurRetValTy = wasmValType(wasmCurRetFcTy)
+		_lim_r := sig.D
+		if 16 < _lim_r {
+			_lim_r = 16
+		}
+		for ri := u32(0); ri < _lim_r; ri++ {
+			wasmCurRetTypes[ri] = types.TypeList[sig.C+ri]
+		}
+		wasmCurRetTotal, wasmCurRetOffs = wasmRetTupleLayout(types.Syms[sym].TypeID)
 	}
 
 	// Count Wasm parameters (receiver + params + optional sret)
@@ -3067,9 +4224,10 @@ func wasmCompileFunc(feIdx usize) decreases(MaxCodegenDepth - codegenRecDepth) {
 	wasmNextLocal = parCount + 4
 
 	// Emit function body into wasmCurBody (prologue prepended after we know wasmFrameSize)
-	wasmEmitBlock(d.D, addrTaken[:])
+	wasmEmitBlock(d.D, wasmAddrTaken[:])
 
 	// Implicit epilogue / default return at end of body
+	wasmEmitAllDefers()
 	if wasmCurRetFcTy != 0 && !wasmCurHasSret {
 		if wasmCurRetValTy == WasmValI64 {
 			wEmitB(WOpI64Const)
@@ -3282,7 +4440,14 @@ func GenerateWasm32() bool decreases(MaxCodegenDepth - codegenRecDepth) {
 				}
 				hasSret := false
 				var sretFcTy u32 = 0
-				if sig.D >= 1 {
+				if sig.D >= 2 {
+					if np < 16 {
+						hasSret = true
+						sretFcTy = types.TypeList[sig.C]
+						ws.pars[np] = WasmValI32
+						np++
+					}
+				} else if sig.D == 1 {
 					rt := types.TypeList[sig.C]
 					if wasmIsScalar(rt) {
 						ws.nRet = 1
@@ -3493,5 +4658,8 @@ func GenerateWasm32() bool decreases(MaxCodegenDepth - codegenRecDepth) {
 		wPushBytes(WasmOutBuf[:], &WasmOutLen, wasmDataBuf[:wasmDataLen])
 	}
 
+	if pool.DiagCount > 0 {
+		return false
+	}
 	return WasmOutLen > 8
 }
