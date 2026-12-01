@@ -1,0 +1,369 @@
+// Declarative, compile-time monomorphized struct-based CLI flag parser (`flag.ParseStruct`,
+// `flag.ParseEnv`, `flag.WriteStructUsage`).
+//
+// Define flags as a plain FinCore struct with `flag:"long,short"` and `usage:"..."` tags:
+//   type BuildOpts struct {
+//       Out    [256]byte `flag:"out,o" usage:"output binary path"`
+//       Debug  bool      `flag:"g" usage:"emit debug info"`
+//       Fuel   u64       `flag:"comptime-fuel" usage:"comptime fuel budget"`
+//   }
+//
+// Zero reflection metadata bloat, zero heap allocations, 100% Layer-2 total.
+package flag
+
+import (
+	"std/core"
+	"std/strings"
+)
+
+const (
+	MaxMultiItems usize = 64
+	MaxMultiLen   usize = 256
+)
+
+// ParseResult holds positional args, post-`--` args, repeated `-l`/`-D` values, and `--help` state.
+type ParseResult struct {
+	Pos          [MaxPositional]posArg
+	NumPos       usize
+	AfterDash    [MaxPositional]posArg
+	NumAfterDash usize
+	HelpWanted   bool
+	UnknownArg   [MaxStrValLen]byte
+	UnknownLen   usize
+
+	// Built-in repeated collectors for compiler/tool flags (`-l<lib>`, `--define=K=V` / `-DK=V`)
+	LinkLibs     [32][64]byte
+	LinkLibLens  [32]usize
+	NumLinkLibs  usize
+	Defines      [MaxMultiItems][MaxMultiLen]byte
+	DefineLens   [MaxMultiItems]usize
+	NumDefines   usize
+	AllowLinks   bool
+	AllowDefines bool
+}
+
+func (r const *ParseResult) PosBytes(i usize) const []byte {
+	if i >= r.NumPos {
+		return r.Pos[0].buf[:0]
+	}
+	return r.Pos[i].buf[:r.Pos[i].len]
+}
+
+func (r const *ParseResult) AfterDashBytes(i usize) const []byte {
+	if i >= r.NumAfterDash {
+		return r.AfterDash[0].buf[:0]
+	}
+	return r.AfterDash[i].buf[:r.AfterDash[i].len]
+}
+
+func (r const *ParseResult) LinkLibBytes(i usize) const []byte {
+	if i >= r.NumLinkLibs {
+		return r.LinkLibs[0][:0]
+	}
+	return r.LinkLibs[i][:r.LinkLibLens[i]]
+}
+
+func (r const *ParseResult) DefineBytes(i usize) const []byte {
+	if i >= r.NumDefines {
+		return r.Defines[0][:0]
+	}
+	return r.Defines[i][:r.DefineLens[i]]
+}
+
+func (r *ParseResult) addPos(a const []byte) {
+	if r.NumPos < MaxPositional {
+		r.Pos[r.NumPos].len = copyToBuf(r.Pos[r.NumPos].buf[:], a)
+		r.NumPos++
+	}
+}
+
+func (r *ParseResult) addAfterDash(a const []byte) {
+	if r.NumAfterDash < MaxPositional {
+		r.AfterDash[r.NumAfterDash].len = copyToBuf(r.AfterDash[r.NumAfterDash].buf[:], a)
+		r.NumAfterDash++
+	}
+}
+
+func (r *ParseResult) addLinkLib(lib const []byte) {
+	if r.NumLinkLibs < 32 && len(lib) > 0 {
+		n := len(lib)
+		if n > 64 {
+			n = 64
+		}
+		for i := usize(0); i < n; i++ {
+			r.LinkLibs[r.NumLinkLibs][i] = lib[i]
+		}
+		r.LinkLibLens[r.NumLinkLibs] = n
+		r.NumLinkLibs++
+	}
+}
+
+func (r *ParseResult) addDefine(kv const []byte) {
+	if r.NumDefines < MaxMultiItems && len(kv) > 0 {
+		n := len(kv)
+		if n > MaxMultiLen {
+			n = MaxMultiLen
+		}
+		for i := usize(0); i < n; i++ {
+			r.Defines[r.NumDefines][i] = kv[i]
+		}
+		r.DefineLens[r.NumDefines] = n
+		r.NumDefines++
+	}
+}
+
+// splitFlagTag splits `flag:"long,short"` into (longName, shortChar).
+// If only a 1-char name is given (`flag:"g"`), returns ("", 'g').
+func splitFlagTag(raw const []byte) (const []byte, byte) {
+	if comma, ok := strings.IndexByte(raw, ','); ok {
+		longPart := raw[:comma]
+		shortPart := raw[comma+1:]
+		var sh byte = 0
+		if len(shortPart) == 1 {
+			sh = shortPart[0]
+		}
+		return longPart, sh
+	}
+	if len(raw) == 1 {
+		return raw[:0], raw[0]
+	}
+	return raw, 0
+}
+
+func matchStructField[T any](opts const *T, isLong bool, name const []byte, shortCh byte) (usize, bool) {
+	nf := fieldCount(opts)
+	for i := usize(0); i < nf; i++ {
+		tagVal, hasTag := core.TagGet(fieldTag(opts, i), "flag")
+		if !hasTag || len(tagVal) == 0 || (len(tagVal) == 1 && tagVal[0] == '-') {
+			continue
+		}
+		longName, sh := splitFlagTag(tagVal)
+		if isLong {
+			if len(longName) > 0 && strings.Equal(name, longName) {
+				return i, true
+			}
+		} else {
+			if sh != 0 && sh == shortCh {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func assignStructField[T any](opts *T, idx usize, val const []byte) error {
+	k := fieldKind(opts, idx)
+	if k == core.KindBool {
+		if strings.EqualFoldStr(val, "true") || strings.EqualStr(val, "1") {
+			fieldSetBool(opts, idx, true)
+			return nil
+		}
+		if strings.EqualFoldStr(val, "false") || strings.EqualStr(val, "0") {
+			fieldSetBool(opts, idx, false)
+			return nil
+		}
+		return ErrParse
+	}
+	if core.IsUnsignedKind(k) {
+		v, ok := strings.ParseUint(val)
+		if !ok {
+			return ErrParse
+		}
+		fieldSetU64(opts, idx, v)
+		return nil
+	}
+	if core.IsSignedKind(k) {
+		v, ok := strings.ParseInt(val)
+		if !ok {
+			return ErrParse
+		}
+		fieldSetI64(opts, idx, v)
+		return nil
+	}
+	if core.IsBytesKind(k) {
+		fieldWriteBytes(opts, idx, val)
+		return nil
+	}
+	return ErrParse
+}
+
+// ParseStruct parses args into a tagged struct `opts` and populates `res`.
+func ParseStruct[T any](opts *T, args const []string, res *ParseResult) error {
+	res.NumPos = 0
+	res.NumAfterDash = 0
+	res.HelpWanted = false
+	res.UnknownLen = 0
+	res.NumLinkLibs = 0
+	res.NumDefines = 0
+
+	afterDash := false
+	skipNext := false
+	n := len(args)
+
+	for i := usize(0); i < n; i++ {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		a := strView(args[i])
+		if afterDash {
+			res.addAfterDash(a)
+			continue
+		}
+		if len(a) == 2 && a[0] == '-' && a[1] == '-' {
+			afterDash = true
+			continue
+		}
+		if len(a) < 2 || a[0] != '-' {
+			res.addPos(a)
+			continue
+		}
+		if strings.EqualStr(a, "-h") || strings.EqualStr(a, "--help") {
+			res.HelpWanted = true
+			continue
+		}
+
+		// Built-in repeated `-l<lib>` support when enabled
+		if res.AllowLinks && len(a) > 2 && a[0] == '-' && a[1] == 'l' {
+			res.addLinkLib(a[2:])
+			continue
+		}
+		// Built-in repeated `--define=K=V`, `--define K=V`, `-DK=V`, `-D K=V` support when enabled
+		if res.AllowDefines {
+			if len(a) > 9 && strings.EqualStr(a[:9], "--define=") {
+				res.addDefine(a[9:])
+				continue
+			}
+			if strings.EqualStr(a, "--define") || strings.EqualStr(a, "-D") {
+				if i+1 >= n {
+					return ErrParse
+				}
+				res.addDefine(strView(args[i+1]))
+				skipNext = true
+				continue
+			}
+			if len(a) > 2 && a[0] == '-' && a[1] == 'D' {
+				res.addDefine(a[2:])
+				continue
+			}
+		}
+
+		var fidx usize = 0
+		var found bool = false
+		var hasInline bool = false
+		var inlineVal const []byte = a[:0]
+
+		if a[1] == '-' {
+			rest := a[2:]
+			if eqPos, hasEq := strings.IndexByte(rest, '='); hasEq {
+				fidx, found = matchStructField[T](opts, true, rest[:eqPos], 0)
+				hasInline = true
+				inlineVal = rest[eqPos+1:]
+			} else {
+				fidx, found = matchStructField[T](opts, true, rest, 0)
+			}
+		} else {
+			rest := a[1:]
+			if len(rest) == 1 {
+				fidx, found = matchStructField[T](opts, false, rest, rest[0])
+			} else if eqPos, hasEq := strings.IndexByte(rest, '='); hasEq {
+				if eqPos == 1 {
+					fidx, found = matchStructField[T](opts, false, rest[:1], rest[0])
+				}
+				if !found {
+					fidx, found = matchStructField[T](opts, true, rest[:eqPos], 0)
+				}
+				hasInline = true
+				inlineVal = rest[eqPos+1:]
+			} else {
+				fidx, found = matchStructField[T](opts, true, rest, 0)
+				if !found {
+					// Short flag with attached value (e.g. `-oout`)
+					if sf, sok := matchStructField[T](opts, false, rest[:1], rest[0]); sok && fieldKind(opts, sf) != core.KindBool {
+						fidx = sf
+						found = true
+						hasInline = true
+						inlineVal = rest[1:]
+					}
+				}
+			}
+		}
+
+		if !found {
+			res.UnknownLen = copyToBuf(res.UnknownArg[:], a)
+			return ErrParse
+		}
+
+		if fieldKind(opts, fidx) == core.KindBool && !hasInline {
+			fieldSetBool(opts, fidx, true)
+			continue
+		}
+		if hasInline {
+			if err := assignStructField[T](opts, fidx, inlineVal); err != nil {
+				return err
+			}
+			continue
+		}
+		if i+1 >= n {
+			return ErrParse
+		}
+		if err := assignStructField[T](opts, fidx, strView(args[i+1])); err != nil {
+			return err
+		}
+		skipNext = true
+	}
+	return nil
+}
+
+// ParseEnv parses process CLI arguments starting at `startArg` (1 for standalone binaries, 2 for subcommands).
+func ParseEnv[T any](env Env, startArg usize, opts *T, res *ParseResult) error {
+	argc := env.ArgsCount()
+	if argc <= startArg {
+		res.NumPos = 0
+		res.NumAfterDash = 0
+		res.HelpWanted = false
+		res.NumLinkLibs = 0
+		res.NumDefines = 0
+		return nil
+	}
+	var args [64]string
+	cnt := argc - startArg
+	if cnt > 64 {
+		cnt = 64
+	}
+	for i := usize(0); i < cnt; i++ {
+		args[i] = env.Arg(startArg + i)
+	}
+	return ParseStruct[T](opts, args[:cnt], res)
+}
+
+// WriteStructUsage prints an auto-generated usage screen from the struct's `flag` and `usage` tags.
+func WriteStructUsage[T any](io Stdio, cmdLine string, opts const *T) {
+	var line [512]byte
+	hn := formatTo(line[:], "Usage: %s\n\nFlags:\n", cmdLine)
+	_ = io.WriteStderr(line[:hn])
+	nf := fieldCount(opts)
+	for i := usize(0); i < nf; i++ {
+		tagVal, hasTag := core.TagGet(fieldTag(opts, i), "flag")
+		if !hasTag || len(tagVal) == 0 || (len(tagVal) == 1 && tagVal[0] == '-') {
+			continue
+		}
+		longName, sh := splitFlagTag(tagVal)
+		usageVal, _ := core.TagGet(fieldTag(opts, i), "usage")
+		var ln usize = 0
+		if sh != 0 && len(longName) > 0 {
+			var shb [2]byte
+			shb[0] = '-'
+			shb[1] = sh
+			ln = formatTo(line[:], "  %s, --%s\t%s\n", bytesToStr(shb[:]), bytesToStr(longName), bytesToStr(usageVal))
+		} else if sh != 0 {
+			var shb [2]byte
+			shb[0] = '-'
+			shb[1] = sh
+			ln = formatTo(line[:], "  %s\t\t%s\n", bytesToStr(shb[:]), bytesToStr(usageVal))
+		} else {
+			ln = formatTo(line[:], "      --%s\t%s\n", bytesToStr(longName), bytesToStr(usageVal))
+		}
+		_ = io.WriteStderr(line[:ln])
+	}
+}
