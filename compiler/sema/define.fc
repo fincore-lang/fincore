@@ -1,0 +1,187 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Compile-time CLI constant overrides (`--define=KEY=VAL`, `--define KEY=VAL`, `-DKEY=VAL`).
+// Overrides package-level string, bool, and integer `const` declarations at compile time.
+// KEY may be:
+//   - `<import_path>.<ConstName>` (e.g. `finc/version.Current`)
+//   - `<pkg_name>.<ConstName>`    (e.g. `version.Current`)
+//   - `<ConstName>`               (matches root package only)
+
+const (
+	MaxCliDefines   = 64
+	MaxCliDefineKey = 128
+	MaxCliDefineVal = 256
+)
+
+var CliDefineKeyBuf [MaxCliDefines][MaxCliDefineKey]byte
+var CliDefineKeyLen [MaxCliDefines]usize
+var CliDefineValBuf [MaxCliDefines][MaxCliDefineVal]byte
+var CliDefineValLen [MaxCliDefines]usize
+var CliDefineCount u32
+
+func ResetCliDefines() {
+	CliDefineCount = 0
+}
+
+// TryParseCliDefine checks if env.Arg(idx) is `--define=KEY=VAL`, `--define KEY=VAL`,
+// `-DKEY=VAL`, or `-D KEY=VAL`. Returns (consumedArgs, ok).
+func TryParseCliDefine(env Env, idx usize, argc usize) (usize, bool) {
+	arg := strBytes(env.Arg(idx))
+	if len(arg) > 9 && pool.SliceEq(arg[:9], strBytes("--define=")) {
+		return 1, AddCliDefine(arg[9:])
+	}
+	if pool.SliceEq(arg, strBytes("--define")) || pool.SliceEq(arg, strBytes("-D")) {
+		if idx+1 >= argc {
+			return 1, false
+		}
+		return 2, AddCliDefine(strBytes(env.Arg(idx + 1)))
+	}
+	if len(arg) > 2 && arg[0] == '-' && arg[1] == 'D' {
+		return 1, AddCliDefine(arg[2:])
+	}
+	return 0, true
+}
+
+// AddCliDefine parses a `KEY=VAL` string and registers it (last override wins).
+func AddCliDefine(arg []byte) bool {
+	eq := usize(0)
+	foundEq := false
+	for i := usize(0); i < len(arg); i++ {
+		if arg[i] == '=' {
+			eq = i
+			foundEq = true
+			break
+		}
+	}
+	if !foundEq || eq == 0 {
+		return false
+	}
+	key := arg[:eq]
+	val := arg[eq+1:]
+	if len(key) > MaxCliDefineKey || len(val) > MaxCliDefineVal {
+		return false
+	}
+	// Update in place if exact same key was already provided
+	for i := u32(0); i < CliDefineCount; i++ {
+		if pool.SliceEq(CliDefineKeyBuf[i][:CliDefineKeyLen[i]], key) {
+			CliDefineValLen[i] = copy(CliDefineValBuf[i][:], val)
+			return true
+		}
+	}
+	if CliDefineCount >= MaxCliDefines {
+		return false
+	}
+	idx := CliDefineCount
+	CliDefineKeyLen[idx] = copy(CliDefineKeyBuf[idx][:], key)
+	CliDefineValLen[idx] = copy(CliDefineValBuf[idx][:], val)
+	CliDefineCount++
+	return true
+}
+
+func cliDefineMatches(key []byte, pkgID u32, symName []byte) bool {
+	// Find last '.' in key to split optional package qualifier and const name.
+	dot := usize(0)
+	hasDot := false
+	for i := usize(0); i < len(key); i++ {
+		if key[i] == '.' {
+			dot = i
+			hasDot = true
+		}
+	}
+	if !hasDot {
+		return pkgID == types.RootPkgID && pool.SliceEq(key, symName)
+	}
+	pkgSpec := key[:dot]
+	nameSpec := key[dot+1:]
+	if !pool.SliceEq(nameSpec, symName) {
+		return false
+	}
+	p := types.Pkgs[pkgID]
+	if p.ImportPathStr != 0 && pool.SliceEq(pkgSpec, pool.StrSlice(p.ImportPathStr)) {
+		return true
+	}
+	if p.NameStr != 0 && pool.SliceEq(pkgSpec, pool.StrSlice(p.NameStr)) {
+		return true
+	}
+	return false
+}
+
+func parseCliDefineInt(val []byte, allowNeg bool) (u64, bool, bool) {
+	if len(val) == 0 {
+		return 0, false, false
+	}
+	neg := false
+	digits := val
+	if val[0] == '-' {
+		if !allowNeg {
+			return 0, false, false
+		}
+		neg = true
+		digits = val[1:]
+	} else if val[0] == '+' {
+		digits = val[1:]
+	}
+	u, ok := syntax.ParseIntLit(digits)
+	if !ok {
+		return 0, false, false
+	}
+	if neg {
+		return 0 - u, true, true
+	}
+	return u, false, true
+}
+
+func lookupCliDefineOverride(pkgID u32, symNameStr u32, ty u32, origVal u32, fileID u32, off u32) (u32, bool) {
+	if CliDefineCount == 0 || origVal == 0 {
+		return 0, false
+	}
+	symName := pool.StrSlice(symNameStr)
+	matched := false
+	var matchIdx u32 = 0
+	for i := u32(0); i < CliDefineCount; i++ {
+		if cliDefineMatches(CliDefineKeyBuf[i][:CliDefineKeyLen[i]], pkgID, symName) {
+			matched = true
+			matchIdx = i
+		}
+	}
+	if !matched {
+		return 0, false
+	}
+	valBytes := CliDefineValBuf[matchIdx][:CliDefineValLen[matchIdx]]
+	vk := Vals[origVal].Kind
+	if vk == VKStr {
+		sid := pool.InternBytes(valBytes)
+		return makeStrVal(sid), true
+	}
+	if vk == VKBool {
+		if pool.SliceEq(valBytes, strBytes("true")) || pool.SliceEq(valBytes, strBytes("1")) {
+			return makeBoolVal(true), true
+		}
+		if pool.SliceEq(valBytes, strBytes("false")) || pool.SliceEq(valBytes, strBytes("0")) {
+			return makeBoolVal(false), true
+		}
+		pool.AddDiagStr(pool.E2002, fileID, off, "invalid --define boolean value (expected true or false)")
+		return 0, false
+	}
+	if vk == VKInt {
+		isUntyped := Vals[origVal].TypeID == types.TYUntypedInt
+		allowNeg := isUntyped || types.IsSignedInt(ty)
+		bits, isNeg, ok := parseCliDefineInt(valBytes, allowNeg)
+		if !ok {
+			pool.AddDiagStr(pool.E2002, fileID, off, "invalid --define integer value")
+			return 0, false
+		}
+		if isUntyped {
+			return makeIntVal(bits, isNeg, types.TYUntypedInt), true
+		}
+		return makeIntVal(valMaskInt(bits, ty), types.IsSignedInt(ty), ty), true
+	}
+	pool.AddDiagStr(pool.E2002, fileID, off, "--define only supports string, bool, and integer constants")
+	return 0, false
+}

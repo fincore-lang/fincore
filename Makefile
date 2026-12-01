@@ -9,6 +9,9 @@ FINC3   := $(BIN)/finc3
 FINC    := $(BIN)/finc
 SEED_GZ := bootstrap/seed/finc_seed.s.gz
 FUEL    ?= 1000000
+GIT_TAG := $(shell git describe --tags --abbrev=0 2>/dev/null)
+VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.13.0)
+DEFINE_VERSION := --define=finc/version.Current=$(VERSION)
 
 export CGO_ENABLED ?= 0
 
@@ -40,12 +43,12 @@ finc1: finc-seed ## build Stage 1 native compiler (bin/finc1) using rolling seed
 	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINCSEED) build -o $(FINC1) ./compiler
 
 finc: finc1 ## build self-hosted native compiler (bin/finc = finc2)
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC1) build -o $(FINC) ./compiler
+	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC1) build $(DEFINE_VERSION) -o $(FINC) ./compiler
 
 bootstrap: finc1 ## full 3-stage native fixed-point check (finc1 -> finc2 == finc3) + integration
 	@set -eo pipefail; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC1) build --emit-asm="$$d/stage2.s" -o $(FINC2) ./compiler; \
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC2) build --emit-asm="$$d/stage3.s" -o $(FINC3) ./compiler; \
+	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC1) build $(DEFINE_VERSION) --emit-asm="$$d/stage2.s" -o $(FINC2) ./compiler; \
+	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC2) build $(DEFINE_VERSION) --emit-asm="$$d/stage3.s" -o $(FINC3) ./compiler; \
 	cmp -s "$$d/stage2.s" "$$d/stage3.s" || { echo "bootstrap: stage2.s != stage3.s"; exit 1; }; \
 	cmp -s $(FINC2) $(FINC3) || { echo "bootstrap: finc2 != finc3"; exit 1; }; \
 	cp $(FINC2) $(FINC); \
@@ -56,7 +59,7 @@ bootstrap: finc1 ## full 3-stage native fixed-point check (finc1 -> finc2 == fin
 update-seed: bootstrap ## promote verified fixed-point finc2 assembly to bootstrap/seed/finc_seed.s.gz
 	@mkdir -p bootstrap/seed
 	@set -eo pipefail; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC2) build --emit-asm="$$d/seed.s" -o "$$d/seed_bin" ./compiler; \
+	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC2) build $(DEFINE_VERSION) --emit-asm="$$d/seed.s" -o "$$d/seed_bin" ./compiler; \
 	gzip -n -9 -c "$$d/seed.s" > $(SEED_GZ); \
 	echo "update-seed: updated $(SEED_GZ) ($$(stat -c%s $(SEED_GZ)) bytes)"
 

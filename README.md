@@ -97,7 +97,7 @@ See [`examples/tcp_echo.fc`](examples/tcp_echo.fc), [`examples/universal_gpu/`](
 
 ```text
 VISION.md              Language manifesto, type-theoretic foundations, and roadmap
-compiler/              Self-hosted native compiler in 100% FinCore (22 acyclic packages, v0.12.0)
+compiler/              Self-hosted native compiler in 100% FinCore (22 acyclic packages, v0.13.0)
 bootstrap/             Rolling native seed (bootstrap/seed/) + frozen Stage-0 Go bootstrap (finc0)
 runtime/linux_amd64/   Pure x86_64 Linux syscall runtime (sys, fmt, net, scope, fiber, effect — zero libc/GC)
 runtime/windows_amd64/ Pure x86_64 Win64 PE32+ runtime (kernel32/ws2_32 — zero MinGW/MSVC)
