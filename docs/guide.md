@@ -20,7 +20,7 @@ FinCore discovers `finc.mod` upward from the target package directory (like `go.
 ```text
 module myapp
 
-finc 0.7
+finc 0.13.0
 
 require (
 	shared ../shared
