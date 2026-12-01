@@ -10,7 +10,7 @@ FINC    := $(BIN)/finc
 SEED_GZ := bootstrap/seed/finc_seed.s.gz
 FUEL    ?= 1000000
 GIT_TAG := $(shell git describe --tags --abbrev=0 2>/dev/null)
-VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.13.0)
+VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.14.0)
 DEFINE_VERSION := --define=finc/version.Current=$(VERSION)
 
 export CGO_ENABLED ?= 0
