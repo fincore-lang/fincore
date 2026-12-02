@@ -217,14 +217,18 @@
 ## Категория G — Паралелизация и производителност на компилатора
 
 ### G1. Премахване на `Globals` в `compiler/sema` и `compiler/codegen`
-- **Статус:** `[~] Част 1 завършена (compiler/sema: 111 var -> sema.State + sema.Ctx, 0 Globals; cmd/{check,get,lsp} също 0 Globals -> 17/27 пакета без Globals); остава Част 2 (compiler/codegen: 222 var)` | **Сложност:** `L`
+- **Статус:** `[x] завършено (100% от ядрото на компилатора — pool, syntax, types, version, bundle, sema, mir, codegen pure, analysis, cli + cmd/{check,doc,explain,fmt,get,graph,init,lsp,mem,parse,watch} = 21/27 пакета без Globals!)` | **Сложност:** `L`
 - **Реализация (Част 1 — `compiler/sema`):**
-  - `compiler/sema/state.fc`: `type State struct` (100% Value struct за `.bss` без `E3001`) + `scoped type Ctx struct { P *pool.State; S *syntax.State; T *types.State; Sem *State }`.
+  - `compiler/sema/state.fc`: `type State struct` (111 бивши глобални променливи, 100% Value struct за `.bss` без `E3001`) + `scoped type Ctx struct { P *pool.State; S *syntax.State; T *types.State; Sem *State }`.
   - Всички 8 не-тестови файла в `compiler/sema/` (`~13.6k LOC`) рефакторирани до `package sema with FS, Env` (0 `Globals`, 0 `import "finc/store"`).
   - Автоматично запечатани без `Globals`: `cmd/check`, `cmd/get`, `cmd/lsp` (`lsp.State` + `scoped type Server`).
   - `compiler/sema/test_helpers_test.fc` премахва цикличната зависимост `store <-> sema` в unit тестовете.
-- **Остава (Част 2 — `compiler/codegen`):**
-  - `codegen`: `type State struct` + `scoped type Ctx` за 222-те `var` в `compiler/codegen/`, което ще премахне `Globals` и от последните `cmd/{build,graph,mem,run,studio,test,watch}`.
+- **Реализация (Част 2 — `compiler/codegen`):**
+  - `compiler/codegen/state.fc`: 362 бивши глобални променливи, групирани в 8 кохезивни подструктури (`AsmState`, `X64State`, `LinkState`, `WasmState`, `SpvState`, `WgslState`, `ThumbState`, `AvrState` — всяка `<= 73` полета, съвместимо с `finc_seed`) + `scoped type Ctx` и `scoped type` за `FnGen`/`ThFnGen`/`AvrFnGen`/`XExprState`/`MCodeBuf`.
+  - Всички 28 не-тестови файла в `compiler/codegen/` (`~39.1k LOC`, 6 таргет бекенда: x86-64, PE32+, ELF64, Wasm32, WebGPU/WGSL, SPIR-V, ARM Thumb-16/RP2040, AVR) запечатани като **`package codegen pure`** (0 `Globals`, 0 `IO`, 0 `Div`, 0 `Unsafe`, 0 `import "finc/store"`!).
+  - `types.State.{Under,IsIntType,IsSignedInt,IsBoolType}` и `mir.OptimizeFunc` направени `const *types.State` за истинска compile-time read-only безопасност при `NewParScope` (`E3010`), а `X64State.parEpoch Atomic[u32]` синхронизира паралелните бачове в `x64_par.fc`.
+  - Автоматично запечатани без `Globals`: `cmd/graph`, `cmd/mem`, `cmd/watch` (`compiler/codegen/test_helpers_test.fc` премахва цикъла `store <-> codegen` в тестовете).
+  - Верифицирано: `bin/finc check --deny-warnings --ceilings ./compiler` (0 грешки), 3-етапен fixed point (`finc_seed -> finc1 -> finc2 == finc3`, `stage2.s == stage3.s`), всички 8 compiler и 22 stdlib тестови пакета.
 
 ### G2. Паралелен MIR Pipeline (`NewParScope` за `LowerFuncRaw` → `OptimizeFunc` → `VerifyFunc`)
 - **Статус:** `[x] завършено` (`compiler/types/types.fc`, `compiler/mir/lower.fc`, `compiler/codegen/{mir_bridge,x64_from_mir,asm_buf,codegen_func,mir_diff_test}.fc`) | **Сложност:** `M`
@@ -243,9 +247,9 @@
   - Премахнати дублираните `.bss` инстанции на `analysis.MemAnalyzer` и `analysis.GraphState` в `cmd/mem` и `cmd/graph` (споделени от `main.fc`).
 
 ### G4. Премахване на зависимостта от `store.P/S/T` в горните `cmd/*` пакети
-- **Статус:** `[x] завършено за cmd/{check,graph,mem,get,watch}` (`compiler/cmd/{check,graph,mem,get,watch}`, `compiler/main.fc`; `with Globals` ще падне автоматично след G1) | **Сложност:** `M`
+- **Статус:** `[x] завършено (cmd/{check,graph,mem,get,lsp,watch} са 100% без Globals и без import "finc/store" -> 21/27 компилаторни пакета без Globals)` | **Сложност:** `M`
 - **Реализация:**
-  - `cmd/check`, `cmd/graph`, `cmd/mem`, `cmd/get` и `cmd/watch` вече нямат нито директен `import "finc/store"`, нито собствени глобални променливи — получават `*pool.State`, `*syntax.State`, `*types.State` и споделените анализатори/state структури директно от `main.fc` (както `cmd/parse` и `cmd/doc`). Така след завършване на G1 (`sema`/`codegen`) те ще станат без `Globals` с 1-редова промяна в `package` хедъра.
+  - `cmd/check`, `cmd/graph`, `cmd/mem`, `cmd/get`, `cmd/lsp` и `cmd/watch` вече нямат нито `import "finc/store"`, нито собствени глобални променливи, нито `with Globals` — получават `*pool.State`, `*syntax.State`, `*types.State`, `*sema.State`, `*codegen.State` и споделените анализатори/state структури директно от `main.fc`.
 
 ---
 

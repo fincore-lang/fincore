@@ -1,7 +1,6 @@
-package codegen with Globals
+package codegen pure
 
 import (
-	"finc/store"
 	"finc/mir"
 	"finc/syntax"
 	"finc/types"
@@ -14,10 +13,6 @@ import (
 // -> `mir.VerifyFunc` and tracks `MirEmittedCount` so cross-target differential
 // tests can verify MIR emission directly.
 
-var mirCurFunc mir.Func
-var MirEmittedCount u32
-var MirParLoweredCount u32
-var MirDisableFlag bool
 
 // Parallel MIR Lower/Optimize/Verify batch pool (G2).
 // Runs `mir.LowerFunc -> mir.OptimizeFunc -> mir.VerifyFunc` concurrently across
@@ -33,77 +28,78 @@ type MirParJob struct {
 	fn       mir.Func
 }
 
-var mirParJobs [MirParBatch]MirParJob
 
-func mirBridgeReset() {
-	MirEmittedCount = 0
-	MirParLoweredCount = 0
+func (cCtx *Ctx) mirBridgeReset() {
+	cCtx.Cg.Asm.MirEmittedCount = 0
+	cCtx.Cg.Asm.MirParLoweredCount = 0
 }
 
-func mirIsEligibleMono(mi u32) (u32, bool) {
-	if MirDisableFlag || mi >= MonoCount {
+func (cCtx *Ctx) mirIsEligibleMono(mi u32) (u32, bool) {
+	if cCtx.Cg.Asm.MirDisableFlag || mi >= cCtx.Cg.Asm.MonoCount {
 		return 0, false
 	}
-	it := MonoItems[mi]
-	if it.LitNode != 0 || it.FuncSym == 0 || it.FuncSym >= store.T.SymCount {
+	it := cCtx.Cg.Asm.MonoItems[mi]
+	if it.LitNode != 0 || it.FuncSym == 0 || it.FuncSym >= cCtx.T.SymCount {
 		return 0, false
 	}
 	// Skip generic/extern/exportc/driver-variadic functions that need specialized ABI
 	if it.TpCount > 0 {
 		return 0, false
 	}
-	dn := store.T.Syms[it.FuncSym].DeclNode
-	if dn == 0 || store.S.Nodes[dn].Kind != syntax.NKFuncDecl || store.S.Nodes[dn].D == 0 {
+	dn := cCtx.T.Syms[it.FuncSym].DeclNode
+	if dn == 0 || cCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl || cCtx.S.Nodes[dn].D == 0 {
 		return 0, false
 	}
-	if (store.S.Nodes[dn].Flags&1) != 0 || store.S.FnIsExportC[dn] != 0 {
+	if (cCtx.S.Nodes[dn].Flags&1) != 0 || cCtx.S.FnIsExportC[dn] != 0 {
 		return 0, false
 	}
-	if store.T.FnEvCount[dn] > 0 {
+	if cCtx.T.FnEvCount[dn] > 0 {
 		return 0, false
 	}
 	return it.FuncSym, true
 }
 
-func mirLowerOneInto(fnSym u32, arch u8, out *mir.Func) bool {
+func (cCtx *Ctx) mirLowerOneInto(fnSym u32, arch u8, out *mir.Func) bool {
 	cfg := mir.ConfigForArch(arch)
 	var empty [0]u32
-	if !mir.LowerFuncRaw(&store.P, &store.S, &store.T, fnSym, empty[:], empty[:], cfg, out) {
+	if !mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, fnSym, empty[:], empty[:], cfg, out) {
 		return false
 	}
-	mir.OptimizeFunc(&store.T, out, cfg)
+	mir.OptimizeFunc(cCtx.T, out, cfg)
 	ok, _ := mir.VerifyFunc(out)
 	return ok
 }
 
 // mirTryLowerMonoFunc lowers MonoItems[mi] into `mirCurFunc`, optimizes it,
 // and verifies MIR structural invariants.
-func mirTryLowerMonoFunc(mi u32, arch u8) bool {
-	fnSym, ok := mirIsEligibleMono(mi)
+func (cCtx *Ctx) mirTryLowerMonoFunc(mi u32, arch u8) bool {
+	fnSym, ok := cCtx.mirIsEligibleMono(mi)
 	if !ok {
 		return false
 	}
-	return mirLowerOneInto(fnSym, arch, &mirCurFunc)
+	return cCtx.mirLowerOneInto(fnSym, arch, &cCtx.Cg.Asm.mirCurFunc)
 }
 
 // mirParOptVerifyJob runs MIR optimization (const-prop, dead-branch, liveness,
 // lexical frame slot packing) and structural verification concurrently on a
 // NewParScope worker (100% non-recursive, WCSE-proven < 32 KiB stack!).
-func mirParOptVerifyJob(job *MirParJob) {
+func mirParOptVerifyJob(ts const *types.State, job *MirParJob) {
 	if !job.ok {
 		return
 	}
 	cfg := mir.ConfigForArch(job.arch)
-	mir.OptimizeFunc(&store.T, &job.fn, cfg)
+	mir.OptimizeFunc(ts, &job.fn, cfg)
 	vok, _ := mir.VerifyFunc(&job.fn)
 	job.ok = vok
 }
 
-func mirParDispatchWorkers(nb usize) {
+func (cCtx *Ctx) mirParDispatchWorkers(nb usize) {
+	var ts const *types.State = cCtx.T
+	jobs := cCtx.Cg.Asm.mirParJobs[:nb]
 	scope ps := NewParScope(8, 16) {
-		ps.ForEachMut(mirParJobs[:nb], |idx, job| {
+		ps.ForEachMut(jobs, |idx, job| {
 			_ = idx
-			mirParOptVerifyJob(job)
+			mirParOptVerifyJob(ts, job)
 		})
 	}
 }
@@ -111,7 +107,7 @@ func mirParDispatchWorkers(nb usize) {
 // mirParPrepareBatch lowers up to `MirParBatch` consecutive MonoItems via
 // `mir.LowerFuncRaw`, then fans out `OptimizeFunc + LayoutFrame + VerifyFunc`
 // in parallel across CPU cores via `NewParScope(8, 16)` (requires `PrewarmLayouts`).
-func mirParPrepareBatch(startMi u32, count u32, arch u8) usize {
+func (cCtx *Ctx) mirParPrepareBatch(startMi u32, count u32, arch u8) usize {
 	nb := usize(count)
 	if nb > MirParBatch {
 		nb = MirParBatch
@@ -121,29 +117,29 @@ func mirParPrepareBatch(startMi u32, count u32, arch u8) usize {
 	loweredCnt := usize(0)
 	for k := usize(0); k < nb; k++ {
 		mi := startMi + u32(k)
-		fnSym, ok := mirIsEligibleMono(mi)
-		mirParJobs[k].monoIdx = mi
-		mirParJobs[k].fnSym = fnSym
-		mirParJobs[k].arch = arch
-		mirParJobs[k].eligible = ok
-		mirParJobs[k].ok = false
+		fnSym, ok := cCtx.mirIsEligibleMono(mi)
+		cCtx.Cg.Asm.mirParJobs[k].monoIdx = mi
+		cCtx.Cg.Asm.mirParJobs[k].fnSym = fnSym
+		cCtx.Cg.Asm.mirParJobs[k].arch = arch
+		cCtx.Cg.Asm.mirParJobs[k].eligible = ok
+		cCtx.Cg.Asm.mirParJobs[k].ok = false
 		if ok {
-			if mir.LowerFuncRaw(&store.P, &store.S, &store.T, fnSym, empty[:], empty[:], cfg, &mirParJobs[k].fn) {
-				mirParJobs[k].ok = true
+			if mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, fnSym, empty[:], empty[:], cfg, &cCtx.Cg.Asm.mirParJobs[k].fn) {
+				cCtx.Cg.Asm.mirParJobs[k].ok = true
 				loweredCnt++
 			}
 		}
 	}
 	if loweredCnt >= 8 {
-		mirParDispatchWorkers(nb)
+		cCtx.mirParDispatchWorkers(nb)
 	} else {
 		for k := usize(0); k < nb; k++ {
-			mirParOptVerifyJob(&mirParJobs[k])
+			mirParOptVerifyJob(cCtx.T, &cCtx.Cg.Asm.mirParJobs[k])
 		}
 	}
 	for k := usize(0); k < nb; k++ {
-		if mirParJobs[k].ok {
-			MirParLoweredCount++
+		if cCtx.Cg.Asm.mirParJobs[k].ok {
+			cCtx.Cg.Asm.MirParLoweredCount++
 		}
 	}
 	return nb
@@ -152,36 +148,36 @@ func mirParPrepareBatch(startMi u32, count u32, arch u8) usize {
 // mirTryLowerSym lowers a non-generic function symbol `fnSym` directly into
 // `mirCurFunc` (used by GPU backends WGSL & SPIR-V which compile helper symbols
 // without going through x86_64/CPU monomorphization).
-func mirTryLowerSym(fnSym u32, arch u8) bool {
-	if MirDisableFlag || fnSym == 0 || fnSym >= store.T.SymCount {
+func (cCtx *Ctx) mirTryLowerSym(fnSym u32, arch u8) bool {
+	if cCtx.Cg.Asm.MirDisableFlag || fnSym == 0 || fnSym >= cCtx.T.SymCount {
 		return false
 	}
-	if store.T.Syms[fnSym].Extra2 > 0 {
+	if cCtx.T.Syms[fnSym].Extra2 > 0 {
 		return false
 	}
-	dn := store.T.Syms[fnSym].DeclNode
-	if dn == 0 || store.S.Nodes[dn].Kind != syntax.NKFuncDecl || store.S.Nodes[dn].D == 0 {
+	dn := cCtx.T.Syms[fnSym].DeclNode
+	if dn == 0 || cCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl || cCtx.S.Nodes[dn].D == 0 {
 		return false
 	}
-	if (store.S.Nodes[dn].Flags&1) != 0 || store.S.FnIsExportC[dn] != 0 {
+	if (cCtx.S.Nodes[dn].Flags&1) != 0 || cCtx.S.FnIsExportC[dn] != 0 {
 		return false
 	}
-	if store.T.FnEvCount[dn] > 0 {
+	if cCtx.T.FnEvCount[dn] > 0 {
 		return false
 	}
 	cfg := mir.ConfigForArch(arch)
 	var empty [0]u32
-	if !mir.LowerFunc(&store.P, &store.S, &store.T, fnSym, empty[:], empty[:], cfg, &mirCurFunc) {
+	if !mir.LowerFunc(cCtx.P, cCtx.S, cCtx.T, fnSym, empty[:], empty[:], cfg, &cCtx.Cg.Asm.mirCurFunc) {
 		return false
 	}
-	mir.OptimizeFunc(&store.T, &mirCurFunc, cfg)
-	ok, _ := mir.VerifyFunc(&mirCurFunc)
+	mir.OptimizeFunc(cCtx.T, &cCtx.Cg.Asm.mirCurFunc, cfg)
+	ok, _ := mir.VerifyFunc(&cCtx.Cg.Asm.mirCurFunc)
 	return ok
 }
 
 // mirCheckSupport verifies that every instruction and local in `f` belongs to
 // the exact subset supported by a backend's MIR emitter.
-func mirCheckSupport(
+func (cCtx *Ctx) mirCheckSupport(
 	f const *mir.Func,
 	maxScalarBytes u32,
 	allowFloat bool,
@@ -202,21 +198,21 @@ func mirCheckSupport(
 	}
 	for i := u16(1); i < f.NumLocals; i++ {
 		loc := f.Locals[i]
-		u := store.T.Under(loc.TypeID)
-		k := store.T.Types[u].Kind
+		u := cCtx.T.Under(loc.TypeID)
+		k := cCtx.T.Types[u].Kind
 		if k == types.TKindTuple || k == types.TKindSig || k == types.TKindEffect || k == types.TKindBuiltin {
 			return false
 		}
-		if store.T.IsFloatType(u) && !allowFloat {
+		if cCtx.T.IsFloatType(u) && !allowFloat {
 			return false
 		}
-		if store.T.IsStringType(u) && !allowStr {
+		if cCtx.T.IsStringType(u) && !allowStr {
 			return false
 		}
 		if k == types.TKindSlice && !allowSlice {
 			return false
 		}
-		if (store.T.IsIntType(u) || store.T.IsBoolType(u)) && loc.Size > maxScalarBytes {
+		if (cCtx.T.IsIntType(u) || cCtx.T.IsBoolType(u)) && loc.Size > maxScalarBytes {
 			return false
 		}
 	}
@@ -247,22 +243,22 @@ func mirCheckSupport(
 			}
 			// Ensure callee is a normal defined FinCore function (not extern/generic/effectful)
 			csym := ins.Aux
-			if csym == 0 || csym >= store.T.SymCount {
+			if csym == 0 || csym >= cCtx.T.SymCount {
 				return false
 			}
-			cdn := store.T.Syms[csym].DeclNode
-			if cdn == 0 || store.S.Nodes[cdn].Kind != syntax.NKFuncDecl || (store.S.Nodes[cdn].Flags&1) != 0 {
+			cdn := cCtx.T.Syms[csym].DeclNode
+			if cdn == 0 || cCtx.S.Nodes[cdn].Kind != syntax.NKFuncDecl || (cCtx.S.Nodes[cdn].Flags&1) != 0 {
 				return false
 			}
-			if store.S.Nodes[cdn].D == 0 || store.T.Syms[csym].Extra2 > 0 || store.T.FnEvCount[cdn] > 0 {
+			if cCtx.S.Nodes[cdn].D == 0 || cCtx.T.Syms[csym].Extra2 > 0 || cCtx.T.FnEvCount[cdn] > 0 {
 				return false
 			}
 			// Check callee doesn't take/return unsupported types
-			csig := store.T.Syms[csym].TypeID
-			if csig == 0 || store.T.Types[csig].Kind != types.TKindSig {
+			csig := cCtx.T.Syms[csym].TypeID
+			if csig == 0 || cCtx.T.Types[csig].Kind != types.TKindSig {
 				return false
 			}
-			if !allowMultiRet && store.T.Types[csig].D > 1 {
+			if !allowMultiRet && cCtx.T.Types[csig].D > 1 {
 				return false
 			}
 		}
