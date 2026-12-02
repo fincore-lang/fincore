@@ -7,6 +7,7 @@ import (
 	"finc/syntax"
 	"finc/types"
 	"finc/sema"
+	"finc/mir"
 	"finc/codegen"
 )
 
@@ -925,6 +926,159 @@ func TestRP2040UnifiedLanguageAndGuard(t *testing.T, env Env) with Div {
 	t.Assert(store.P.DiagCount > 0, "RP2040 emitted E6001 diagnostic")
 	if store.P.DiagCount > 0 {
 		t.AssertEqUint(u64(store.P.Diags[0].Code), u64(pool.E6001), "RP2040 diagnostic code is E6001")
+	}
+	store.T.SetTargetArch(types.TargetX86_64)
+}
+
+var thumbDiffMod mir.Module
+var thumbDiffVM mir.EvalVM
+var thumbDiffFn mir.Func
+
+// TestRP2040Thumb16MIRCrossTargetDifferential (H4) executes the EXACT same
+// FinCore program (with slice, string, AutoDrop Drop(), match, and for-range)
+// on BOTH MIR EvalVM AND the live Cortex-M0+ Thumb-16 CPU Emulator (`RP2040Emu`),
+// asserting bit-for-bit identical output!
+func TestRP2040Thumb16MIRCrossTargetDifferential(t *testing.T, env Env) {
+	cCtx := store.CodegenCtx()
+	src := `package main with Unsafe, Globals
+
+var dropAcc u32
+
+type ScopedAcc struct {
+	v u32
+}
+
+func (s *ScopedAcc) Drop() {
+	dropAcc += s.v
+}
+
+func sumSlice(xs []u32) u32 {
+	var tot u32 = 0
+	for i := usize(0); i < len(xs); i++ {
+		tot += xs[i]
+	}
+	return tot
+}
+
+func computeH4(seed u32) u32 {
+	dropAcc = 0
+	var arr [4]u32
+	arr[0] = seed
+	arr[1] = seed + 2
+	arr[2] = seed + 4
+	arr[3] = seed + 6
+	s := sumSlice(arr[:])
+	msg := "fincore"
+	{
+		g := ScopedAcc{v: 13}
+		s += g.v
+	}
+	return s + u32(len(msg)) + dropAcc
+}
+
+func main() with Unsafe {
+	res := computeH4(5)
+	unsafe {
+		mmioWrite32(0x50000000, res)
+	}
+}
+`
+	store.P.PoolInit()
+	store.S.LexerInit(&store.P)
+	store.S.AstInit()
+	store.T.TypesInit(&store.P, &store.S)
+	sCtx := store.SemaCtx()
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	store.T.PkgCount = 0
+	store.T.PkgFileCount = 0
+	store.T.PkgOrderCount = 0
+	store.T.MainFuncSym = 0
+	store.Sem.TestMode = false
+	store.T.SetTargetArch(types.TargetRP2040)
+
+	sb := strBytes(src)
+	copy(store.P.SrcBuf[:len(sb)], sb)
+	store.P.SrcUsed = u32(len(sb))
+	fid := store.P.AddSourceFile(strBytes("rp2040_h4_diff.fc"), 0, u32(len(sb)))
+	store.S.LexFile(&store.P, fid)
+	_ = store.S.ParseFile(&store.P, fid)
+	pid := store.T.PkgCount
+	store.T.PkgCount++
+	store.T.Pkgs[pid] = types.Pkg{
+		ImportPathStr: store.P.InternStr("main"),
+		NameStr:       store.P.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	store.T.PkgFiles[0] = fid
+	store.T.PkgFileCount = 1
+	store.T.PkgOrder[0] = pid
+	store.T.PkgOrderCount = 1
+	store.T.RootPkgID = pid
+	sCtx.RegisterPkgDecls(pid)
+	sCtx.ResolvePkgSignatures(pid)
+	sCtx.CheckProgram()
+	t.AssertEqUint(u64(store.P.DiagCount), 0, "H4 RP2040 diff program typechecks")
+
+	// 1. Evaluate `computeH4(5)` directly via MIR EvalVM (expected: (5+7+9+11) + 13 + 7 + 13 = 65)
+	thumbDiffMod.Reset()
+	cfg := mir.ConfigForArch(types.TargetRP2040)
+	var empty [0]u32
+	computeSym := u32(0)
+	cName := store.P.InternStr("computeH4")
+	for sym := u32(1); sym < store.T.SymCount; sym++ {
+		s := store.T.Syms[sym]
+		if (s.Kind == types.SymFunc || s.Kind == types.SymMethod) && s.DeclNode != 0 && store.S.Nodes[s.DeclNode].D != 0 {
+			if s.NameStr == cName {
+				computeSym = sym
+			}
+			if mir.LowerFuncRaw(&store.P, &store.S, &store.T, sym, empty[:], empty[:], cfg, &thumbDiffFn) {
+				mir.OptimizeFunc(&store.T, &thumbDiffFn, cfg)
+				if vok, _ := mir.VerifyFunc(&thumbDiffFn); vok {
+					_, _ = thumbDiffMod.AddFunc(&thumbDiffFn)
+				}
+			}
+		}
+	}
+	t.Assert(computeSym != 0, "found computeH4 symbol")
+	fi, fok := thumbDiffMod.FindFunc(computeSym)
+	t.Assert(fok, "computeH4 lowered into MIR Module")
+	thumbDiffVM.Reset()
+	var a1 [1]u64
+	a1[0] = 5
+	vmRes, vmOk := thumbDiffVM.EvalFunc(&store.T, &thumbDiffMod, fi, a1[:])
+	t.Assert(vmOk, "MIR EvalVM executes computeH4(5) with slice+string+AutoDrop")
+	t.AssertEqUint(vmRes, 65, "MIR EvalVM computeH4(5) == 65")
+
+	// 2. Compile to RP2040 Thumb-16 UF2 via MIR and run on live Cortex-M0+ Emulator!
+	store.Cg.Asm.MirEmittedCount = 0
+	ok := cCtx.GenerateRP2040Image()
+	t.Assert(ok, "RP2040 H4 diff image builds cleanly")
+	t.Assert(store.Cg.Asm.MirEmittedCount >= 3, "RP2040 emitted Drop + sumSlice + computeH4 via MIR")
+	if ok {
+		var emu RP2040Emu
+		numBlocks := store.Cg.Th.ThUF2Len / 512
+		for b := usize(0); b < numBlocks; b++ {
+			boff := b * 512
+			for k := usize(0); k < 256; k++ {
+				if b*256+k < len(emu.flash) {
+					emu.flash[b*256+k] = store.Cg.Th.ThUF2Buf[boff+32+k]
+				}
+			}
+		}
+		emu.regs[13] = 0x20041F00
+		emu.regs[14] = 0
+		emu.regs[15] = codegen.RP2040FlashBase
+		for step := u32(0); step < 200000; step++ {
+			if emu.halted {
+				break
+			}
+			emu.step()
+		}
+		t.Assert(emu.halted, "RP2040 H4 firmware halted cleanly")
+		t.AssertEqUint(u64(emu.resultReg), vmRes, "RP2040 Thumb-16 Emulator == MIR EvalVM (65)")
 	}
 	store.T.SetTargetArch(types.TargetX86_64)
 }

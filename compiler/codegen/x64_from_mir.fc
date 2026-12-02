@@ -2,6 +2,7 @@ package codegen pure
 
 import (
 	"finc/mir"
+	"finc/pool"
 	"finc/syntax"
 	"finc/types"
 )
@@ -174,6 +175,65 @@ func (cCtx *Ctx) x64MirCopyRsiToRdi(sz u32) {
 
 func (cCtx *Ctx) x64MirEmitBinary(subOp mir.BinOp, opTy u32) {
 	// rax = lhs, rcx = rhs -> result in rax
+	u := cCtx.T.Under(opTy)
+	if u == types.TYF32 || u == types.TYF64 {
+		var fsz u8 = 8
+		if u == types.TYF32 {
+			fsz = 4
+		}
+		cCtx.miMovGPToXmm(fsz, MRax, 0) // xmm0 = lhs
+		cCtx.miMovGPToXmm(fsz, MRcx, 1) // xmm1 = rhs
+		if subOp == mir.BinOp.Add {
+			cCtx.miSseArith(0, fsz, 1, 0)
+			cCtx.miMovXmmToGP(fsz, 0, MRax)
+			return
+		}
+		if subOp == mir.BinOp.Sub {
+			cCtx.miSseArith(1, fsz, 1, 0)
+			cCtx.miMovXmmToGP(fsz, 0, MRax)
+			return
+		}
+		if subOp == mir.BinOp.Mul {
+			cCtx.miSseArith(2, fsz, 1, 0)
+			cCtx.miMovXmmToGP(fsz, 0, MRax)
+			return
+		}
+		if subOp == mir.BinOp.Div {
+			cCtx.miSseArith(3, fsz, 1, 0)
+			cCtx.miMovXmmToGP(fsz, 0, MRax)
+			return
+		}
+		if subOp == mir.BinOp.Eq {
+			cCtx.miSseArith(4, fsz, 1, 0)
+			cCtx.miSetccR(MCCE, MRax)
+			cCtx.miSetccR(MCCNP, MRdx)
+			cCtx.miAluRR(4, 1, MRdx, MRax)
+			cCtx.miMovZXRR(1, MRax, MRax)
+			return
+		}
+		if subOp == mir.BinOp.Neq {
+			cCtx.miSseArith(4, fsz, 1, 0)
+			cCtx.miSetccR(MCCNE, MRax)
+			cCtx.miSetccR(MCCP, MRdx)
+			cCtx.miAluRR(1, 1, MRdx, MRax)
+			cCtx.miMovZXRR(1, MRax, MRax)
+			return
+		}
+		if subOp == mir.BinOp.Lt || subOp == mir.BinOp.Le {
+			cCtx.miSseArith(4, fsz, 0, 1) // ucomis xmm0, xmm1 (rhs - lhs)
+		} else {
+			cCtx.miSseArith(4, fsz, 1, 0) // ucomis xmm1, xmm0 (lhs - rhs)
+		}
+		if subOp == mir.BinOp.Lt || subOp == mir.BinOp.Gt {
+			cCtx.miSetccR(MCCA, MRax)
+		} else {
+			cCtx.miSetccR(MCCAE, MRax)
+			cCtx.miSetccR(MCCNP, MRdx)
+			cCtx.miAluRR(4, 1, MRdx, MRax)
+		}
+		cCtx.miMovZXRR(1, MRax, MRax)
+		return
+	}
 	isS := cCtx.T.IsSignedInt(opTy)
 	if subOp == mir.BinOp.Add {
 		cCtx.miAluRR(0, 8, MRcx, MRax)
@@ -284,7 +344,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	if cCtx.Cg.Asm.EmitDebugInfo {
 		return false
 	}
-	if !cCtx.mirCheckSupport(mf, 8, false, false, false, true, true, true) {
+	if !cCtx.mirCheckSupport(mf, 8, true, true, true, true, true, true) {
 		return false
 	}
 	it := cCtx.Cg.Asm.MonoItems[monoIdx]
@@ -292,14 +352,11 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	if it.FuncSym == cCtx.T.MainFuncSym {
 		return false
 	}
-	// Skip functions with AutoDrop locals (handled by emitNodeDrops on AST path)
 	dn := cCtx.T.Syms[it.FuncSym].DeclNode
-	if dn != 0 && cCtx.T.NodeDropCount[dn] > 0 {
-		return false
-	}
-	// Skip if any local is a linear/scoped type needing AutoDrop or special runtime handling
+	// OS handles (Conn/Listener/CancelFunc) stay on legacy runtime path; user-defined Drop() structs are lowered in MIR!
 	for i := u16(1); i < mf.NumLocals; i++ {
-		if cCtx.T.HasAutoDrop(mf.Locals[i].TypeID) {
+		u := cCtx.T.Under(mf.Locals[i].TypeID)
+		if u == types.TYConn || u == types.TYListener || u == types.TYCancelFunc {
 			return false
 		}
 	}
@@ -316,21 +373,33 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	sigTy := cCtx.T.Syms[it.FuncSym].TypeID
 	sig := cCtx.T.Types[sigTy]
 	if hasRecv {
-		f.RecvType = cCtx.T.NodeType[recvNode]
+		rty := cCtx.T.NodeType[recvNode]
+		if it.TpCount > 0 {
+			rty = cCtx.T.SubstType(rty, cCtx.T.TypeList[it.TpStart:it.TpStart+it.TpCount], cCtx.T.TypeList[it.TaStart:it.TaStart+it.TaCount])
+		}
+		f.RecvType = rty
 	}
 	f.nParams = sig.B
 	if f.nParams > 32 {
 		f.nParams = 32
 	}
 	for i := u32(0); i < f.nParams; i++ {
-		f.params[i] = cCtx.T.TypeList[sig.A+i]
+		pty := cCtx.T.TypeList[sig.A+i]
+		if it.TpCount > 0 {
+			pty = cCtx.T.SubstType(pty, cCtx.T.TypeList[it.TpStart:it.TpStart+it.TpCount], cCtx.T.TypeList[it.TaStart:it.TaStart+it.TaCount])
+		}
+		f.params[i] = pty
 	}
 	f.nResults = sig.D
 	if f.nResults > 16 {
 		f.nResults = 16
 	}
 	for i := u32(0); i < f.nResults; i++ {
-		f.results[i] = cCtx.T.TypeList[sig.C+i]
+		rty := cCtx.T.TypeList[sig.C+i]
+		if it.TpCount > 0 {
+			rty = cCtx.T.SubstType(rty, cCtx.T.TypeList[it.TpStart:it.TpStart+it.TpCount], cCtx.T.TypeList[it.TaStart:it.TaStart+it.TaCount])
+		}
+		f.results[i] = rty
 	}
 	f.abi = cCtx.computeCallABI(f.RecvType, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
 	f.frameUsed = u64(mf.FrameSize)
@@ -362,6 +431,26 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
 			continue
 		}
+		if op == mir.Opcode.ConstFloat {
+			if cCtx.T.Under(ins.TypeID) == types.TYF32 {
+				b32 := pool.F64BitsToF32Bits(ins.Imm)
+				cCtx.miMovIR(8, i64(u64(b32)), MRax)
+			} else {
+				cCtx.miMovIR(8, i64(ins.Imm), MRax)
+			}
+			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.Opcode.ConstStr {
+			doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
+			rid := cCtx.internRodataStrID(ins.Aux)
+			slen := len(cCtx.P.StrSlice(ins.Aux))
+			cCtx.miLeaSym(MSymRodStr, rid, MRax)
+			cCtx.miMovRF(8, MRax, doff)
+			cCtx.miMovIR(8, i64(slen), MRax)
+			cCtx.miMovRF(8, MRax, doff+8)
+			continue
+		}
 		if op == mir.Opcode.ZeroInit {
 			off := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
 			cCtx.miLeaF(off, MRdi)
@@ -390,8 +479,17 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 		}
 		if op == mir.Opcode.Unary {
 			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+			au := cCtx.T.Under(mf.Locals[ins.A].TypeID)
 			if mir.UnaryOp(ins.SubOp) == mir.UnaryOp.Neg {
-				cCtx.miUnaryR(3, 8, MRax) // negq %rax
+				if au == types.TYF32 {
+					cCtx.miMovIR(8, 0x80000000, MRcx)
+					cCtx.miAluRR(6, 4, MRcx, MRax)
+				} else if au == types.TYF64 {
+					cCtx.miMovIR(8, -9223372036854775808, MRcx)
+					cCtx.miAluRR(6, 8, MRcx, MRax)
+				} else {
+					cCtx.miUnaryR(3, 8, MRax) // negq %rax
+				}
 			} else if mir.UnaryOp(ins.SubOp) == mir.UnaryOp.BitNot {
 				cCtx.miUnaryR(2, 8, MRax) // notq %rax
 			} else if mir.UnaryOp(ins.SubOp) == mir.UnaryOp.Not {
@@ -410,8 +508,52 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			continue
 		}
 		if op == mir.Opcode.Cast {
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			dloc := mf.Locals[ins.Dst]
+			sloc := mf.Locals[ins.A]
+			du := cCtx.T.Under(dloc.TypeID)
+			su := cCtx.T.Under(sloc.TypeID)
+			if !cCtx.x64MirIsScalar(dloc.TypeID) || !cCtx.x64MirIsScalar(sloc.TypeID) {
+				if dloc.Size > 0 {
+					doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
+					soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
+					cCtx.miLeaF(doff, MRdi)
+					cCtx.miLeaF(soff, MRsi)
+					cCtx.x64MirCopyRsiToRdi(dloc.Size)
+				}
+			} else if cCtx.T.IsFloatType(du) {
+				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+				if su == types.TYF64 && du == types.TYF32 {
+					cCtx.miMovGPToXmm(8, MRax, 0)
+					cCtx.miSseCvt(1, 0, true, 0, true)
+					cCtx.miMovXmmToGP(4, 0, MRax)
+				} else if su == types.TYF32 && du == types.TYF64 {
+					cCtx.miMovGPToXmm(4, MRax, 0)
+					cCtx.miSseCvt(0, 0, true, 0, true)
+					cCtx.miMovXmmToGP(8, 0, MRax)
+				} else if !cCtx.T.IsFloatType(su) {
+					if du == types.TYF32 {
+						cCtx.miSseCvt(2, MRax, false, 0, true)
+						cCtx.miMovXmmToGP(4, 0, MRax)
+					} else {
+						cCtx.miSseCvt(3, MRax, false, 0, true)
+						cCtx.miMovXmmToGP(8, 0, MRax)
+					}
+				}
+				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			} else if cCtx.T.IsFloatType(su) {
+				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+				if su == types.TYF32 {
+					cCtx.miMovGPToXmm(4, MRax, 0)
+					cCtx.miSseCvt(4, 0, true, MRax, false)
+				} else {
+					cCtx.miMovGPToXmm(8, MRax, 0)
+					cCtx.miSseCvt(5, 0, true, MRax, false)
+				}
+				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			} else {
+				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			}
 			continue
 		}
 		if op == mir.Opcode.AddrLocal {
@@ -442,12 +584,50 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			continue
 		}
 		if op == mir.Opcode.IndexAddr {
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+			kind := ins.SubOp & mir.IdxKindMask
+			proven := (ins.SubOp & mir.IdxFlagBoundsProven) != 0
 			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.B, MRcx)
+			if kind == mir.IdxSlice {
+				soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
+				if !proven {
+					cCtx.miMovFR(8, soff+8, MRdx)
+					cCtx.miAluRR(7, 8, MRdx, MRcx) // cmpq %rdx, %rcx (idx vs len)
+					f.emitBoundsTrapLoc(mf.DeclNode, MCCB, MRcx, boundsLenFrame, 0, soff+8, 0)
+				}
+				cCtx.miMovFR(8, soff, MRax)
+			} else {
+				if kind == mir.IdxArray && !proven && ins.Aux > 0 {
+					cCtx.miMovIR(8, i64(ins.Aux), MRdx)
+					cCtx.miAluRR(7, 8, MRdx, MRcx) // cmpq %rdx, %rcx
+					f.emitBoundsTrapLoc(mf.DeclNode, MCCB, MRcx, boundsLenImm, i64(ins.Aux), 0, 0)
+				}
+				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+			}
 			if ins.Imm != 1 {
 				cCtx.miImulIR(i64(ins.Imm), MRcx)
 			}
 			cCtx.miAluRR(0, 8, MRcx, MRax)
+			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.Opcode.SliceMake {
+			doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
+			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+			cCtx.miMovRF(8, MRax, doff)
+			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.B, MRax)
+			cCtx.miMovRF(8, MRax, doff+8)
+			if mf.Locals[ins.Dst].Size >= 24 {
+				cCtx.miMovRF(8, MRax, doff+16) // cap = len for 24-byte []T slices
+			}
+			continue
+		}
+		if op == mir.Opcode.SliceLen {
+			if ins.SubOp == 1 {
+				cCtx.miMovIR(8, i64(ins.Imm), MRax)
+			} else {
+				soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
+				cCtx.miMovFR(8, soff+8, MRax)
+			}
 			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
 			continue
 		}

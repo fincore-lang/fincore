@@ -144,12 +144,10 @@ func maskForIntType(ts const *types.State, ty u32, v u64) u64 {
 	return v
 }
 
-// OptimizeFunc performs constant folding, algebraic simplification, and
-// dead-branch elimination on a lowered MIR function, then recomputes layout.
-func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
-	if !f.LowerOK || f.NumInsts == 0 {
-		return
-	}
+// optConstFoldAndBranch performs constant folding, algebraic simplification
+// (both RHS and commutative LHS constants, plus self-identities like x-x, x^x),
+// and dead-branch elimination.
+func optConstFoldAndBranch(ts const *types.State, f *Func) {
 	// Track locals that are single-assignment constants outside control flow.
 	var isConst [MaxLocals]bool
 	var constVal [MaxLocals]u64
@@ -197,7 +195,7 @@ func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
 				f.Insts[i].Op = Opcode.Nop
 				continue
 			}
-			if isConst[ins.A] && ts.IsIntType(ins.TypeID) || (isConst[ins.A] && ts.IsBoolType(ins.TypeID)) {
+			if (isConst[ins.A] && ts.IsIntType(ins.TypeID)) || (isConst[ins.A] && ts.IsBoolType(ins.TypeID)) {
 				v := maskForIntType(ts, ins.TypeID, constVal[ins.A])
 				f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
 				if cfDepth == 0 && writeCount[ins.Dst] == 1 {
@@ -239,9 +237,10 @@ func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
 		if ins.Op == Opcode.Binary && ins.Dst != 0 && ins.A < f.NumLocals && ins.B < f.NumLocals {
 			opTy := f.Locals[ins.A].TypeID
 			if ts.IsIntType(opTy) || ts.IsBoolType(opTy) {
+				bop := BinOp(ins.SubOp)
 				if isConst[ins.A] && isConst[ins.B] {
 					isS := ts.IsSignedInt(opTy)
-					if v, ok := evalConstBin(BinOp(ins.SubOp), constVal[ins.A], constVal[ins.B], isS); ok {
+					if v, ok := evalConstBin(bop, constVal[ins.A], constVal[ins.B], isS); ok {
 						v = maskForIntType(ts, ins.TypeID, v)
 						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
 						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
@@ -251,18 +250,61 @@ func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
 						continue
 					}
 				}
+				// Same-operand identities (x - x -> 0, x ^ x -> 0, x == x -> 1, etc.)
+				if ins.A == ins.B && ins.A != 0 {
+					if bop == BinOp.Sub || bop == BinOp.Xor || bop == BinOp.Neq || bop == BinOp.Lt || bop == BinOp.Gt {
+						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
+						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+							isConst[ins.Dst] = true
+							constVal[ins.Dst] = 0
+						}
+						continue
+					}
+					if bop == BinOp.Eq || bop == BinOp.Le || bop == BinOp.Ge {
+						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 1}
+						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+							isConst[ins.Dst] = true
+							constVal[ins.Dst] = 1
+						}
+						continue
+					}
+					if bop == BinOp.And || bop == BinOp.Or {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+						continue
+					}
+				}
 				// Algebraic identities with constant RHS
 				if isConst[ins.B] {
 					bv := constVal[ins.B]
-					if (BinOp(ins.SubOp) == BinOp.Add || BinOp(ins.SubOp) == BinOp.Sub || BinOp(ins.SubOp) == BinOp.Or || BinOp(ins.SubOp) == BinOp.Xor || BinOp(ins.SubOp) == BinOp.Shl || BinOp(ins.SubOp) == BinOp.Shr) && bv == 0 {
+					if (bop == BinOp.Add || bop == BinOp.Sub || bop == BinOp.Or || bop == BinOp.Xor || bop == BinOp.Shl || bop == BinOp.Shr) && bv == 0 {
 						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
 						continue
 					}
-					if (BinOp(ins.SubOp) == BinOp.Mul || BinOp(ins.SubOp) == BinOp.Div) && bv == 1 {
+					if (bop == BinOp.Mul || bop == BinOp.Div) && bv == 1 {
 						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
 						continue
 					}
-					if (BinOp(ins.SubOp) == BinOp.Mul || BinOp(ins.SubOp) == BinOp.And) && bv == 0 {
+					if (bop == BinOp.Mul || bop == BinOp.And) && bv == 0 {
+						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
+						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+							isConst[ins.Dst] = true
+							constVal[ins.Dst] = 0
+						}
+						continue
+					}
+				}
+				// Algebraic identities with commutative constant LHS
+				if isConst[ins.A] {
+					av := constVal[ins.A]
+					if (bop == BinOp.Add || bop == BinOp.Or || bop == BinOp.Xor) && av == 0 {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.B, TypeID: ins.TypeID}
+						continue
+					}
+					if bop == BinOp.Mul && av == 1 {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.B, TypeID: ins.TypeID}
+						continue
+					}
+					if (bop == BinOp.Mul || bop == BinOp.And) && av == 0 {
 						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
 						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
 							isConst[ins.Dst] = true
@@ -282,7 +324,6 @@ func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
 			continue
 		}
 		condTrue := constVal[ins.A] != 0
-		// Find matching Opcode.Else (optional) and Opcode.EndIf
 		depth := u32(0)
 		elseIdx := u32(0)
 		hasElse := false
@@ -326,8 +367,308 @@ func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
 			}
 		}
 	}
+}
 
-	// Compact out Opcode.Nop instructions so backends iterate over dense, clean MIR
+func mirInstIsPureDef(ins Inst) bool {
+	op := ins.Op
+	if op == Opcode.ConstInt || op == Opcode.ConstFloat || op == Opcode.ConstStr ||
+		op == Opcode.Copy || op == Opcode.ZeroInit || op == Opcode.Unary ||
+		op == Opcode.Cast || op == Opcode.AddrLocal || op == Opcode.AddrGlobal ||
+		op == Opcode.FieldAddr || op == Opcode.SliceMake || op == Opcode.SliceLen {
+		return true
+	}
+	if op == Opcode.Binary {
+		bop := BinOp(ins.SubOp)
+		return bop != BinOp.Div && bop != BinOp.Rem
+	}
+	return false
+}
+
+func mirResolveAlias(alias const []u16, id u16) u16 {
+	cur := id
+	for step := u32(0); step < 16; step++ {
+		if usize(cur) >= len(alias) {
+			break
+		}
+		nx := alias[cur]
+		if nx == 0 || nx == cur {
+			break
+		}
+		cur = nx
+	}
+	return cur
+}
+
+// optCopyPropAndDSE performs sound single-assignment copy propagation and
+// iterative dead-store elimination, eliminating redundant temp chains like
+// `_m_9 = _m_7 + _m_8; _m_10 = _m_9; return _m_10` across all 6 backends.
+func optCopyPropAndDSE(f *Func) {
+	var writeCount [MaxLocals]u16
+	var defIdx [MaxLocals]u16
+	var defReg [MaxLocals]u16
+	var defLoop [MaxLocals]u8
+	var firstUse [MaxLocals]u16
+	var useReg [MaxLocals]u16
+	var multiUseReg [MaxLocals]bool
+	var addrTaken [MaxLocals]bool
+	var alias [MaxLocals]u16
+
+	// Pass 1: Collect write counts, definition regions, address-taken flags, and read regions
+	reg := u16(1)
+	loopDepth := u8(0)
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop {
+			continue
+		}
+		if op == Opcode.Loop {
+			loopDepth++
+			reg++
+			continue
+		}
+		if op == Opcode.EndLoop {
+			if loopDepth > 0 {
+				loopDepth--
+			}
+			reg++
+			continue
+		}
+		if op == Opcode.If || op == Opcode.Else || op == Opcode.EndIf || op == Opcode.LoopCont {
+			if op == Opcode.If && ins.A != 0 && ins.A < f.NumLocals {
+				pc := u16(i + 1)
+				if firstUse[ins.A] == 0 {
+					firstUse[ins.A] = pc
+					useReg[ins.A] = reg
+				} else if useReg[ins.A] != reg {
+					multiUseReg[ins.A] = true
+				}
+			}
+			reg++
+			continue
+		}
+		pc := u16(i + 1)
+		// Mark address-taken locals
+		if op == Opcode.AddrLocal || (op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				addrTaken[ins.A] = true
+			}
+		}
+		// Mark reads
+		if op == Opcode.Call || op == Opcode.Perform {
+			for k := u16(0); k < ins.B; k++ {
+				ai := u32(ins.A) + u32(k)
+				if ai < f.NumArgs {
+					lid := f.Args[ai]
+					if lid != 0 && lid < f.NumLocals {
+						if firstUse[lid] == 0 {
+							firstUse[lid] = pc
+							useReg[lid] = reg
+						} else if useReg[lid] != reg {
+							multiUseReg[lid] = true
+						}
+					}
+				}
+			}
+		} else if op == Opcode.Return {
+			if ins.B == 1 && ins.A != 0 && ins.A < f.NumLocals {
+				if firstUse[ins.A] == 0 {
+					firstUse[ins.A] = pc
+					useReg[ins.A] = reg
+				} else if useReg[ins.A] != reg {
+					multiUseReg[ins.A] = true
+				}
+			} else if ins.B > 1 {
+				for k := u16(0); k < ins.B; k++ {
+					ai := u32(ins.A) + u32(k)
+					if ai < f.NumArgs {
+						lid := f.Args[ai]
+						if lid != 0 && lid < f.NumLocals {
+							if firstUse[lid] == 0 {
+								firstUse[lid] = pc
+								useReg[lid] = reg
+							} else if useReg[lid] != reg {
+								multiUseReg[lid] = true
+							}
+						}
+					}
+				}
+			}
+		} else {
+			if ins.A != 0 && ins.A < f.NumLocals && op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.ConstStr && op != Opcode.AddrGlobal && op != Opcode.MultiRetGet && op != Opcode.ZeroInit && op != Opcode.Break && op != Opcode.Continue && op != Opcode.HandleBegin && op != Opcode.HandleEnd {
+				if firstUse[ins.A] == 0 {
+					firstUse[ins.A] = pc
+					useReg[ins.A] = reg
+				} else if useReg[ins.A] != reg {
+					multiUseReg[ins.A] = true
+				}
+			}
+			if ins.B != 0 && ins.B < f.NumLocals && (op == Opcode.Binary || op == Opcode.Store || op == Opcode.IndexAddr || op == Opcode.SliceMake) {
+				if firstUse[ins.B] == 0 {
+					firstUse[ins.B] = pc
+					useReg[ins.B] = reg
+				} else if useReg[ins.B] != reg {
+					multiUseReg[ins.B] = true
+				}
+			}
+		}
+		// Mark writes
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			writeCount[ins.Dst]++
+			defIdx[ins.Dst] = pc
+			defReg[ins.Dst] = reg
+			defLoop[ins.Dst] = loopDepth
+		}
+	}
+
+	// Pass 2: Identify sound copy aliases `dst = copy src`
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op != Opcode.Copy {
+			continue
+		}
+		dst := ins.Dst
+		src := ins.A
+		if dst == 0 || src == 0 || dst == src || dst >= f.NumLocals || src >= f.NumLocals {
+			continue
+		}
+		if addrTaken[dst] || addrTaken[src] {
+			continue
+		}
+		dloc := f.Locals[dst]
+		sloc := f.Locals[src]
+		if (dloc.Flags & (LocParam | LocRet | LocAddrTaken)) != 0 {
+			continue
+		}
+		if dloc.TypeID != sloc.TypeID || dloc.Size != sloc.Size {
+			continue
+		}
+		if writeCount[dst] != 1 {
+			continue
+		}
+		pc := u16(i + 1)
+		if firstUse[dst] != 0 && firstUse[dst] <= pc {
+			continue // dst was read before its definition (loop-carried)
+		}
+		canAlias := false
+		if writeCount[src] == 0 && (sloc.Flags&LocParam) != 0 {
+			// Immutable parameter — never modified anywhere
+			canAlias = true
+		} else if writeCount[src] == 1 && defIdx[src] < pc {
+			if defLoop[src] == 0 && defLoop[dst] == 0 {
+				// Both written once at top level, src defined before copy -> src never overwritten
+				canAlias = true
+			} else if defReg[src] == defReg[dst] && !multiUseReg[dst] && (firstUse[dst] == 0 || useReg[dst] == defReg[dst]) {
+				// Same straight-line region inside control flow/loop, all uses of dst in same region
+				canAlias = true
+			}
+		}
+		if canAlias {
+			alias[dst] = src
+		}
+	}
+
+	// Pass 3: Rewrite all read operands through transitive alias table
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop {
+			continue
+		}
+		if op == Opcode.Call || op == Opcode.Perform {
+			for k := u16(0); k < ins.B; k++ {
+				ai := u32(ins.A) + u32(k)
+				if ai < f.NumArgs {
+					f.Args[ai] = mirResolveAlias(alias[:], f.Args[ai])
+				}
+			}
+		} else if op == Opcode.Return {
+			if ins.B == 1 {
+				f.Insts[i].A = mirResolveAlias(alias[:], ins.A)
+			} else if ins.B > 1 {
+				for k := u16(0); k < ins.B; k++ {
+					ai := u32(ins.A) + u32(k)
+					if ai < f.NumArgs {
+						f.Args[ai] = mirResolveAlias(alias[:], f.Args[ai])
+					}
+				}
+			}
+		} else {
+			if ins.A != 0 && op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.ConstStr && op != Opcode.AddrGlobal && op != Opcode.MultiRetGet && op != Opcode.ZeroInit && op != Opcode.Break && op != Opcode.Continue && op != Opcode.HandleBegin && op != Opcode.HandleEnd && op != Opcode.AddrLocal && !(op == Opcode.FieldAddr && ins.SubOp == 0) {
+				f.Insts[i].A = mirResolveAlias(alias[:], ins.A)
+			}
+			if ins.B != 0 && (op == Opcode.Binary || op == Opcode.Store || op == Opcode.IndexAddr || op == Opcode.SliceMake) {
+				f.Insts[i].B = mirResolveAlias(alias[:], ins.B)
+			}
+		}
+		if f.Insts[i].Op == Opcode.Copy && f.Insts[i].Dst == f.Insts[i].A {
+			f.Insts[i].Op = Opcode.Nop
+		}
+	}
+
+	// Pass 4: Iterative Dead-Store Elimination (up to 4 passes for cascading dead temps)
+	var readCount [MaxLocals]u16
+	for iter := u32(0); iter < 4; iter++ {
+		for l := u16(0); l < f.NumLocals; l++ {
+			readCount[l] = 0
+		}
+		for i := u32(0); i < f.NumInsts; i++ {
+			ins := f.Insts[i]
+			op := ins.Op
+			if op == Opcode.Nop {
+				continue
+			}
+			if op == Opcode.Call || op == Opcode.Perform {
+				for k := u16(0); k < ins.B; k++ {
+					ai := u32(ins.A) + u32(k)
+					if ai < f.NumArgs && f.Args[ai] < f.NumLocals {
+						readCount[f.Args[ai]]++
+					}
+				}
+			} else if op == Opcode.Return {
+				if ins.B == 1 && ins.A < f.NumLocals {
+					readCount[ins.A]++
+				} else if ins.B > 1 {
+					for k := u16(0); k < ins.B; k++ {
+						ai := u32(ins.A) + u32(k)
+						if ai < f.NumArgs && f.Args[ai] < f.NumLocals {
+							readCount[f.Args[ai]]++
+						}
+					}
+				}
+			} else {
+				if ins.A != 0 && ins.A < f.NumLocals && op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.ConstStr && op != Opcode.AddrGlobal && op != Opcode.MultiRetGet && op != Opcode.ZeroInit && op != Opcode.Break && op != Opcode.Continue && op != Opcode.HandleBegin && op != Opcode.HandleEnd {
+					readCount[ins.A]++
+				}
+				if ins.B != 0 && ins.B < f.NumLocals && (op == Opcode.Binary || op == Opcode.Store || op == Opcode.IndexAddr || op == Opcode.SliceMake) {
+					readCount[ins.B]++
+				}
+			}
+		}
+		killed := u32(0)
+		for i := u32(0); i < f.NumInsts; i++ {
+			ins := f.Insts[i]
+			if ins.Op == Opcode.Nop || ins.Dst == 0 || ins.Dst >= f.NumLocals {
+				continue
+			}
+			if !mirInstIsPureDef(ins) {
+				continue
+			}
+			if addrTaken[ins.Dst] || (f.Locals[ins.Dst].Flags&(LocParam|LocRet|LocAddrTaken)) != 0 {
+				continue
+			}
+			if readCount[ins.Dst] == 0 {
+				f.Insts[i].Op = Opcode.Nop
+				killed++
+			}
+		}
+		if killed == 0 {
+			break
+		}
+	}
+}
+
+func compactMirNops(f *Func) {
 	w := u32(0)
 	for r := u32(0); r < f.NumInsts; r++ {
 		if f.Insts[r].Op != Opcode.Nop {
@@ -338,7 +679,162 @@ func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
 		}
 	}
 	f.NumInsts = w
+}
+
+// OptimizeFunc performs constant folding, algebraic simplification, dead-branch
+// elimination, sound copy propagation, dead-store elimination, Nop compaction,
+// and lexical frame layout (non-recursive, WCSE-safe for 32 KiB ParScope fibers).
+func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
+	if !f.LowerOK || f.NumInsts == 0 {
+		return
+	}
+	optConstFoldAndBranch(ts, f)
+	compactMirNops(f)
+	optCopyPropAndDSE(f)
+	compactMirNops(f)
+	optConstFoldAndBranch(ts, f)
+	compactMirNops(f)
+	optCopyPropAndDSE(f)
+	compactMirNops(f)
 	f.LayoutFrame(cfg)
+}
+
+// canInlineLeafCallee checks whether `cs` in `mod` is a small pure leaf function
+// (<= 12 MIR instructions, non-recursive, single final Return, no Call/Store/Loop/Addr).
+func canInlineLeafCallee(mod const *Module, callerSym u32, cs FuncSlice) bool {
+	if !cs.LowerOK || cs.FuncSym == callerSym || cs.InstCount == 0 || cs.InstCount > 12 || cs.NumRets > 1 {
+		return false
+	}
+	for k := u32(0); k < cs.InstCount; k++ {
+		ins := mod.Insts[cs.InstStart+k]
+		op := ins.Op
+		if op == Opcode.Call || op == Opcode.Store || op == Opcode.AddrLocal || op == Opcode.AddrGlobal ||
+			op == Opcode.Loop || op == Opcode.EndLoop || op == Opcode.LoopCont || op == Opcode.Break || op == Opcode.Continue ||
+			op == Opcode.HandleBegin || op == Opcode.HandleEnd || op == Opcode.Perform || op == Opcode.Resume ||
+			op == Opcode.MultiRetGet {
+			return false
+		}
+		if op == Opcode.Return && k+1 != cs.InstCount {
+			return false // early return inside branch -> skip
+		}
+	}
+	return true
+}
+
+// InlineSmallCallees inlines direct calls to small pure leaf functions (<= 12 MIR
+// instructions) from `mod` into `f`, then re-runs `OptimizeFunc`. Returns the
+// number of call sites inlined.
+func InlineSmallCallees(ts const *types.State, mod const *Module, f *Func, cfg TargetConfig) u32 {
+	if !f.LowerOK || f.NumInsts == 0 {
+		return 0
+	}
+	inlined := u32(0)
+	for pass := u32(0); pass < 8; pass++ {
+		// Find first eligible CallDirect site
+		callIdx := u32(0)
+		found := false
+		var calleeIdx u32 = 0
+		for i := u32(0); i < f.NumInsts; i++ {
+			ins := f.Insts[i]
+			if ins.Op == Opcode.Call && ins.SubOp == CallDirect {
+				if ci, ok := mod.FindFunc(ins.Aux); ok {
+					cs := mod.Funcs[ci]
+					if canInlineLeafCallee(mod, f.FuncSym, cs) && u32(ins.B) == u32(cs.NumParams) {
+						// Verify capacity for new locals and instructions
+						needLocs := usize(cs.LocalCount)
+						needInsts := usize(cs.NumParams) + usize(cs.InstCount) + 1
+						if usize(f.NumLocals)+needLocs < MaxLocals && usize(f.NumInsts)+needInsts < MaxInsts {
+							callIdx = i
+							calleeIdx = ci
+							found = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !found {
+			break
+		}
+		callIns := f.Insts[callIdx]
+		cs := mod.Funcs[calleeIdx]
+
+		// Allocate remapped locals in `f` for callee locals 1..cs.LocalCount-1
+		var lmap [MaxLocals]u16
+		for lid := u16(1); lid < cs.LocalCount; lid++ {
+			cloc := mod.Locals[cs.LocalStart+u32(lid)]
+			nid := f.NumLocals
+			f.NumLocals++
+			f.Locals[nid] = Local{
+				SymID:   0,
+				TypeID:  cloc.TypeID,
+				Size:    cloc.Size,
+				Align:   cloc.Align,
+				ScopeID: 0,
+				Flags:   LocTemp,
+			}
+			lmap[lid] = nid
+		}
+
+		// Build replacement instruction sequence in a small stack buffer (<= 32 insts)
+		var repl [32]Inst
+		nRepl := u32(0)
+		// 1. Copy call arguments into remapped parameter locals
+		for p := u16(0); p < cs.NumParams; p++ {
+			argLoc := f.Args[u32(callIns.A)+u32(p)]
+			paramLoc := lmap[p+1]
+			if nRepl < 32 {
+				repl[nRepl] = Inst{Op: Opcode.Copy, Dst: paramLoc, A: argLoc, TypeID: f.Locals[paramLoc].TypeID}
+				nRepl++
+			}
+		}
+		// 2. Splice callee body instructions (remapping locals; final Return copies into callIns.Dst)
+		for k := u32(0); k < cs.InstCount; k++ {
+			ins := mod.Insts[cs.InstStart+k]
+			if ins.Op == Opcode.Return {
+				if ins.B == 1 && callIns.Dst != 0 && nRepl < 32 {
+					repl[nRepl] = Inst{Op: Opcode.Copy, Dst: callIns.Dst, A: lmap[ins.A], TypeID: f.Locals[callIns.Dst].TypeID}
+					nRepl++
+				}
+				continue
+			}
+			if ins.Dst != 0 {
+				ins.Dst = lmap[ins.Dst]
+			}
+			op := ins.Op
+			if ins.A != 0 && op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.ConstStr && op != Opcode.AddrGlobal && op != Opcode.ZeroInit {
+				ins.A = lmap[ins.A]
+			}
+			if ins.B != 0 && (op == Opcode.Binary || op == Opcode.IndexAddr || op == Opcode.SliceMake) {
+				ins.B = lmap[ins.B]
+			}
+			if nRepl < 32 {
+				repl[nRepl] = ins
+				nRepl++
+			}
+		}
+
+		// Splice `repl[:nRepl]` in place of `f.Insts[callIdx]`
+		if nRepl == 0 {
+			f.Insts[callIdx].Op = Opcode.Nop
+		} else {
+			shift := nRepl - 1
+			if shift > 0 {
+				for j := f.NumInsts; j > callIdx+1; j-- {
+					f.Insts[j-1+shift] = f.Insts[j-1]
+				}
+				f.NumInsts += shift
+			}
+			for r := u32(0); r < nRepl; r++ {
+				f.Insts[callIdx+r] = repl[r]
+			}
+		}
+		inlined++
+	}
+	if inlined > 0 {
+		OptimizeFunc(ts, f, cfg)
+	}
+	return inlined
 }
 
 // VerifyFunc validates MIR invariants:

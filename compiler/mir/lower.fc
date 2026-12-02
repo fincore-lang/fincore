@@ -411,24 +411,28 @@ func (l *Lowerer) lowerLValueAddr(en u32) (u16, u32) decreases(MaxLowerDepth - l
 		idxLoc := l.coerceLoc(l.lowerExpr(idxExpr), types.TYUsize)
 		es, ea := l.ts.LayoutOf(ety)
 		elemSz := types.AlignUp64Safe(es, ea)
+		provenFlag := u8(0)
+		if (l.ts.NodeFlags[en] & types.NFBoundsProven) != 0 {
+			provenFlag = IdxFlagBoundsProven
+		}
 		if l.ts.Types[bu].Kind == types.TKindArray {
 			basePtr, _ := l.lowerLValueAddr(n.A)
 			dst := l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray, Dst: dst, A: basePtr, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | provenFlag, Dst: dst, A: basePtr, B: idxLoc, TypeID: ptrTy, Aux: u32(l.ts.Types[bu].LenVal), Imm: elemSz})
 			l.depth--
 			return dst, ety
 		}
 		if l.ts.Types[bu].Kind == types.TKindSlice {
 			sliceLoc := l.lowerExpr(n.A)
 			dst := l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice, Dst: dst, A: sliceLoc, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | provenFlag, Dst: dst, A: sliceLoc, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
 			l.depth--
 			return dst, ety
 		}
 		if l.ts.Types[bu].Kind == types.TKindPtr {
 			ptrLoc := l.lowerExpr(n.A)
 			dst := l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxPtr, Dst: dst, A: ptrLoc, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxPtr | provenFlag, Dst: dst, A: ptrLoc, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
 			l.depth--
 			return dst, ety
 		}
@@ -909,7 +913,7 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 	}
 	if n.Kind == syntax.NKStrLit {
 		dst := l.allocTemp(ety)
-		l.fn.Emit(Inst{Op: Opcode.ConstStr, Dst: dst, TypeID: ety, Aux: n.A})
+		l.fn.Emit(Inst{Op: Opcode.ConstStr, Dst: dst, TypeID: ety, Aux: n.A, Imm: u64(len(l.ps.StrSlice(n.A)))})
 		l.depth--
 		return dst
 	}
@@ -1164,11 +1168,11 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		if l.ts.Types[bu].Kind == types.TKindArray {
 			arrAddr, _ := l.lowerLValueAddr(n.A)
 			basePtr = l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray, Dst: basePtr, A: arrAddr, B: loLoc, TypeID: ptrTy, Imm: elemSz})
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: basePtr, A: arrAddr, B: loLoc, TypeID: ptrTy, Imm: elemSz})
 		} else {
 			bLoc := l.lowerExpr(n.A)
 			basePtr = l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice, Dst: basePtr, A: bLoc, B: loLoc, TypeID: ptrTy, Imm: elemSz})
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: basePtr, A: bLoc, B: loLoc, TypeID: ptrTy, Imm: elemSz})
 		}
 		newLen := l.allocTemp(types.TYUsize)
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: newLen, A: hiLoc, B: loLoc, TypeID: types.TYUsize})
@@ -1417,6 +1421,48 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 	return 0
 }
 
+// lowerNodeDrops emits deterministic AutoDrop `Drop()` calls for all non-OS
+// user-defined RAII resources going out of scope at `nodeID`.
+func (l *Lowerer) lowerNodeDrops(nodeID u32) {
+	if nodeID == 0 || l.ts.NodeDropCount[nodeID] == 0 {
+		return
+	}
+	start := l.ts.NodeDropStart[nodeID]
+	cnt := l.ts.NodeDropCount[nodeID]
+	for i := u32(0); i < cnt; i++ {
+		sym := l.ts.DropPool[start+i]
+		locID, ok := l.lookupLocal(sym)
+		if !ok {
+			continue
+		}
+		ty := l.fn.Locals[locID].TypeID
+		u := l.ts.Under(ty)
+		if u == types.TYConn || u == types.TYListener || u == types.TYCancelFunc {
+			l.fail(nodeID)
+			return
+		}
+		if msym, hasDrop := l.ts.LookupDropMethod(ty); hasDrop {
+			dn := l.ts.Syms[msym].DeclNode
+			if l.ts.Types[ty].Kind == types.TKindNamed && l.ts.Types[ty].D > 0 && dn != 0 && l.ts.NodeInstCount[dn] > 0 {
+				l.fail(nodeID)
+				return
+			}
+			var argLoc u16 = locID
+			needPtr := (l.ts.Syms[msym].Flags & 8) != 0
+			if needPtr {
+				ptrTy := l.ts.MakePtrType(ty)
+				argLoc = l.allocTemp(ptrTy)
+				l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: argLoc, A: locID, TypeID: ptrTy, Imm: 0})
+			}
+			var a1 [1]u16
+			a1[0] = argLoc
+			as, ac := l.fn.PushArgs(a1[:])
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: 0, A: as, B: ac, Aux: msym})
+			l.fn.HasDefers = true
+		}
+	}
+}
+
 func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 	if sn == 0 || l.depth >= MaxLowerDepth {
 		return
@@ -1431,12 +1477,14 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		for i := u32(0); i < s.B; i++ {
 			l.lowerStmt(l.st.ListPool[s.A+i])
 		}
+		l.lowerNodeDrops(sn)
 		l.curScope = oldScope
 		l.depth--
 		return
 	}
 	if s.Kind == syntax.NKUnsafeBlock {
 		l.lowerStmt(s.A)
+		l.lowerNodeDrops(sn)
 		l.depth--
 		return
 	}
@@ -1638,6 +1686,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			l.lowerStmt(s.D)
 		}
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
+		l.lowerNodeDrops(sn)
 		l.curScope = oldScope
 		l.depth--
 		return
@@ -1664,6 +1713,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			l.lowerStmt(s.C)
 		}
 		l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		l.lowerNodeDrops(sn)
 		l.curScope = oldScope
 		l.depth--
 		return
@@ -1767,9 +1817,9 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		if valLoc != 0 {
 			eAddr := l.allocTemp(types.TYUsize)
 			if idxKind == IdxSlice {
-				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice, Dst: eAddr, A: sliceLoc, B: idxLoc, TypeID: types.TYUsize, Imm: elemStride})
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: eAddr, A: sliceLoc, B: idxLoc, TypeID: types.TYUsize, Imm: elemStride})
 			} else {
-				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: idxKind, Dst: eAddr, A: basePtrLoc, B: idxLoc, TypeID: types.TYUsize, Imm: elemStride})
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: idxKind | IdxFlagBoundsProven, Dst: eAddr, A: basePtrLoc, B: idxLoc, TypeID: types.TYUsize, Imm: elemStride})
 			}
 			l.fn.Emit(Inst{Op: Opcode.Load, Dst: valLoc, A: eAddr, TypeID: elemTy, Imm: 0})
 		}
@@ -1781,16 +1831,19 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: nextIdx, A: idxLoc, B: oneLoc, TypeID: keyTy})
 		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idxLoc, A: nextIdx, TypeID: keyTy})
 		l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		l.lowerNodeDrops(sn)
 		l.curScope = oldScope
 		l.depth--
 		return
 	}
 	if s.Kind == syntax.NKBreak {
+		l.lowerNodeDrops(sn)
 		l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
 		l.depth--
 		return
 	}
 	if s.Kind == syntax.NKContinue {
+		l.lowerNodeDrops(sn)
 		l.fn.Emit(Inst{Op: Opcode.Continue, Aux: 0})
 		l.depth--
 		return
@@ -1896,6 +1949,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 				nRet++
 			}
 		}
+		l.lowerNodeDrops(sn)
 		l.emitDefersLIFO()
 		if nRet == 0 {
 			l.fn.Emit(Inst{Op: Opcode.Return, B: 0})
@@ -2050,6 +2104,7 @@ func LowerFuncRaw(
 	// Reserve prologue zero-init slot for defer active flags if needed (we patch them at top!)
 	bodyStartInst := out.NumInsts
 	l.lowerStmt(fnode.D)
+	l.lowerNodeDrops(sym.DeclNode)
 
 	// Splice LIFO defers before implicit void fallthrough if last inst isn't Opcode.Return
 	if out.NumInsts == 0 || out.Insts[out.NumInsts-1].Op != Opcode.Return {

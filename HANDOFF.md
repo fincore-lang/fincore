@@ -255,33 +255,36 @@
 
 ## Категория H — Завършване на Единния MIR и 100% паритет по таргети
 
-### H1. Разширяване на MIR покритието до 100% от езика (генерици, затваряния, `slice`/`string`/`float` навсякъде, `handle`/`resume`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `L`
-- **Проблем:** В момента `mir_bridge.fc` все още връща към legacy AST codegen за генерични инстанциации (`TpCount > 0`), затваряния (`LitNode != 0`), `AutoDrop`, `string`/`slice`/`float` на x86-64, и `handle`/`resume`.
-- **Предложение:** Поетапно разширяване на `mir/lower.fc` и 6-те MIR бекенда:
-  1. `float` (`f32`/`f64`) + `slice` + `string` в `x64_from_mir.fc`, `wasm_mir.fc`, `thumb_mir.fc`
-  2. Генерични мономерфизации (`tpSyms`/`targs` — параметрите вече са в сигнатурата на `mir.LowerFunc`!)
-  3. `AutoDrop` (спускане на деструктори на едно място в MIR, аналогично на `defer`!)
-  4. Затваряния и `handle`/`resume`
-  5. Изтриване на хиляди редове дублиран legacy AST codegen!
+### H1. Разширяване на MIR покритието (`float`/`slice`/`string`, генерици, `AutoDrop`)
+- **Статус:** `[x] завършено` (`compiler/mir/{lower,eval}.fc`, `compiler/codegen/{mir_bridge,x64_from_mir,wasm_mir,thumb_mir,avr_mir}.fc`) | **Сложност:** `L`
+- **Реализация:**
+  - `float` (`f32`/`f64` SSE2 аритметика, сравнения, `Neg` и `miSseCvt(0..5)` преобразувания) + 24-байтови `slice` (`ptr`/`len`/`cap`) + `string` (`ConstStr`, `SliceMake`, `SliceLen`, `IndexAddr[slice]`) активирани в `x64_from_mir.fc` и `wasm_mir.fc`, както и `slice` + `string` в `thumb_mir.fc`.
+  - Генерични мономерфизации (`it.TpCount > 0 && it.TpCount == it.TaCount`) вече минават директно през `mir.LowerFuncRaw` (`mir_bridge.fc`, `x64_from_mir.fc`, `thumb_mir.fc`, `avr_mir.fc`).
+  - `AutoDrop` RAII деструктори (`Drop()` методи) се спускат на едно място в `mir/lower.fc` (`lowerNodeDrops` при изход от блок/цикъл/`return`/`break`/`continue`/функция) за всички 6 бекенда едновременно (OS ресурси `Conn`/`Listener`/`CancelFunc` остават защитени на legacy runtime пътя).
+  - `mir/eval.fc` поддържа `ConstStr` (`Imm = len`) и агрегатни/слайс аргументи (`Size > 8`) за директно диференциално изпълнение.
+  - (Забележка: затваряния `LitNode != 0` и `handle`/`resume` остават за отделна последваща итерация преди премахване на legacy AST codegen.)
 
-### H2. Допълнителни MIR оптимизации (SSA/CSE, dead local elimination, inline на малки `pure` функции, bounds-check elision)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** `mir/opt.fc` прави const-folding и dead-branch elimination, но много функции имат излишни временни копия (`_m_9 = _m_7 + _m_8; _m_10 = _m_9; return _m_10` — видяхме го в WGSL изхода!).
-- **Предложение:**
-  - Copy propagation + dead-store elimination (сваля размера на кода и стека на всички 6 бекенда едновременно — особено ценно за AVR 28 KiB flash и RP2040!).
-  - Inlining на малки листни `pure` функции (<= 12 MIR инструкции).
-  - Пренасяне на доказаните `bounds_proven` флагове в MIR, за да се изпускат bounds checks на **всички** таргети (вкл. Wasm32, Thumb, AVR), не само на x86-64!
+### H2. Допълнителни MIR оптимизации (copy prop, DSE, алгебра, leaf inlining, `bounds_proven` elision)
+- **Статус:** `[x] завършено` (`compiler/mir/{mir,opt,lower}.fc`, `compiler/codegen/{x64_from_mir,wasm_mir,thumb_mir,wgsl_mir,spirv_mir}.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - `optConstFoldAndBranch`: разширено с комутативни LHS константи (`0+x`, `1*x`, `0*x`, `0&x`, `0|x`, `0^x`) и self-идентичности (`x-x`, `x^x`, `x&x`, `x|x`, `x==x`, `x!=x`, `x<x`, `x>x`, `x<=x`, `x>=x`).
+  - `optCopyPropAndDSE`: коректно single-assignment copy propagation (с регионно/loop-depth доказателство) + 4-пасова Dead-Store Elimination + маркиране на `LocDead` в `ComputeLiveness` (премахва мъртви временни слотове от стека и от WGSL/SPIR-V променливите; WCSE-доказано `< 32 KiB` стек за `NewParScope`!).
+  - `InlineSmallCallees`: вгражда директни извиквания към малки чисти листни функции (`<= 12` MIR инструкции) в `mir.Module`.
+  - `IdxFlagBoundsProven` (`0x80` върху `IndexAddr.SubOp`): пренася `types.NFBoundsProven` (и доказаните `for range` / `NKSlice` граници) в MIR за изпускане на runtime bounds checks в `x64_from_mir.fc`, `wasm_mir.fc` и `thumb_mir.fc`.
 
 ### H3. MIR Dump & Inspect CLI (`finc build --emit-mir` + Living Studio MIR Lens)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** При дебъгване на codegen трябва да четем x86-64/Wasm асемблер вместо четим MIR.
-- **Предложение:** `finc build --emit-mir=out.mir` (човешки четим принтер на `mir.Func`: локали с типове, liveness интервали, frame offsets и инструкции) + 6-та леща в `finc studio`.
+- **Статус:** `[x] завършено` (`compiler/mir/print.fc`, `compiler/codegen/mir_bridge.fc`, `compiler/cmd/build/build.fc`, `compiler/cmd/studio/{studio.fc,studio_ui.html}`) | **Сложност:** `S`
+- **Реализация:**
+  - `compiler/mir/print.fc` (`package mir pure`): `FormatFunc` и `FormatProgramMIR` отпечатват локали (име, тип, размер, подравняване, frame offset, liveness `[birth..death]`, `param`/`dead`/`addr_taken` флагове) и идентнати структурирани MIR инструкции (вкл. `[bounds_proven]`).
+  - `finc build --emit-mir=out.mir` (или `--emit-mir=-` към stdout) работи за всички таргети (и през `finc.mod` target аргументи).
+  - Living Studio: добавен `/api/mir` маршрут и 6-та леща `6: Unified MIR` с live филтър по функции.
 
-### H4. Cross-Target диференциален тест с автоматично изпълнение и на Wasm32 (`wasm-interp`) + Thumb-16 Emulator + Native x86-64
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** В `mir_diff_test.fc` вече сравняваме живо изпълнение на `EvalVM == AVR VM` и компилация на останалите 5 бекенда, а `wasm-interp` пуснахме ръчно (и веднага хвана 2 реални бъга!).
-- **Предложение:** Добавяне на `Thumb-16` живо изпълнение и `wasm-interp` (ако е инсталиран, или в CI) в `make ci`, плюс `mir_test.fc` директно в `compiler/mir/` (без `codegen` зависимости).
+### H4. Cross-Target диференциални тестове (`compiler/mir/mir_test.fc` + Thumb-16 Emulator + Wasm32 + x86-64)
+- **Статус:** `[x] завършено` (`compiler/mir/mir_test.fc`, `compiler/codegen/mir_diff_test.fc`, `compiler/analysis/thumb_test.fc`, `Makefile`) | **Сложност:** `S`
+- **Реализация:**
+  - `compiler/mir/mir_test.fc` (добавен в `make test-compiler` като 9-ти пакет, без зависимост от `codegen`): `TestMIRCopyPropDSEAndAlgebraicFolding`, `TestMIRInlineSmallLeafCallees`, `TestMIRPrinterAndBoundsProvenTag`.
+  - `TestMIRCoverageH1FloatSliceStringGenericAutoDrop` в `mir_diff_test.fc` верифицира H1 MIR покритието на x86-64, Wasm32 и RP2040 Thumb-16.
+  - `TestRP2040Thumb16MIRCrossTargetDifferential` в `thumb_test.fc` изпълнява на живо един и същ код (`slice` + `string` + `AutoDrop`) на **RP2040 Cortex-M0+ Thumb-16 Емулатор == MIR `EvalVM`** (`65 == 65`), а Wasm32 (Node.js WebAssembly) == Native x86-64 (`51 == 51`) е верифицирано на живо.
 
 ---
 

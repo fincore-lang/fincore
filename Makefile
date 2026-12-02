@@ -10,7 +10,7 @@ FINC    := $(BIN)/finc
 SEED_GZ := bootstrap/seed/finc_seed.s.gz
 FUEL    ?= 1000000
 GIT_TAG := $(shell git describe --tags --abbrev=0 2>/dev/null)
-VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.21.0)
+VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.22.0)
 DEFINE_VERSION := --define=finc/version.Current=$(VERSION)
 
 export CGO_ENABLED ?= 0
@@ -98,8 +98,8 @@ test-examples: finc ## compile all examples/*.fc and versioned examples/v0{3,4,5
 integration: finc0 ## run end-to-end native TCP echo + corpus integration tests
 	FINC0=$$(pwd)/$(FINC0) $(GO) test -count=1 -v ./testdata/integration/
 
-test-compiler: finc ## run native FinCore compiler unit tests (bundle, codegen, AVR VM, RP2040 Emu, Wasm32, sema, doc, explain, lsp)
-	@set -eo pipefail; for p in ./compiler/bundle ./compiler/codegen ./compiler/analysis ./compiler/sema ./compiler/cmd/build ./compiler/cmd/doc ./compiler/cmd/explain ./compiler/cmd/lsp; do \
+test-compiler: finc ## run native FinCore compiler unit tests (bundle, mir, codegen, AVR VM, RP2040 Emu, Wasm32, sema, doc, explain, lsp)
+	@set -eo pipefail; for p in ./compiler/bundle ./compiler/mir ./compiler/codegen ./compiler/analysis ./compiler/sema ./compiler/cmd/build ./compiler/cmd/doc ./compiler/cmd/explain ./compiler/cmd/lsp; do \
 	  $(FINC) test -v "$$p"; \
 	done
 
