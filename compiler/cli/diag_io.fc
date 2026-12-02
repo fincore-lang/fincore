@@ -163,6 +163,44 @@ func (w *GraphWriter) PutJSONStr(io Stdio, b const []byte) {
 	w.PutByte(io, '"')
 }
 
+func diagFindSub(hay const []byte, needle const []byte) (usize, bool) {
+	if len(needle) == 0 || len(hay) < len(needle) {
+		return 0, false
+	}
+	lim := len(hay) - len(needle) + 1
+	for i := usize(0); i < lim; i++ {
+		ok := true
+		for j := usize(0); j < len(needle); j++ {
+			if hay[i+j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// extractSingleQuotedAfter finds `marker` inside `msg` and returns the slice up to the closing `'`.
+func extractSingleQuotedAfter(msg const []byte, marker const []byte) (const []byte, bool) {
+	idx, ok := diagFindSub(msg, marker)
+	if !ok {
+		return msg[:0], false
+	}
+	start := idx + len(marker)
+	for i := start; i < len(msg); i++ {
+		if msg[i] == '\'' {
+			if i > start {
+				return msg[start:i], true
+			}
+			return msg[:0], false
+		}
+	}
+	return msg[:0], false
+}
+
 func emitDiagJSONItem(w *GraphWriter, ps *pool.State, io Stdio, d pool.Diag) {
 	ln, col := ps.OffsetToLineCol(d.FileID, d.Off)
 	p := ps.StrSlice(ps.Files[d.FileID].PathID)
@@ -204,11 +242,95 @@ func emitDiagJSONItem(w *GraphWriter, ps *pool.State, io Stdio, d pool.Diag) {
 		w.PutStr(io, ",\"source_line\":")
 		w.PutJSONStr(io, ps.SrcBuf[ls:le])
 	}
+
+	// Structured metadata for AI agents & IDE quick-fixes (F2)
+	if s, ok := extractSingleQuotedAfter(m, strView("identifier '")); ok {
+		w.PutStr(io, ",\"symbol\":")
+		w.PutJSONStr(io, s)
+	} else if s, ok := extractSingleQuotedAfter(m, strView("field '")); ok {
+		w.PutStr(io, ",\"symbol\":")
+		w.PutJSONStr(io, s)
+	} else if s, ok := extractSingleQuotedAfter(m, strView("symbol '")); ok {
+		w.PutStr(io, ",\"symbol\":")
+		w.PutJSONStr(io, s)
+	} else if s, ok := extractSingleQuotedAfter(m, strView("function '")); ok {
+		w.PutStr(io, ",\"symbol\":")
+		w.PutJSONStr(io, s)
+	} else if s, ok := extractSingleQuotedAfter(m, strView("cycle '")); ok {
+		w.PutStr(io, ",\"symbol\":")
+		w.PutJSONStr(io, s)
+	}
+
+	// Extract actual_type / expected_type from `: got <A>, want <B>`
+	hasTypes := false
+	var wantBuf [128]byte
+	wantLen := usize(0)
+	if gi, gok := diagFindSub(m, strView("got ")); gok {
+		afterGot := m[gi+4:]
+		if wi, wok := diagFindSub(afterGot, strView(", want ")); wok {
+			gotSlice := afterGot[:wi]
+			ws := afterGot[wi+7:]
+			if d.Code == pool.E2002 && len(gotSlice) > 0 && len(ws) > 0 {
+				w.PutStr(io, ",\"actual_type\":")
+				w.PutJSONStr(io, gotSlice)
+				w.PutStr(io, ",\"expected_type\":")
+				w.PutJSONStr(io, ws)
+				for k := usize(0); k < len(ws) && wantLen < len(wantBuf); k++ {
+					wantBuf[wantLen] = ws[k]
+					wantLen++
+				}
+				hasTypes = true
+			}
+		}
+	}
+
+	// Structured suggested_fix
+	if sug, sok := extractSingleQuotedAfter(m, strView("did you mean '")); sok {
+		var fixBuf [160]byte
+		fn := pool.BufAppendStr(fixBuf[:], 0, "replace with '")
+		for k := usize(0); k < len(sug) && fn < len(fixBuf); k++ {
+			fixBuf[fn] = sug[k]
+			fn++
+		}
+		fn = pool.BufAppendByte(fixBuf[:], fn, '\'')
+		w.PutStr(io, ",\"suggested_fix\":")
+		w.PutJSONStr(io, fixBuf[:fn])
+	} else if hasTypes {
+		var fixBuf [160]byte
+		fn := pool.BufAppendStr(fixBuf[:], 0, "convert value to ")
+		for k := usize(0); k < wantLen && fn < len(fixBuf); k++ {
+			fixBuf[fn] = wantBuf[k]
+			fn++
+		}
+		w.PutStr(io, ",\"suggested_fix\":")
+		w.PutJSONStr(io, fixBuf[:fn])
+	} else if d.Code == pool.E2012 {
+		w.PutStr(io, ",\"suggested_fix\":\"add missing match arms or a wildcard '_' arm\"")
+	} else if d.Code == pool.E4002 || d.Code == pool.E4004 {
+		w.PutStr(io, ",\"suggested_fix\":\"add decreases(...) / bounded loop, or mark function 'with Div'\"")
+	} else if d.Code == pool.E5001 {
+		w.PutStr(io, ",\"suggested_fix\":\"add 'with Div' to caller signature\"")
+	} else if d.Code == pool.E5004 {
+		w.PutStr(io, ",\"suggested_fix\":\"remove disallowed capability or add it to package ceiling\"")
+	} else if d.Code == pool.E5005 {
+		w.PutStr(io, ",\"suggested_fix\":\"remove unused capability or 'with Div'\"")
+	} else if d.Code == pool.E3015 {
+		w.PutStr(io, ",\"suggested_fix\":\"move large buffer into NewArena or pass a caller-owned buffer\"")
+	}
+
+	if d.Severity != pool.DiagNote && d.Code > 0 {
+		var exBuf [32]byte
+		en := formatTo(exBuf[:], "finc explain E%d", d.Code)
+		w.PutStr(io, ",\"explain\":")
+		w.PutJSONStr(io, exBuf[:en])
+	}
 	w.PutByte(io, '}')
 }
 
-func PrintDiagsJSON(ps *pool.State, st *syntax.State, ts *types.State, io Stdio) error {
-	var w GraphWriter
+// WriteDiagsJSONBody writes the opening `{` and all standard fields (`ok`, `errors`,
+// `warnings`, `files`, `summary`) without closing `}\n`, allowing callers to append
+// optional report sections (`ceilings`, `unused`).
+func WriteDiagsJSONBody(w *GraphWriter, ps *pool.State, st *syntax.State, ts *types.State, io Stdio) {
 	ps.SortDiags()
 	hasErr := ps.HasErrors()
 	w.PutStr(io, "{\"ok\":")
@@ -228,7 +350,7 @@ func PrintDiagsJSON(ps *pool.State, st *syntax.State, ts *types.State, io Stdio)
 		if nErr > 0 {
 			w.PutByte(io, ',')
 		}
-		emitDiagJSONItem(&w, ps, io, d)
+		emitDiagJSONItem(w, ps, io, d)
 		nErr++
 	}
 	w.PutStr(io, "]")
@@ -245,11 +367,21 @@ func PrintDiagsJSON(ps *pool.State, st *syntax.State, ts *types.State, io Stdio)
 			if nW > 0 {
 				w.PutByte(io, ',')
 			}
-			emitDiagJSONItem(&w, ps, io, d)
+			emitDiagJSONItem(w, ps, io, d)
 			nW++
 		}
 		w.PutStr(io, "]")
 	}
+
+	// Emit dependent files analyzed in this check run
+	w.PutStr(io, ",\"files\":[")
+	for fi := u32(0); fi < ps.FileCount; fi++ {
+		if fi > 0 {
+			w.PutByte(io, ',')
+		}
+		w.PutJSONStr(io, ps.StrSlice(ps.Files[fi].PathID))
+	}
+	w.PutByte(io, ']')
 
 	if !hasErr {
 		var g analysis.GraphState
@@ -286,6 +418,11 @@ func PrintDiagsJSON(ps *pool.State, st *syntax.State, ts *types.State, io Stdio)
 		w.PutU64(io, boundsTotal)
 		w.PutByte(io, '}')
 	}
+}
+
+func PrintDiagsJSON(ps *pool.State, st *syntax.State, ts *types.State, io Stdio) error {
+	var w GraphWriter
+	WriteDiagsJSONBody(&w, ps, st, ts, io)
 	w.PutStr(io, "}\n")
 	w.Flush(io)
 	return nil

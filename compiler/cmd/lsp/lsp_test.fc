@@ -1,0 +1,173 @@
+package lsp
+
+import (
+	"std/testing"
+	"std/json"
+	"finc/pool"
+	"finc/store"
+	"finc/types"
+	"finc/sema"
+)
+
+func analyzeLspSnippet(src const []byte) {
+	store.P.PoolInit()
+	store.S.LexerInit(&store.P)
+	store.S.AstInit()
+	store.T.TypesInit(&store.P, &store.S)
+	sema.ValsInit()
+	store.T.PkgCount = 0
+	store.T.PkgFileCount = 0
+	store.T.PkgOrderCount = 0
+	store.T.PkgSymCount = 0
+	store.T.MainFuncSym = 0
+	sema.UniSymCount = 0
+	sema.FileImportCount = 0
+	for i := usize(0); i < sema.PkgSymHashSize; i++ {
+		sema.PkgSymHashVal[i] = 0
+	}
+	sema.InitUniverse()
+	sema.TestMode = false
+	sema.ComptimeFuelBudget = 1_000_000
+
+	n := len(src)
+	for i := usize(0); i < n; i++ {
+		store.P.SrcBuf[i] = src[i]
+	}
+	store.P.SrcUsed = u32(n)
+	var pbuf [16]byte
+	pl := pool.BufAppendStr(pbuf[:], 0, "test.fc")
+	fid := store.P.AddSourceFile(pbuf[:pl], 0, u32(n))
+	store.S.LexFile(&store.P, fid)
+	_ = store.S.ParseFile(&store.P, fid)
+	pid := store.T.PkgCount
+	store.T.PkgCount++
+	store.T.Pkgs[pid] = types.Pkg{
+		ImportPathStr: store.P.InternStr("main"),
+		NameStr:       store.P.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	store.T.RootPkgID = pid
+	store.T.PkgFiles[0] = fid
+	store.T.PkgFileCount = 1
+	store.T.PkgOrder[0] = pid
+	store.T.PkgOrderCount = 1
+	sema.RegisterPkgDecls(pid)
+	sema.ResolvePkgSignatures(pid)
+	sema.CheckProgram()
+}
+
+func TestLspRichHoverAndRename(t *testing.T) {
+	src := `package main
+
+// AddTwo sums two integers using a small stack scratchpad.
+func AddTwo(a i64, b i64) i64 {
+	var tmp [64]byte
+	_ = tmp[0]
+	return a + b
+}
+
+func main() {
+	x := AddTwo(1, 2)
+	y := AddTwo(x, 3)
+	_ = y
+}
+`
+	analyzeLspSnippet(strView(src))
+	t.Assert(!store.P.HasErrors(), "clean snippet has no errors")
+
+	// Find AddTwo symbol
+	var addSym u32 = 0
+	for sid := u32(1); sid < store.T.SymCount; sid++ {
+		if pool.SliceEq(store.P.StrSlice(store.T.Syms[sid].NameStr), strBytes("AddTwo")) {
+			addSym = sid
+			break
+		}
+	}
+	t.Assert(addSym != 0, "AddTwo symbol resolved")
+
+	// 1. Rich Hover: Layer-2 Total, WCSE stack frame (>= 80 B), pure, and doc comment
+	var hbuf [1024]byte
+	hp := lspBuildHoverMarkdown(0, addSym, hbuf[:])
+	t.Assert(hp > 0, "hover produced markdown")
+	t.AssertContains(hbuf[:hp], strView("Layer-2 Total"), "hover shows Layer-2 Total")
+	t.AssertContains(hbuf[:hp], strView("Stack frame (WCSE est.):"), "hover shows WCSE stack estimate")
+	t.AssertContains(hbuf[:hp], strView("`pure`"), "hover shows pure capability")
+	t.AssertContains(hbuf[:hp], strView("AddTwo sums two integers"), "hover includes doc comment")
+
+	// 2. Semantic Rename: definition + 2 call sites = 3 edits
+	var hitFiles [16]u32
+	var hitOffs [16]u32
+	nHits := lspCollectRenameEdits(addSym, hitFiles[:], hitOffs[:])
+	t.AssertEqUint(u64(nHits), 3, "AddTwo rename finds def + 2 calls")
+}
+
+func TestLspCodeActionsQuickFixes(t *testing.T) {
+	// 1. E2012 missing enum match arm quick-fix
+	srcEnum := `package main
+
+type Color enum u8 {
+	Red
+	Green
+	Blue
+}
+
+func score(c Color) u8 {
+	return match c {
+		Color.Red -> 1
+	}
+}
+
+func main() {
+	_ = score(Color.Red)
+}
+`
+	analyzeLspSnippet(strView(srcEnum))
+	t.Assert(store.P.HasErrors(), "non-exhaustive match triggers E2012")
+	var jb json.Builder[65536]
+	jb.BeginArray()
+	var uri [32]byte
+	ul := pool.BufAppendStr(uri[:], 0, "file:///test.fc")
+	lspEmitCodeActions(&jb, uri[:ul], 0, 0, 50)
+	jb.EndArray()
+	out := jb.Bytes()
+	t.AssertContains(out, strView("Fill missing match arms"), "E2012 offers fill missing arms quick-fix")
+	t.AssertContains(out, strView("Color.Green"), "E2012 quick-fix includes Color.Green")
+	t.AssertContains(out, strView("Color.Blue"), "E2012 quick-fix includes Color.Blue")
+
+	// 2. E4002 Add 'with Div' quick-fix
+	srcDiv := `package main
+
+func spin(cond bool) {
+	for cond {}
+}
+
+func main() {
+	spin(false)
+}
+`
+	analyzeLspSnippet(strView(srcDiv))
+	t.Assert(store.P.HasErrors(), "unbounded loop triggers E4002")
+	jb.Reset()
+	jb.BeginArray()
+	lspEmitCodeActions(&jb, uri[:ul], 0, 0, 50)
+	jb.EndArray()
+	t.AssertContains(jb.Bytes(), strView("Add 'with Div' to function signature"), "E4002 offers Add with Div quick-fix")
+
+	// 3. E2001 did-you-mean quick-fix
+	srcTypo := `package main
+
+func main() {
+	counter := i64(1)
+	_ = countr
+}
+`
+	analyzeLspSnippet(strView(srcTypo))
+	t.Assert(store.P.HasErrors(), "typo triggers E2001")
+	jb.Reset()
+	jb.BeginArray()
+	lspEmitCodeActions(&jb, uri[:ul], 0, 0, 50)
+	jb.EndArray()
+	t.AssertContains(jb.Bytes(), strView("Replace with 'counter'"), "E2001 offers did-you-mean quick-fix")
+}

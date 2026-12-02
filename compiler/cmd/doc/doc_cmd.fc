@@ -1,0 +1,1067 @@
+package doc with FS, Env, Stdio
+
+import (
+	"std/strings"
+	"finc/bundle"
+	"finc/pool"
+	"finc/syntax"
+	"finc/cli"
+)
+
+// Subcommand: `finc doc [--json] [--all] <pkg | std/pkg | file.fc> [Symbol]`
+// Extracts exported package API (package capability ceiling, doc comments,
+// consts, types with fields/enum variants, effects, funcs & methods with
+// effects/decreases) directly from parsed AST + source text.
+// Zero Div, zero Exec, zero Globals.
+
+func isExported(name const []byte) bool {
+	return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+func endsWithTestFc(name const []byte) bool {
+	sfx := strView("_test.fc")
+	if len(name) < len(sfx) {
+		return false
+	}
+	return strings.Equal(name[len(name)-len(sfx):], sfx)
+}
+
+func isStdPath(p const []byte) bool {
+	return len(p) >= 4 && p[0] == 's' && p[1] == 't' && p[2] == 'd' && p[3] == '/'
+}
+
+func trimSpaces(s const []byte) const []byte {
+	lo := usize(0)
+	hi := len(s)
+	for i := usize(0); i < len(s); i++ {
+		if lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n') {
+			lo++
+		} else {
+			break
+		}
+	}
+	for i := usize(0); i < len(s); i++ {
+		if hi > lo && (s[hi-1] == ' ' || s[hi-1] == '\t' || s[hi-1] == '\r' || s[hi-1] == '\n') {
+			hi--
+		} else {
+			break
+		}
+	}
+	return s[lo:hi]
+}
+
+func getLineSlice(ps const *pool.State, fid u32, ln u32) (const []byte, bool) {
+	if fid >= ps.FileCount {
+		return ps.SrcBuf[:0], false
+	}
+	f := ps.Files[fid]
+	if ln < 1 || ln > f.LineCount {
+		return ps.SrcBuf[:0], false
+	}
+	ls := usize(f.SrcOff + ps.LineOffs[f.LineStart+ln-1])
+	fEnd := usize(f.SrcOff + f.SrcLen)
+	le := ls
+	for step := usize(0); step < 1024; step++ {
+		if le >= fEnd || ps.SrcBuf[le] == '\n' {
+			break
+		}
+		le++
+	}
+	if le > ls && ps.SrcBuf[le-1] == '\r' {
+		le--
+	}
+	return ps.SrcBuf[ls:le], true
+}
+
+// extractDocComment collects contiguous `// ...` lines immediately preceding 1-based line `declLn`.
+func extractDocComment(ps const *pool.State, fid u32, declLn u32, dst []byte) usize {
+	if declLn <= 1 {
+		return 0
+	}
+	var lines [32]u32
+	nLines := usize(0)
+	cur := declLn - 1
+	for step := usize(0); step < 32; step++ {
+		if cur < 1 {
+			break
+		}
+		raw, ok := getLineSlice(ps, fid, cur)
+		if !ok {
+			break
+		}
+		tr := trimSpaces(raw)
+		if len(tr) >= 2 && tr[0] == '/' && tr[1] == '/' {
+			lines[nLines] = cur
+			nLines++
+			if cur == 1 {
+				break
+			}
+			cur--
+		} else {
+			break
+		}
+	}
+	if nLines == 0 {
+		return 0
+	}
+	pos := usize(0)
+	for i := usize(0); i < nLines; i++ {
+		ln := lines[nLines-1-i]
+		raw, ok := getLineSlice(ps, fid, ln)
+		if !ok {
+			continue
+		}
+		tr := trimSpaces(raw)
+		if len(tr) >= 2 {
+			tr = tr[2:]
+			if len(tr) > 0 && tr[0] == ' ' {
+				tr = tr[1:]
+			}
+		}
+		if i > 0 && pos < len(dst) {
+			dst[pos] = '\n'
+			pos++
+		}
+		for k := usize(0); k < len(tr) && pos < len(dst); k++ {
+			dst[pos] = tr[k]
+			pos++
+		}
+	}
+	return pos
+}
+
+// extractDeclHeader extracts source text from `off` up to `{` (or newline if `stopAtNewline`)
+// normalizing internal newlines/tabs into single spaces.
+func extractDeclHeader(ps const *pool.State, fid u32, off u32, stopAtBrace bool, dst []byte) usize {
+	if fid >= ps.FileCount {
+		return 0
+	}
+	f := ps.Files[fid]
+	start := usize(f.SrcOff + off)
+	fEnd := usize(f.SrcOff + f.SrcLen)
+	if start >= fEnd {
+		return 0
+	}
+	end := start
+	parenDepth := i32(0)
+	brackDepth := i32(0)
+	inStr := byte(0)
+	for step := usize(0); step < 1024; step++ {
+		if end >= fEnd {
+			break
+		}
+		c := ps.SrcBuf[end]
+		if inStr != 0 {
+			if c == '\\' && inStr != '`' && end+1 < fEnd {
+				end += 2
+				continue
+			}
+			if c == inStr {
+				inStr = 0
+			}
+			end++
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			inStr = c
+			end++
+			continue
+		}
+		if c == '(' {
+			parenDepth++
+		} else if c == ')' && parenDepth > 0 {
+			parenDepth--
+		} else if c == '[' {
+			brackDepth++
+		} else if c == ']' && brackDepth > 0 {
+			brackDepth--
+		} else if stopAtBrace && c == '{' && parenDepth == 0 && brackDepth == 0 {
+			break
+		} else if !stopAtBrace && (c == '\n' || c == '\r') && parenDepth == 0 && brackDepth == 0 {
+			break
+		} else if c == '/' && end+1 < fEnd && ps.SrcBuf[end+1] == '/' {
+			if !stopAtBrace {
+				break
+			}
+		}
+		end++
+	}
+	// Normalize whitespace into dst
+	pos := usize(0)
+	prevSpace := true
+	for i := start; i < end && pos < len(dst); i++ {
+		c := ps.SrcBuf[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if !prevSpace {
+				dst[pos] = ' '
+				pos++
+				prevSpace = true
+			}
+		} else {
+			dst[pos] = c
+			pos++
+			prevSpace = false
+		}
+	}
+	for step := usize(0); step < pos; step++ {
+		if pos > 0 && dst[pos-1] == ' ' {
+			pos--
+		} else {
+			break
+		}
+	}
+	return pos
+}
+
+// extractFieldOrVariantLine extracts the single line containing node offset `off` (trimmed).
+func extractNodeLine(ps const *pool.State, fid u32, off u32, dst []byte) usize {
+	ln, _ := ps.OffsetToLineCol(fid, off)
+	raw, ok := getLineSlice(ps, fid, ln)
+	if !ok {
+		return 0
+	}
+	tr := trimSpaces(raw)
+	n := len(tr)
+	if n > len(dst) {
+		n = len(dst)
+	}
+	for i := usize(0); i < n; i++ {
+		dst[i] = tr[i]
+	}
+	return n
+}
+
+func loadFromDiskFile(ps *pool.State, st *syntax.State, fs FS, path []byte) error {
+	off := ps.SrcUsed
+	if usize(off) >= pool.MaxSrcBytes {
+		return ErrArenaFull
+	}
+	n := fs.ReadFileInto(bytesToStr(path), ps.SrcBuf[usize(off):])?
+	ps.SrcUsed += u32(n)
+	fid := ps.AddSourceFile(path, off, u32(n))
+	st.LexFile(ps, fid)
+	_ = st.ParseFile(ps, fid)
+	return nil
+}
+
+// LoadEmbeddedStd loads all `.fc` files of an embedded `std/*` package into ps/st.
+func LoadEmbeddedStd(ps *pool.State, st *syntax.State, pkgPath const []byte) bool {
+	var entries [64]bundle.EntrySlice
+	nEmb := bundle.StdListPkgFiles(pkgPath, entries[:])
+	if nEmb == 0 {
+		return false
+	}
+	arch := bundle.StdArchive()
+	var pathBuf [256]byte
+	for i := usize(0); i < nEmb; i++ {
+		e := entries[i]
+		pSlice := arch[usize(e.PathOff) : usize(e.PathOff)+usize(e.PathLen)]
+		dSlice := arch[usize(e.DataOff) : usize(e.DataOff)+usize(e.DataLen)]
+		pl := len(pSlice)
+		if pl > len(pathBuf) {
+			pl = len(pathBuf)
+		}
+		for k := usize(0); k < pl; k++ {
+			pathBuf[k] = pSlice[k]
+		}
+		off := ps.SrcUsed
+		if usize(off)+len(dSlice) > pool.MaxSrcBytes {
+			break
+		}
+		for k := usize(0); k < len(dSlice); k++ {
+			ps.SrcBuf[usize(off)+k] = dSlice[k]
+		}
+		ps.SrcUsed += u32(len(dSlice))
+		fid := ps.AddSourceFile(pathBuf[:pl], off, u32(len(dSlice)))
+		st.LexFile(ps, fid)
+		_ = st.ParseFile(ps, fid)
+	}
+	return ps.FileCount > 0
+}
+
+func loadDocTarget(ps *pool.State, st *syntax.State, fs FS, env Env, target const []byte) error {
+	if isStdPath(target) {
+		// Optional FINC_DEV_ROOT override if directory exists on disk
+		if dr, ok := env.GetEnv("FINC_DEV_ROOT"); ok && len(dr) > 0 {
+			var devDir [512]byte
+			dp := pool.BufAppendStr(devDir[:], 0, dr)
+			if dp > 0 && devDir[dp-1] != '/' {
+				dp = pool.BufAppendByte(devDir[:], dp, '/')
+			}
+			for k := usize(0); k < len(target) && dp < len(devDir); k++ {
+				devDir[dp] = target[k]
+				dp++
+			}
+			if fs.IsDir(bytesToStr(devDir[:dp])) {
+				return loadDiskDir(ps, st, fs, devDir[:dp])
+			}
+		}
+		if LoadEmbeddedStd(ps, st, target) {
+			return nil
+		}
+	}
+	var tbuf [512]byte
+	tl := usize(0)
+	for k := usize(0); k < len(target) && tl < len(tbuf); k++ {
+		tbuf[tl] = target[k]
+		tl++
+	}
+	if fs.IsDir(bytesToStr(tbuf[:tl])) {
+		return loadDiskDir(ps, st, fs, tbuf[:tl])
+	}
+	return loadFromDiskFile(ps, st, fs, tbuf[:tl])
+}
+
+func bytesCmp(a const []byte, b const []byte) i32 {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := usize(0); i < n; i++ {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+func sortFileNames(names []string, n usize) {
+	for i := usize(1); i < n; i++ {
+		key := names[i]
+		j := i
+		for step := usize(0); step < n; step++ {
+			if j == 0 {
+				break
+			}
+			if bytesCmp(strView(names[j-1]), strView(key)) > 0 {
+				names[j] = names[j-1]
+				j--
+			} else {
+				break
+			}
+		}
+		names[j] = key
+	}
+}
+
+func loadDiskDir(ps *pool.State, st *syntax.State, fs FS, dir []byte) error {
+	var names [64]string
+	n := fs.ListSourceFiles(bytesToStr(dir), names[:])?
+	sortFileNames(names[:], n)
+	var pathBuf [512]byte
+	loaded := usize(0)
+	for i := usize(0); i < n; i++ {
+		if endsWithTestFc(strView(names[i])) {
+			continue
+		}
+		pos := pool.BufAppend(pathBuf[:], 0, dir)
+		if pos > 0 && pathBuf[pos-1] != '/' {
+			pos = pool.BufAppendByte(pathBuf[:], pos, '/')
+		}
+		pos = pool.BufAppendStr(pathBuf[:], pos, names[i])
+		loadFromDiskFile(ps, st, fs, pathBuf[:pos])?
+		loaded++
+	}
+	if loaded == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func pkgCeilingSummary(ps *pool.State, st const *syntax.State, dst []byte) (usize, bool) {
+	mode := u8(0)
+	var allowFid u32 = 0
+	for fid := u32(0); fid < ps.FileCount; fid++ {
+		m := st.FilePkgCeilMode[fid]
+		if m != 0 {
+			mode = m
+			allowFid = fid
+			break
+		}
+	}
+	if mode == 1 {
+		return pool.BufAppendStr(dst, 0, "pure"), true
+	}
+	if mode == 2 {
+		pos := pool.BufAppendStr(dst, 0, "with ")
+		start := st.FilePkgAllowStart[allowFid]
+		cnt := st.FilePkgAllowCount[allowFid]
+		for i := u32(0); i < cnt; i++ {
+			if i > 0 {
+				pos = pool.BufAppendStr(dst, pos, ", ")
+			}
+			sid := st.ListPool[start+i]
+			pos = pool.BufAppend(dst, pos, ps.StrSlice(sid))
+		}
+		return pos, false
+	}
+	return pool.BufAppendStr(dst, 0, "unrestricted"), false
+}
+
+func matchDeclFilter(name const []byte, recvName const []byte, symFilter const []byte, showAll bool) bool {
+	if !showAll && !isExported(name) {
+		return false
+	}
+	if len(symFilter) == 0 {
+		return true
+	}
+	if strings.Equal(name, symFilter) {
+		return true
+	}
+	if len(recvName) > 0 && strings.Equal(recvName, symFilter) {
+		return true
+	}
+	return false
+}
+
+func funcKindTag(op u8) string {
+	if op == syntax.EffDriver {
+		return "div"
+	}
+	if op == syntax.EffComptime {
+		return "comptime"
+	}
+	return "total"
+}
+
+func emitFuncEffectsJSON(w *cli.GraphWriter, ps *pool.State, st const *syntax.State, io Stdio, fn syntax.Node) {
+	w.PutStr(io, ",\"effects\":[")
+	nEff := usize(0)
+	if fn.Op == syntax.EffDriver {
+		w.PutJSONStr(io, strView("Div"))
+		nEff++
+	}
+	if fn.C != 0 {
+		es := st.SigEffStart[fn.C]
+		ec := st.SigEffCount[fn.C]
+		for k := u32(0); k < ec; k++ {
+			en := st.ListPool[es+k]
+			if en != 0 && st.Nodes[en].Kind == syntax.NKTypeName {
+				if nEff > 0 {
+					w.PutByte(io, ',')
+				}
+				w.PutJSONStr(io, ps.StrSlice(st.Nodes[en].B))
+				nEff++
+			}
+		}
+	}
+	w.PutByte(io, ']')
+}
+
+// RenderDoc writes formatted documentation (text or JSON) for all parsed files in ps/st.
+// Returns the number of matched symbols (consts + types + effects + funcs).
+func RenderDoc(ps *pool.State, st const *syntax.State, io Stdio, targetPath const []byte, symFilter const []byte, showAll bool, asJSON bool) usize {
+	var w cli.GraphWriter
+	var pkgName const []byte = strView("")
+	var pkgDoc [1024]byte
+	pkgDocLen := usize(0)
+	for fid := u32(0); fid < ps.FileCount; fid++ {
+		fn := ps.Files[fid].AstNode
+		if fn != 0 && st.Nodes[fn].Kind == syntax.NKFile {
+			if len(pkgName) == 0 {
+				pkgName = ps.StrSlice(st.Nodes[fn].A)
+			}
+			if pkgDocLen == 0 {
+				pln, _ := ps.OffsetToLineCol(fid, st.Nodes[fn].Off)
+				pkgDocLen = extractDocComment(ps, fid, pln, pkgDoc[:])
+			}
+		}
+	}
+	var ceilBuf [256]byte
+	ceilLen, isPure := pkgCeilingSummary(ps, st, ceilBuf[:])
+
+	matched := usize(0)
+	var docBuf [1024]byte
+	var hdrBuf [1024]byte
+	var lineBuf [512]byte
+
+	if asJSON {
+		w.PutStr(io, "{\"package\":")
+		w.PutJSONStr(io, pkgName)
+		w.PutStr(io, ",\"path\":")
+		w.PutJSONStr(io, targetPath)
+		w.PutStr(io, ",\"ceiling\":")
+		w.PutJSONStr(io, ceilBuf[:ceilLen])
+		w.PutStr(io, ",\"pure\":")
+		if isPure {
+			w.PutStr(io, "true")
+		} else {
+			w.PutStr(io, "false")
+		}
+		if pkgDocLen > 0 {
+			w.PutStr(io, ",\"doc\":")
+			w.PutJSONStr(io, pkgDoc[:pkgDocLen])
+		}
+
+		// Consts
+		w.PutStr(io, ",\"consts\":[")
+		nConst := usize(0)
+		for fid := u32(0); fid < ps.FileCount; fid++ {
+			fileNode := ps.Files[fid].AstNode
+			if fileNode == 0 {
+				continue
+			}
+			ds := st.Nodes[fileNode].D
+			dc := st.Nodes[fileNode].E
+			for i := u32(0); i < dc; i++ {
+				dn := st.ListPool[ds+i]
+				nd := st.Nodes[dn]
+				if nd.Kind != syntax.NKConstDecl {
+					continue
+				}
+				nm := ps.StrSlice(nd.A)
+				if !matchDeclFilter(nm, strView(""), symFilter, showAll) {
+					continue
+				}
+				if nConst > 0 {
+					w.PutByte(io, ',')
+				}
+				ln, _ := ps.OffsetToLineCol(fid, nd.Off)
+				dl := extractDocComment(ps, fid, ln, docBuf[:])
+				hl := extractDeclHeader(ps, fid, nd.Off, false, hdrBuf[:])
+				w.PutStr(io, "{\"name\":")
+				w.PutJSONStr(io, nm)
+				w.PutStr(io, ",\"decl\":")
+				w.PutJSONStr(io, hdrBuf[:hl])
+				w.PutStr(io, ",\"file\":")
+				w.PutJSONStr(io, ps.StrSlice(ps.Files[fid].PathID))
+				w.PutStr(io, ",\"line\":")
+				w.PutU64(io, u64(ln))
+				if dl > 0 {
+					w.PutStr(io, ",\"doc\":")
+					w.PutJSONStr(io, docBuf[:dl])
+				}
+				w.PutByte(io, '}')
+				nConst++
+				matched++
+			}
+		}
+		w.PutByte(io, ']')
+
+		// Types
+		w.PutStr(io, ",\"types\":[")
+		nType := usize(0)
+		for fid := u32(0); fid < ps.FileCount; fid++ {
+			fileNode := ps.Files[fid].AstNode
+			if fileNode == 0 {
+				continue
+			}
+			ds := st.Nodes[fileNode].D
+			dc := st.Nodes[fileNode].E
+			for i := u32(0); i < dc; i++ {
+				dn := st.ListPool[ds+i]
+				nd := st.Nodes[dn]
+				if nd.Kind != syntax.NKTypeDecl {
+					continue
+				}
+				nm := ps.StrSlice(nd.A)
+				if !matchDeclFilter(nm, strView(""), symFilter, showAll) {
+					continue
+				}
+				if nType > 0 {
+					w.PutByte(io, ',')
+				}
+				ln, _ := ps.OffsetToLineCol(fid, nd.Off)
+				dl := extractDocComment(ps, fid, ln, docBuf[:])
+				tn := nd.D
+				kindStr := "type"
+				if tn != 0 && st.Nodes[tn].Kind == syntax.NKTypeStruct {
+					kindStr = "struct"
+				} else if tn != 0 && st.Nodes[tn].Kind == syntax.NKTypeEnum {
+					kindStr = "enum"
+				}
+				hl := extractDeclHeader(ps, fid, nd.Off, kindStr == "struct" || kindStr == "enum", hdrBuf[:])
+				w.PutStr(io, "{\"name\":")
+				w.PutJSONStr(io, nm)
+				w.PutStr(io, ",\"kind\":")
+				w.PutJSONStr(io, strView(kindStr))
+				w.PutStr(io, ",\"decl\":")
+				w.PutJSONStr(io, hdrBuf[:hl])
+				w.PutStr(io, ",\"file\":")
+				w.PutJSONStr(io, ps.StrSlice(ps.Files[fid].PathID))
+				w.PutStr(io, ",\"line\":")
+				w.PutU64(io, u64(ln))
+				if dl > 0 {
+					w.PutStr(io, ",\"doc\":")
+					w.PutJSONStr(io, docBuf[:dl])
+				}
+				if tn != 0 && st.Nodes[tn].Kind == syntax.NKTypeStruct {
+					w.PutStr(io, ",\"fields\":[")
+					fs0 := st.Nodes[tn].A
+					fc0 := st.Nodes[tn].B
+					nf := usize(0)
+					for fi := u32(0); fi < fc0; fi++ {
+						fn2 := st.ListPool[fs0+fi]
+						fnd := st.Nodes[fn2]
+						fnm := ps.StrSlice(fnd.A)
+						if !showAll && !isExported(fnm) {
+							continue
+						}
+						if nf > 0 {
+							w.PutByte(io, ',')
+						}
+						ll := extractNodeLine(ps, fid, fnd.Off, lineBuf[:])
+						w.PutJSONStr(io, lineBuf[:ll])
+						nf++
+					}
+					w.PutByte(io, ']')
+				} else if tn != 0 && st.Nodes[tn].Kind == syntax.NKTypeEnum {
+					w.PutStr(io, ",\"variants\":[")
+					vs0 := st.Nodes[tn].A
+					vc0 := st.Nodes[tn].B
+					for vi := u32(0); vi < vc0; vi++ {
+						vn2 := st.ListPool[vs0+vi]
+						vnd := st.Nodes[vn2]
+						if vi > 0 {
+							w.PutByte(io, ',')
+						}
+						ll := extractNodeLine(ps, fid, vnd.Off, lineBuf[:])
+						w.PutJSONStr(io, lineBuf[:ll])
+					}
+					w.PutByte(io, ']')
+				}
+				w.PutByte(io, '}')
+				nType++
+				matched++
+			}
+		}
+		w.PutByte(io, ']')
+
+		// Effects
+		w.PutStr(io, ",\"effects\":[")
+		nEff := usize(0)
+		for fid := u32(0); fid < ps.FileCount; fid++ {
+			fileNode := ps.Files[fid].AstNode
+			if fileNode == 0 {
+				continue
+			}
+			ds := st.Nodes[fileNode].D
+			dc := st.Nodes[fileNode].E
+			for i := u32(0); i < dc; i++ {
+				dn := st.ListPool[ds+i]
+				nd := st.Nodes[dn]
+				if nd.Kind != syntax.NKEffectDecl {
+					continue
+				}
+				nm := ps.StrSlice(nd.A)
+				if !matchDeclFilter(nm, strView(""), symFilter, showAll) {
+					continue
+				}
+				if nEff > 0 {
+					w.PutByte(io, ',')
+				}
+				ln, _ := ps.OffsetToLineCol(fid, nd.Off)
+				dl := extractDocComment(ps, fid, ln, docBuf[:])
+				w.PutStr(io, "{\"name\":")
+				w.PutJSONStr(io, nm)
+				w.PutStr(io, ",\"file\":")
+				w.PutJSONStr(io, ps.StrSlice(ps.Files[fid].PathID))
+				w.PutStr(io, ",\"line\":")
+				w.PutU64(io, u64(ln))
+				if dl > 0 {
+					w.PutStr(io, ",\"doc\":")
+					w.PutJSONStr(io, docBuf[:dl])
+				}
+				w.PutStr(io, ",\"ops\":[")
+				for oi := u32(0); oi < nd.E; oi++ {
+					on := st.ListPool[nd.D+oi]
+					if oi > 0 {
+						w.PutByte(io, ',')
+					}
+					ll := extractNodeLine(ps, fid, st.Nodes[on].Off, lineBuf[:])
+					w.PutJSONStr(io, lineBuf[:ll])
+				}
+				w.PutStr(io, "]}")
+				nEff++
+				matched++
+			}
+		}
+		w.PutByte(io, ']')
+
+		// Funcs & methods
+		w.PutStr(io, ",\"funcs\":[")
+		nFunc := usize(0)
+		for fid := u32(0); fid < ps.FileCount; fid++ {
+			fileNode := ps.Files[fid].AstNode
+			if fileNode == 0 {
+				continue
+			}
+			ds := st.Nodes[fileNode].D
+			dc := st.Nodes[fileNode].E
+			for i := u32(0); i < dc; i++ {
+				dn := st.ListPool[ds+i]
+				nd := st.Nodes[dn]
+				if nd.Kind != syntax.NKFuncDecl {
+					continue
+				}
+				nm := ps.StrSlice(nd.A)
+				var recvName const []byte = strView("")
+				if nd.B != 0 {
+					recvName = ps.StrSlice(st.Nodes[nd.B].B)
+				}
+				if !matchDeclFilter(nm, recvName, symFilter, showAll) {
+					continue
+				}
+				if nFunc > 0 {
+					w.PutByte(io, ',')
+				}
+				ln, _ := ps.OffsetToLineCol(fid, nd.Off)
+				dl := extractDocComment(ps, fid, ln, docBuf[:])
+				hl := extractDeclHeader(ps, fid, nd.Off, nd.D != 0, hdrBuf[:])
+				w.PutStr(io, "{\"name\":")
+				w.PutJSONStr(io, nm)
+				if len(recvName) > 0 {
+					w.PutStr(io, ",\"receiver\":")
+					w.PutJSONStr(io, recvName)
+				}
+				w.PutStr(io, ",\"totality\":")
+				w.PutJSONStr(io, strView(funcKindTag(nd.Op)))
+				w.PutStr(io, ",\"signature\":")
+				w.PutJSONStr(io, hdrBuf[:hl])
+				emitFuncEffectsJSON(&w, ps, st, io, nd)
+				if nd.E != 0 {
+					w.PutStr(io, ",\"has_decreases\":true")
+				}
+				w.PutStr(io, ",\"file\":")
+				w.PutJSONStr(io, ps.StrSlice(ps.Files[fid].PathID))
+				w.PutStr(io, ",\"line\":")
+				w.PutU64(io, u64(ln))
+				if dl > 0 {
+					w.PutStr(io, ",\"doc\":")
+					w.PutJSONStr(io, docBuf[:dl])
+				}
+				w.PutByte(io, '}')
+				nFunc++
+				matched++
+			}
+		}
+		w.PutStr(io, "]}\n")
+		w.Flush(io)
+		return matched
+	}
+
+	// Human-readable text output
+	w.PutStr(io, "package ")
+	for k := usize(0); k < len(pkgName); k++ {
+		w.PutByte(io, pkgName[k])
+	}
+	if !strings.EqualStr(ceilBuf[:ceilLen], "unrestricted") {
+		w.PutByte(io, ' ')
+		for k := usize(0); k < ceilLen; k++ {
+			w.PutByte(io, ceilBuf[k])
+		}
+	}
+	w.PutStr(io, " // import \"")
+	for k := usize(0); k < len(targetPath); k++ {
+		w.PutByte(io, targetPath[k])
+	}
+	w.PutStr(io, "\"\n")
+	if pkgDocLen > 0 && len(symFilter) == 0 {
+		w.PutByte(io, '\n')
+		for k := usize(0); k < pkgDocLen; k++ {
+			w.PutByte(io, pkgDoc[k])
+		}
+		w.PutByte(io, '\n')
+	}
+
+	// Consts section
+	printedConsts := false
+	for fid := u32(0); fid < ps.FileCount; fid++ {
+		fileNode := ps.Files[fid].AstNode
+		if fileNode == 0 {
+			continue
+		}
+		ds := st.Nodes[fileNode].D
+		dc := st.Nodes[fileNode].E
+		for i := u32(0); i < dc; i++ {
+			dn := st.ListPool[ds+i]
+			nd := st.Nodes[dn]
+			if nd.Kind != syntax.NKConstDecl {
+				continue
+			}
+			nm := ps.StrSlice(nd.A)
+			if !matchDeclFilter(nm, strView(""), symFilter, showAll) {
+				continue
+			}
+			if !printedConsts {
+				w.PutStr(io, "\nCONSTANTS\n")
+				printedConsts = true
+			}
+			ln, _ := ps.OffsetToLineCol(fid, nd.Off)
+			dl := extractDocComment(ps, fid, ln, docBuf[:])
+			if dl > 0 {
+				w.PutStr(io, "    // ")
+				for k := usize(0); k < dl; k++ {
+					if docBuf[k] == '\n' {
+						w.PutStr(io, "\n    // ")
+					} else {
+						w.PutByte(io, docBuf[k])
+					}
+				}
+				w.PutByte(io, '\n')
+			}
+			hl := extractDeclHeader(ps, fid, nd.Off, false, hdrBuf[:])
+			w.PutStr(io, "    ")
+			for k := usize(0); k < hl; k++ {
+				w.PutByte(io, hdrBuf[k])
+			}
+			w.PutByte(io, '\n')
+			matched++
+		}
+	}
+
+	// Types section
+	printedTypes := false
+	for fid := u32(0); fid < ps.FileCount; fid++ {
+		fileNode := ps.Files[fid].AstNode
+		if fileNode == 0 {
+			continue
+		}
+		ds := st.Nodes[fileNode].D
+		dc := st.Nodes[fileNode].E
+		for i := u32(0); i < dc; i++ {
+			dn := st.ListPool[ds+i]
+			nd := st.Nodes[dn]
+			if nd.Kind != syntax.NKTypeDecl {
+				continue
+			}
+			nm := ps.StrSlice(nd.A)
+			if !matchDeclFilter(nm, strView(""), symFilter, showAll) {
+				continue
+			}
+			if !printedTypes {
+				w.PutStr(io, "\nTYPES\n")
+				printedTypes = true
+			}
+			ln, _ := ps.OffsetToLineCol(fid, nd.Off)
+			dl := extractDocComment(ps, fid, ln, docBuf[:])
+			if dl > 0 {
+				w.PutStr(io, "    // ")
+				for k := usize(0); k < dl; k++ {
+					if docBuf[k] == '\n' {
+						w.PutStr(io, "\n    // ")
+					} else {
+						w.PutByte(io, docBuf[k])
+					}
+				}
+				w.PutByte(io, '\n')
+			}
+			tn := nd.D
+			isBlock := tn != 0 && (st.Nodes[tn].Kind == syntax.NKTypeStruct || st.Nodes[tn].Kind == syntax.NKTypeEnum)
+			hl := extractDeclHeader(ps, fid, nd.Off, isBlock, hdrBuf[:])
+			w.PutStr(io, "    ")
+			for k := usize(0); k < hl; k++ {
+				w.PutByte(io, hdrBuf[k])
+			}
+			if tn != 0 && st.Nodes[tn].Kind == syntax.NKTypeStruct {
+				w.PutStr(io, " {\n")
+				fs0 := st.Nodes[tn].A
+				fc0 := st.Nodes[tn].B
+				unexp := u64(0)
+				for fi := u32(0); fi < fc0; fi++ {
+					fn2 := st.ListPool[fs0+fi]
+					fnd := st.Nodes[fn2]
+					fnm := ps.StrSlice(fnd.A)
+					if !showAll && !isExported(fnm) {
+						unexp++
+						continue
+					}
+					ll := extractNodeLine(ps, fid, fnd.Off, lineBuf[:])
+					w.PutStr(io, "        ")
+					for k := usize(0); k < ll; k++ {
+						w.PutByte(io, lineBuf[k])
+					}
+					w.PutByte(io, '\n')
+				}
+				if unexp > 0 {
+					w.PutStr(io, "        // +")
+					w.PutU64(io, unexp)
+					w.PutStr(io, " unexported fields\n")
+				}
+				w.PutStr(io, "    }\n")
+			} else if tn != 0 && st.Nodes[tn].Kind == syntax.NKTypeEnum {
+				w.PutStr(io, " {\n")
+				vs0 := st.Nodes[tn].A
+				vc0 := st.Nodes[tn].B
+				for vi := u32(0); vi < vc0; vi++ {
+					vn2 := st.ListPool[vs0+vi]
+					vnd := st.Nodes[vn2]
+					ll := extractNodeLine(ps, fid, vnd.Off, lineBuf[:])
+					w.PutStr(io, "        ")
+					for k := usize(0); k < ll; k++ {
+						w.PutByte(io, lineBuf[k])
+					}
+					w.PutByte(io, '\n')
+				}
+				w.PutStr(io, "    }\n")
+			} else {
+				w.PutByte(io, '\n')
+			}
+			matched++
+		}
+	}
+
+	// Effects section
+	printedEffects := false
+	for fid := u32(0); fid < ps.FileCount; fid++ {
+		fileNode := ps.Files[fid].AstNode
+		if fileNode == 0 {
+			continue
+		}
+		ds := st.Nodes[fileNode].D
+		dc := st.Nodes[fileNode].E
+		for i := u32(0); i < dc; i++ {
+			dn := st.ListPool[ds+i]
+			nd := st.Nodes[dn]
+			if nd.Kind != syntax.NKEffectDecl {
+				continue
+			}
+			nm := ps.StrSlice(nd.A)
+			if !matchDeclFilter(nm, strView(""), symFilter, showAll) {
+				continue
+			}
+			if !printedEffects {
+				w.PutStr(io, "\nEFFECTS\n")
+				printedEffects = true
+			}
+			w.PutStr(io, "    effect ")
+			for k := usize(0); k < len(nm); k++ {
+				w.PutByte(io, nm[k])
+			}
+			w.PutStr(io, " {\n")
+			for oi := u32(0); oi < nd.E; oi++ {
+				on := st.ListPool[nd.D+oi]
+				ll := extractNodeLine(ps, fid, st.Nodes[on].Off, lineBuf[:])
+				w.PutStr(io, "        ")
+				for k := usize(0); k < ll; k++ {
+					w.PutByte(io, lineBuf[k])
+				}
+				w.PutByte(io, '\n')
+			}
+			w.PutStr(io, "    }\n")
+			matched++
+		}
+	}
+
+	// Functions & Methods section
+	printedFuncs := false
+	for fid := u32(0); fid < ps.FileCount; fid++ {
+		fileNode := ps.Files[fid].AstNode
+		if fileNode == 0 {
+			continue
+		}
+		ds := st.Nodes[fileNode].D
+		dc := st.Nodes[fileNode].E
+		for i := u32(0); i < dc; i++ {
+			dn := st.ListPool[ds+i]
+			nd := st.Nodes[dn]
+			if nd.Kind != syntax.NKFuncDecl {
+				continue
+			}
+			nm := ps.StrSlice(nd.A)
+			var recvName const []byte = strView("")
+			if nd.B != 0 {
+				recvName = ps.StrSlice(st.Nodes[nd.B].B)
+			}
+			if !matchDeclFilter(nm, recvName, symFilter, showAll) {
+				continue
+			}
+			if !printedFuncs {
+				w.PutStr(io, "\nFUNCTIONS\n")
+				printedFuncs = true
+			}
+			ln, _ := ps.OffsetToLineCol(fid, nd.Off)
+			dl := extractDocComment(ps, fid, ln, docBuf[:])
+			if dl > 0 {
+				w.PutStr(io, "    // ")
+				for k := usize(0); k < dl; k++ {
+					if docBuf[k] == '\n' {
+						w.PutStr(io, "\n    // ")
+					} else {
+						w.PutByte(io, docBuf[k])
+					}
+				}
+				w.PutByte(io, '\n')
+			}
+			hl := extractDeclHeader(ps, fid, nd.Off, nd.D != 0, hdrBuf[:])
+			w.PutStr(io, "    ")
+			for k := usize(0); k < hl; k++ {
+				w.PutByte(io, hdrBuf[k])
+			}
+			w.PutByte(io, '\n')
+			matched++
+		}
+	}
+	w.Flush(io)
+	return matched
+}
+
+func CmdDoc(ps *pool.State, st *syntax.State, io Stdio, env Env, fs FS) error {
+	ps.PoolInit()
+	st.LexerInit(ps)
+	st.AstInit()
+	argc := env.ArgsCount()
+	asJSON := false
+	showAll := false
+	var pkgBuf [512]byte
+	pkgLen := usize(0)
+	var symBuf [128]byte
+	symLen := usize(0)
+
+	for i := usize(2); i < argc; i++ {
+		arg := strView(env.Arg(i))
+		if strings.EqualStr(arg, "--json") || strings.EqualStr(arg, "-json") {
+			asJSON = true
+		} else if strings.EqualStr(arg, "--all") || strings.EqualStr(arg, "-all") {
+			showAll = true
+		} else if strings.EqualStr(arg, "-h") || strings.EqualStr(arg, "--help") {
+			return io.WriteStdout(strView("usage: finc doc [--json] [--all] <pkg | std/pkg | file.fc> [Symbol]\n"))
+		} else if len(arg) > 0 && arg[0] == '-' {
+			var eb [128]byte
+			en := formatTo(eb[:], "finc doc: unknown flag '%s'\n", env.Arg(i))
+			_ = io.WriteStderr(eb[:en])
+			return ErrIO
+		} else if pkgLen == 0 {
+			for k := usize(0); k < len(arg) && pkgLen < len(pkgBuf); k++ {
+				pkgBuf[pkgLen] = arg[k]
+				pkgLen++
+			}
+		} else if symLen == 0 {
+			for k := usize(0); k < len(arg) && symLen < len(symBuf); k++ {
+				symBuf[symLen] = arg[k]
+				symLen++
+			}
+		}
+	}
+	if pkgLen == 0 {
+		_ = io.WriteStderr(strView("usage: finc doc [--json] [--all] <pkg | std/pkg | file.fc> [Symbol]\n"))
+		return ErrIO
+	}
+	if err := loadDocTarget(ps, st, fs, env, pkgBuf[:pkgLen]); err != nil {
+		var eb [256]byte
+		en := formatTo(eb[:], "finc doc: cannot load package '%s'\n", pkgBuf[:pkgLen])
+		_ = io.WriteStderr(eb[:en])
+		return err
+	}
+	if ps.HasErrors() {
+		_ = cli.PrintDiags(ps, io)
+		return ErrIO
+	}
+	matched := RenderDoc(ps, st, io, pkgBuf[:pkgLen], symBuf[:symLen], showAll, asJSON)
+	if symLen > 0 && matched == 0 {
+		var eb [256]byte
+		en := formatTo(eb[:], "finc doc: symbol '%s' not found in '%s'\n", symBuf[:symLen], pkgBuf[:pkgLen])
+		_ = io.WriteStderr(eb[:en])
+		return ErrNotFound
+	}
+	return nil
+}

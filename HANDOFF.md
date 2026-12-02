@@ -37,9 +37,12 @@
 - **Предложение:** Една обща функция (или една променлива `FINC_DEV_ROOT`, с fallback за `FINCROOT`/`FINCORE_ROOT`), която важи еднакво за `std/` и `runtime/`.
 
 ### A4. Pre-built release артефакти (`finc-linux-amd64`, `finc-windows-amd64.exe`) + `finc version --full`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** В 11-те екосистемни CI workflow-а всеки път клонираме `fincore` и билдваме компилатора от seed.
-- **Предложение:** След A1+A2 `finc` е единичен ~2–3 MB файл без зависимости — може да се пуска директно в GitHub Releases и да се сваля за 1 секунда в CI на всички екосистемни репота. `finc version --full` показва версия, таргети, embed-нат stdlib/runtime хеш.
+- **Статус:** `[x] завършено` (`compiler/version/version.fc`, `compiler/bundle/bundle.fc`, `compiler/main.fc`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`) | **Сложност:** `S`
+- **Реализация:**
+  - `compiler/version/version.fc`: добавени `HostTarget` (с `--define=finc/version.HostTarget=windows_amd64` при крос-компилация) и `Targets` списък с 8-те вградени таргета.
+  - `compiler/bundle/bundle.fc`: `pure` Layer-2 Total `ArchiveInfo`, `Info`, `RuntimeInfo`, `StdInfo` и `FormatHashHex` (SHA-256 на вградените `runtime.bin` и `std.bin`, покрити с `TestBundleInfoAndHash`).
+  - `compiler/main.fc`: `finc version --full` (версия, host, таргети, файлове/размер/SHA-256 на embed-натите `runtime` и `std`, плюс `dev_root` при зададен `FINC_DEV_ROOT`) и `finc version --json`, при 100% обратна съвместимост на `finc version`.
+  - `.github/workflows/release.yml`: публикува директните самостоятелни бинарни артефакти `finc-linux-amd64` и `finc-windows-amd64.exe` (вкл. в `SHA256SUMS` + изолирана `env -i PATH=""` верификация) редом с архивите. (След първия таг с тези артефакти, 11-те екосистемни CI workflow-а могат да минат на директен `curl` вместо билд от seed.)
 
 ---
 
@@ -185,27 +188,29 @@
 ## Категория F — Инструменти за AI агенти и IDE (`finc doc`, LSP, Living Studio)
 
 ### F1. `finc doc [--json] <pkg> [Symbol]`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** Агентите (и хората) трябва да четат цели 2000-редови `.fc` файлове само за да видят сигнатурата на 3 функции или имената на полетата на даден `struct`.
-- **Предложение:** Нова подкоманда `compiler/cmd/doc` (`FS, Env, Stdio`, 0 `Div`, 0 `Exec`), която вади експортираното API (doc comments, `package` ceiling, `const`, `type` с полета/варианти, `func`/методи с ефекти `with ...` и `decreases`). С `--json` връща компактен каталог за AI агенти.
+- **Статус:** `[x] завършено` (`compiler/cmd/doc/doc_cmd.fc`, `doc_test.fc`) | **Сложност:** `S`
+- **Реализация:**
+  - Нова подкоманда `package doc with FS, Env, Stdio` (0 `Div`, 0 `Exec`, 0 `Globals`), работеща както за локални пакети/файлове, така и директно за embed-натите `std/*` пакети от `finc/bundle` (без нужда от `FINCROOT`).
+  - Вади `package` capability ceiling (`pure` / `with ...`), doc коментари, `const`, `type` (полета/enum варианти), `effect`, и `func`/методи с ресийвъри, ефекти, `decreases` и тоталност. Поддържа филтър `[Symbol]` (вкл. методи на даден тип), `--all` и компактен `--json` изход за AI агенти.
 
 ### F2. `finc check --json` с пълни структурирани диагностики, fixes и зависими файлове
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** В момента `finc check --json` връща `summary`, но при грешки диагностиките нямат достатъчно контекст (`symbol`, `expected_type`, `actual_type`, `suggested_fix`).
-- **Предложение:** Пълен JSON schema за всяка диагностика + optional `--unused` / `--ceilings` репорт (напр. кои пакети вече са готови да станат `pure`!).
+- **Статус:** `[x] завършено` (`compiler/cli/diag_io.fc`, `compiler/cmd/check/check_cmd.fc`, `compiler/sema/check.fc`) | **Сложност:** `S`
+- **Реализация:**
+  - Обогатена JSON схема за всяка диагностика: `symbol`, `actual_type`, `expected_type`, `suggested_fix`, `explain` (`finc explain E<code>`), плюс `"files":[...]` със зависимите файлове.
+  - Нови флагове `--ceilings` и `--unused` (в текстов и `--json` режим) в `finc check`: показват декларирани vs реално използвани capabilities, неизползвани capabilities и `pure_candidate` пакети, готови да станат `package <name> pure`.
 
 ### F3. Подобрения в `finc lsp` (hover с ефекти/WCSE/totality, go-to-def, rename, quick-fixes)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** Човешките разработчици в VS Code / Neovim / Antigravity разчитат силно на LSP за hover типове, автодовършване и бързи поправки.
-- **Предложение:**
-  - Hover показва: тип, Layer-2 Total vs `Div`, stack frame размер (WCSE), capability ефекти.
-  - Code Actions (quick-fixes): „Add `with Div`“, „Remove unused capability from `package ... with`“, „Fill missing `match` arms (`E2012`)“.
-  - Works seamlessly след премахването на `Globals` (без загуба на състояние между заявки).
+- **Статус:** `[x] завършено` (`compiler/cmd/lsp/lsp.fc`, `lsp_features.fc`, `lsp_test.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - Богат `textDocument/hover` с `types.State.FormatType`, Layer-2 Total vs `with Div` (`decreases`), локална WCSE оценка на стек-фрейма, списък на ефекти/capabilities (`pure`/`Div`/`Unsafe`/`Globals`/OS caps), layout размер/подравняване и doc коментар.
+  - Точен span при `publishDiagnostics` (с warning/note severity) и `textDocument/definition`.
+  - Семантичен `textDocument/prepareRename` + `textDocument/rename` (намира дефиницията и всички извиквания/референции по `SymID`).
+  - `textDocument/codeAction` quick-fixes: „Replace with '...'“ (`E2001`), „Add 'with Div' to function signature“ (`E4002`/`E4004`/`E5001`), „Remove unnecessary 'with Div' / unused capability“ (`E5005`), „Fill missing match arms“ (`E2012`).
 
 ### F4. `finc explain <E-code>` (вградена документация на кодовете за грешки)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** Кодовете `E2012`, `E3010`, `E3014`, `E4002`, `E5004`, `E5005`, `E6001` са мощни, но нови потребители и агенти не винаги знаят точните правила и как да ги оправят.
-- **Предложение:** `finc explain E4002` печата кратко обяснение, минимален пример защо гърми и 2 начина за поправка (embed-нато в компилатора).
+- **Статус:** `[x] завършено` (`compiler/cmd/explain/explain_cmd.fc`, `explain_test.fc`) | **Сложност:** `S`
+- **Реализация:**
+  - Нова подкоманда `package explain with Env, Stdio` (0 `FS`, 0 `Div`, 0 `Exec`, 0 `Globals`) с вградена документация за всички 38 диагностични кода (`E1001`–`E6001`, вкл. `W3015` и case-insensitive/числови ключове): кратко обяснение, минимален пример и 2 начина за поправка, плюс `--list` и `--json`.
 
 ---
 

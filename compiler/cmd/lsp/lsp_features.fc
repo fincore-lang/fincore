@@ -1,0 +1,760 @@
+package lsp with Stdio, Env, FS, Div, Globals
+
+import (
+	"std/json"
+	"std/strings"
+	"finc/pool"
+	"finc/store"
+	"finc/syntax"
+	"finc/types"
+	"finc/sema"
+)
+
+// F3 LSP Enhancements:
+//   - Rich hover (resolved type, Layer-2 Total vs Div, estimated WCSE stack frame,
+//     effects/capabilities, layout size/align, and preceding doc comment)
+//   - Exact-span go-to-definition
+//   - Semantic symbol rename (`textDocument/rename`, `textDocument/prepareRename`)
+//   - Code actions / quick-fixes (`textDocument/codeAction`):
+//       * E2001: "Replace with '<suggestion>'"
+//       * E4002 / E4004 / E5001: "Add 'with Div' to function signature"
+//       * E5005: "Remove unnecessary 'with Div'" / "Remove unused capability from package ceiling"
+//       * E2012: "Fill missing match arms"
+
+func lspSubstr(hay const []byte, needle const []byte) (usize, bool) {
+	if len(needle) == 0 || len(hay) < len(needle) {
+		return 0, false
+	}
+	lim := len(hay) - len(needle) + 1
+	for i := usize(0); i < lim; i++ {
+		ok := true
+		for j := usize(0); j < len(needle); j++ {
+			if hay[i+j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func lspExtractQuotedAfter(msg const []byte, marker const []byte) (const []byte, bool) {
+	idx, ok := lspSubstr(msg, marker)
+	if !ok {
+		return msg[:0], false
+	}
+	start := idx + len(marker)
+	for i := start; i < len(msg); i++ {
+		if msg[i] == '\'' {
+			if i > start {
+				return msg[start:i], true
+			}
+			return msg[:0], false
+		}
+	}
+	return msg[:0], false
+}
+
+func lspLineSlice(fid u32, ln1 u32) (usize, usize, bool) {
+	if fid >= store.P.FileCount {
+		return 0, 0, false
+	}
+	f := store.P.Files[fid]
+	if ln1 < 1 || ln1 > f.LineCount {
+		return 0, 0, false
+	}
+	ls := usize(f.SrcOff + store.P.LineOffs[f.LineStart+ln1-1])
+	fEnd := usize(f.SrcOff + f.SrcLen)
+	le := ls
+	for step := usize(0); step < 1024; step++ {
+		if le >= fEnd || store.P.SrcBuf[le] == '\n' {
+			break
+		}
+		le++
+	}
+	if le > ls && store.P.SrcBuf[le-1] == '\r' {
+		le--
+	}
+	return ls, le, true
+}
+
+func lspExtractDocComment(fid u32, off u32, dst []byte) usize {
+	ln1, _ := store.P.OffsetToLineCol(fid, off)
+	if ln1 <= 1 {
+		return 0
+	}
+	var lines [16]u32
+	nLines := usize(0)
+	cur := ln1 - 1
+	for step := usize(0); step < 16; step++ {
+		if cur < 1 {
+			break
+		}
+		ls, le, ok := lspLineSlice(fid, cur)
+		if !ok {
+			break
+		}
+		p := ls
+		for s2 := usize(0); s2 < le-ls; s2++ {
+			if p < le && (store.P.SrcBuf[p] == ' ' || store.P.SrcBuf[p] == '\t') {
+				p++
+			} else {
+				break
+			}
+		}
+		if p+2 <= le && store.P.SrcBuf[p] == '/' && store.P.SrcBuf[p+1] == '/' {
+			lines[nLines] = cur
+			nLines++
+			if cur == 1 {
+				break
+			}
+			cur--
+		} else {
+			break
+		}
+	}
+	if nLines == 0 {
+		return 0
+	}
+	pos := usize(0)
+	for i := usize(0); i < nLines; i++ {
+		ls, le, ok := lspLineSlice(fid, lines[nLines-1-i])
+		if !ok {
+			continue
+		}
+		p := ls
+		for s2 := usize(0); s2 < le-ls; s2++ {
+			if p < le && (store.P.SrcBuf[p] == ' ' || store.P.SrcBuf[p] == '\t') {
+				p++
+			} else {
+				break
+			}
+		}
+		if p+2 <= le {
+			p += 2
+			if p < le && store.P.SrcBuf[p] == ' ' {
+				p++
+			}
+		}
+		if i > 0 && pos < len(dst) {
+			dst[pos] = '\n'
+			pos++
+		}
+		for k := p; k < le && pos < len(dst); k++ {
+			dst[pos] = store.P.SrcBuf[k]
+			pos++
+		}
+	}
+	return pos
+}
+
+func alignUp8(v u64) u64 {
+	return (v + 7) & ^u64(7)
+}
+
+func alignUp16(v u64) u64 {
+	return (v + 15) & ^u64(15)
+}
+
+func lspWalkLocalBytes(nodeID u32, depth u32) u64 decreases(48 - depth) {
+	if nodeID == 0 || nodeID >= store.S.NodeCount || depth >= 48 {
+		return 0
+	}
+	n := store.S.Nodes[nodeID]
+	var total u64 = 0
+	if n.Kind == syntax.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			total += lspWalkLocalBytes(store.S.ListPool[n.A+i], depth+1)
+		}
+		return total
+	}
+	if n.Kind == syntax.NKDeclStmt {
+		dn := n.A
+		if dn != 0 && store.S.Nodes[dn].Kind == syntax.NKVarDecl {
+			ty := store.T.NodeType[dn]
+			if ty == 0 && store.T.NodeSym[dn] != 0 {
+				ty = store.T.Syms[store.T.NodeSym[dn]].TypeID
+			}
+			if ty != 0 {
+				sz, _ := store.T.LayoutOf(ty)
+				return alignUp8(sz)
+			}
+		}
+		return 0
+	}
+	if n.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < n.B; i++ {
+			lhs := store.S.ListPool[n.A+i]
+			ty := store.T.NodeType[lhs]
+			if ty == 0 && store.T.NodeSym[lhs] != 0 {
+				ty = store.T.Syms[store.T.NodeSym[lhs]].TypeID
+			}
+			if ty != 0 {
+				sz, _ := store.T.LayoutOf(ty)
+				total += alignUp8(sz)
+			}
+		}
+		return total
+	}
+	if n.Kind == syntax.NKIf {
+		total += lspWalkLocalBytes(n.A, depth+1)
+		total += lspWalkLocalBytes(n.C, depth+1)
+		total += lspWalkLocalBytes(n.D, depth+1)
+		return total
+	}
+	if n.Kind == syntax.NKFor {
+		total += lspWalkLocalBytes(n.A, depth+1)
+		total += lspWalkLocalBytes(n.D, depth+1)
+		return total
+	}
+	if n.Kind == syntax.NKForRange {
+		if n.A != 0 && store.T.NodeType[n.A] != 0 {
+			sz, _ := store.T.LayoutOf(store.T.NodeType[n.A])
+			total += alignUp8(sz)
+		}
+		if n.B != 0 && store.T.NodeType[n.B] != 0 {
+			sz, _ := store.T.LayoutOf(store.T.NodeType[n.B])
+			total += alignUp8(sz)
+		}
+		total += lspWalkLocalBytes(n.D, depth+1)
+		return total
+	}
+	if n.Kind == syntax.NKMatchStmt {
+		for i := u32(0); i < n.C; i++ {
+			arm := store.S.ListPool[n.B+i]
+			total += lspWalkLocalBytes(store.S.Nodes[arm].B, depth+1)
+		}
+		return total
+	}
+	if n.Kind == syntax.NKScope {
+		total += lspWalkLocalBytes(n.C, depth+1)
+		return total
+	}
+	if n.Kind == syntax.NKUnsafeBlock {
+		total += lspWalkLocalBytes(n.A, depth+1)
+		return total
+	}
+	if n.Kind == syntax.NKHandleStmt {
+		total += lspWalkLocalBytes(n.A, depth+1)
+		for i := u32(0); i < n.C; i++ {
+			arm := store.S.ListPool[n.B+i]
+			total += lspWalkLocalBytes(store.S.Nodes[arm].D, depth+1)
+		}
+		return total
+	}
+	return 0
+}
+
+// lspEstimateFnFrameBytes computes an estimated local WCSE stack frame size in bytes.
+func lspEstimateFnFrameBytes(fnDeclNode u32, sigTy u32) u64 {
+	var total u64 = 16 // saved rbp + return address
+	if sigTy != 0 && sigTy < store.T.TypeCount && store.T.Types[sigTy].Kind == types.TKindSig {
+		sig := store.T.Types[sigTy]
+		for i := u32(0); i < sig.B; i++ {
+			sz, _ := store.T.LayoutOf(store.T.TypeList[sig.A+i])
+			total += alignUp8(sz)
+		}
+	}
+	if fnDeclNode != 0 && fnDeclNode < store.S.NodeCount && store.S.Nodes[fnDeclNode].Kind == syntax.NKFuncDecl {
+		total += lspWalkLocalBytes(store.S.Nodes[fnDeclNode].D, 0)
+	}
+	return alignUp16(total)
+}
+
+func lspBuildHoverMarkdown(hitNode u32, hitSym u32, dst []byte) usize {
+	hp := usize(0)
+	var tyBuf [256]byte
+	if hitSym != 0 && hitSym < store.T.SymCount {
+		s := store.T.Syms[hitSym]
+		hp = pool.BufAppendStr(dst, hp, "```finc\n")
+		if s.Kind == types.SymFunc || s.Kind == types.SymMethod {
+			hp = pool.BufAppendStr(dst, hp, "func ")
+		} else if s.Kind == types.SymVar || s.Kind == types.SymLocal || s.Kind == types.SymParam {
+			hp = pool.BufAppendStr(dst, hp, "var ")
+		} else if s.Kind == types.SymConst {
+			hp = pool.BufAppendStr(dst, hp, "const ")
+		} else if s.Kind == types.SymType {
+			hp = pool.BufAppendStr(dst, hp, "type ")
+		}
+		hp = pool.BufAppend(dst, hp, store.P.StrSlice(s.NameStr))
+		hp = pool.BufAppendByte(dst, hp, ' ')
+		tl := store.T.FormatType(&store.P, s.TypeID, tyBuf[:])
+		hp = pool.BufAppend(dst, hp, tyBuf[:tl])
+		hp = pool.BufAppendStr(dst, hp, "\n```")
+
+		if s.Kind == types.SymFunc || s.Kind == types.SymMethod {
+			hp = pool.BufAppendStr(dst, hp, "\n\n")
+			// Totality status
+			totStr := "Layer-2 Total"
+			if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+				op := store.T.Types[s.TypeID].Op
+				if op == syntax.EffDriver {
+					totStr = "with Div (unbounded)"
+				} else if op == syntax.EffComptime {
+					totStr = "comptime"
+				}
+			}
+			hp = pool.BufAppendStr(dst, hp, "- **Totality:** ")
+			hp = pool.BufAppendStr(dst, hp, totStr)
+			if s.DeclNode != 0 && s.DeclNode < store.S.NodeCount && store.S.Nodes[s.DeclNode].E != 0 {
+				hp = pool.BufAppendStr(dst, hp, " (`decreases`)")
+			}
+			// Estimated local WCSE stack frame
+			frameBytes := lspEstimateFnFrameBytes(s.DeclNode, s.TypeID)
+			var fb [64]byte
+			fn := formatTo(fb[:], "\n- **Stack frame (WCSE est.):** %d B", frameBytes)
+			hp = pool.BufAppend(dst, hp, fb[:fn])
+
+			// Effects & capabilities
+			hp = pool.BufAppendStr(dst, hp, "\n- **Effects / Caps:** ")
+			nCap := u32(0)
+			if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+				sig := store.T.Types[s.TypeID]
+				if sig.Op == syntax.EffDriver {
+					hp = pool.BufAppendStr(dst, hp, "`Div`")
+					nCap++
+				}
+				if (s.Flags & 32) != 0 {
+					if nCap > 0 {
+						hp = pool.BufAppendStr(dst, hp, ", ")
+					}
+					hp = pool.BufAppendStr(dst, hp, "`Unsafe`")
+					nCap++
+				}
+				if sema.SymUsesGlobals(hitSym) {
+					if nCap > 0 {
+						hp = pool.BufAppendStr(dst, hp, ", ")
+					}
+					hp = pool.BufAppendStr(dst, hp, "`Globals`")
+					nCap++
+				}
+				for pi := u32(0); pi < sig.B; pi++ {
+					cn := types.GraphCapParamName(store.T.TypeList[sig.A+pi])
+					if len(cn) > 0 {
+						if nCap > 0 {
+							hp = pool.BufAppendStr(dst, hp, ", ")
+						}
+						hp = pool.BufAppendByte(dst, hp, '`')
+						hp = pool.BufAppendStr(dst, hp, cn)
+						hp = pool.BufAppendByte(dst, hp, '`')
+						nCap++
+					}
+				}
+				ec := store.T.SigTypeEffCount[s.TypeID]
+				es := store.T.SigTypeEffStart[s.TypeID]
+				var eb [96]byte
+				for ei := u32(0); ei < ec; ei++ {
+					et := store.T.TypeList[es+ei]
+					if et == types.TYEffPure {
+						continue
+					}
+					el := store.T.GraphEffectName(&store.P, eb[:], et)
+					if el > 0 {
+						if nCap > 0 {
+							hp = pool.BufAppendStr(dst, hp, ", ")
+						}
+						hp = pool.BufAppendByte(dst, hp, '`')
+						hp = pool.BufAppend(dst, hp, eb[:el])
+						hp = pool.BufAppendByte(dst, hp, '`')
+						nCap++
+					}
+				}
+			}
+			if nCap == 0 {
+				hp = pool.BufAppendStr(dst, hp, "`pure`")
+			}
+		} else if s.TypeID != 0 {
+			sz, al := store.T.LayoutOf(s.TypeID)
+			var lb [96]byte
+			ln := formatTo(lb[:], "\n\n- **Layout:** %d B (align %d B)", sz, al)
+			hp = pool.BufAppend(dst, hp, lb[:ln])
+		}
+
+		// Attach preceding doc comment if available
+		if s.FileID < store.P.FileCount {
+			var docBuf [512]byte
+			dl := lspExtractDocComment(s.FileID, s.Off, docBuf[:])
+			if dl > 0 {
+				hp = pool.BufAppendStr(dst, hp, "\n\n---\n")
+				hp = pool.BufAppend(dst, hp, docBuf[:dl])
+			}
+		}
+		return hp
+	}
+	if hitNode != 0 && store.T.NodeType[hitNode] != 0 {
+		hp = pool.BufAppendStr(dst, hp, "```finc\n")
+		tl := store.T.FormatType(&store.P, store.T.NodeType[hitNode], tyBuf[:])
+		hp = pool.BufAppend(dst, hp, tyBuf[:tl])
+		hp = pool.BufAppendStr(dst, hp, "\n```")
+	}
+	return hp
+}
+
+// lspFindNameTokenNear finds a token in `fid` with `StrID == nameStr` starting at/after `minOff`
+// within a small window of tokens.
+func lspFindNameTokenNear(fid u32, minOff u32, nameStr u32) (u32, bool) {
+	if fid >= store.P.FileCount || nameStr == 0 {
+		return 0, false
+	}
+	f := store.P.Files[fid]
+	checked := u32(0)
+	for i := u32(0); i < f.TokCount; i++ {
+		tk := store.S.Toks[f.TokStart+i]
+		if tk.Off < minOff {
+			continue
+		}
+		if tk.StrID == nameStr {
+			return tk.Off, true
+		}
+		checked++
+		if checked >= 12 {
+			break
+		}
+	}
+	return 0, false
+}
+
+func lspAddRenameHit(fid u32, off u32, outFile []u32, outOff []u32, cnt *usize) {
+	c := *cnt
+	for i := usize(0); i < c; i++ {
+		if outFile[i] == fid && outOff[i] == off {
+			return
+		}
+	}
+	if c < len(outFile) && c < len(outOff) {
+		outFile[c] = fid
+		outOff[c] = off
+		*cnt = c + 1
+	}
+}
+
+// lspCollectRenameEdits collects all unique (FileID, ByteOffset) occurrences of `targetSym`.
+func lspCollectRenameEdits(targetSym u32, outFile []u32, outOff []u32) usize {
+	if targetSym == 0 || targetSym >= store.T.SymCount {
+		return 0
+	}
+	s := store.T.Syms[targetSym]
+	if s.NameStr == 0 || s.FileID >= store.P.FileCount {
+		return 0
+	}
+	cnt := usize(0)
+	if defOff, ok := lspFindNameTokenNear(s.FileID, s.Off, s.NameStr); ok {
+		lspAddRenameHit(s.FileID, defOff, outFile, outOff, &cnt)
+	}
+	nc := store.S.NodeCount
+	for id := u32(1); id < nc; id++ {
+		n := store.S.Nodes[id]
+		if n.FileID >= store.P.FileCount {
+			continue
+		}
+		if store.T.NodeSym[id] == targetSym {
+			if tokOff, ok := lspFindNameTokenNear(n.FileID, n.Off, s.NameStr); ok {
+				lspAddRenameHit(n.FileID, tokOff, outFile, outOff, &cnt)
+			}
+		} else if n.Kind == syntax.NKCall && store.T.NodeCall[id] != 0 {
+			ci := store.T.Calls[store.T.NodeCall[id]]
+			if ci.CalleeSym == targetSym && n.A != 0 {
+				fnNode := store.S.Nodes[n.A]
+				if tokOff, ok := lspFindNameTokenNear(fnNode.FileID, fnNode.Off, s.NameStr); ok {
+					lspAddRenameHit(fnNode.FileID, tokOff, outFile, outOff, &cnt)
+				}
+			}
+		}
+	}
+	return cnt
+}
+
+func lspWriteTextEdit(jb *json.Builder[65536], sl u64, sc u64, el u64, ec u64, newText const []byte) {
+	jb.BeginObject()
+	jb.BeginObjectField("range")
+	jb.BeginObjectField("start")
+	jb.FieldUint("line", sl)
+	jb.FieldUint("character", sc)
+	jb.EndObject()
+	jb.BeginObjectField("end")
+	jb.FieldUint("line", el)
+	jb.FieldUint("character", ec)
+	jb.EndObject()
+	jb.EndObject()
+	jb.FieldBytes("newText", newText)
+	jb.EndObject()
+}
+
+func lspWriteQuickFix(jb *json.Builder[65536], title const []byte, uri const []byte, sl u64, sc u64, el u64, ec u64, newText const []byte) {
+	jb.BeginObject()
+	jb.FieldBytes("title", title)
+	jb.FieldStr("kind", "quickfix")
+	jb.BeginObjectField("edit")
+	jb.BeginObjectField("changes")
+	// Use URI key directly via raw object field
+	jb.BeginArrayField(bytesToStr(uri))
+	lspWriteTextEdit(jb, sl, sc, el, ec, newText)
+	jb.EndArray()
+	jb.EndObject()
+	jb.EndObject()
+	jb.EndObject()
+}
+
+func lspFindEnclosingFunc(fid u32, off u32) u32 {
+	var best u32 = 0
+	var bestOff u32 = 0
+	nc := store.S.NodeCount
+	for id := u32(1); id < nc; id++ {
+		n := store.S.Nodes[id]
+		if n.FileID == fid && n.Kind == syntax.NKFuncDecl && n.D != 0 && n.Off <= off {
+			if best == 0 || n.Off >= bestOff {
+				best = id
+				bestOff = n.Off
+			}
+		}
+	}
+	return best
+}
+
+func lspFindMatchCloseBrace(fid u32, matchOff u32) (u32, bool) {
+	if fid >= store.P.FileCount {
+		return 0, false
+	}
+	f := store.P.Files[fid]
+	start := usize(f.SrcOff + matchOff)
+	fEnd := usize(f.SrcOff + f.SrcLen)
+	depth := i32(0)
+	seenOpen := false
+	inStr := byte(0)
+	for pos := start; pos < fEnd; pos++ {
+		c := store.P.SrcBuf[pos]
+		if inStr != 0 {
+			if c == '\\' && inStr != '`' && pos+1 < fEnd {
+				pos++
+				continue
+			}
+			if c == inStr {
+				inStr = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			inStr = c
+			continue
+		}
+		if c == '{' {
+			depth++
+			seenOpen = true
+		} else if c == '}' {
+			depth--
+			if seenOpen && depth == 0 {
+				return u32(pos - usize(f.SrcOff)), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func lspBuildMissingMatchText(matchNode u32, dst []byte) usize {
+	m := store.S.Nodes[matchNode]
+	scrutTy := store.T.NodeType[m.A]
+	u := store.T.Under(scrutTy)
+	if u == 0 || u >= store.T.TypeCount || store.T.Types[u].Kind != types.TKindEnum {
+		if m.Kind == syntax.NKMatchExpr {
+			return pool.BufAppendStr(dst, 0, "\t_ -> 0\n")
+		}
+		return pool.BufAppendStr(dst, 0, "\t_ -> {}\n")
+	}
+	et := store.T.Types[u]
+	var covered [128]bool
+	for ai := u32(0); ai < m.C; ai++ {
+		arm := store.S.Nodes[store.S.ListPool[m.B+ai]]
+		if arm.C != 0 {
+			continue // guarded arm does not guarantee coverage
+		}
+		pat := store.S.Nodes[arm.A]
+		if pat.Kind == syntax.NKPatWild {
+			return 0
+		}
+		if pat.Kind == syntax.NKPatCtor {
+			var pName u32 = 0
+			pn := store.S.Nodes[pat.A]
+			if pn.Kind == syntax.NKSelector {
+				pName = pn.B
+			} else if pn.Kind == syntax.NKIdent {
+				pName = pn.A
+			}
+			for vi := u32(0); vi < et.B && vi < 128; vi++ {
+				if store.T.Variants[et.A+vi].NameStr == pName {
+					covered[vi] = true
+				}
+			}
+		}
+	}
+	// Resolve enum display name if named
+	var enumName const []byte = strView("")
+	if scrutTy < store.T.TypeCount && store.T.Types[scrutTy].Kind == types.TKindNamed && store.T.Types[scrutTy].A != 0 {
+		enumName = store.P.StrSlice(store.T.Syms[store.T.Types[scrutTy].A].NameStr)
+	}
+	pos := usize(0)
+	for vi := u32(0); vi < et.B && vi < 128; vi++ {
+		if covered[vi] {
+			continue
+		}
+		v := store.T.Variants[et.A+vi]
+		pos = pool.BufAppendByte(dst, pos, '\t')
+		if len(enumName) > 0 {
+			for k := usize(0); k < len(enumName) && pos < len(dst); k++ {
+				dst[pos] = enumName[k]
+				pos++
+			}
+			pos = pool.BufAppendByte(dst, pos, '.')
+		}
+		pos = pool.BufAppend(dst, pos, store.P.StrSlice(v.NameStr))
+		if v.PayCount > 0 {
+			pos = pool.BufAppendByte(dst, pos, '(')
+			for pi := u32(0); pi < v.PayCount; pi++ {
+				if pi > 0 {
+					pos = pool.BufAppendStr(dst, pos, ", ")
+				}
+				pos = pool.BufAppendByte(dst, pos, '_')
+			}
+			pos = pool.BufAppendByte(dst, pos, ')')
+		}
+		if m.Kind == syntax.NKMatchExpr {
+			pos = pool.BufAppendStr(dst, pos, " -> 0\n")
+		} else {
+			pos = pool.BufAppendStr(dst, pos, " -> {}\n")
+		}
+	}
+	if pos == 0 {
+		if m.Kind == syntax.NKMatchExpr {
+			return pool.BufAppendStr(dst, 0, "\t_ -> 0\n")
+		}
+		return pool.BufAppendStr(dst, 0, "\t_ -> {}\n")
+	}
+	return pos
+}
+
+// lspEmitCodeActions appends all applicable quick-fix CodeActions into the currently open JSON array.
+func lspEmitCodeActions(jb *json.Builder[65536], uri []byte, fid u32, reqStartLine u32, reqEndLine u32) {
+	dc := store.P.DiagCount
+	for i := u32(0); i < dc; i++ {
+		d := store.P.Diags[i]
+		if d.FileID != fid {
+			continue
+		}
+		ln1, col1 := store.P.OffsetToLineCol(fid, d.Off)
+		l0 := u32(0)
+		c0 := u32(0)
+		if ln1 > 0 {
+			l0 = ln1 - 1
+		}
+		if col1 > 0 {
+			c0 = col1 - 1
+		}
+		if l0+1 < reqStartLine || l0 > reqEndLine+1 {
+			continue
+		}
+		msg := store.P.DiagMsgBuf[usize(d.MsgOff) : usize(d.MsgOff+d.MsgLen)]
+
+		// 1. E2001: "did you mean '<sug>'?"
+		if d.Code == pool.E2001 {
+			if sug, ok := lspExtractQuotedAfter(msg, strView("did you mean '")); ok {
+				span := u64(d.SpanLen)
+				if span == 0 {
+					span = 1
+				}
+				var tbuf [160]byte
+				tn := pool.BufAppendStr(tbuf[:], 0, "Replace with '")
+				for k := usize(0); k < len(sug) && tn < len(tbuf); k++ {
+					tbuf[tn] = sug[k]
+					tn++
+				}
+				tn = pool.BufAppendByte(tbuf[:], tn, '\'')
+				lspWriteQuickFix(jb, tbuf[:tn], uri, u64(l0), u64(c0), u64(l0), u64(c0)+span, sug)
+			}
+			continue
+		}
+
+		// 2. E4002 / E4004 / E5001: Add `with Div` to enclosing function
+		if d.Code == pool.E4002 || d.Code == pool.E4004 || d.Code == pool.E5001 {
+			fnNode := lspFindEnclosingFunc(fid, d.Off)
+			if fnNode != 0 && store.S.Nodes[fnNode].D != 0 {
+				braceOff := store.S.Nodes[fnNode].D
+				bln, bcol := store.P.OffsetToLineCol(fid, store.S.Nodes[braceOff].Off)
+				bl0 := u64(0)
+				bc0 := u64(0)
+				if bln > 0 {
+					bl0 = u64(bln - 1)
+				}
+				if bcol > 0 {
+					bc0 = u64(bcol - 1)
+				}
+				insertText := strView("with Div ")
+				sigNode := store.S.Nodes[fnNode].C
+				if sigNode != 0 && store.S.SigEffCount[sigNode] > 0 {
+					insertText = strView(", Div ")
+				}
+				lspWriteQuickFix(jb, strView("Add 'with Div' to function signature"), uri, bl0, bc0, bl0, bc0, insertText)
+			}
+			continue
+		}
+
+		// 3. E5005: Remove unnecessary `with Div` or unused package capability
+		if d.Code == pool.E5005 {
+			if ls, le, ok := lspLineSlice(fid, ln1); ok {
+				line := store.P.SrcBuf[ls:le]
+				if idx, ok2 := lspSubstr(line, strView(" with Div")); ok2 {
+					lspWriteQuickFix(jb, strView("Remove unnecessary 'with Div'"), uri, u64(l0), u64(idx), u64(l0), u64(idx+9), strView(""))
+				} else if capName, ok3 := lspExtractQuotedAfter(msg, strView("capability '")); ok3 {
+					// Check package header line for the unused capability
+					if idx2, ok4 := lspSubstr(line, capName); ok4 {
+						sCol := idx2
+						eCol := idx2 + len(capName)
+						if eCol+2 <= len(line) && line[eCol] == ',' && line[eCol+1] == ' ' {
+							eCol += 2
+						} else if sCol >= 2 && line[sCol-2] == ',' && line[sCol-1] == ' ' {
+							sCol -= 2
+						}
+						lspWriteQuickFix(jb, strView("Remove unused capability from package ceiling"), uri, u64(l0), u64(sCol), u64(l0), u64(eCol), strView(""))
+					}
+				}
+			}
+			continue
+		}
+
+		// 4. E2012: Fill missing match arms
+		if d.Code == pool.E2012 {
+			var matchNode u32 = 0
+			nc := store.S.NodeCount
+			for id := u32(1); id < nc; id++ {
+				n := store.S.Nodes[id]
+				if n.FileID == fid && (n.Kind == syntax.NKMatchStmt || n.Kind == syntax.NKMatchExpr) {
+					if n.Off == d.Off || (n.Off <= d.Off && (matchNode == 0 || n.Off > store.S.Nodes[matchNode].Off)) {
+						matchNode = id
+						if n.Off == d.Off {
+							break
+						}
+					}
+				}
+			}
+			if matchNode != 0 {
+				if closeOff, cok := lspFindMatchCloseBrace(fid, store.S.Nodes[matchNode].Off); cok {
+					var armBuf [512]byte
+					an := lspBuildMissingMatchText(matchNode, armBuf[:])
+					if an > 0 {
+						cln, ccol := store.P.OffsetToLineCol(fid, closeOff)
+						cl0 := u64(0)
+						cc0 := u64(0)
+						if cln > 0 {
+							cl0 = u64(cln - 1)
+						}
+						if ccol > 0 {
+							cc0 = u64(ccol - 1)
+						}
+						lspWriteQuickFix(jb, strView("Fill missing match arms"), uri, cl0, cc0, cl0, cc0, armBuf[:an])
+					}
+				}
+			}
+		}
+	}
+}
