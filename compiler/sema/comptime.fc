@@ -138,6 +138,9 @@ func pushValList(items []u32) (u32, u32) {
 
 func valMaskInt(bits u64, ty u32) u64 {
 	u := store.T.Under(ty)
+	if store.T.IsTypedIntEnum(u) {
+		u = store.T.Under(store.T.EnumBaseIntType(u))
+	}
 	if u == types.TYU8 {
 		return bits & 0xff
 	}
@@ -308,7 +311,9 @@ func (ct *CTFrame) tick() bool {
 	if ct.fuel == 0 {
 		if !ct.outOfFuel {
 			ct.outOfFuel = true
-			store.P.AddDiagStr(pool.E4001, ct.FileID, ct.callOff, "comptime evaluation exceeded fuel limit")
+			var buf [160]byte
+			n := formatTo(buf[:], "comptime evaluation exceeded fuel limit (%d steps; raise with --comptime-fuel=<N>)", ComptimeFuelBudget)
+			store.P.AddDiagBytes(pool.E4001, ct.FileID, ct.callOff, buf[:n])
 		}
 		ct.failed = true
 		return false
@@ -567,6 +572,35 @@ func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
 			p := copy(buf[:], sb1)
 			p += copy(buf[p:], sb2)
 			return makeStrVal(store.P.InternBytes(buf[:p]))
+		}
+		if vl.Kind == VKEnum && vr.Kind == VKEnum && store.T.IsTypedIntEnum(vl.TypeID) {
+			signed := store.T.IsSignedInt(vl.TypeID)
+			a := store.T.EnumTagValue(vl.TypeID, vl.A)
+			b := store.T.EnumTagValue(vr.TypeID, vr.A)
+			if nd.Op == syntax.TKLss {
+				if signed {
+					return makeBoolVal(i64(a) < i64(b))
+				}
+				return makeBoolVal(a < b)
+			}
+			if nd.Op == syntax.TKLeq {
+				if signed {
+					return makeBoolVal(i64(a) <= i64(b))
+				}
+				return makeBoolVal(a <= b)
+			}
+			if nd.Op == syntax.TKGtr {
+				if signed {
+					return makeBoolVal(i64(a) > i64(b))
+				}
+				return makeBoolVal(a > b)
+			}
+			if nd.Op == syntax.TKGeq {
+				if signed {
+					return makeBoolVal(i64(a) >= i64(b))
+				}
+				return makeBoolVal(a >= b)
+			}
 		}
 		if vl.Kind == VKInt && vr.Kind == VKInt {
 			resTy := store.T.NodeType[n]
@@ -995,6 +1029,17 @@ func (ct *CTFrame) evalCall(n u32) u32 decreases(ct.fuel) {
 		}
 		if Vals[xv].Kind == VKInt && store.T.IsIntType(ci.ConvType) {
 			return makeIntVal(valMaskInt(Vals[xv].U64Val, ci.ConvType), store.T.IsSignedInt(ci.ConvType), ci.ConvType)
+		}
+		if Vals[xv].Kind == VKEnum && store.T.IsTypedIntEnum(Vals[xv].TypeID) && store.T.IsIntType(ci.ConvType) {
+			tv := store.T.EnumTagValue(Vals[xv].TypeID, Vals[xv].A)
+			return makeIntVal(valMaskInt(tv, ci.ConvType), store.T.IsSignedInt(ci.ConvType), ci.ConvType)
+		}
+		if Vals[xv].Kind == VKInt && store.T.IsTypedIntEnum(ci.ConvType) {
+			mv := valMaskInt(Vals[xv].U64Val, ci.ConvType)
+			if vidx, ok := store.T.FindEnumVariantByTag(ci.ConvType, mv); ok {
+				return newVal(Val{Kind: VKEnum, TypeID: ci.ConvType, A: vidx, B: 0, C: 0})
+			}
+			return makeIntVal(mv, store.T.IsSignedInt(ci.ConvType), ci.ConvType)
 		}
 		if Vals[xv].Kind == VKBool && store.T.IsBoolType(ci.ConvType) {
 			return xv
@@ -1793,6 +1838,81 @@ func (ct *CTFrame) execStmt(n u32) decreases(ct.fuel) {
 			}
 			if nd.C != 0 {
 				ct.execStmt(nd.C)
+			}
+		}
+		ct.nVars = saved
+		return
+	}
+	if nd.Kind == syntax.NKForRange {
+		rv := ct.evalExpr(nd.C)
+		if ct.failed || rv == 0 {
+			ct.failed = true
+			return
+		}
+		var count u64 = 0
+		v := Vals[rv]
+		isInt := false
+		if v.Kind == VKInt {
+			isInt = true
+			if v.Flags != 0 && i64(v.U64Val) <= 0 {
+				return
+			}
+			count = v.U64Val
+		} else if v.Kind == VKArray || v.Kind == VKSlice {
+			count = u64(v.B)
+		} else if v.Kind == VKStr {
+			count = u64(len(store.P.StrSlice(v.A)))
+		} else if v.Kind == VKEmbed {
+			count = u64(EmbedEntries[v.A-1].Length)
+		} else {
+			ct.failed = true
+			return
+		}
+		saved := ct.nVars
+		keyTy := types.TYUsize
+		if isInt && v.TypeID != 0 && !types.IsUntyped(v.TypeID) {
+			keyTy = v.TypeID
+		}
+		var kIdx u32 = 0
+		hasKey := nd.A != 0
+		if hasKey {
+			kIdx = ct.nVars
+			ct.bindLocal(store.S.Nodes[nd.A].A, makeIntVal(0, store.T.IsSignedInt(keyTy), keyTy), keyTy)
+		}
+		var vIdx u32 = 0
+		hasVal := nd.B != 0
+		if hasVal {
+			vIdx = ct.nVars
+			ct.bindLocal(store.S.Nodes[nd.B].A, 0, store.T.NodeType[nd.B])
+		}
+		for i := u64(0); i < count; i++ {
+			if ct.failed || !ct.tick() {
+				break
+			}
+			if hasKey {
+				ct.varVals[kIdx] = makeIntVal(i, store.T.IsSignedInt(keyTy), keyTy)
+			}
+			if hasVal {
+				if v.Kind == VKArray || v.Kind == VKSlice {
+					ct.varVals[vIdx] = ValList[v.A+u32(i)]
+				} else if v.Kind == VKStr {
+					sb := store.P.StrSlice(v.A)
+					ct.varVals[vIdx] = makeIntVal(u64(sb[usize(i)]), false, types.TYU8)
+				} else if v.Kind == VKEmbed {
+					eb := EmbedEntries[v.A-1]
+					ct.varVals[vIdx] = makeIntVal(u64(EmbedData[usize(eb.Off)+usize(i)]), false, types.TYU8)
+				}
+			}
+			ct.execBlock(nd.D)
+			if ct.didReturn {
+				break
+			}
+			if ct.didBreak {
+				ct.didBreak = false
+				break
+			}
+			if ct.didCont {
+				ct.didCont = false
 			}
 		}
 		ct.nVars = saved

@@ -85,61 +85,45 @@
 ## Категория C — Ергономия на езика и типовата система
 
 ### C1. C-style / Discriminated `enum` с експлицитни стойности (`type WasmOp enum u8 { ... = 0x20 }`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** В целия компилатор и в драйверите (`avr`, `rp2040`, `vulkan`, `spirv`, `wasm`, `mir`) има хиляди редове `const ( OpX u8 = 1 ... )` без типобезопасност и без `match` exhaustiveness (`E2012`).
-- **Предложение:** Разширяване на `enum` с опционален базов целочислен тип и числови стойности:
-  ```go
-  type SpvOp enum u32 {
-      Nop  = 0
-      IAdd = 128
-      FAdd = 129
-  }
-  ```
-  - Позволява `u32(op)` (explicit cast) и запазва `E2012` exhaustiveness при `match`.
-  - Без промяна за алгебричните `enum` с payload (които си остават както досега).
-- **Отворени въпроси:** Позволяваме ли `iota` вътре в `enum u8`? Позволяваме ли `<`/`<=` сравнения за подредени enum-и или само `==`/`!=` + `u8(x)`?
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `syntax/parser.fc`, `types/types.fc`, `sema/{resolve,check,comptime}.fc`, `mir/lower.fc`, и всички 6 бекенда (`x86_64`, `wasm32`, `thumb`, `avr`, `spirv`, `wgsl`): опционален целочислен базов тип (`enum u8/u16/u32/u64/usize/i8/i16/i32/i64/int`), експлицитни константни стойности (`= 0x20`, `= -1`, `iota`), авто-инкремент, проверка за препълване и дубликати (`E2001`/`E2002`), скаларно представяне в регистър, explicit кастове (`u8(op)`, `Op(raw)`), `<`/`<=`/`>`/`>=` сравнения и `E2012` `match` exhaustiveness.
 
 ### C2. Миграция на MIR / вътрешните тагове на компилатора към `enum`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** `mir.Op*`, `mir.Bin*`, `mir.Un*`, `syntax.NK*`, `syntax.TK*`, `types.TKind*` са сурови `u8`, така че липсващ случай в някой бекенд не се хваща статично.
-- **Предложение:** Започвайки от `compiler/mir` (`Opcode`, `BinOp`, `UnaryOp`), да преминем към истински `enum` + `match` във всички 6 бекенда и `EvalVM`.
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `compiler/mir/mir.fc` + `lower.fc` + `opt.fc` + `eval.fc` + всички 6 MIR бекенда (`x64_from_mir`, `wasm_mir`, `thumb_mir`, `avr_mir`, `spirv_mir`, `wgsl_mir`): `Opcode`, `BinOp`, `UnaryOp` са типизирани `enum u8` с exhaustive `match` в `evalConstBin`.
 
 ### C3. Raw Multi-Line Strings (`` `...` ``)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** В тестове, SQL заявки, WGSL/HTML шаблони и JSON фикстури писането на 40 реда `"line\n" +` е бавно, грозно и податливо на грешки с кавички и `\n`.
-- **Предложение:** Go-стил backtick raw string литерали `` `...` `` в `syntax/lexer.fc` (без escape sequences, запазват новите редове; компилират се идентично с обикновен `NKStrLit`).
+- **Статус:** `[x] завършено` | **Сложност:** `S`
+- **Реализация:**
+  - `compiler/syntax/lexer.fc` (последователен и паралелен лексър, zero-copy за файлове без `\r`, без 4 KiB таван) и `compiler/cmd/fmt/fmt_tool.fc` (запазва многоредови `` `...` `` литерали verbatim).
 
 ### C4. `for i, v := range xs` / `for i := range n` (Layer-2 Total by construction!)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** Почти всеки цикъл във FinCore е `for i := usize(0); i < len(xs); i++` с `v := xs[i]`, което добавя визуален шум и излишни `usize`/`u32` кастове.
-- **Предложение:**
-  - `for i := range n { ... }` (0..n-1, автоматично Layer-2 Total T1!)
-  - `for i, v := range sliceOrArr { ... }` и `for _, v := range sliceOrArr { ... }` (автоматично доказан bounds check `i < len(s)` -> 0 runtime bounds checks!)
-  - `for i, b := range strBytes(s)` / `string`
-- **Бонус:** Понижава се **директно в MIR** на едно място (`compiler/mir/lower.fc`) за всички 6 бекенда!
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `syntax/{ast,lexer,parser}.fc` (контекстуален `KwRange`, без да резервира `range`), `sema/{check,comptime}.fc` (автоматично Layer-2 Total + автоматично `NFBoundsProven` за `xs[i]`), `analysis/{graph,mem}.fc`, `mir/lower.fc` (всички 6 бекенда) и `codegen/codegen_func.fc`. Поддържа `for range n`, `for i := range n`, `for i, v := range arr/slice/string`, `for _, v := range ...`.
 
 ### C5. По-малко шум при целочислени индекси и малки типове
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** В кода постоянно пишем `arr[usize(id)]`, `for i := u32(0); i < n; i++`, `i64(a) + i64(b)` заради стриктното разделение `u16`/`u32`/`u64`/`usize`.
-- **Предложение (за обсъждане):**
-  - Без да нарушаваме липсата на тихо загубване на данни (no implicit narrowing):
-    - Индексиране `a[i]` да приема всеки беззнаков целочислен тип (`u8`, `u16`, `u32`, `usize`) без нужда от `usize(i)` (или поне да се провери какво вече позволява `sema/check.fc` — в момента `a[u16]` работи на места, но не навсякъде, напр. в `slice[lo:hi]` и `len()` сравнения).
-    - Разширяване на typed untyped-const inference (напр. `i < len(arr)` когато `i` е `u32` и `arr` е `[64]T` с константна дължина).
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `sema/check.fc`: константните `len(arr)` / `cap(arr)` / `len("lit")` се адаптират към целочисления контекст (`hint`, напр. `for i := u32(0); i < len(arr); i++` без каст), като запазват `usize` default.
+  - `mir/lower.fc`: автоматично `coerceLoc(..., TYUsize)` за индекси (`a[u8/u16/u32]`) и слайс граници (`s[lo:hi]`) във всички MIR бекенди.
 
 ### C6. `const` методи (`func (s const *State) Foo()`) и read-only проекции
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** При премахването на `Globals` в `pool`/`syntax`/`types` и паралелизацията с `NewParScope` (`E3010`), `const *State` receiver-ите работят чудесно, но когато типът има вътрешен кеш (като `types.State.LayoutOf`) или искаме компилаторът да гарантира read-only достъп, трябва ясна ергономия.
-- **Предложение:** Проверка на всички edge-cases при `const *T` методи, auto-borrow на `*T` -> `const *T` при извикване на read-only методи, и преглед на `const []T` съвместимостта в `std/bytes`/`std/strings`/`pool`.
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - Потвърдено и покрито с тестове (`compiler/sema/lang_c_test.fc`): auto-borrow `T` / `*T` -> `const *T`, `[]T` -> `const []T`, статично отхвърляне на мутация и mutable-receiver извиквания през `const *T` (`E2014`).
 
-### C7. Дефолтни/именувани полета и struct update syntax / tuple destructuring в `match`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** При големи структури или `match` върху два enum-а (напр. `(a, b)`) често се правят вложени `if`/`match`.
-- **Предложение:** `match a, b { ... }` или tuple pattern matching, плюс преглед на `if let` / `if Opt.Some(v) := expr { ... }` ергономия за `Option[T]` / `Result[T, E]`.
+### C7. `if-let` pattern matching (`if Opt.Some(v) := expr { ... } else { ... }`)
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `compiler/syntax/parser.fc`: `if Enum.Variant(v...) := expr { ... } else { ... }` (вкл. payload-less варианти и `else if`) се понижава чисто до `NKMatchStmt`, работейки автоматично в `sema`, `comptime`, `mir` и всички 6 бекенда.
 
 ### C8. Константни изрази с `comptime` функции в размери на масиви и `const` декларации
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** Понякога искаме `const N = nextPow2(MaxItems)` или `var buf [alignUp(Size, 16)]byte`.
-- **Предложение:** По-ясна поддръжка и документация на `comptime` изчисления в `const` и типови позиции (`[comptimeExpr]T`), с добри грешки при надвишаване на fuel.
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - Потвърдено `[comptimeExpr]T` и `const X = comptimeFn(...)` в `compiler/sema/lang_c_test.fc` + обогатена `E4001` fuel диагностика в `compiler/sema/comptime.fc` с точния брой стъпки и `--comptime-fuel=<N>` подсказка.
 
 ---
 

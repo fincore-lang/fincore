@@ -206,6 +206,9 @@ func stmtCanRewindBlock(sn u32) bool decreases(MaxCodegenDepth - codegenRecDepth
 	if k == syntax.NKFor {
 		return stmtCanRewindBlock(n.A) && stmtCanRewindBlock(n.C) && stmtCanRewindBlock(n.D)
 	}
+	if k == syntax.NKForRange {
+		return stmtCanRewindBlock(n.D)
+	}
 	if k == syntax.NKMatchStmt {
 		for i := u32(0); i < n.C; i++ {
 			arm := store.S.Nodes[store.S.ListPool[n.B+i]]
@@ -631,6 +634,22 @@ func (f *FnGen) prescanStmt(n u32) decreases(MaxCodegenDepth - codegenRecDepth) 
 			f.prescanExpr(nd.B)
 			f.prescanStmt(nd.C)
 			f.prescanStmt(nd.D)
+		}
+		return
+	}
+	if nd.Kind == syntax.NKForRange {
+		canRew := !f.hasHandle && stmtCanRewindBlock(n)
+		bmark := f.frameUsed
+		f.prescanExpr(nd.C)
+		if nd.A != 0 && store.T.NodeSym[nd.A] != 0 {
+			_ = f.ensureLocal(store.T.NodeSym[nd.A])
+		}
+		if nd.B != 0 && store.T.NodeSym[nd.B] != 0 {
+			_ = f.ensureLocal(store.T.NodeSym[nd.B])
+		}
+		f.prescanStmt(nd.D)
+		if canRew {
+			f.rewindFrame(bmark)
 		}
 		return
 	}
@@ -1303,6 +1322,122 @@ func (f *FnGen) emitStmtInner(sn u32) decreases(MaxCodegenDepth - codegenRecDept
 		}
 		return
 	}
+	if s.Kind == syntax.NKForRange {
+		rt := f.typeOf(s.C)
+		ru := store.T.Under(rt)
+		var keyTy u32 = types.TYUsize
+		if s.A != 0 && store.T.NodeSym[s.A] != 0 {
+			keyTy = f.symType(store.T.NodeSym[s.A])
+		} else if store.T.IsIntType(rt) {
+			keyTy = rt
+		}
+		isIntRange := store.T.IsIntType(rt) || rt == types.TYUntypedInt
+		idxSlot := f.allocLocal(8, 8)
+		limSlot := f.allocLocal(8, 8)
+		var ptrSlot i64 = 0
+		var elemTy u32 = 0
+		var elemSz u64 = 0
+		var elemStride u64 = 0
+
+		miMovIF(8, 0, idxSlot)
+		if isIntRange {
+			f.emitScalar(s.C, keyTy)
+			miMovRF(8, MRax, limSlot)
+		} else if store.T.Types[ru].Kind == types.TKindArray {
+			elemTy = f.subst(store.T.Types[ru].A)
+			es, ea := store.T.LayoutOf(elemTy)
+			elemSz = es
+			elemStride = types.AlignUp64Safe(es, ea)
+			miMovIR(8, i64(store.T.Types[ru].LenVal), MRax)
+			miMovRF(8, MRax, limSlot)
+			if s.B != 0 {
+				ptrSlot = f.allocLocal(8, 8)
+				if (store.T.NodeFlags[s.C] & types.NFAddressable) != 0 {
+					f.emitAddr(s.C)
+				} else {
+					asz, aal := store.T.LayoutOf(rt)
+					arrTmp := f.allocLocal(asz, aal)
+					f.emitExprTo(s.C, arrTmp, rt)
+					miLeaF(arrTmp, MRax)
+				}
+				miMovRF(8, MRax, ptrSlot)
+			}
+		} else if store.T.Types[ru].Kind == types.TKindPtr && store.T.Types[store.T.Under(store.T.Types[ru].A)].Kind == types.TKindArray {
+			au := store.T.Under(store.T.Types[ru].A)
+			elemTy = f.subst(store.T.Types[au].A)
+			es, ea := store.T.LayoutOf(elemTy)
+			elemSz = es
+			elemStride = types.AlignUp64Safe(es, ea)
+			miMovIR(8, i64(store.T.Types[au].LenVal), MRax)
+			miMovRF(8, MRax, limSlot)
+			if s.B != 0 {
+				ptrSlot = f.allocLocal(8, 8)
+				f.emitScalar(s.C, rt)
+				miMovRF(8, MRax, ptrSlot)
+			}
+		} else if store.T.Types[ru].Kind == types.TKindSlice || ru == types.TYString || ru == types.TYUntypedStr {
+			var hdrSz u64 = 24
+			if ru == types.TYString || ru == types.TYUntypedStr {
+				hdrSz = 16
+				elemTy = types.TYU8
+				elemSz = 1
+				elemStride = 1
+			} else {
+				elemTy = f.subst(store.T.Types[ru].A)
+				es, ea := store.T.LayoutOf(elemTy)
+				elemSz = es
+				elemStride = types.AlignUp64Safe(es, ea)
+			}
+			hdrSlot := f.allocLocal(hdrSz, 8)
+			f.emitExprTo(s.C, hdrSlot, rt)
+			ptrSlot = hdrSlot
+			miMovFR(8, hdrSlot+8, MRax)
+			miMovRF(8, MRax, limSlot)
+		}
+
+		condLbl := freshLabel()
+		postLbl := freshLabel()
+		endLbl := freshLabel()
+		if f.nLoops < MaxFnLoops {
+			f.loops[f.nLoops] = LoopCtx{contLbl: postLbl, breakLbl: endLbl, scopeDepth: f.nActiveScope}
+			f.nLoops++
+		}
+		miLblFlag(condLbl, 1)
+		miMovFR(8, idxSlot, MRax)
+		miAluFR(7, 8, limSlot, MRax)
+		if isIntRange && store.T.IsSignedInt(keyTy) {
+			miJcc(MCCGE, endLbl)
+		} else {
+			miJcc(MCCAE, endLbl)
+		}
+		if s.A != 0 && store.T.NodeSym[s.A] != 0 {
+			kOff := f.ensureLocal(store.T.NodeSym[s.A])
+			miMovFR(8, idxSlot, MRax)
+			f.emitStoreScalarToFrame(kOff, keyTy)
+		}
+		if s.B != 0 && store.T.NodeSym[s.B] != 0 && elemTy != 0 {
+			vOff := f.ensureLocal(store.T.NodeSym[s.B])
+			miMovFR(8, idxSlot, MRcx)
+			if elemStride != 1 {
+				miImulIR(i64(elemStride), MRcx)
+			}
+			miMovFR(8, ptrSlot, MRax)
+			miAluRR(0, 8, MRcx, MRax)
+			f.emitCopyRegToFrame(vOff, elemSz)
+		}
+		f.emitBlock(s.D)
+		miLbl(postLbl)
+		miMovFR(8, idxSlot, MRax)
+		miAluIR(0, 8, 1, MRax)
+		miMovRF(8, MRax, idxSlot)
+		miJmp(condLbl)
+		miLblFlag(endLbl, 2)
+		f.emitNodeDrops(sn)
+		if f.nLoops > 0 {
+			f.nLoops--
+		}
+		return
+	}
 	if s.Kind == syntax.NKBreak {
 		f.emitNodeDrops(sn)
 		if f.nLoops > 0 {
@@ -1962,17 +2097,37 @@ func (f *FnGen) emitMatchPatCheck(patNode u32, scrutOff i64, scrutTy u32, scrutU
 		return
 	}
 	if pn.Kind == syntax.NKPatCtor && (store.T.NodeFlags[patNode]&types.NFVariantSel) != 0 {
-		// Compare enum tag against nodeSelIdx[patNode]
+		// Compare enum tag against EnumTagValue(scrutUnder, nodeSelIdx[patNode])
 		tagSize, _, _ := store.T.EnumLayout(scrutUnder)
 		vidx := store.T.NodeSelIdx[patNode]
+		tagVal := store.T.EnumTagValue(scrutUnder, vidx)
 		if tagSize == 1 {
-			miMovZXFR(3, scrutOff, MRax)
+			if store.T.IsSignedInt(scrutUnder) {
+				miMovSXFR(1, scrutOff, MRax)
+			} else {
+				miMovZXFR(1, scrutOff, MRax)
+			}
 		} else if tagSize == 2 {
-			miMovZXFR(4, scrutOff, MRax)
+			if store.T.IsSignedInt(scrutUnder) {
+				miMovSXFR(2, scrutOff, MRax)
+			} else {
+				miMovZXFR(2, scrutOff, MRax)
+			}
+		} else if tagSize == 4 {
+			if store.T.IsSignedInt(scrutUnder) {
+				miMovSXFR(4, scrutOff, MRax)
+			} else {
+				miMovFR(4, scrutOff, MRax)
+			}
 		} else {
-			miMovFR(4, scrutOff, MRax)
+			miMovFR(8, scrutOff, MRax)
 		}
-		miAluIR(7, 4, i64(vidx), MRax)
+		if tagSize == 8 || i64(tagVal) < -2147483648 || i64(tagVal) > 2147483647 {
+			miMovIR(8, i64(tagVal), MRcx)
+			miAluRR(7, 8, MRcx, MRax)
+		} else {
+			miAluIR(7, 8, i64(tagVal), MRax)
+		}
 		miJcc(MCCE, hitLbl)
 		miJmp(missLbl)
 		return

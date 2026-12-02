@@ -916,8 +916,12 @@ func (p *Parser) parseTypeInner(t Token) u32 decreases(MaxParseDepth - p.depth) 
 	}
 	if t.Kind == TKEnum {
 		p.next()
+		var baseTy u32 = 0
+		if !p.at(TKLBrace) {
+			baseTy = p.parseType()
+		}
 		p.expect(TKLBrace, "expected '{' after enum")
-		var vars [128]u32
+		var vars [256]u32
 		nv := usize(0)
 		for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
 			p.skipSemis()
@@ -946,18 +950,23 @@ func (p *Parser) parseTypeInner(t Token) u32 decreases(MaxParseDepth - p.depth) 
 				ps, pc := p.st.pushList(pays[:np])
 				p.st.Nodes[vn].B = ps
 				p.st.Nodes[vn].C = pc
+			} else if p.eat(TKAssign) {
+				p.st.Nodes[vn].D = p.parseExpr(1)
 			}
 			if nv < len(vars) {
 				vars[nv] = vn
 				nv++
 			}
-			p.expectSemi()
+			if !p.eat(TKComma) {
+				p.expectSemi()
+			}
 		}
 		p.expect(TKRBrace, "expected '}' after enum")
 		vs, vc := p.st.pushList(vars[:nv])
 		n := p.st.newNode(p.ps, NKTypeEnum, p.FileID, t.Off)
 		p.st.Nodes[n].A = vs
 		p.st.Nodes[n].B = vc
+		p.st.Nodes[n].C = baseTy
 		return n
 	}
 	if t.Kind == TKDriver || t.Kind == TKFunc {
@@ -1335,8 +1344,77 @@ func isAssignOp(k u8) bool {
 
 func (p *Parser) parseIfStmt() u32 decreases(MaxParseDepth - p.depth) {
 	it := p.expect(TKIf, "expected 'if'")
-	n := p.st.newNode(p.ps, NKIf, p.FileID, it.Off)
 	first := p.parseSimpleStmt(true)
+	// C7: `if Enum.Variant(v1, v2) := expr { ... } else { ... }` (desugars cleanly to NKMatchStmt!)
+	if !p.at(TKSemi) && p.st.Nodes[first].Kind == NKShortDecl && p.st.Nodes[first].B == 1 && p.st.Nodes[first].D == 1 {
+		lhs0 := p.st.ListPool[p.st.Nodes[first].A]
+		rhs0 := p.st.ListPool[p.st.Nodes[first].C]
+		ln := p.st.Nodes[lhs0]
+		isPatCall := ln.Kind == NKCall && p.st.Nodes[ln.A].Kind == NKSelector
+		isPatSel := ln.Kind == NKSelector
+		if isPatCall || isPatSel {
+			pat := p.st.newNode(p.ps, NKPatCtor, p.FileID, ln.Off)
+			if isPatCall {
+				p.st.Nodes[pat].A = ln.A
+				var binds [16]u32
+				nb := usize(0)
+				for i := u32(0); i < ln.C && nb < len(binds); i++ {
+					arg := p.st.ListPool[ln.B+i]
+					an := p.st.Nodes[arg]
+					if an.Kind == NKIdent && an.A == p.st.KwBlank {
+						binds[nb] = p.st.newNode(p.ps, NKPatWild, p.FileID, an.Off)
+					} else if an.Kind == NKIdent {
+						binds[nb] = arg
+					} else {
+						p.syntaxErr("expected pattern binding identifier in if-let")
+						binds[nb] = p.st.newNode(p.ps, NKPatWild, p.FileID, an.Off)
+					}
+					nb++
+				}
+				bs, bc := p.st.pushList(binds[:nb])
+				p.st.Nodes[pat].B = bs
+				p.st.Nodes[pat].C = bc
+			} else {
+				p.st.Nodes[pat].A = lhs0
+			}
+			thenBlk := p.parseBlock()
+			var elseBlk u32
+			if p.eat(TKElse) {
+				if p.at(TKIf) {
+					nested := p.parseIfStmt()
+					var stmts [1]u32
+					stmts[0] = nested
+					ss, sc := p.st.pushList(stmts[:1])
+					elseBlk = p.st.newNode(p.ps, NKBlock, p.FileID, p.st.Nodes[nested].Off)
+					p.st.Nodes[elseBlk].A = ss
+					p.st.Nodes[elseBlk].B = sc
+				} else {
+					elseBlk = p.parseBlock()
+					p.expectSemi()
+				}
+			} else {
+				elseBlk = p.st.newNode(p.ps, NKBlock, p.FileID, it.Off)
+				p.expectSemi()
+			}
+			arm0 := p.st.newNode(p.ps, NKMatchArm, p.FileID, ln.Off)
+			p.st.Nodes[arm0].A = pat
+			p.st.Nodes[arm0].B = thenBlk
+			wild := p.st.newNode(p.ps, NKPatWild, p.FileID, it.Off)
+			arm1 := p.st.newNode(p.ps, NKMatchArm, p.FileID, it.Off)
+			p.st.Nodes[arm1].A = wild
+			p.st.Nodes[arm1].B = elseBlk
+			var arms [2]u32
+			arms[0] = arm0
+			arms[1] = arm1
+			as, ac := p.st.pushList(arms[:2])
+			mn := p.st.newNode(p.ps, NKMatchStmt, p.FileID, it.Off)
+			p.st.Nodes[mn].A = rhs0
+			p.st.Nodes[mn].B = as
+			p.st.Nodes[mn].C = ac
+			return mn
+		}
+	}
+	n := p.st.newNode(p.ps, NKIf, p.FileID, it.Off)
 	if p.eat(TKSemi) {
 		p.st.Nodes[n].A = first
 		saved := p.noLit
@@ -1371,6 +1449,50 @@ func (p *Parser) parseForStmt() u32 decreases(MaxParseDepth - p.depth) {
 		flags = 1
 	}
 	p.expect(TKFor, "expected 'for'")
+	// Check for `for range expr`, `for k := range expr`, `for k, v := range expr` (C4)
+	isRange0 := p.cur().Kind == TKIdent && p.cur().StrID == p.st.KwRange &&
+		p.peek(1).Kind != TKLBrace && p.peek(1).Kind != TKSemi &&
+		p.peek(1).Kind != TKDefine && p.peek(1).Kind != TKAssign &&
+		p.peek(1).Kind != TKInc && p.peek(1).Kind != TKDec &&
+		p.peek(1).Kind != TKPeriod && p.peek(1).Kind != TKLBrack &&
+		p.peek(1).Kind != TKLParen && binPrec(p.peek(1).Kind) == 0
+	isRange1 := p.cur().Kind == TKIdent && p.peek(1).Kind == TKDefine &&
+		p.peek(2).Kind == TKIdent && p.peek(2).StrID == p.st.KwRange
+	isRange2 := p.cur().Kind == TKIdent && p.peek(1).Kind == TKComma &&
+		p.peek(2).Kind == TKIdent && p.peek(3).Kind == TKDefine &&
+		p.peek(4).Kind == TKIdent && p.peek(4).StrID == p.st.KwRange
+	if isRange0 || isRange1 || isRange2 {
+		rn := p.st.newNode(p.ps, NKForRange, p.FileID, startOff)
+		p.st.Nodes[rn].Flags = flags
+		var keyNode u32 = 0
+		var valNode u32 = 0
+		if isRange1 || isRange2 {
+			kt := p.next()
+			if kt.StrID != p.st.KwBlank {
+				keyNode = p.st.newNode(p.ps, NKIdent, p.FileID, kt.Off)
+				p.st.Nodes[keyNode].A = kt.StrID
+			}
+			if isRange2 {
+				p.next() // ','
+				vt := p.next()
+				if vt.StrID != p.st.KwBlank {
+					valNode = p.st.newNode(p.ps, NKIdent, p.FileID, vt.Off)
+					p.st.Nodes[valNode].A = vt.StrID
+				}
+			}
+			p.next() // ':='
+		}
+		p.next() // 'range'
+		saved := p.noLit
+		p.noLit = true
+		p.st.Nodes[rn].A = keyNode
+		p.st.Nodes[rn].B = valNode
+		p.st.Nodes[rn].C = p.parseExpr(1)
+		p.noLit = saved
+		p.st.Nodes[rn].D = p.parseBlock()
+		p.expectSemi()
+		return rn
+	}
 	n := p.st.newNode(p.ps, NKFor, p.FileID, startOff)
 	p.st.Nodes[n].Flags = flags
 	if !p.at(TKLBrace) && !p.at(TKDecreases) {

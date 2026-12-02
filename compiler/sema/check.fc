@@ -1282,6 +1282,91 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - checkRecDepth
 		c.blockDepth--
 		return
 	}
+	if s.Kind == syntax.NKForRange {
+		saved := c.nLocals
+		savedFacts := c.nFacts
+		c.blockDepth++
+		rt := c.checkExpr(s.C, 0)
+		isIntRange := false
+		var keyTy u32 = types.TYUsize
+		var valTy u32 = 0
+		var arrTy u32 = 0
+		if rt == types.TYUntypedInt {
+			isIntRange = true
+			keyTy = types.TYUsize
+			store.T.NodeType[s.C] = types.TYUsize
+		} else if store.T.IsIntType(rt) {
+			isIntRange = true
+			keyTy = rt
+		} else if rt != 0 && rt != types.TYInvalid {
+			ru := store.T.Under(rt)
+			if ru == types.TYString || ru == types.TYUntypedStr {
+				valTy = types.TYU8
+			} else if store.T.Types[ru].Kind == types.TKindArray {
+				arrTy = ru
+				valTy = store.T.Types[ru].A
+			} else if store.T.Types[ru].Kind == types.TKindPtr && store.T.Types[store.T.Under(store.T.Types[ru].A)].Kind == types.TKindArray {
+				arrTy = store.T.Under(store.T.Types[ru].A)
+				valTy = store.T.Types[arrTy].A
+			} else if store.T.Types[ru].Kind == types.TKindSlice {
+				valTy = store.T.Types[ru].A
+			} else {
+				store.P.AddDiagStr(pool.E2002, store.S.Nodes[s.C].FileID, store.S.Nodes[s.C].Off, "cannot range over value of this type (expected integer, array, slice, or string)")
+			}
+		}
+		if isIntRange && s.B != 0 {
+			store.P.AddDiagStr(pool.E2002, store.S.Nodes[s.B].FileID, store.S.Nodes[s.B].Off, "integer range takes at most one loop variable")
+		}
+		var keySym u32 = 0
+		if s.A != 0 {
+			kn := store.S.Nodes[s.A]
+			keySym = addSym(types.Sym{Kind: types.SymLocal, NameStr: kn.A, PkgID: c.PkgID, FileID: kn.FileID, Off: kn.Off, DeclNode: s.A, TypeID: keyTy})
+			store.T.NodeSym[s.A] = keySym
+			store.T.NodeType[s.A] = keyTy
+			c.pushLocal(kn.A, keySym, keyTy, 0)
+		}
+		if s.B != 0 && valTy != 0 {
+			vn := store.S.Nodes[s.B]
+			valSym := addSym(types.Sym{Kind: types.SymLocal, NameStr: vn.A, PkgID: c.PkgID, FileID: vn.FileID, Off: vn.Off, DeclNode: s.B, TypeID: valTy})
+			store.T.NodeSym[s.B] = valSym
+			store.T.NodeType[s.B] = valTy
+			c.pushLocal(vn.A, valSym, valTy, c.blockDepth)
+		}
+		var preMoved [MaxLocals]bool
+		nPre := c.nLocals
+		for i := u32(0); i < nPre; i++ {
+			preMoved[i] = c.locals[i].moved
+		}
+		savedLoopBase := c.loopBase
+		c.loopBase = c.nLocals
+		// Push proven upper-bound fact `keySym < limit` / `keySym < len(xs)` so body indexing gets NFBoundsProven!
+		if keySym != 0 {
+			if isIntRange {
+				limAtom := c.atomFromExpr(s.C)
+				if limAtom.Kind != AtomNone {
+					c.pushFact(FactAtom{Kind: AtomVar, sym: keySym}, syntax.TKLss, limAtom)
+				}
+			} else if arrTy != 0 {
+				c.pushFact(FactAtom{Kind: AtomVar, sym: keySym}, syntax.TKLss, atomFromArrayType(arrTy))
+			} else if store.S.Nodes[s.C].Kind == syntax.NKIdent && store.T.NodeSym[s.C] != 0 {
+				c.pushFact(FactAtom{Kind: AtomVar, sym: keySym}, syntax.TKLss, FactAtom{Kind: AtomLen, sym: store.T.NodeSym[s.C]})
+			}
+		}
+		c.checkBlock(s.D)
+		c.loopBase = savedLoopBase
+		for i := u32(0); i < nPre; i++ {
+			lty := store.T.Syms[c.locals[i].symID].TypeID
+			if c.locals[i].isLinear && (store.T.HasAutoDrop(lty) || store.T.IsStrictLinearType(lty)) && c.locals[i].moved != preMoved[i] {
+				store.P.AddDiagStr(pool.E3003, s.FileID, s.Off, "linear resource declared outside loop cannot be moved inside loop body")
+			}
+		}
+		// `for ... range ...` is Layer-2 Total by construction (bounded snapshot counter 0..N-1)!
+		c.recordDropsAndCheckLeaks(sn, saved)
+		c.nLocals = saved
+		c.nFacts = savedFacts
+		c.blockDepth--
+		return
+	}
 	if s.Kind == syntax.NKUnsafeBlock {
 		recordPkgCapUsed(c.PkgID, "Unsafe")
 		if (store.T.Syms[c.fnSym].Flags & 32) == 0 {
@@ -1932,6 +2017,13 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - ch
 			rt = lt
 			store.T.NodeType[n.B] = lt
 		}
+	} else if store.T.NodeVal[n.A] != 0 && store.T.NodeCall[n.A] != 0 &&
+		store.T.Calls[store.T.NodeCall[n.A]].Kind == types.CKBuiltin &&
+		(store.T.Calls[store.T.NodeCall[n.A]].BuiltinID == types.BFLen || store.T.Calls[store.T.NodeCall[n.A]].BuiltinID == types.BFCap) &&
+		store.T.IsIntType(rt) && enumTagFitsInt(Vals[store.T.NodeVal[n.A]], rt) {
+		lt = rt
+		store.T.NodeType[n.A] = rt
+		store.T.NodeVal[n.A] = makeIntVal(Vals[store.T.NodeVal[n.A]].U64Val, store.T.IsSignedInt(rt), rt)
 	}
 
 	if op == syntax.TKEql || op == syntax.TKNeq {
@@ -1957,7 +2049,7 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - ch
 			}
 			return types.TYBool
 		}
-		if (!store.T.IsNumericOrUntyped(lt) && !store.T.IsStringType(lt)) || !store.T.TypeEqual(lt, rt) {
+		if (!store.T.IsNumericOrUntyped(lt) && !store.T.IsStringType(lt) && !store.T.IsTypedIntEnum(lt)) || !store.T.TypeEqual(lt, rt) {
 			if !(store.T.IsNumericOrUntyped(lt) && store.T.IsNumericOrUntyped(rt)) {
 				store.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "invalid types for ordered comparison")
 			}
@@ -2611,7 +2703,7 @@ func checkSpawnGlobalRaces(n u32) decreases(MaxCheckDepth - checkRecDepth) {
 		checkSpawnGlobalRaces(nd.B)
 		return
 	}
-	if nd.Kind == syntax.NKIf || nd.Kind == syntax.NKFor {
+	if nd.Kind == syntax.NKIf || nd.Kind == syntax.NKFor || nd.Kind == syntax.NKForRange {
 		checkSpawnGlobalRaces(nd.A)
 		checkSpawnGlobalRaces(nd.B)
 		checkSpawnGlobalRaces(nd.C)
@@ -2777,7 +2869,7 @@ func checkForEachMutCapturedWrites(n u32, fnNode u32) decreases(MaxCheckDepth - 
 		checkForEachMutCapturedWrites(nd.B, fnNode)
 		return
 	}
-	if nd.Kind == syntax.NKIf || nd.Kind == syntax.NKFor {
+	if nd.Kind == syntax.NKIf || nd.Kind == syntax.NKFor || nd.Kind == syntax.NKForRange {
 		checkForEachMutCapturedWrites(nd.A, fnNode)
 		checkForEachMutCapturedWrites(nd.B, fnNode)
 		checkForEachMutCapturedWrites(nd.C, fnNode)
@@ -3249,7 +3341,11 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - chec
 				return convTy
 			}
 			arg := store.S.ListPool[n.B]
-			at := c.checkExpr(arg, convTy)
+			argHint := convTy
+			if store.T.IsTypedIntEnum(convTy) {
+				argHint = store.T.EnumBaseIntType(convTy)
+			}
+			at := c.checkExpr(arg, argHint)
 			// Disallow string -> []byte conversion (must use strBytes)
 			if store.T.IsByteSlice(convTy) && store.T.IsStringType(at) {
 				store.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot convert string to []byte; use strBytes")
@@ -3268,7 +3364,7 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - chec
 	if fn.Kind == syntax.NKIdent {
 		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
 			if sym := lookupPkgOrUniverse(c.PkgID, fn.A); sym != 0 && store.T.Syms[sym].Kind == types.SymBuiltin {
-				return c.checkBuiltinCall(en, store.T.Syms[sym].Builtin)
+				return c.checkBuiltinCall(en, store.T.Syms[sym].Builtin, hint)
 			}
 		}
 	}
@@ -3902,25 +3998,39 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 	return sigResultType(sig)
 }
 
-func (c *Checker) checkBuiltinCall(en u32, bid u16) u32 decreases(MaxCheckDepth - checkRecDepth) {
+func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxCheckDepth - checkRecDepth) {
 	n := store.S.Nodes[en]
 	var retTy u32 = types.TYInvalid
 	var tstart u32 = 0
 	var tcnt u32 = 0
 
 	if bid == types.BFLen || bid == types.BFCap {
+		retTy = types.TYUsize
 		if n.C != 1 {
 			store.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "len/cap requires 1 argument")
 		} else {
 			at := c.checkExpr(store.S.ListPool[n.B], 0)
 			u := store.T.Under(at)
-			if store.T.Types[u].Kind == types.TKindArray {
-				store.T.NodeVal[en] = makeIntVal(store.T.Types[u].LenVal, false, types.TYUsize)
+			hasConstLen := false
+			var constLen u64 = 0
+			if store.T.Types[u].Kind == types.TKindArray && store.T.Types[u].B == 0 {
+				hasConstLen = true
+				constLen = store.T.Types[u].LenVal
+			} else if store.T.Types[u].Kind == types.TKindPtr && store.T.Types[store.T.Under(store.T.Types[u].A)].Kind == types.TKindArray && store.T.Types[store.T.Under(store.T.Types[u].A)].B == 0 {
+				hasConstLen = true
+				constLen = store.T.Types[store.T.Under(store.T.Types[u].A)].LenVal
 			} else if bid == types.BFLen && (u == types.TYString || u == types.TYUntypedStr) && store.T.NodeVal[store.S.ListPool[n.B]] != 0 {
-				store.T.NodeVal[en] = makeIntVal(u64(len(store.P.StrSlice(Vals[store.T.NodeVal[store.S.ListPool[n.B]]].A))), false, types.TYUsize)
+				hasConstLen = true
+				constLen = u64(len(store.P.StrSlice(Vals[store.T.NodeVal[store.S.ListPool[n.B]]].A)))
+			}
+			if hasConstLen {
+				// C5: adapt constant len(arr)/cap(arr) to integer hint (e.g. `for i := u32(0); i < len(arr); i++`)
+				if hint != 0 && store.T.IsIntType(hint) && enumTagFitsInt(Val{Kind: VKInt, U64Val: constLen}, hint) {
+					retTy = hint
+				}
+				store.T.NodeVal[en] = makeIntVal(constLen, store.T.IsSignedInt(retTy), retTy)
 			}
 		}
-		retTy = types.TYUsize
 	} else if bid == types.BFCopy {
 		if n.C != 2 {
 			store.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "copy requires 2 arguments")
@@ -5360,7 +5470,7 @@ func monoSymMutatedOrAddr(n u32, sym u32, allowDir i8) bool decreases(MaxCheckDe
 			monoSymMutatedOrAddr(nd.C, sym, allowDir) ||
 			monoSymMutatedOrAddr(nd.D, sym, allowDir)
 	}
-	if nd.Kind == syntax.NKFor {
+	if nd.Kind == syntax.NKFor || nd.Kind == syntax.NKForRange {
 		return monoSymMutatedOrAddr(nd.A, sym, allowDir) ||
 			monoSymMutatedOrAddr(nd.B, sym, allowDir) ||
 			monoSymMutatedOrAddr(nd.C, sym, allowDir) ||
@@ -6176,7 +6286,7 @@ func nodeHasReturnOrResume(n u32) bool decreases(MaxCheckDepth - checkRecDepth) 
 	if nd.Kind == syntax.NKIf {
 		return nodeHasReturnOrResume(nd.A) || nodeHasReturnOrResume(nd.B) || nodeHasReturnOrResume(nd.C) || nodeHasReturnOrResume(nd.D)
 	}
-	if nd.Kind == syntax.NKFor {
+	if nd.Kind == syntax.NKFor || nd.Kind == syntax.NKForRange {
 		return nodeHasReturnOrResume(nd.A) || nodeHasReturnOrResume(nd.B) || nodeHasReturnOrResume(nd.C) || nodeHasReturnOrResume(nd.D)
 	}
 	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
