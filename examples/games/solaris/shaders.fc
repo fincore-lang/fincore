@@ -1,0 +1,644 @@
+// SOLARIS ENGINE — Real-Time PBR Raymarched 3D Worlds in 100% Pure FinCore.
+// Compiles directly to Khronos-validated Vulkan 1.3 SPIR-V 1.3 and WebGPU WGSL 1.0!
+//
+// 3 Live Full-Resolution 3D Worlds (switch instantaneously with keys 1 / 2 / 3):
+//   0: SOLARIS ARCHIPELAGO — PBR ocean waves, Fresnel reflections, mountain islands, clouds, glowing 3D energy gates
+//   1: CYBER CITADEL       — Infinite domain-repeated neon megacity, lit skyscraper windows, wet street reflections, volumetric haze
+//   2: EVENT HORIZON       — Interstellar-style 3D Black Hole with real gravitational lensing, Doppler-shifted accretion disk & Einstein ring
+package main
+
+import "std/gpu"
+
+// 112-byte PushConstant payload (7 x Vec4, well within Vulkan's 128-byte minimum)
+type SolarisPush struct {
+	CamPos   gpu.Vec4 // xyz = camera world pos, w = timeSec
+	CamFwd   gpu.Vec4 // xyz = camera forward, w = aspect (w/h)
+	CamRight gpu.Vec4 // xyz = camera right, w = rollRad
+	CamUp    gpu.Vec4 // xyz = camera up, w = fovScale
+	RingPos  gpu.Vec4 // xyz = next 3D target gate pos, w = sceneID (0, 1, 2)
+	Fx       gpu.Vec4 // x = boost (0..1), y = plasmaFlash (0..1), z = gateFlash (0..1), w = energy (0..1)
+	PulsePos gpu.Vec4 // xyz = live 3D plasma bolt world pos, w = pulseActive (0..1)
+}
+
+type FullVertOut struct {
+	Position gpu.Vec4
+	UV       gpu.Vec2
+}
+
+// Single fullscreen triangle (3 vertices, 0 vertex buffers) covering [-1..1] NDC.
+shader(vertex) func SolarisVert(vidx i32) FullVertOut {
+	pts := [3]gpu.Vec2{
+		gpu.Vec2{X: f32(-1.0), Y: f32(-1.0)},
+		gpu.Vec2{X: f32(3.0), Y: f32(-1.0)},
+		gpu.Vec2{X: f32(-1.0), Y: f32(3.0)},
+	}
+	uvs := [3]gpu.Vec2{
+		gpu.Vec2{X: f32(0.0), Y: f32(0.0)},
+		gpu.Vec2{X: f32(2.0), Y: f32(0.0)},
+		gpu.Vec2{X: f32(0.0), Y: f32(2.0)},
+	}
+	p := pts[vidx]
+	return FullVertOut{
+		Position: gpu.Vec4{X: p.X, Y: p.Y, Z: f32(0.0), W: f32(1.0)},
+		UV:       uvs[vidx],
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Procedural Noise, FBM & Filmic Tone Mapping (pure total FinCore GPU code)
+
+func hash21(x f32, y f32) f32 {
+	h := gpu.Sin(x*f32(127.1)+y*f32(311.7)) * f32(43758.5453)
+	return gpu.Fract(h)
+}
+
+func noise2(x f32, y f32) f32 {
+	ix := gpu.Floor(x)
+	iy := gpu.Floor(y)
+	fx := x - ix
+	fy := y - iy
+	ux := fx * fx * (f32(3.0) - f32(2.0)*fx)
+	uy := fy * fy * (f32(3.0) - f32(2.0)*fy)
+	a := hash21(ix, iy)
+	b := hash21(ix+f32(1.0), iy)
+	c := hash21(ix, iy+f32(1.0))
+	d := hash21(ix+f32(1.0), iy+f32(1.0))
+	return gpu.Mix(gpu.Mix(a, b, ux), gpu.Mix(c, d, ux), uy)
+}
+
+func fbm4(x f32, y f32) f32 {
+	v := f32(0.0)
+	amp := f32(0.5)
+	px := x
+	py := y
+	for i := u32(0); i < 4; i++ {
+		v += amp * noise2(px, py)
+		nx := px*f32(1.60) - py*f32(1.20) + f32(13.7)
+		ny := px*f32(1.20) + py*f32(1.60) + f32(27.3)
+		px = nx
+		py = ny
+		amp *= f32(0.5)
+	}
+	return v
+}
+
+func acesToneMap(c gpu.Vec3) gpu.Vec3 {
+	// ACES Filmic curve + sRGB gamma correction
+	rx := (c.X * (f32(2.51)*c.X + f32(0.03))) / (c.X*(f32(2.43)*c.X+f32(0.59)) + f32(0.14))
+	ry := (c.Y * (f32(2.51)*c.Y + f32(0.03))) / (c.Y*(f32(2.43)*c.Y+f32(0.59)) + f32(0.14))
+	rz := (c.Z * (f32(2.51)*c.Z + f32(0.03))) / (c.Z*(f32(2.43)*c.Z+f32(0.59)) + f32(0.14))
+	return gpu.Vec3{
+		X: gpu.Pow(gpu.Clamp(rx, f32(0.0), f32(1.0)), f32(0.4545)),
+		Y: gpu.Pow(gpu.Clamp(ry, f32(0.0), f32(1.0)), f32(0.4545)),
+		Z: gpu.Pow(gpu.Clamp(rz, f32(0.0), f32(1.0)), f32(0.4545)),
+	}
+}
+
+// Distance to a glowing 3D energy torus gate facing along Z
+func sdGate(p gpu.Vec3, center gpu.Vec3) f32 {
+	q := gpu.Sub3(p, center)
+	rxy := gpu.Sqrt(q.X*q.X+q.Y*q.Y) - f32(4.2)
+	return gpu.Sqrt(rxy*rxy+q.Z*q.Z) - f32(0.32)
+}
+
+// ---------------------------------------------------------------------------
+// WORLD 0: SOLARIS ARCHIPELAGO (PBR Ocean + Mountain Islands + Volumetric Sunset)
+
+func terrainHeight(x f32, z f32) f32 {
+	// Dramatic volcanic island chain rising out of the ocean
+	h := fbm4(x*f32(0.022), z*f32(0.022))
+	ridge := f32(1.0) - gpu.Abs(noise2(x*f32(0.055), z*f32(0.055))*f32(2.0)-f32(1.0))
+	island := h*f32(26.0) + ridge*ridge*f32(12.0) - f32(14.5)
+	return island
+}
+
+func oceanWaveH(x f32, z f32, t f32) f32 {
+	w1 := gpu.Sin(x*f32(0.42)+z*f32(0.28)+t*f32(1.9)) * f32(0.18)
+	w2 := gpu.Cos(x*f32(0.78)-z*f32(0.65)+t*f32(2.6)) * f32(0.11)
+	w3 := gpu.Sin(x*f32(1.55)+z*f32(1.30)-t*f32(3.4)) * f32(0.055)
+	w4 := (noise2(x*f32(0.9)+t*f32(0.6), z*f32(0.9)-t*f32(0.4)) - f32(0.5)) * f32(0.16)
+	return w1 + w2 + w3 + w4
+}
+
+func renderSunsetSky(rd gpu.Vec3, sunDir gpu.Vec3, t f32) gpu.Vec3 {
+	elev := gpu.Clamp(rd.Y, f32(0.0), f32(1.0))
+	zenith := gpu.Vec3{X: f32(0.05), Y: f32(0.14), Z: f32(0.38)}
+	horizon := gpu.Vec3{X: f32(0.98), Y: f32(0.46), Z: f32(0.20)}
+	mid := gpu.Vec3{X: f32(0.36), Y: f32(0.32), Z: f32(0.54)}
+
+	sky := gpu.Mix3(horizon, mid, gpu.Smoothstep(f32(0.0), f32(0.24), elev))
+	sky = gpu.Mix3(sky, zenith, gpu.Smoothstep(f32(0.20), f32(0.75), elev))
+
+	// Mie solar scattering & crisp golden sun disk
+	sunDot := gpu.Max(gpu.Dot3(rd, sunDir), f32(0.0))
+	sunGlow := gpu.Pow(sunDot, f32(8.0))*f32(0.55) + gpu.Pow(sunDot, f32(96.0))*f32(1.6)
+	sunDisk := gpu.Smoothstep(f32(0.9982), f32(0.9994), sunDot) * f32(6.0)
+	sky = gpu.Add3(sky, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.65), Z: f32(0.28)}, sunGlow))
+	sky = gpu.Add3(sky, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.92), Z: f32(0.72)}, sunDisk))
+
+	// Volumetric sunlit cloud deck above horizon
+	if rd.Y > f32(0.02) {
+		ct := f32(18.0) / (rd.Y + f32(0.06))
+		cx := rd.X*ct + t*f32(1.4)
+		cz := rd.Z*ct + t*f32(0.7)
+		cl := fbm4(cx*f32(0.055), cz*f32(0.055))
+		cov := gpu.Smoothstep(f32(0.46), f32(0.78), cl) * gpu.Smoothstep(f32(0.02), f32(0.18), rd.Y)
+		cloudLit := gpu.Mix3(
+			gpu.Vec3{X: f32(0.28), Y: f32(0.22), Z: f32(0.36)},
+			gpu.Vec3{X: f32(1.25), Y: f32(0.72), Z: f32(0.42)},
+			gpu.Smoothstep(f32(0.42), f32(0.85), cl)+gpu.Pow(sunDot, f32(6.0))*f32(0.6),
+		)
+		sky = gpu.Mix3(sky, cloudLit, cov*f32(0.75))
+	}
+	return sky
+}
+
+func renderArchipelago(ro gpu.Vec3, rd gpu.Vec3, pc SolarisPush) gpu.Vec3 {
+	t := pc.CamPos.W
+	sunDir := gpu.Norm3(gpu.Vec3{X: f32(0.42), Y: f32(0.19), Z: f32(0.88)})
+	ringC := gpu.Vec3{X: pc.RingPos.X, Y: pc.RingPos.Y, Z: pc.RingPos.Z}
+	pulseC := gpu.Vec3{X: pc.PulsePos.X, Y: pc.PulsePos.Y, Z: pc.PulsePos.Z}
+	pulseOn := pc.PulsePos.W
+
+	// Raymarch terrain + accumulate volumetric glow from 3D gate & plasma bolt
+	dist := f32(0.2)
+	hitTerrain := false
+	hitGate := false
+	gateGlow := f32(0.0)
+	pulseGlow := f32(0.0)
+
+	for step := u32(0); step < 68; step++ {
+		p := gpu.Add3(ro, gpu.Scale3(rd, dist))
+		dg := sdGate(p, ringC)
+		gateGlow += f32(0.018) / (f32(0.06) + dg*dg*f32(1.8))
+		if pulseOn > f32(0.05) {
+			dp := gpu.Len3(gpu.Sub3(p, pulseC)) - f32(0.55)
+			pulseGlow += (f32(0.045) * pulseOn) / (f32(0.04) + dp*dp*f32(2.0))
+		}
+		if dg < f32(0.06) {
+			hitGate = true
+			break
+		}
+		th := terrainHeight(p.X, p.Z)
+		dh := p.Y - th
+		if dh < f32(0.015)*dist {
+			hitTerrain = true
+			break
+		}
+		// Stop early if ray clearly goes below ocean surface
+		if p.Y < f32(-1.5) && rd.Y < f32(0.0) {
+			break
+		}
+		stepD := gpu.Min(dh*f32(0.52), dg*f32(0.85))
+		if stepD < f32(0.08) {
+			stepD = f32(0.08)
+		}
+		dist += stepD
+		if dist > f32(190.0) {
+			break
+		}
+	}
+
+	// Analytic ocean plane intersection at y = 0.0
+	oceanDist := f32(999.0)
+	hitOcean := false
+	if rd.Y < f32(-0.001) && ro.Y > f32(0.0) {
+		od := -ro.Y / rd.Y
+		if od > f32(0.1) && od < f32(220.0) {
+			oceanDist = od
+			if !hitTerrain || od < dist {
+				hitOcean = true
+			}
+		}
+	}
+
+	skyCol := renderSunsetSky(rd, sunDir, t)
+	col := skyCol
+
+	if hitGate {
+		col = gpu.Vec3{X: f32(0.45), Y: f32(2.6), Z: f32(3.2)}
+	} else if hitOcean {
+		p := gpu.Add3(ro, gpu.Scale3(rd, oceanDist))
+		// Finite-difference animated wave normal
+		eps := f32(0.18)
+		h0 := oceanWaveH(p.X, p.Z, t)
+		hx := oceanWaveH(p.X+eps, p.Z, t)
+		hz := oceanWaveH(p.X, p.Z+eps, t)
+		n := gpu.Norm3(gpu.Vec3{X: h0 - hx, Y: eps * f32(1.35), Z: h0 - hz})
+
+		// Fresnel reflection of sky & sun
+		ndv := gpu.Max(gpu.Dot3(n, gpu.Scale3(rd, f32(-1.0))), f32(0.0))
+		fresnel := f32(0.04) + f32(0.96)*gpu.Pow(f32(1.0)-ndv, f32(5.0))
+		reflD := gpu.Sub3(rd, gpu.Scale3(n, f32(2.0)*gpu.Dot3(rd, n)))
+		reflD.Y = gpu.Abs(reflD.Y)
+		reflSky := renderSunsetSky(reflD, sunDir, t)
+
+		// Deep ocean scatter + shoreline turquoise glow near islands
+		th := terrainHeight(p.X, p.Z)
+		shallow := gpu.Smoothstep(f32(-6.0), f32(0.0), th)
+		waterBase := gpu.Mix3(
+			gpu.Vec3{X: f32(0.01), Y: f32(0.08), Z: f32(0.16)},
+			gpu.Vec3{X: f32(0.05), Y: f32(0.32), Z: f32(0.38)},
+			shallow,
+		)
+		// Sun specular glitter on waves
+		halfV := gpu.Norm3(gpu.Sub3(sunDir, rd))
+		spec := gpu.Pow(gpu.Max(gpu.Dot3(n, halfV), f32(0.0)), f32(120.0)) * f32(4.2)
+		col = gpu.Mix3(waterBase, reflSky, fresnel*f32(0.92))
+		col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.78), Z: f32(0.45)}, spec))
+
+		// Dynamic ocean reflection of the 3D glowing gate & plasma bolt!
+		gDist := gpu.Len3(gpu.Sub3(p, ringC))
+		col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(0.10), Y: f32(0.85), Z: f32(1.0)}, f32(18.0)/(f32(8.0)+gDist*gDist)))
+		if pulseOn > f32(0.05) {
+			pDist := gpu.Len3(gpu.Sub3(p, pulseC))
+			col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.45), Z: f32(0.95)}, (f32(42.0)*pulseOn)/(f32(4.0)+pDist*pDist)))
+		}
+		// Exponential atmospheric perspective
+		fog := f32(1.0) - gpu.Exp(-oceanDist*f32(0.0085))
+		col = gpu.Mix3(col, skyCol, gpu.Clamp(fog, f32(0.0), f32(0.95)))
+	} else if hitTerrain {
+		p := gpu.Add3(ro, gpu.Scale3(rd, dist))
+		e := f32(0.08) + dist*f32(0.003)
+		hL := terrainHeight(p.X-e, p.Z)
+		hR := terrainHeight(p.X+e, p.Z)
+		hD := terrainHeight(p.X, p.Z-e)
+		hU := terrainHeight(p.X, p.Z+e)
+		n := gpu.Norm3(gpu.Vec3{X: hL - hR, Y: f32(2.0) * e, Z: hD - hU})
+
+		// Physically-inspired altitude + slope material blending
+		rock := gpu.Vec3{X: f32(0.20), Y: f32(0.18), Z: f32(0.17)}
+		moss := gpu.Vec3{X: f32(0.10), Y: f32(0.22), Z: f32(0.11)}
+		sand := gpu.Vec3{X: f32(0.48), Y: f32(0.40), Z: f32(0.28)}
+		snow := gpu.Vec3{X: f32(0.86), Y: f32(0.90), Z: f32(0.96)}
+
+		albedo := gpu.Mix3(rock, moss, gpu.Smoothstep(f32(0.55), f32(0.82), n.Y))
+		albedo = gpu.Mix3(sand, albedo, gpu.Smoothstep(f32(0.3), f32(2.4), p.Y))
+		snowMask := gpu.Smoothstep(f32(8.5), f32(14.0), p.Y) * gpu.Smoothstep(f32(0.45), f32(0.75), n.Y)
+		albedo = gpu.Mix3(albedo, snow, snowMask)
+
+		diff := gpu.Max(gpu.Dot3(n, sunDir), f32(0.0))
+		ao := gpu.Clamp(f32(0.45)+f32(0.55)*n.Y, f32(0.2), f32(1.0))
+		sunLight := gpu.Scale3(gpu.Vec3{X: f32(1.65), Y: f32(1.05), Z: f32(0.68)}, diff)
+		skyAmb := gpu.Scale3(gpu.Vec3{X: f32(0.22), Y: f32(0.28), Z: f32(0.46)}, ao)
+		col = gpu.Mul3(albedo, gpu.Add3(sunLight, skyAmb))
+
+		// Dynamic light cast onto mountains from 3D gate & plasma bolt
+		gDist := gpu.Len3(gpu.Sub3(p, ringC))
+		col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(0.12), Y: f32(0.90), Z: f32(1.0)}, f32(16.0)/(f32(6.0)+gDist*gDist)))
+		if pulseOn > f32(0.05) {
+			pDist := gpu.Len3(gpu.Sub3(p, pulseC))
+			col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.40), Z: f32(0.95)}, (f32(38.0)*pulseOn)/(f32(3.0)+pDist*pDist)))
+		}
+
+		fog := f32(1.0) - gpu.Exp(-dist*f32(0.0095))
+		col = gpu.Mix3(col, skyCol, gpu.Clamp(fog, f32(0.0), f32(0.95)))
+	}
+
+	// Add volumetric bloom from 3D gate & plasma orb
+	col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(0.10), Y: f32(0.88), Z: f32(1.0)}, gpu.Min(gateGlow, f32(2.6))))
+	col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.35), Z: f32(0.92)}, gpu.Min(pulseGlow, f32(3.2))))
+	return col
+}
+
+// ---------------------------------------------------------------------------
+// WORLD 1: CYBER CITADEL (Infinite Domain-Repeated Neon 3D Megacity)
+
+func sdBox3(px f32, py f32, pz f32, bx f32, by f32, bz f32) f32 {
+	qx := gpu.Abs(px) - bx
+	qy := gpu.Abs(py) - by
+	qz := gpu.Abs(pz) - bz
+	ox := gpu.Max(qx, f32(0.0))
+	oy := gpu.Max(qy, f32(0.0))
+	oz := gpu.Max(qz, f32(0.0))
+	return gpu.Sqrt(ox*ox+oy*oy+oz*oz) + gpu.Min(gpu.Max(qx, gpu.Max(qy, qz)), f32(0.0))
+}
+
+func citySDF(p gpu.Vec3) f32 {
+	cell := f32(9.0)
+	ix := gpu.Floor((p.X + cell*f32(0.5)) / cell)
+	iz := gpu.Floor((p.Z + cell*f32(0.5)) / cell)
+	// Leave a dramatic central skyway canyon open around X = 0 for flying!
+	if gpu.Abs(ix) < f32(0.5) {
+		return p.Y + f32(1.0)
+	}
+	lx := p.X - ix*cell
+	lz := p.Z - iz*cell
+	hRnd := hash21(ix, iz)
+	bh := f32(8.0) + hRnd*hRnd*f32(32.0)
+	bw := f32(2.1) + hash21(iz+f32(7.0), ix)*f32(1.3)
+	dTower := sdBox3(lx, p.Y-bh*f32(0.5), lz, bw, bh*f32(0.5), bw)
+	// Cap tower roof spire
+	dSpire := sdBox3(lx, p.Y-bh-f32(2.0), lz, bw*f32(0.35), f32(2.5), bw*f32(0.35))
+	dBuild := gpu.Min(dTower, dSpire)
+	return gpu.Min(dBuild, p.Y)
+}
+
+func renderCyberCitadel(ro gpu.Vec3, rd gpu.Vec3, pc SolarisPush) gpu.Vec3 {
+	t := pc.CamPos.W
+	ringC := gpu.Vec3{X: pc.RingPos.X, Y: pc.RingPos.Y, Z: pc.RingPos.Z}
+	pulseC := gpu.Vec3{X: pc.PulsePos.X, Y: pc.PulsePos.Y, Z: pc.PulsePos.Z}
+	pulseOn := pc.PulsePos.W
+
+	// Deep cyberpunk night sky with purple-cyan horizon glow
+	elev := gpu.Clamp(rd.Y, f32(0.0), f32(1.0))
+	fogCol := gpu.Mix3(
+		gpu.Vec3{X: f32(0.18), Y: f32(0.04), Z: f32(0.28)},
+		gpu.Vec3{X: f32(0.015), Y: f32(0.02), Z: f32(0.065)},
+		gpu.Smoothstep(f32(0.0), f32(0.45), elev),
+	)
+	// Distant neon sky beams
+	beam := gpu.Pow(gpu.Abs(gpu.Sin(rd.X*f32(14.0)+t*f32(0.4))), f32(32.0)) * gpu.Smoothstep(f32(0.0), f32(0.3), elev)
+	fogCol = gpu.Add3(fogCol, gpu.Scale3(gpu.Vec3{X: f32(0.10), Y: f32(0.75), Z: f32(1.0)}, beam*f32(0.28)))
+
+	dist := f32(0.2)
+	hit := false
+	hitGate := false
+	neonGlow := f32(0.0)
+	pulseGlow := f32(0.0)
+
+	for step := u32(0); step < 72; step++ {
+		p := gpu.Add3(ro, gpu.Scale3(rd, dist))
+		dg := sdGate(p, ringC)
+		neonGlow += f32(0.020) / (f32(0.06) + dg*dg*f32(1.8))
+		if pulseOn > f32(0.05) {
+			dp := gpu.Len3(gpu.Sub3(p, pulseC)) - f32(0.55)
+			pulseGlow += (f32(0.05) * pulseOn) / (f32(0.04) + dp*dp*f32(2.0))
+		}
+		if dg < f32(0.06) {
+			hitGate = true
+			break
+		}
+		d := citySDF(p)
+		if d < f32(0.012)*dist {
+			hit = true
+			break
+		}
+		dist += gpu.Min(d*f32(0.85), dg*f32(0.85))
+		if dist > f32(150.0) {
+			break
+		}
+	}
+
+	col := fogCol
+	if hitGate {
+		col = gpu.Vec3{X: f32(0.45), Y: f32(2.6), Z: f32(3.2)}
+	} else if hit {
+		p := gpu.Add3(ro, gpu.Scale3(rd, dist))
+		e := f32(0.04)
+		n := gpu.Norm3(gpu.Vec3{
+			X: citySDF(gpu.Vec3{X: p.X + e, Y: p.Y, Z: p.Z}) - citySDF(gpu.Vec3{X: p.X - e, Y: p.Y, Z: p.Z}),
+			Y: citySDF(gpu.Vec3{X: p.X, Y: p.Y + e, Z: p.Z}) - citySDF(gpu.Vec3{X: p.X, Y: p.Y - e, Z: p.Z}),
+			Z: citySDF(gpu.Vec3{X: p.X, Y: p.Y, Z: p.Z + e}) - citySDF(gpu.Vec3{X: p.X, Y: p.Y, Z: p.Z - e}),
+		})
+
+		if p.Y < f32(0.12) {
+			// Wet reflective highway floor with neon lane lines & puddles
+			lane := gpu.Smoothstep(f32(0.92), f32(0.98), gpu.Cos(p.X*f32(1.4))) * gpu.Smoothstep(f32(0.0), f32(0.5), gpu.Sin(p.Z*f32(0.8)))
+			rip := noise2(p.X*f32(2.5), p.Z*f32(2.5)) * f32(0.35)
+			col = gpu.Vec3{X: f32(0.05) + rip*f32(0.18), Y: f32(0.04) + rip*f32(0.10), Z: f32(0.10) + rip*f32(0.28)}
+			col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(0.10), Y: f32(1.1), Z: f32(1.3)}, lane))
+		} else {
+			// Dark brushed metal skyscraper + glowing procedural window matrix + neon trim!
+			cell := f32(9.0)
+			ix := gpu.Floor((p.X + cell*f32(0.5)) / cell)
+			iz := gpu.Floor((p.Z + cell*f32(0.5)) / cell)
+			seed := hash21(ix, iz)
+			// Window grid
+			wx := gpu.Fract(p.X * f32(1.2))
+			wy := gpu.Fract(p.Y * f32(0.9))
+			wz := gpu.Fract(p.Z * f32(1.2))
+			wFace := wx
+			if gpu.Abs(n.X) > f32(0.5) {
+				wFace = wz
+			}
+			inWin := gpu.Smoothstep(f32(0.18), f32(0.25), wFace) * (f32(1.0) - gpu.Smoothstep(f32(0.75), f32(0.82), wFace)) *
+				gpu.Smoothstep(f32(0.20), f32(0.28), wy) * (f32(1.0) - gpu.Smoothstep(f32(0.70), f32(0.78), wy))
+			litRnd := hash21(gpu.Floor(p.Y*f32(0.9))+ix*f32(17.0), gpu.Floor((p.X+p.Z)*f32(1.2))+iz*f32(31.0))
+			winOn := gpu.Smoothstep(f32(0.52), f32(0.58), litRnd) * inWin * (f32(1.0) - gpu.Smoothstep(f32(0.5), f32(0.8), gpu.Abs(n.Y)))
+
+			var accent gpu.Vec3
+			if seed > f32(0.55) {
+				accent = gpu.Vec3{X: f32(0.08), Y: f32(1.45), Z: f32(1.90)} // electric cyan
+			} else if seed > f32(0.25) {
+				accent = gpu.Vec3{X: f32(1.90), Y: f32(0.18), Z: f32(1.10)} // hot magenta
+			} else {
+				accent = gpu.Vec3{X: f32(1.85), Y: f32(0.82), Z: f32(0.14)} // amber gold
+			}
+			baseMetal := gpu.Vec3{X: f32(0.03), Y: f32(0.035), Z: f32(0.065)}
+			rim := gpu.Pow(f32(1.0)-gpu.Max(gpu.Dot3(n, gpu.Scale3(rd, f32(-1.0))), f32(0.0)), f32(3.0))
+			col = gpu.Add3(baseMetal, gpu.Scale3(accent, winOn*f32(1.1)+rim*f32(0.45)))
+
+			// Glowing vertical neon edge stripe on corners
+			edgePulse := f32(0.6) + f32(0.4)*gpu.Sin(t*f32(3.0)+seed*f32(20.0))
+			if gpu.Abs(n.Y) > f32(0.8) {
+				col = gpu.Add3(col, gpu.Scale3(accent, f32(0.35)*edgePulse))
+			}
+		}
+
+		// Dynamic light from plasma pulse
+		if pulseOn > f32(0.05) {
+			pDist := gpu.Len3(gpu.Sub3(p, pulseC))
+			col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.35), Z: f32(0.95)}, (f32(55.0)*pulseOn)/(f32(3.0)+pDist*pDist)))
+		}
+		fog := f32(1.0) - gpu.Exp(-dist*f32(0.015))
+		col = gpu.Mix3(col, fogCol, gpu.Clamp(fog, f32(0.0), f32(0.96)))
+	}
+
+	col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(0.12), Y: f32(0.92), Z: f32(1.0)}, gpu.Min(neonGlow, f32(2.8))))
+	col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(1.0), Y: f32(0.30), Z: f32(0.95)}, gpu.Min(pulseGlow, f32(3.4))))
+	return col
+}
+
+// ---------------------------------------------------------------------------
+// WORLD 2: EVENT HORIZON (Interstellar Gargantua 3D Black Hole + Ray Bending!)
+
+func renderStarfield(rd gpu.Vec3) gpu.Vec3 {
+	// Spherical starfield + cosmic nebula band
+	u := gpu.Atan2(rd.Z, rd.X) * f32(18.0)
+	v := rd.Y * f32(28.0)
+	cellX := gpu.Floor(u)
+	cellY := gpu.Floor(v)
+	fx := gpu.Fract(u) - f32(0.5)
+	fy := gpu.Fract(v) - f32(0.5)
+	rnd := hash21(cellX, cellY)
+	star := f32(0.0)
+	if rnd > f32(0.92) {
+		d := gpu.Sqrt(fx*fx + fy*fy)
+		star = (f32(1.0) - gpu.Smoothstep(f32(0.02), f32(0.16), d)) * (rnd - f32(0.92)) * f32(18.0)
+	}
+	neb := fbm4(rd.X*f32(3.5)+rd.Z*f32(2.2), rd.Y*f32(4.0))
+	nebBand := gpu.Exp(-gpu.Abs(rd.Y+rd.X*f32(0.25))*f32(4.5)) * neb
+	col := gpu.Vec3{
+		X: f32(0.01) + nebBand*f32(0.28) + star*f32(0.95),
+		Y: f32(0.012) + nebBand*f32(0.14) + star*f32(0.97),
+		Z: f32(0.03) + nebBand*f32(0.52) + star*f32(1.05),
+	}
+	return col
+}
+
+func renderBlackHole(ro gpu.Vec3, rd gpu.Vec3, pc SolarisPush) gpu.Vec3 {
+	t := pc.CamPos.W
+	// Center the black hole at origin (0, 0, 0) while camera orbits smoothly around it
+	pos := ro
+	vel := rd
+	accCol := gpu.Vec3{X: f32(0.0), Y: f32(0.0), Z: f32(0.0)}
+	absorbed := false
+	photonGlow := f32(0.0)
+
+	for step := u32(0); step < 84; step++ {
+		r2 := gpu.Dot3(pos, pos)
+		r := gpu.Sqrt(r2)
+		// Event horizon Schwarzschild radius
+		if r < f32(1.55) {
+			absorbed = true
+			break
+		}
+		if r > f32(42.0) {
+			break
+		}
+
+		// Adaptive integration step (finer near photon sphere!)
+		dt := f32(0.07) + f32(0.038)*r
+		// General-relativistic null geodesic bending approximation: a = -1.9 * pos / r^5
+		bend := f32(-2.2) / (r2 * r2 + f32(0.05))
+		vel = gpu.Norm3(gpu.Add3(vel, gpu.Scale3(pos, bend*dt)))
+		prevY := pos.Y
+		pos = gpu.Add3(pos, gpu.Scale3(vel, dt))
+
+		// Photon sphere golden ring glow at r ~ 2.25
+		pr := gpu.Abs(r - f32(2.28))
+		photonGlow += f32(0.008) / (f32(0.03) + pr*pr*f32(6.0))
+
+		// Thin turbulent swirling accretion disk around equatorial plane (y = 0)
+		if (prevY*pos.Y <= f32(0.0) || gpu.Abs(pos.Y) < f32(0.28)) && r > f32(2.15) && r < f32(11.5) {
+			ang := gpu.Atan2(pos.Z, pos.X)
+			// Differential Keplerian rotation (inner disk spins much faster!)
+			spin := ang + t*(f32(2.6)/(f32(0.5)+r*f32(0.35))) + r*f32(0.95)
+			swirl := fbm4(gpu.Cos(spin)*f32(1.8)+r*f32(0.55), gpu.Sin(spin)*f32(1.8)+r*f32(0.55))
+			radial := gpu.Smoothstep(f32(2.15), f32(3.1), r) * (f32(1.0) - gpu.Smoothstep(f32(6.5), f32(11.5), r))
+			vert := f32(1.0) - gpu.Smoothstep(f32(0.02), f32(0.34), gpu.Abs(pos.Y))
+			// Relativistic Doppler beaming (left/approaching side hotter & brighter!)
+			tangent := gpu.Norm3(gpu.Vec3{X: -pos.Z, Y: f32(0.0), Z: pos.X})
+			doppler := f32(1.0) + f32(0.65)*gpu.Dot3(tangent, gpu.Scale3(vel, f32(-1.0)))
+
+			heat := gpu.Clamp((f32(1.0)-(r-f32(2.15))/f32(9.3))*f32(1.35)+swirl*f32(0.45), f32(0.0), f32(1.0))
+			diskCol := gpu.Mix3(
+				gpu.Vec3{X: f32(1.4), Y: f32(0.22), Z: f32(0.04)},
+				gpu.Vec3{X: f32(2.4), Y: f32(1.55), Z: f32(0.68)},
+				heat,
+			)
+			diskCol = gpu.Mix3(diskCol, gpu.Vec3{X: f32(2.2), Y: f32(2.4), Z: f32(3.2)}, gpu.Smoothstep(f32(0.75), f32(1.0), heat))
+			dens := radial * vert * (f32(0.35) + f32(0.95)*swirl) * doppler * f32(0.24)
+			accCol = gpu.Add3(accCol, gpu.Scale3(diskCol, dens))
+		}
+	}
+
+	bg := gpu.Vec3{X: f32(0.0), Y: f32(0.0), Z: f32(0.0)}
+	if !absorbed {
+		bg = renderStarfield(vel)
+	}
+	col := gpu.Add3(bg, accCol)
+	col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(1.4), Y: f32(0.95), Z: f32(0.45)}, gpu.Min(photonGlow, f32(2.2))))
+	// Plasma flash shockwave
+	if pc.Fx.Y > f32(0.02) {
+		col = gpu.Add3(col, gpu.Scale3(gpu.Vec3{X: f32(0.4), Y: f32(0.8), Z: f32(1.2)}, pc.Fx.Y*f32(0.55)))
+	}
+	return col
+}
+
+// ---------------------------------------------------------------------------
+// Main Full-Resolution Per-Pixel PBR Fragment Shader + Anti-Aliased Glass HUD
+
+shader(fragment) func SolarisFrag(in FullVertOut, pc SolarisPush) gpu.Vec4 {
+	// Normalized screen coordinates [-1..1] corrected for aspect ratio
+	aspect := pc.CamFwd.W
+	if aspect < f32(0.2) {
+		aspect = f32(1.6)
+	}
+	sx := (in.UV.X*f32(2.0) - f32(1.0)) * aspect
+	sy := f32(1.0) - in.UV.Y*f32(2.0)
+
+	ro := gpu.Vec3{X: pc.CamPos.X, Y: pc.CamPos.Y, Z: pc.CamPos.Z}
+	fwd := gpu.Vec3{X: pc.CamFwd.X, Y: pc.CamFwd.Y, Z: pc.CamFwd.Z}
+	right := gpu.Vec3{X: pc.CamRight.X, Y: pc.CamRight.Y, Z: pc.CamRight.Z}
+	up := gpu.Vec3{X: pc.CamUp.X, Y: pc.CamUp.Y, Z: pc.CamUp.Z}
+	fov := pc.CamUp.W
+	if fov < f32(0.3) {
+		fov = f32(1.35)
+	}
+
+	rd := gpu.Norm3(gpu.Add3(gpu.Add3(gpu.Scale3(fwd, fov), gpu.Scale3(right, sx)), gpu.Scale3(up, sy)))
+
+	sceneID := pc.RingPos.W
+	var hdr gpu.Vec3
+	if sceneID > f32(1.5) {
+		hdr = renderBlackHole(ro, rd, pc)
+	} else if sceneID > f32(0.5) {
+		hdr = renderCyberCitadel(ro, rd, pc)
+	} else {
+		hdr = renderArchipelago(ro, rd, pc)
+	}
+
+	// Gate-pass celebration pulse & afterburner radial energy
+	if pc.Fx.Z > f32(0.01) {
+		hdr = gpu.Add3(hdr, gpu.Scale3(gpu.Vec3{X: f32(0.15), Y: f32(0.85), Z: f32(1.1)}, pc.Fx.Z*f32(0.45)))
+	}
+	rScr := gpu.Sqrt(sx*sx + sy*sy)
+	if pc.Fx.X > f32(0.05) {
+		// Subtle hyper-speed radial bloom at screen edges during turbo boost
+		ang := gpu.Atan2(sy, sx)
+		streaks := gpu.Pow(gpu.Abs(gpu.Sin(ang*f32(28.0)+pc.CamPos.W*f32(12.0))), f32(12.0))
+		edge := gpu.Smoothstep(f32(0.65), f32(1.55), rScr) * pc.Fx.X * streaks
+		hdr = gpu.Add3(hdr, gpu.Scale3(gpu.Vec3{X: f32(0.35), Y: f32(0.88), Z: f32(1.3)}, edge*f32(0.75)))
+	}
+
+	// Cinematic vignette + ACES Filmic Tone Mapping
+	vig := f32(1.0) - f32(0.26)*rScr*rScr
+	hdr = gpu.Scale3(hdr, gpu.Clamp(vig, f32(0.45), f32(1.0)))
+	ldr := acesToneMap(hdr)
+
+	// Ultra-clean anti-aliased SDF glass HUD (0 pixelation!)
+	// 1. Subtle center flight reticle + roll-tilted artificial horizon ticks
+	dRet := gpu.Abs(rScr - f32(0.055))
+	retMask := (f32(1.0) - gpu.Smoothstep(f32(0.0015), f32(0.0045), dRet)) *
+		gpu.Smoothstep(f32(0.015), f32(0.030), gpu.Abs(sx))
+	// Horizon wings tilted by camera roll
+	roll := pc.CamRight.W
+	cr := gpu.Cos(roll)
+	sr := gpu.Sin(roll)
+	hx := sx*cr - sy*sr
+	hy := sx*sr + sy*cr
+	wing := (f32(1.0) - gpu.Smoothstep(f32(0.0015), f32(0.0040), gpu.Abs(hy))) *
+		gpu.Smoothstep(f32(0.08), f32(0.09), gpu.Abs(hx)) *
+		(f32(1.0) - gpu.Smoothstep(f32(0.16), f32(0.17), gpu.Abs(hx)))
+	// Bottom-center sleek rounded energy/boost arc bar
+	barY := gpu.Abs(sy + f32(0.86))
+	barFill := gpu.Clamp(pc.Fx.W, f32(0.0), f32(1.0)) * f32(0.46)
+	inBarBg := (f32(1.0) - gpu.Smoothstep(f32(0.007), f32(0.011), barY)) *
+		(f32(1.0) - gpu.Smoothstep(f32(0.455), f32(0.465), gpu.Abs(sx)))
+	inBarFg := (f32(1.0) - gpu.Smoothstep(f32(0.005), f32(0.009), barY)) *
+		(f32(1.0) - gpu.Smoothstep(f32(0.0), f32(0.008), gpu.Abs(sx)-barFill))
+	// Top-left 3 sleek world selector pills (1, 2, 3)
+	pillMask := f32(0.0)
+	pillActive := f32(0.0)
+	for pi := u32(0); pi < 3; pi++ {
+		px := f32(-aspect) + f32(0.14) + f32(pi)*f32(0.085)
+		py := f32(0.88)
+		dp := gpu.Sqrt((sx-px)*(sx-px) + (sy-py)*(sy-py))
+		pm := f32(1.0) - gpu.Smoothstep(f32(0.018), f32(0.024), dp)
+		pillMask = gpu.Max(pillMask, pm)
+		if gpu.Abs(sceneID-f32(pi)) < f32(0.4) {
+			pillActive = gpu.Max(pillActive, pm)
+		}
+	}
+
+	hudCol := gpu.Vec3{X: f32(0.28), Y: f32(0.95), Z: f32(1.0)}
+	ldr = gpu.Mix3(ldr, hudCol, gpu.Clamp((retMask+wing)*f32(0.55), f32(0.0), f32(0.7)))
+	ldr = gpu.Mix3(ldr, gpu.Vec3{X: f32(0.08), Y: f32(0.12), Z: f32(0.20)}, inBarBg*f32(0.55))
+	ldr = gpu.Mix3(ldr, hudCol, inBarFg*f32(0.85))
+	ldr = gpu.Mix3(ldr, gpu.Vec3{X: f32(0.25), Y: f32(0.32), Z: f32(0.45)}, pillMask*f32(0.55))
+	ldr = gpu.Mix3(ldr, gpu.Vec3{X: f32(0.35), Y: f32(0.98), Z: f32(1.0)}, pillActive*f32(0.92))
+
+	return gpu.Vec4{X: ldr.X, Y: ldr.Y, Z: ldr.Z, W: f32(1.0)}
+}
