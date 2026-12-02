@@ -127,32 +127,31 @@
 
 ---
 
-## Категория D — Модули, Workspaces и мулти-репо екосистема
+## Категория D — Модули, Локални Overrides, Декларативни Targets и Екосистема
 
-### D1. `replace` директива в `finc.mod` и `finc.work` (Workspace режим)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** В 12-репо стека (`tetris` -> `vulkan`, `window`, `avr`; `streams` -> `kafka` -> `protobuf`) при локална разработка не можеш да тестваш не-тагнати промени в зависимост без ръчно да копираш в `FINC_MOD_CACHE`.
-- **Предложение:**
-  - В `finc.mod`: `replace github.com/fincore-lang/vulkan => ../vulkan`
-  - Опционално `finc.work` в корена на workspace (`~/dev/fincore-lang/finc.work`): `use ( ./fincore ./avr ./vulkan ./window ./tetris ... )` — автоматично резолвва всички локални модули без да пипаш `finc.mod` / `finc.lock`!
+### D1. `finc.local` (`discover`/`override`), CLI `--override` и декларативни `target` записи в `finc.mod`
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - Вместо Go-стила `replace` в комитнатия `finc.mod` + отделно `go.work`:
+    - Некомитван `finc.local` (автоматично търсен нагоре по дървото) с `discover .` (авто-открива всички съседни `*/finc.mod` репота) и `override <mod> <dir>`, без да се пипа `finc.mod` / `finc.lock`.
+    - CLI флаг `--override <mod>=<dir>` (с най-висок приоритет) в `finc build`, `finc check`, `finc test`, `finc run`.
+  - Декларативни `target <name> <pkg> [flags...]` (и блок `target (...)`) в `finc.mod` с `finc build --list`, `finc build @<name>` и `finc build @all` (`compiler/sema/mod.fc`, `compiler/cmd/build/build.fc`, `compiler/main.fc`).
 
-### D2. `finc mod tidy` / `finc mod verify` / `finc get --offline`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** Ръчното поддържане на `finc.lock` и проверката на SHA-256 хешовете е досадно, а в sandbox/offline среди `finc get` няма ясен offline режим.
-- **Предложение:**
-  - `finc mod verify` — проверява всички SHA-256 суми в `finc.lock` спрямо кеша.
-  - `finc mod tidy` — почиства неизползвани зависимости и обновява `finc.lock`.
-  - Ясна грешка при липсващ модул в кеша (точният път и очакваната версия).
+### D2. `finc mod verify` / `finc mod tidy` / `finc get --offline` и подробни кеш-грешки
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `finc mod verify`: проверява всички отдалечени и транзитивни зависимости спрямо `finc.lock` (SHA-256) с точни пътища и diff при несъответствие (`compiler/cmd/get/get_cmd.fc`).
+  - `finc mod tidy [--offline]`: регенерира чист, дедупликиран `finc.lock` за активните зависимости.
+  - `finc get --offline`: проверява кеша и `finc.lock` без мрежови `git clone` заявки; подробна `E2001` диагностика с точния очакван път в `compiler/sema/resolve.fc`.
 
 ### D3. Инкрементално компилиране и кеш на обектни единици (`~/.cache/finc`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `L`
-- **Проблем:** При големи проекти (`compiler/` ~69k LOC) всеки `finc test` или `finc build` прекомпилира всички 24 пакета от нулата (макар и да е бързо ~1.5s, с разрастването ще стане 5–10s).
-- **Предложение:** Кеш по `(package source hash + dep hashes + target + defines)` на ниво MIR/обект, за да се прекомпилират само променените пакети.
+- **Статус:** `[ ] отложено за след G1/G2` | **Сложност:** `L`
+- **Проблем:** При големи проекти (`compiler/` ~70k LOC) всеки `finc test` или `finc build` прекомпилира всички 24 пакета от нулата (~1.5s днес). След премахването на `Globals` в `sema`/`codegen` (G1/G2) MIR кеширането по `(pkg hash + dep hashes + target + defines)` ще бъде значително по-чисто.
 
-### D4. Стандартизиране на `finc.mod` + `Makefile` шаблони през `finc init`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** Новите проекти нямат готов CI workflow и тестов скелет.
-- **Предложение:** `finc init --template=lib|cli|avr|rp2040|web` генерира `finc.mod`, базов `.fc`, `*_test.fc` и `.github/workflows/ci.yml`.
+### D4. Стандартизирани шаблони през `finc init --template=lib|cli|avr|rp2040|web`
+- **Статус:** `[x] завършено` | **Сложност:** `S`
+- **Реализация:**
+  - `finc init --template=lib|cli|avr|rp2040|web <module>` (`compiler/cmd/init/init_cmd.fc`) генерира `finc.mod` (с декларативни `target` записи), стартов `.fc`, `*_test.fc` и `.github/workflows/ci.yml` (запазвайки 100% обратна съвместимост на `finc init <module>` без `--template`).
 
 ---
 

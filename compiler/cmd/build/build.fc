@@ -553,6 +553,8 @@ type buildCliOpts struct {
 	Defines      [64][256]byte `flag:"define,D" usage:"override compile-time const (KEY=VAL)"`
 	DenyWarnings bool          `flag:"deny-warnings" usage:"treat compiler warnings as errors"`
 	MaxStack     u64           `flag:"max-stack" usage:"host per-function stack frame warning limit in bytes (0 disables)"`
+	List         bool          `flag:"list" usage:"list declarative targets from finc.mod"`
+	Overrides    [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
 }
 
 var buildMemAn analysis.MemAnalyzer
@@ -567,19 +569,222 @@ func buildMaxStackLimit() u64 {
 	return analysis.DefaultHostStackWarnLimit
 }
 
+func fillDefaultOutPath(outBuf []byte, target []byte, arch u8) usize {
+	outLen := DefaultOutName(outBuf, target)
+	if arch == types.TargetRP2040 {
+		outLen = pool.BufAppendStr(outBuf, outLen, ".uf2")
+	} else if arch == types.TargetAVR {
+		outLen = pool.BufAppendStr(outBuf, outLen, ".hex")
+	} else if arch == types.TargetSpirv {
+		outLen = pool.BufAppendStr(outBuf, outLen, ".spv")
+	} else if arch == types.TargetWGSL {
+		outLen = pool.BufAppendStr(outBuf, outLen, ".wgsl")
+	} else if arch == types.TargetWeb {
+		outLen = pool.BufAppendStr(outBuf, outLen, ".html")
+	} else if arch == types.TargetWasm32 {
+		outLen = pool.BufAppendStr(outBuf, outLen, ".wasm")
+	} else if arch == types.TargetWin64 {
+		outLen = pool.BufAppendStr(outBuf, outLen, ".exe")
+	}
+	return outLen
+}
+
+type savedModTarget struct {
+	nameBuf [64]byte
+	nameLen usize
+	pkgBuf  [256]byte
+	pkgLen  usize
+	argsBuf [512]byte
+	argsLen usize
+}
+
+var savedTargets [sema.MaxModTargets]savedModTarget
+
+func runModTarget(io Stdio, env Env, fs FS, mt const *savedModTarget, opts const *buildCliOpts, res const *flag.ParseResult) error with Div {
+	var archBuf [64]byte
+	archLen := usize(0)
+	var outBuf [512]byte
+	outLen := usize(0)
+	var emitBuf [512]byte
+	emitLen := usize(0)
+	denyWarn := opts.DenyWarnings
+	debugInfo := opts.Debug
+
+	// Base link libs and defines from CLI
+	sema.CliLinkCount = 0
+	for li := usize(0); li < res.FieldCount(7) && sema.CliLinkCount < sema.MaxModLinks; li++ {
+		lb := core.ByteArrayTrimNul(opts.LinkLibs[li][:])
+		for k := usize(0); k < len(lb) && k < 64; k++ {
+			sema.CliLinkBuf[sema.CliLinkCount][k] = lb[k]
+		}
+		sema.CliLinkLen[sema.CliLinkCount] = len(lb)
+		sema.CliLinkCount++
+	}
+	sema.ResetCliDefines()
+	for di := usize(0); di < res.FieldCount(8); di++ {
+		if !sema.AddCliDefine(core.ByteArrayTrimNul(opts.Defines[di][:])) {
+			_ = io.WriteStderr(strBytes("finc build: invalid --define (expected KEY=VAL)\n"))
+			return ErrIO
+		}
+	}
+
+	// Parse declarative target args
+	args := mt.argsBuf[:mt.argsLen]
+	pos := usize(0)
+	for step := usize(0); step < len(args)+1; step++ {
+		if pos >= len(args) {
+			break
+		}
+		ts, te, nextPos := sema.NextModToken(args, pos)
+		pos = nextPos
+		if ts >= te {
+			break
+		}
+		tok := args[ts:te]
+		if pool.SliceEq(tok, strBytes("--deny-warnings")) {
+			denyWarn = true
+			continue
+		}
+		if pool.SliceEq(tok, strBytes("-g")) {
+			debugInfo = true
+			continue
+		}
+		if pool.BytesStartsWith(tok, "--target=") {
+			v := tok[9:]
+			archLen = copy(archBuf[:], v)
+			continue
+		}
+		if pool.SliceEq(tok, strBytes("--target")) {
+			vs, ve, np2 := sema.NextModToken(args, pos)
+			pos = np2
+			archLen = copy(archBuf[:], args[vs:ve])
+			continue
+		}
+		if pool.BytesStartsWith(tok, "-o=") {
+			outLen = copy(outBuf[:], tok[3:])
+			continue
+		}
+		if pool.BytesStartsWith(tok, "--out=") {
+			outLen = copy(outBuf[:], tok[6:])
+			continue
+		}
+		if pool.SliceEq(tok, strBytes("-o")) || pool.SliceEq(tok, strBytes("--out")) {
+			vs, ve, np2 := sema.NextModToken(args, pos)
+			pos = np2
+			outLen = copy(outBuf[:], args[vs:ve])
+			continue
+		}
+		if pool.BytesStartsWith(tok, "--emit-asm=") {
+			emitLen = copy(emitBuf[:], tok[11:])
+			continue
+		}
+		if pool.BytesStartsWith(tok, "--define=") {
+			if !sema.AddCliDefine(tok[9:]) {
+				_ = io.WriteStderr(strBytes("finc build: invalid --define in finc.mod target\n"))
+				return ErrIO
+			}
+			continue
+		}
+		if pool.BytesStartsWith(tok, "-D") && len(tok) > 2 {
+			if !sema.AddCliDefine(tok[2:]) {
+				_ = io.WriteStderr(strBytes("finc build: invalid -D in finc.mod target\n"))
+				return ErrIO
+			}
+			continue
+		}
+		if pool.SliceEq(tok, strBytes("-D")) || pool.SliceEq(tok, strBytes("--define")) {
+			vs, ve, np2 := sema.NextModToken(args, pos)
+			pos = np2
+			if !sema.AddCliDefine(args[vs:ve]) {
+				_ = io.WriteStderr(strBytes("finc build: invalid --define in finc.mod target\n"))
+				return ErrIO
+			}
+			continue
+		}
+		if pool.BytesStartsWith(tok, "-l") && len(tok) > 2 && sema.CliLinkCount < sema.MaxModLinks {
+			lb := tok[2:]
+			for k := usize(0); k < len(lb) && k < 64; k++ {
+				sema.CliLinkBuf[sema.CliLinkCount][k] = lb[k]
+			}
+			sema.CliLinkLen[sema.CliLinkCount] = len(lb)
+			sema.CliLinkCount++
+			continue
+		}
+	}
+
+	// Explicit CLI --target / -o override target defaults when provided
+	cliArch := core.ByteArrayTrimNul(opts.Target[:])
+	if len(cliArch) > 0 {
+		archLen = copy(archBuf[:], cliArch)
+	}
+	cliOut := core.ByteArrayTrimNul(opts.Out[:])
+	if len(cliOut) > 0 {
+		outLen = copy(outBuf[:], cliOut)
+	}
+	cliEmit := core.ByteArrayTrimNul(opts.EmitAsm[:])
+	if len(cliEmit) > 0 {
+		emitLen = copy(emitBuf[:], cliEmit)
+	}
+
+	BuildDenyWarnings = denyWarn
+	codegen.EmitDebugInfo = debugInfo
+	if !cli.ApplyTargetArch(&store.T, archBuf[:archLen]) {
+		_ = io.WriteStderr(strBytes("finc build: unknown --target in finc.mod target\n"))
+		return ErrIO
+	}
+	pkg := mt.pkgBuf[:mt.pkgLen]
+	if outLen == 0 {
+		if len(pkg) == 1 && pkg[0] == '.' {
+			outLen = fillDefaultOutPath(outBuf[:], mt.nameBuf[:mt.nameLen], store.T.TargetArch)
+		} else {
+			outLen = fillDefaultOutPath(outBuf[:], pkg, store.T.TargetArch)
+		}
+	}
+	var hdr [512]byte
+	hn := formatTo(hdr[:], "finc build @%s: %s -> %s\n", mt.nameBuf[:mt.nameLen], pkg, outBuf[:outLen])
+	_ = io.WriteStdout(hdr[:hn])
+	return BuildNativeBinary(io, env, fs, pkg, outBuf[:outLen], emitBuf[:emitLen])
+}
+
 func CmdBuild(io Stdio, env Env, fs FS) error with Div {
 	opts := buildCliOpts{ComptimeFuel: 1_000_000, MaxStack: analysis.DefaultHostStackWarnLimit}
 	var res flag.ParseResult
 
 	if perr := flag.ParseEnv[buildCliOpts](env, 2, &opts, &res); perr != nil {
-		flag.WriteStructUsage[buildCliOpts](io, "finc build [flags] <file.fc | dir>", &opts)
+		flag.WriteStructUsage[buildCliOpts](io, "finc build [flags] <file.fc | dir | @target | @all>", &opts)
 		return ErrIO
 	}
-	if res.HelpWanted || res.NumPos == 0 {
-		flag.WriteStructUsage[buildCliOpts](io, "finc build [flags] <file.fc | dir>", &opts)
-		if res.HelpWanted {
+	if res.HelpWanted {
+		flag.WriteStructUsage[buildCliOpts](io, "finc build [flags] <file.fc | dir | @target | @all>", &opts)
+		return nil
+	}
+
+	sema.ResetCliModOverrides()
+	for oi := usize(0); oi < res.FieldCount(12); oi++ {
+		if !sema.AddCliModOverride(core.ByteArrayTrimNul(opts.Overrides[oi][:])) {
+			_ = io.WriteStderr(strBytes("finc build: invalid --override (expected MOD=DIR)\n"))
+			return ErrIO
+		}
+	}
+
+	if opts.List {
+		store.P.PoolInit()
+		sema.ModInitCache(env)
+		if !sema.LoadModManifest(fs, strBytes(".")) || sema.ModTargetCount == 0 {
+			_ = io.WriteStdout(strBytes("finc build: no targets defined in finc.mod\n"))
 			return nil
 		}
+		for i := u32(0); i < sema.ModTargetCount; i++ {
+			t := sema.ModTargets[i]
+			var lb [512]byte
+			ln := formatTo(lb[:], "%s\t%s\t%s\n", store.P.StrSlice(t.NameStr), store.P.StrSlice(t.PkgStr), store.P.StrSlice(t.ArgsStr))
+			_ = io.WriteStdout(lb[:ln])
+		}
+		return nil
+	}
+
+	if res.NumPos == 0 {
+		flag.WriteStructUsage[buildCliOpts](io, "finc build [flags] <file.fc | dir | @target | @all>", &opts)
 		return ErrIO
 	}
 
@@ -591,6 +796,51 @@ func CmdBuild(io Stdio, env Env, fs FS) error with Div {
 	if sema.ComptimeFuelBudget == 0 {
 		sema.ComptimeFuelBudget = 1_000_000
 	}
+
+	// Declarative target mode: `finc build @<name>` or `finc build @all`
+	pos0 := res.PosBytes(0)
+	if len(pos0) > 1 && pos0[0] == '@' {
+		store.P.PoolInit()
+		sema.ModInitCache(env)
+		if !sema.LoadModManifest(fs, strBytes(".")) {
+			_ = io.WriteStderr(strBytes("finc build: finc.mod not found for @target\n"))
+			return ErrIO
+		}
+		tname := pos0[1:]
+		nSaved := u32(0)
+		isAll := len(tname) == 3 && tname[0] == 'a' && tname[1] == 'l' && tname[2] == 'l'
+		if isAll {
+			if sema.ModTargetCount == 0 {
+				_ = io.WriteStderr(strBytes("finc build @all: no targets defined in finc.mod\n"))
+				return ErrIO
+			}
+			for i := u32(0); i < sema.ModTargetCount; i++ {
+				mt := sema.ModTargets[i]
+				savedTargets[nSaved].nameLen = copy(savedTargets[nSaved].nameBuf[:], store.P.StrSlice(mt.NameStr))
+				savedTargets[nSaved].pkgLen = copy(savedTargets[nSaved].pkgBuf[:], store.P.StrSlice(mt.PkgStr))
+				savedTargets[nSaved].argsLen = copy(savedTargets[nSaved].argsBuf[:], store.P.StrSlice(mt.ArgsStr))
+				nSaved++
+			}
+		} else {
+			idx, ok := sema.FindModTarget(tname)
+			if !ok {
+				var eb [256]byte
+				en := formatTo(eb[:], "finc build: unknown target '@%s' (run 'finc build --list' to see targets in finc.mod)\n", tname)
+				_ = io.WriteStderr(eb[:en])
+				return ErrIO
+			}
+			mt := sema.ModTargets[idx]
+			savedTargets[0].nameLen = copy(savedTargets[0].nameBuf[:], store.P.StrSlice(mt.NameStr))
+			savedTargets[0].pkgLen = copy(savedTargets[0].pkgBuf[:], store.P.StrSlice(mt.PkgStr))
+			savedTargets[0].argsLen = copy(savedTargets[0].argsBuf[:], store.P.StrSlice(mt.ArgsStr))
+			nSaved = 1
+		}
+		for i := u32(0); i < nSaved; i++ {
+			runModTarget(io, env, fs, &savedTargets[i], &opts, &res)?
+		}
+		return nil
+	}
+
 	sema.CliLinkCount = 0
 	for li := usize(0); li < res.FieldCount(7) && sema.CliLinkCount < sema.MaxModLinks; li++ {
 		lb := core.ByteArrayTrimNul(opts.LinkLibs[li][:])
@@ -626,7 +876,6 @@ func CmdBuild(io Stdio, env Env, fs FS) error with Div {
 	}
 
 	var targetBuf [512]byte
-	pos0 := res.PosBytes(0)
 	targetLen := usize(0)
 	for k := usize(0); k < len(pos0) && k < len(targetBuf); k++ {
 		targetBuf[k] = pos0[k]
@@ -641,22 +890,7 @@ func CmdBuild(io Stdio, env Env, fs FS) error with Div {
 		outLen++
 	}
 	if outLen == 0 {
-		outLen = DefaultOutName(outBuf[:], targetBuf[:targetLen])
-		if store.T.TargetArch == types.TargetRP2040 {
-			outLen = pool.BufAppendStr(outBuf[:], outLen, ".uf2")
-		} else if store.T.TargetArch == types.TargetAVR {
-			outLen = pool.BufAppendStr(outBuf[:], outLen, ".hex")
-		} else if store.T.TargetArch == types.TargetSpirv {
-			outLen = pool.BufAppendStr(outBuf[:], outLen, ".spv")
-		} else if store.T.TargetArch == types.TargetWGSL {
-			outLen = pool.BufAppendStr(outBuf[:], outLen, ".wgsl")
-		} else if store.T.TargetArch == types.TargetWeb {
-			outLen = pool.BufAppendStr(outBuf[:], outLen, ".html")
-		} else if store.T.TargetArch == types.TargetWasm32 {
-			outLen = pool.BufAppendStr(outBuf[:], outLen, ".wasm")
-		} else if store.T.TargetArch == types.TargetWin64 {
-			outLen = pool.BufAppendStr(outBuf[:], outLen, ".exe")
-		}
+		outLen = fillDefaultOutPath(outBuf[:], targetBuf[:targetLen], store.T.TargetArch)
 	}
 
 	var emitBuf [512]byte

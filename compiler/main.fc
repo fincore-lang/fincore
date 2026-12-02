@@ -2,6 +2,7 @@ package main
 
 import (
 	"finc/pool"
+	"finc/sema"
 	"finc/store"
 	"finc/version"
 	"finc/cmd/build"
@@ -23,11 +24,153 @@ import (
 // Written 100% in FinCore — compiles directly to static native machine code
 // with zero libc and zero GC.
 
+extern "_fc_rt_fs_list_entries" func rtMainListEntries(pathPtr u64, pathLen usize, dstPtr u64, dstCap usize) usize
+
+func mainListDirEntries(dir []byte, outBuf []byte) usize with Div {
+	if len(dir) == 0 || len(outBuf) == 0 {
+		return 0
+	}
+	var n usize = 0
+	unsafe {
+		n = rtMainListEntries(slicePtr(dir), len(dir), slicePtr(outBuf), len(outBuf))
+	}
+	return n
+}
+
+func mainJoin2(dst []byte, a []byte, b []byte) usize {
+	pos := usize(0)
+	if len(b) > 0 && b[0] == '/' {
+		return pool.BufAppend(dst, 0, b)
+	}
+	if len(a) > 0 {
+		pos = pool.BufAppend(dst, 0, a)
+	}
+	if len(b) > 0 {
+		s := b
+		if len(s) >= 2 && s[0] == '.' && s[1] == '/' {
+			s = s[2:]
+		}
+		if !(len(s) == 1 && s[0] == '.' && pos > 0) {
+			if pos > 0 && dst[pos-1] != '/' {
+				pos = pool.BufAppendByte(dst, pos, '/')
+			}
+			pos = pool.BufAppend(dst, pos, s)
+		}
+	}
+	return pos
+}
+
+func scanDiscoverDir(fs FS, baseDir []byte, relDir []byte) with Div {
+	var scanDir [512]byte
+	sl := mainJoin2(scanDir[:], baseDir, relDir)
+	if sl == 0 {
+		scanDir[0] = '.'
+		sl = 1
+	}
+	if !fs.IsDir(bytesToStr(scanDir[:sl])) {
+		return
+	}
+	en := mainListDirEntries(scanDir[:sl], sema.DiscoverEntriesBuf[:])
+	if en == 0 {
+		return
+	}
+	pos := usize(0)
+	var subDir [512]byte
+	var subMod [512]byte
+	var mName [128]byte
+	for step := usize(0); step < en+1; step++ {
+		if pos >= en {
+			break
+		}
+		le := en
+		for j := pos; j < en; j++ {
+			if sema.DiscoverEntriesBuf[j] == '\n' {
+				le = j
+				break
+			}
+		}
+		entry := sema.DiscoverEntriesBuf[pos:le]
+		pos = le + 1
+		if len(entry) == 0 || entry[0] == '.' {
+			continue
+		}
+		sdl := mainJoin2(subDir[:], scanDir[:sl], entry)
+		if sdl == 0 || !fs.IsDir(bytesToStr(subDir[:sdl])) {
+			continue
+		}
+		sml := mainJoin2(subMod[:], subDir[:sdl], strBytes("finc.mod"))
+		if fs.IsDir(bytesToStr(subMod[:sml])) {
+			continue
+		}
+		mn, err := fs.ReadFileInto(bytesToStr(subMod[:sml]), sema.DiscoverModBuf[:])
+		if err != nil {
+			continue
+		}
+		if nl, ok := sema.ExtractModNameFromBytes(sema.DiscoverModBuf[:mn], mName[:]); ok {
+			sema.AddDiscoveredMod(mName[:nl], subDir[:sdl])
+		}
+	}
+}
+
+func preloadLocalDiscover(fs FS) with Div {
+	sema.ResetDiscoveredMods()
+	var dirBuf [64]byte
+	var cand [128]byte
+	for depth := usize(0); depth < 7; depth++ {
+		dl := usize(0)
+		if depth == 1 {
+			dl = pool.BufAppendStr(dirBuf[:], 0, "..")
+		} else if depth > 1 {
+			dl = pool.BufAppendStr(dirBuf[:], 0, "..")
+			for k := usize(1); k < depth; k++ {
+				dl = pool.BufAppendStr(dirBuf[:], dl, "/..")
+			}
+		}
+		cl := mainJoin2(cand[:], dirBuf[:dl], strBytes("finc.local"))
+		if fs.IsDir(bytesToStr(cand[:cl])) {
+			continue
+		}
+		n, err := fs.ReadFileInto(bytesToStr(cand[:cl]), sema.LocalFileBuf[:])
+		if err != nil {
+			continue
+		}
+		pos := usize(0)
+		for step := usize(0); step < n+1; step++ {
+			if pos >= n {
+				break
+			}
+			le := n
+			for j := pos; j < n; j++ {
+				if sema.LocalFileBuf[j] == '\n' {
+					le = j
+					break
+				}
+			}
+			line := sema.TrimModLine(sema.LocalFileBuf[pos:le])
+			pos = le + 1
+			if len(line) == 0 {
+				continue
+			}
+			t0s, t0e, p1 := sema.NextModToken(line, 0)
+			if pool.SliceEq(line[t0s:t0e], strBytes("discover")) {
+				t1s, t1e, _ := sema.NextModToken(line, p1)
+				if t1e > t1s {
+					scanDiscoverDir(fs, dirBuf[:dl], line[t1s:t1e])
+				} else {
+					scanDiscoverDir(fs, dirBuf[:dl], strBytes("."))
+				}
+			}
+		}
+		return
+	}
+}
+
 func main(io Stdio, env Env, fs FS, ex Exec, clock Clock, net Net, sig Signals) error with Div {
 	_ = ex
+	preloadLocalDiscover(fs)
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStderr(strView("usage: finc <init|get|parse|check|graph|studio|mem|build|run|test|watch|fmt|lsp|version> [args...]\n"))
+		_ = io.WriteStderr(strView("usage: finc <init|get|mod|parse|check|graph|studio|mem|build|run|test|watch|fmt|lsp|version> [args...]\n"))
 		return ErrIO
 	}
 	cmd := strBytes(env.Arg(1))
@@ -37,10 +180,13 @@ func main(io Stdio, env Env, fs FS, ex Exec, clock Clock, net Net, sig Signals) 
 		return io.WriteStdout(vb[:vn])
 	}
 	if pool.SliceEq(cmd, strBytes("init")) {
-		return init.CmdInit(io, env, fs)
+		return init.CmdInit(io, env, fs, ex)
 	}
 	if pool.SliceEq(cmd, strBytes("get")) {
 		return get.CmdGet(io, env, fs, ex)
+	}
+	if pool.SliceEq(cmd, strBytes("mod")) {
+		return get.CmdMod(io, env, fs, ex)
 	}
 	if pool.SliceEq(cmd, strBytes("lsp")) {
 		return lsp.CmdLsp(io, env, fs)
@@ -75,7 +221,7 @@ func main(io Stdio, env Env, fs FS, ex Exec, clock Clock, net Net, sig Signals) 
 	if pool.SliceEq(cmd, strBytes("fmt")) {
 		return fmt.CmdFmt(io, env, fs)
 	}
-	_ = io.WriteStderr(strView("usage: finc <init|get|parse|check|graph|studio|mem|build|run|test|watch|fmt|lsp|version> [args...]\n"))
+	_ = io.WriteStderr(strView("usage: finc <init|get|mod|parse|check|graph|studio|mem|build|run|test|watch|fmt|lsp|version> [args...]\n"))
 	return ErrIO
 }
 

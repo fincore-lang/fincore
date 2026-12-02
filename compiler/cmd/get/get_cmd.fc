@@ -257,14 +257,25 @@ func upsertModRequire(fs FS, modPath []byte, ver []byte) error {
 	return fs.WriteFile("finc.mod", sema.ModOutBuf[:outPos])
 }
 
-// cmdGet implements `finc get [<module>[@<version>] ...]`
+// cmdGet implements `finc get [--offline] [<module>[@<version>] ...]`
 func CmdGet(io Stdio, env Env, fs FS, ex Exec) error with Div {
 	store.P.PoolInit()
 	sema.ModInit()
 	sema.ModInitCache(env)
 
 	argc := env.ArgsCount()
-	if argc == 2 {
+	offline := false
+	specCount := usize(0)
+	for i := usize(2); i < argc; i++ {
+		a := strBytes(env.Arg(i))
+		if pool.SliceEq(a, strBytes("--offline")) {
+			offline = true
+		} else {
+			specCount++
+		}
+	}
+
+	if specCount == 0 {
 		// Sync all remote `require`s from `./finc.mod` (including transitive deps)
 		n, err := fs.ReadFileInto("finc.mod", sema.ModFileBuf[:])
 		if err != nil {
@@ -279,6 +290,9 @@ func CmdGet(io Stdio, env Env, fs FS, ex Exec) error with Div {
 		}
 		for i := usize(2); i < argc; i++ {
 			spec := strBytes(env.Arg(i))
+			if pool.SliceEq(spec, strBytes("--offline")) {
+				continue
+			}
 			atIdx := usize(0)
 			hasAt := false
 			for j := usize(0); j < len(spec); j++ {
@@ -297,7 +311,19 @@ func CmdGet(io Stdio, env Env, fs FS, ex Exec) error with Div {
 				mp = spec
 				ver = strBytes("main")
 			}
-			fetchRemoteModule(io, env, fs, ex, mp, ver)?
+			if offline {
+				var empty [0]byte
+				var dest [512]byte
+				destLen := sema.BuildRemoteModDir(dest[:], mp, ver, empty[:])
+				if !fs.IsDir(bytesToStr(dest[:destLen])) {
+					var em [512]byte
+					emn := formatTo(em[:], "finc get --offline: missing cached module %s@%s (expected at %s)\n", mp, ver, dest[:destLen])
+					_ = io.WriteStderr(em[:emn])
+					return ErrIO
+				}
+			} else {
+				fetchRemoteModule(io, env, fs, ex, mp, ver)?
+			}
 			upsertModRequire(fs, mp, ver)?
 			// Update or add entry in modDeps so transitive deps get scanned too
 			mpID := store.P.InternBytes(mp)
@@ -318,7 +344,7 @@ func CmdGet(io Stdio, env Env, fs FS, ex Exec) error with Div {
 		}
 	}
 
-	// Download any uncached remote deps (including transitive deps discovered in dep finc.mod)
+	// Download (or verify offline) any uncached remote deps (including transitive deps discovered in dep finc.mod)
 	var depDir [512]byte
 	var cand [512]byte
 	for i := u32(0); i < sema.MaxModDeps; i++ {
@@ -332,7 +358,17 @@ func CmdGet(io Stdio, env Env, fs FS, ex Exec) error with Div {
 		mp := store.P.StrSlice(dep.PrefixStr)
 		ver := store.P.StrSlice(dep.DirStr)
 		dl := sema.ResolveDepRootDir(depDir[:], dep)
-		if argc == 2 || !fs.IsDir(bytesToStr(depDir[:dl])) {
+		if offline {
+			if dl == 0 || !fs.IsDir(bytesToStr(depDir[:dl])) {
+				var em [512]byte
+				emn := formatTo(em[:], "finc get --offline: missing cached module %s@%s (expected at %s)\n", mp, ver, depDir[:dl])
+				_ = io.WriteStderr(em[:emn])
+				return ErrIO
+			}
+			var msg [512]byte
+			mn := formatTo(msg[:], "finc get --offline: cached %s@%s\n", mp, ver)
+			_ = io.WriteStdout(msg[:mn])
+		} else if specCount == 0 || !fs.IsDir(bytesToStr(depDir[:dl])) {
 			fetchRemoteModule(io, env, fs, ex, mp, ver)?
 		}
 		if dl > 0 {
@@ -371,4 +407,174 @@ func CmdGet(io Stdio, env Env, fs FS, ex Exec) error with Div {
 		}
 	}
 	return nil
+}
+
+// CmdMod implements `finc mod verify` and `finc mod tidy [--offline]`.
+func CmdMod(io Stdio, env Env, fs FS, ex Exec) error with Div {
+	argc := env.ArgsCount()
+	if argc < 3 {
+		_ = io.WriteStderr(strBytes("usage: finc mod <verify|tidy> [--offline]\n"))
+		return ErrIO
+	}
+	sub := strBytes(env.Arg(2))
+	isVerify := pool.SliceEq(sub, strBytes("verify"))
+	isTidy := pool.SliceEq(sub, strBytes("tidy"))
+	if !isVerify && !isTidy {
+		_ = io.WriteStderr(strBytes("usage: finc mod <verify|tidy> [--offline]\n"))
+		return ErrIO
+	}
+	offline := false
+	for i := usize(3); i < argc; i++ {
+		if pool.SliceEq(strBytes(env.Arg(i)), strBytes("--offline")) {
+			offline = true
+		}
+	}
+
+	store.P.PoolInit()
+	sema.ModInit()
+	sema.ModInitCache(env)
+
+	n, err := fs.ReadFileInto("finc.mod", sema.ModFileBuf[:])
+	if err != nil {
+		_ = io.WriteStderr(strBytes("finc mod: finc.mod not found in current directory\n"))
+		return ErrIO
+	}
+	sema.ParseModFile(sema.ModFileBuf[:n])
+
+	if isVerify {
+		hasLock := false
+		lockLen := usize(0)
+		if ln, lerr := fs.ReadFileInto("finc.lock", sema.LockFileBuf[:]); lerr == nil {
+			hasLock = true
+			lockLen = ln
+		}
+		var depDir [512]byte
+		var cand [512]byte
+		var wantHash [96]byte
+		var gotHash [96]byte
+		verified := u32(0)
+		failed := u32(0)
+		for i := u32(0); i < sema.MaxModDeps; i++ {
+			if i >= sema.ModDepCount {
+				break
+			}
+			dep := sema.ModDeps[i]
+			if !dep.IsRemote || sema.HasModDepPrefix(dep.PrefixStr, true) {
+				continue
+			}
+			mp := store.P.StrSlice(dep.PrefixStr)
+			ver := store.P.StrSlice(dep.DirStr)
+			dl := sema.ResolveDepRootDir(depDir[:], dep)
+			if dl == 0 || !fs.IsDir(bytesToStr(depDir[:dl])) {
+				var em [512]byte
+				emn := formatTo(em[:], "finc mod verify: missing cached module %s@%s (expected at %s; run 'finc get')\n", mp, ver, depDir[:dl])
+				_ = io.WriteStderr(em[:emn])
+				failed++
+				continue
+			}
+			gl, gok := sema.HashModuleDir(fs, depDir[:dl], gotHash[:])
+			if !gok {
+				var em [256]byte
+				emn := formatTo(em[:], "finc mod verify: failed to hash %s@%s\n", mp, ver)
+				_ = io.WriteStderr(em[:emn])
+				failed++
+				continue
+			}
+			if !hasLock {
+				var em [256]byte
+				emn := formatTo(em[:], "finc mod verify: finc.lock missing entry for %s@%s (run 'finc mod tidy')\n", mp, ver)
+				_ = io.WriteStderr(em[:emn])
+				failed++
+			} else if wl, wok := sema.LookupLockHash(sema.LockFileBuf[:lockLen], mp, ver, wantHash[:]); !wok {
+				var em [256]byte
+				emn := formatTo(em[:], "finc mod verify: finc.lock missing entry for %s@%s (run 'finc mod tidy')\n", mp, ver)
+				_ = io.WriteStderr(em[:emn])
+				failed++
+			} else if !pool.SliceEq(wantHash[:wl], gotHash[:gl]) {
+				var em [384]byte
+				emn := formatTo(em[:], "finc mod verify: checksum mismatch for %s@%s\n  want: %s\n  got:  %s\n", mp, ver, wantHash[:wl], gotHash[:gl])
+				_ = io.WriteStderr(em[:emn])
+				failed++
+			} else {
+				verified++
+			}
+			// Scan transitive deps from dep's finc.mod
+			cl := pool.BufAppend(cand[:], 0, depDir[:dl])
+			if cl > 0 && cand[cl-1] != '/' {
+				cl = pool.BufAppendByte(cand[:], cl, '/')
+			}
+			cl = pool.BufAppendStr(cand[:], cl, "finc.mod")
+			if !fs.IsDir(bytesToStr(cand[:cl])) {
+				if dn, derr := fs.ReadFileInto(bytesToStr(cand[:cl]), sema.DepModFileBuf[:]); derr == nil {
+					sema.ParseDepModFile(sema.DepModFileBuf[:dn])
+				}
+			}
+		}
+		if failed > 0 {
+			return ErrIO
+		}
+		var okMsg [160]byte
+		on := formatTo(okMsg[:], "finc mod verify: all %d modules verified (SHA-256 ok)\n", verified)
+		return io.WriteStdout(okMsg[:on])
+	}
+
+	// `finc mod tidy`: rebuild a clean deduplicated finc.lock for all active remote deps.
+	outPos := pool.BufAppendStr(sema.ModOutBuf[:], 0, "# FinCore module lockfile (SHA-256) — generated by finc mod tidy\n")
+	var depDir [512]byte
+	var cand [512]byte
+	var gotHash [96]byte
+	written := u32(0)
+	for i := u32(0); i < sema.MaxModDeps; i++ {
+		if i >= sema.ModDepCount {
+			break
+		}
+		dep := sema.ModDeps[i]
+		if !dep.IsRemote || sema.HasModDepPrefix(dep.PrefixStr, true) {
+			continue
+		}
+		mp := store.P.StrSlice(dep.PrefixStr)
+		ver := store.P.StrSlice(dep.DirStr)
+		dl := sema.ResolveDepRootDir(depDir[:], dep)
+		if dl == 0 || !fs.IsDir(bytesToStr(depDir[:dl])) {
+			if offline {
+				var em [512]byte
+				emn := formatTo(em[:], "finc mod tidy --offline: missing cached module %s@%s (expected at %s)\n", mp, ver, depDir[:dl])
+				_ = io.WriteStderr(em[:emn])
+				return ErrIO
+			}
+			fetchRemoteModule(io, env, fs, ex, mp, ver)?
+		}
+		gl, gok := sema.HashModuleDir(fs, depDir[:dl], gotHash[:])
+		if !gok {
+			var em [256]byte
+			emn := formatTo(em[:], "finc mod tidy: failed to hash %s@%s\n", mp, ver)
+			_ = io.WriteStderr(em[:emn])
+			return ErrIO
+		}
+		outPos = pool.BufAppend(sema.ModOutBuf[:], outPos, mp)
+		outPos = pool.BufAppendByte(sema.ModOutBuf[:], outPos, ' ')
+		outPos = pool.BufAppend(sema.ModOutBuf[:], outPos, ver)
+		outPos = pool.BufAppendByte(sema.ModOutBuf[:], outPos, ' ')
+		outPos = pool.BufAppend(sema.ModOutBuf[:], outPos, gotHash[:gl])
+		outPos = pool.BufAppendByte(sema.ModOutBuf[:], outPos, '\n')
+		written++
+
+		cl := pool.BufAppend(cand[:], 0, depDir[:dl])
+		if cl > 0 && cand[cl-1] != '/' {
+			cl = pool.BufAppendByte(cand[:], cl, '/')
+		}
+		cl = pool.BufAppendStr(cand[:], cl, "finc.mod")
+		if !fs.IsDir(bytesToStr(cand[:cl])) {
+			if dn, derr := fs.ReadFileInto(bytesToStr(cand[:cl]), sema.DepModFileBuf[:]); derr == nil {
+				sema.ParseDepModFile(sema.DepModFileBuf[:dn])
+			}
+		}
+	}
+	if written == 0 {
+		return io.WriteStdout(strBytes("finc mod tidy: no remote dependencies\n"))
+	}
+	fs.WriteFile("finc.lock", sema.ModOutBuf[:outPos])?
+	var msg [160]byte
+	mn := formatTo(msg[:], "finc mod tidy: updated finc.lock (%d modules)\n", written)
+	return io.WriteStdout(msg[:mn])
 }

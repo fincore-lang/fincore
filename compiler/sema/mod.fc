@@ -15,14 +15,48 @@ import (
 const (
 	MaxModDeps     = 64
 	MaxModLinks    = 32
+	MaxModTargets  = 32
 	MaxModFileSize = 32 * 1024
 )
 
+var DiscoveredModPrefix [MaxModDeps][128]byte
+var DiscoveredModPrefixLen [MaxModDeps]usize
+var DiscoveredModDir [MaxModDeps][256]byte
+var DiscoveredModDirLen [MaxModDeps]usize
+var DiscoveredModCount u32
+
+func ResetDiscoveredMods() {
+	DiscoveredModCount = 0
+}
+
+func AddDiscoveredMod(prefix const []byte, dir const []byte) {
+	if DiscoveredModCount >= MaxModDeps || len(prefix) == 0 || len(dir) == 0 || len(prefix) >= 128 || len(dir) >= 256 {
+		return
+	}
+	idx := DiscoveredModCount
+	for i := usize(0); i < len(prefix); i++ {
+		DiscoveredModPrefix[idx][i] = prefix[i]
+	}
+	DiscoveredModPrefixLen[idx] = len(prefix)
+	for i := usize(0); i < len(dir); i++ {
+		DiscoveredModDir[idx][i] = dir[i]
+	}
+	DiscoveredModDirLen[idx] = len(dir)
+	DiscoveredModCount++
+}
+
 type ModDep struct {
-	PrefixStr u32 // import prefix, e.g. "shared" or "github.com/fincore-lang/vulkan"
-	DirStr    u32 // local directory path OR remote version/ref (e.g. "v0.1.0", "main")
-	IsReplace bool
-	IsRemote  bool
+	PrefixStr   u32 // import prefix, e.g. "shared" or "github.com/fincore-lang/vulkan"
+	DirStr      u32 // local directory path OR remote version/ref (e.g. "v0.1.0", "main")
+	IsReplace   bool
+	IsRemote    bool
+	PreResolved bool // true when DirStr is already resolved (finc.local / --override)
+}
+
+type ModTarget struct {
+	NameStr u32 // target alias, e.g. "web", "avr-bot"
+	PkgStr  u32 // package dir or file, e.g. ".", "./avr_bot"
+	ArgsStr u32 // extra build flags, e.g. "--target=web -o dist/app.html"
 }
 
 var modLoaded bool
@@ -35,13 +69,25 @@ var modCacheLen usize
 var modLastResolveRemote bool
 var ModDeps [MaxModDeps]ModDep
 var ModDepCount u32
+var ModTargets [MaxModTargets]ModTarget
+var ModTargetCount u32
 var ModLinks [MaxModLinks]u32
 var ModLinkCount u32
 var CliLinkBuf [MaxModLinks][64]byte
 var CliLinkLen [MaxModLinks]usize
 var CliLinkCount u32
+var CliModOverridePrefix [MaxModDeps][128]byte
+var CliModOverridePrefixLen [MaxModDeps]usize
+var CliModOverrideDir [MaxModDeps][256]byte
+var CliModOverrideDirLen [MaxModDeps]usize
+var CliModOverrideCount u32
 var ModFileBuf [MaxModFileSize]byte
 var DepModFileBuf [MaxModFileSize]byte
+var LocalFileBuf [MaxModFileSize]byte
+var DiscoverEntriesBuf [16384]byte
+var DiscoverModBuf [4096]byte
+var ModLocalPathBuf [512]byte
+var ModLocalPathLen usize
 var ModOutBuf [MaxModFileSize]byte
 var LockFileBuf [MaxModFileSize]byte
 var lockHashBuf [262144]byte
@@ -54,11 +100,126 @@ func ModInit() {
 	modNameStr = 0
 	ModFincVerStr = 0
 	modRootLen = 0
+	ModLocalPathLen = 0
 	modLastResolveRemote = false
 	ModDepCount = 0
+	ModTargetCount = 0
 	ModLinkCount = 0
 	modLockErr = false
 	modLockErrLen = 0
+}
+
+func ResetCliModOverrides() {
+	CliModOverrideCount = 0
+}
+
+// AddCliModOverride parses "<module>=<local-dir>" from `--override`.
+func AddCliModOverride(spec const []byte) bool {
+	if CliModOverrideCount >= MaxModDeps {
+		return false
+	}
+	eq := usize(0)
+	found := false
+	for i := usize(0); i < len(spec); i++ {
+		if spec[i] == '=' {
+			eq = i
+			found = true
+			break
+		}
+	}
+	if !found || eq == 0 || eq+1 >= len(spec) {
+		return false
+	}
+	pref := spec[:eq]
+	dir := spec[eq+1:]
+	if len(pref) >= 128 || len(dir) >= 256 {
+		return false
+	}
+	idx := CliModOverrideCount
+	for i := usize(0); i < len(pref); i++ {
+		CliModOverridePrefix[idx][i] = pref[i]
+	}
+	CliModOverridePrefixLen[idx] = len(pref)
+	for i := usize(0); i < len(dir); i++ {
+		CliModOverrideDir[idx][i] = dir[i]
+	}
+	CliModOverrideDirLen[idx] = len(dir)
+	CliModOverrideCount++
+	return true
+}
+
+func FindModTarget(name const []byte) (u32, bool) {
+	if len(name) == 0 {
+		return 0, false
+	}
+	tc := ModTargetCount
+	for i := u32(0); i < tc; i++ {
+		ts := store.P.StrSlice(ModTargets[i].NameStr)
+		if len(ts) == len(name) {
+			eq := true
+			for k := usize(0); k < len(ts); k++ {
+				if ts[k] != name[k] {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func addModTarget(name []byte, pkg []byte, args []byte) {
+	if ModTargetCount >= MaxModTargets || len(name) == 0 || len(pkg) == 0 {
+		return
+	}
+	nid := store.P.InternBytes(name)
+	tc := ModTargetCount
+	for i := u32(0); i < tc; i++ {
+		if ModTargets[i].NameStr == nid {
+			ModTargets[i].PkgStr = store.P.InternBytes(pkg)
+			ModTargets[i].ArgsStr = store.P.InternBytes(args)
+			return
+		}
+	}
+	ModTargets[ModTargetCount] = ModTarget{
+		NameStr: nid,
+		PkgStr:  store.P.InternBytes(pkg),
+		ArgsStr: store.P.InternBytes(args),
+	}
+	ModTargetCount++
+}
+
+func AddLocalOverride(prefix []byte, resolvedDir []byte, overwrite bool) {
+	if len(prefix) == 0 || len(resolvedDir) == 0 {
+		return
+	}
+	pid := store.P.InternBytes(prefix)
+	did := store.P.InternBytes(resolvedDir)
+	dc := ModDepCount
+	for i := u32(0); i < dc; i++ {
+		if ModDeps[i].PrefixStr == pid && ModDeps[i].IsReplace {
+			if overwrite {
+				ModDeps[i].DirStr = did
+				ModDeps[i].IsRemote = false
+				ModDeps[i].PreResolved = true
+			}
+			return
+		}
+	}
+	if ModDepCount >= MaxModDeps {
+		return
+	}
+	ModDeps[ModDepCount] = ModDep{
+		PrefixStr:   pid,
+		DirStr:      did,
+		IsReplace:   true,
+		IsRemote:    false,
+		PreResolved: true,
+	}
+	ModDepCount++
 }
 
 func ModInitCache(env Env) {
@@ -239,6 +400,7 @@ func SemverGreater(aMaj u32, aMin u32, aPat u32, bMaj u32, bMin u32, bPat u32) b
 func parseModFileInner(data []byte, isRoot bool) {
 	inRequire := false
 	inReplace := false
+	inTarget := false
 	pos := usize(0)
 	n := len(data)
 	for step := usize(0); step < n+1; step++ {
@@ -260,6 +422,7 @@ func parseModFileInner(data []byte, isRoot bool) {
 		if len(line) == 1 && line[0] == ')' {
 			inRequire = false
 			inReplace = false
+			inTarget = false
 			continue
 		}
 		t0s, t0e, p1 := NextModToken(line, 0)
@@ -287,6 +450,13 @@ func parseModFileInner(data []byte, isRoot bool) {
 			}
 			continue
 		}
+		if inTarget {
+			if isRoot && len(tok0) > 0 && len(tok1) > 0 {
+				rest := TrimModLine(line[t1e:])
+				addModTarget(tok0, tok1, rest)
+			}
+			continue
+		}
 
 		if pool.SliceEq(tok0, strBytes("module")) {
 			if isRoot && len(tok1) > 0 {
@@ -310,6 +480,13 @@ func parseModFileInner(data []byte, isRoot bool) {
 		} else if pool.SliceEq(tok0, strBytes("link")) {
 			if len(tok1) > 0 {
 				addModLink(tok1)
+			}
+		} else if pool.SliceEq(tok0, strBytes("target")) {
+			if len(tok1) == 1 && tok1[0] == '(' {
+				inTarget = true
+			} else if isRoot && len(tok1) > 0 && len(tok2) > 0 {
+				rest := TrimModLine(line[t2e:])
+				addModTarget(tok1, tok2, rest)
 			}
 		} else if pool.SliceEq(tok0, strBytes("require")) {
 			if len(tok1) == 1 && tok1[0] == '(' {
@@ -362,6 +539,9 @@ func ResolveDepRootDir(dst []byte, dep ModDep) usize {
 	var empty [0]byte
 	if dep.IsRemote {
 		return BuildRemoteModDir(dst, store.P.StrSlice(dep.PrefixStr), store.P.StrSlice(dep.DirStr), empty[:])
+	}
+	if dep.PreResolved {
+		return joinModPath(dst, empty[:], store.P.StrSlice(dep.DirStr), empty[:])
 	}
 	return joinModPath(dst, modRootBuf[:modRootLen], store.P.StrSlice(dep.DirStr), empty[:])
 }
@@ -619,7 +799,202 @@ func ParentDirLen(p []byte, curLen usize) usize {
 	return lastSlash
 }
 
-// loadModuleForTarget walks upward from target's directory looking for `finc.mod`.
+func ExtractModNameFromBytes(data []byte, dst []byte) (usize, bool) {
+	pos := usize(0)
+	n := len(data)
+	for step := usize(0); step < n+1; step++ {
+		if pos >= n {
+			break
+		}
+		lineEnd := n
+		for j := pos; j < n; j++ {
+			if data[j] == '\n' {
+				lineEnd = j
+				break
+			}
+		}
+		line := TrimModLine(data[pos:lineEnd])
+		pos = lineEnd + 1
+		if len(line) == 0 {
+			continue
+		}
+		t0s, t0e, p1 := NextModToken(line, 0)
+		tok0 := line[t0s:t0e]
+		if pool.SliceEq(tok0, strBytes("module")) {
+			t1s, t1e, _ := NextModToken(line, p1)
+			tok1 := line[t1s:t1e]
+			if len(tok1) > 0 && len(tok1) <= len(dst) {
+				return copy(dst, tok1), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func applyDiscoveredMods() {
+	dc := DiscoveredModCount
+	for i := u32(0); i < dc; i++ {
+		pref := DiscoveredModPrefix[i][:DiscoveredModPrefixLen[i]]
+		dir := DiscoveredModDir[i][:DiscoveredModDirLen[i]]
+		if modNameStr != 0 && pool.SliceEq(pref, store.P.StrSlice(modNameStr)) {
+			continue
+		}
+		AddLocalOverride(pref, dir, false)
+	}
+}
+
+// ParseLocalFile parses a `finc.local` dev override file (`override <mod> <dir>` and `discover <dir>`).
+func ParseLocalFile(data []byte, baseDir []byte) {
+	var empty [0]byte
+	var resolved [512]byte
+	inOverride := false
+	pos := usize(0)
+	n := len(data)
+	for step := usize(0); step < n+1; step++ {
+		if pos >= n {
+			break
+		}
+		lineEnd := n
+		for j := pos; j < n; j++ {
+			if data[j] == '\n' {
+				lineEnd = j
+				break
+			}
+		}
+		line := TrimModLine(data[pos:lineEnd])
+		pos = lineEnd + 1
+		if len(line) == 0 {
+			continue
+		}
+		if len(line) == 1 && line[0] == ')' {
+			inOverride = false
+			continue
+		}
+		t0s, t0e, p1 := NextModToken(line, 0)
+		tok0 := line[t0s:t0e]
+		t1s, t1e, p2 := NextModToken(line, p1)
+		tok1 := line[t1s:t1e]
+		t2s, t2e, _ := NextModToken(line, p2)
+		tok2 := line[t2s:t2e]
+
+		if inOverride {
+			if len(tok0) > 0 {
+				var targetDir []byte
+				if pool.SliceEq(tok1, strBytes("=>")) && len(tok2) > 0 {
+					targetDir = tok2
+				} else if len(tok1) > 0 {
+					targetDir = tok1
+				}
+				if len(targetDir) > 0 {
+					rl := joinModPath(resolved[:], baseDir, targetDir, empty[:])
+					if rl > 0 {
+						AddLocalOverride(tok0, resolved[:rl], false)
+					}
+				}
+			}
+			continue
+		}
+
+		if pool.SliceEq(tok0, strBytes("override")) {
+			if len(tok1) == 1 && tok1[0] == '(' {
+				inOverride = true
+			} else if len(tok1) > 0 {
+				t3s, t3e, _ := NextModToken(line, t2e)
+				tok3 := line[t3s:t3e]
+				var targetDir []byte
+				if pool.SliceEq(tok2, strBytes("=>")) && len(tok3) > 0 {
+					targetDir = tok3
+				} else if len(tok2) > 0 {
+					targetDir = tok2
+				}
+				if len(targetDir) > 0 {
+					rl := joinModPath(resolved[:], baseDir, targetDir, empty[:])
+					if rl > 0 {
+						AddLocalOverride(tok1, resolved[:rl], false)
+					}
+				}
+			}
+		} else if pool.SliceEq(tok0, strBytes("discover")) {
+			applyDiscoveredMods()
+		}
+	}
+}
+
+func tryLoadLocalAt(fs FS, dir []byte) bool {
+	var cand [512]byte
+	cl := usize(0)
+	if len(dir) > 0 {
+		cl = pool.BufAppend(cand[:], 0, dir)
+		if cand[cl-1] != '/' {
+			cl = pool.BufAppendByte(cand[:], cl, '/')
+		}
+	}
+	cl = pool.BufAppendStr(cand[:], cl, "finc.local")
+	if fs.IsDir(bytesToStr(cand[:cl])) {
+		return false
+	}
+	n, err := fs.ReadFileInto(bytesToStr(cand[:cl]), LocalFileBuf[:])
+	if err != nil {
+		return false
+	}
+	ModLocalPathLen = copy(ModLocalPathBuf[:], cand[:cl])
+	ParseLocalFile(LocalFileBuf[:n], dir)
+	return true
+}
+
+// loadLocalOverrides walks upward from `startDir` looking for a `finc.local` dev file.
+func loadLocalOverrides(fs FS, startDir []byte) {
+	var dir [512]byte
+	dirLen := copy(dir[:], startDir)
+	isAbs := dirLen > 0 && dir[0] == '/'
+	for depth := usize(0); depth < 16; depth++ {
+		if tryLoadLocalAt(fs, dir[:dirLen]) {
+			return
+		}
+		if dirLen == 0 || (dirLen == 1 && dir[0] == '/') {
+			break
+		}
+		nextLen := ParentDirLen(dir[:], dirLen)
+		if nextLen == dirLen {
+			break
+		}
+		dirLen = nextLen
+	}
+	if !isAbs {
+		// Walk upward from CWD using relative parent paths ("..", "../..", ...)
+		var up [64]byte
+		upLen := usize(0)
+		for depth := usize(0); depth < 6; depth++ {
+			if depth == 0 {
+				upLen = pool.BufAppendStr(up[:], 0, "..")
+			} else {
+				upLen = pool.BufAppendStr(up[:], upLen, "/..")
+			}
+			if tryLoadLocalAt(fs, up[:upLen]) {
+				return
+			}
+		}
+	}
+}
+
+func applyCliModOverrides() {
+	cc := CliModOverrideCount
+	for i := u32(0); i < cc; i++ {
+		pref := CliModOverridePrefix[i][:CliModOverridePrefixLen[i]]
+		dir := CliModOverrideDir[i][:CliModOverrideDirLen[i]]
+		AddLocalOverride(pref, dir, true)
+	}
+}
+
+// LoadModManifest loads `finc.mod` for `target` without running full program loading
+// (used by `finc build --list` and `finc build @<target>`).
+func LoadModManifest(fs FS, target []byte) bool {
+	loadModuleForTarget(fs, target)
+	return modLoaded
+}
+
+// loadModuleForTarget walks upward from target's directory looking for `finc.mod`,
+// then applies any `finc.local` overrides and CLI `--override` flags.
 func loadModuleForTarget(fs FS, target []byte) {
 	ModInit()
 	var dir [512]byte
@@ -637,6 +1012,8 @@ func loadModuleForTarget(fs FS, target []byte) {
 			}
 		}
 	}
+	var startDir [512]byte
+	startDirLen := copy(startDir[:], dir[:dirLen])
 
 	var cand [512]byte
 	for depth := usize(0); depth < 16; depth++ {
@@ -654,18 +1031,29 @@ func loadModuleForTarget(fs FS, target []byte) {
 				modLoaded = true
 				modRootLen = copy(modRootBuf[:], dir[:dirLen])
 				ParseModFile(ModFileBuf[:n])
-				loadDepModFiles(fs)
-				return
+				break
 			}
 		}
 		if dirLen == 0 || (dirLen == 1 && dir[0] == '/') {
-			return
+			break
 		}
 		nextLen := ParentDirLen(dir[:], dirLen)
 		if nextLen == dirLen {
-			return
+			break
 		}
 		dirLen = nextLen
+	}
+
+	// Load dev overrides from `finc.local` (if present), then CLI `--override` (highest priority).
+	if modLoaded {
+		loadLocalOverrides(fs, modRootBuf[:modRootLen])
+	} else {
+		loadLocalOverrides(fs, startDir[:startDirLen])
+	}
+	applyCliModOverrides()
+
+	if modLoaded || ModDepCount > 0 {
+		loadDepModFiles(fs)
 	}
 }
 
@@ -694,17 +1082,18 @@ func joinModPath(dst []byte, base []byte, sub []byte, suffix []byte) usize {
 	} else {
 		if len(base) > 0 {
 			pos = pool.BufAppend(dst, pos, base)
-			if pos > 0 && dst[pos-1] != '/' {
-				pos = pool.BufAppendByte(dst, pos, '/')
-			}
 		}
 		if len(sub) > 0 {
-			// Skip leading "./"
 			s := sub
 			if len(s) >= 2 && s[0] == '.' && s[1] == '/' {
 				s = s[2:]
 			}
-			pos = pool.BufAppend(dst, pos, s)
+			if !(len(s) == 1 && s[0] == '.' && pos > 0) {
+				if pos > 0 && dst[pos-1] != '/' {
+					pos = pool.BufAppendByte(dst, pos, '/')
+				}
+				pos = pool.BufAppend(dst, pos, s)
+			}
 		}
 	}
 	if len(suffix) > 0 {
@@ -716,13 +1105,13 @@ func joinModPath(dst []byte, base []byte, sub []byte, suffix []byte) usize {
 	return pos
 }
 
-// resolveModuleImport resolves an import path using the active `finc.mod`.
+// resolveModuleImport resolves an import path using the active `finc.mod`, `finc.local`, or `--override`.
 // Returns (outLen, matched).
 func resolveModuleImport(dst []byte, impPath []byte) (usize, bool) {
-	if !modLoaded {
+	if !modLoaded && ModDepCount == 0 {
 		return 0, false
 	}
-	// 1. Check replace rules first, then require rules (longest prefix wins).
+	// 1. Check override/replace rules first, then require rules (longest prefix wins).
 	var bestIdx u32 = 0
 	var bestLen usize = 0
 	var bestSuffOff usize = 0
@@ -756,6 +1145,10 @@ func resolveModuleImport(dst []byte, impPath []byte) (usize, bool) {
 			return BuildRemoteModDir(dst, store.P.StrSlice(ModDeps[bestIdx].PrefixStr), dir, suff), true
 		}
 		modLastResolveRemote = false
+		if ModDeps[bestIdx].PreResolved {
+			var empty [0]byte
+			return joinModPath(dst, empty[:], dir, suff), true
+		}
 		return joinModPath(dst, modRootBuf[:modRootLen], dir, suff), true
 	}
 
