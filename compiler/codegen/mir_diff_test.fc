@@ -1,0 +1,342 @@
+package codegen
+
+import (
+	"finc/mir"
+	"finc/pool"
+	"finc/sema"
+	"finc/store"
+	"finc/syntax"
+	"finc/types"
+	"std/testing"
+)
+
+var testMirMod mir.Module
+var testMirVM mir.EvalVM
+var testMirFn mir.Func
+
+func mirDiffParseAndCheck(env Env, arch u8, src string) bool {
+	store.P.PoolInit()
+	store.S.LexerInit(&store.P)
+	store.S.AstInit()
+	store.T.TypesInit(&store.P, &store.S)
+	sema.ValsInit()
+	sema.ResolveInit(env)
+	store.T.SetTargetArch(arch)
+
+	sb := strBytes(src)
+	copy(store.P.SrcBuf[:len(sb)], sb)
+	store.P.SrcUsed = u32(len(sb))
+	fid := store.P.AddSourceFile(strBytes("mir_diff.fc"), 0, u32(len(sb)))
+	store.S.LexFile(&store.P, fid)
+	_ = store.S.ParseFile(&store.P, fid)
+
+	store.T.PkgCount = 0
+	store.T.PkgFileCount = 0
+	store.T.PkgOrderCount = 0
+	store.T.MainFuncSym = 0
+	sema.UniSymCount = 0
+	sema.FileImportCount = 0
+	sema.TestMode = false
+	sema.InitUniverse()
+
+	pid := store.T.PkgCount
+	store.T.PkgCount++
+	store.T.Pkgs[pid] = types.Pkg{
+		ImportPathStr: store.P.InternStr("main"),
+		NameStr:       store.P.InternStr("main"),
+		FileStart:     store.T.PkgFileCount,
+		FileCount:     1,
+	}
+	store.T.PkgFiles[store.T.PkgFileCount] = fid
+	store.T.PkgFileCount++
+	store.T.PkgOrder[0] = pid
+	store.T.PkgOrderCount = 1
+	store.T.RootPkgID = pid
+
+	if store.P.DiagCount != 0 {
+		return false
+	}
+	sema.RegisterPkgDecls(pid)
+	sema.ResolvePkgSignatures(pid)
+	sema.CheckProgram()
+	return store.P.DiagCount == 0
+}
+
+func mirDiffFindSym(name string) u32 {
+	sid := store.P.InternStr(name)
+	for i := u32(1); i < store.T.SymCount; i++ {
+		if store.T.Syms[i].NameStr == sid && store.T.Syms[i].Kind == types.SymFunc {
+			return i
+		}
+	}
+	return 0
+}
+
+func mirDiffLowerAllFuncs(arch u8) {
+	testMirMod.Reset()
+	cfg := mir.ConfigForArch(arch)
+	var empty [0]u32
+	for i := u32(1); i < store.T.SymCount; i++ {
+		s := store.T.Syms[i]
+		if s.Kind != types.SymFunc && s.Kind != types.SymMethod {
+			continue
+		}
+		if s.DeclNode == 0 || store.S.Nodes[s.DeclNode].D == 0 {
+			continue
+		}
+		if (store.S.Nodes[s.DeclNode].Flags & 1) != 0 {
+			continue
+		}
+		if mir.LowerFunc(&store.P, &store.S, &store.T, i, empty[:], empty[:], cfg, &testMirFn) {
+			mir.OptimizeFunc(&store.T, &testMirFn, cfg)
+			ok, _ := mir.VerifyFunc(&testMirFn)
+			if ok {
+				_, _ = testMirMod.AddFunc(&testMirFn)
+			}
+		}
+	}
+}
+
+func TestMIROptimizationAndFrameReuse(t *testing.T, env Env) {
+	src := "package main\n" +
+		"func foldAndReuse(x i32) i32 {\n" +
+		"  var c i32 = (3 * 4 + 5) + 0\n" +
+		"  if 1 == 2 {\n" +
+		"    dead := x * 999\n" +
+		"    return dead\n" +
+		"  }\n" +
+		"  var sum i32 = 0\n" +
+		"  for i := i32(0); i < 4; i++ {\n" +
+		"    t0 := x + i\n" +
+		"    t1 := t0 * 1\n" +
+		"    sum += t1\n" +
+		"  }\n" +
+		"  return sum + c\n" +
+		"}\n" +
+		"func main() { _ = foldAndReuse(10) }\n"
+
+	ok := mirDiffParseAndCheck(env, types.TargetX86_64, src)
+	t.Assert(ok, "MIR opt test parses and typechecks")
+	if !ok {
+		return
+	}
+	sym := mirDiffFindSym("foldAndReuse")
+	t.Assert(sym != 0, "found foldAndReuse symbol")
+
+	cfg := mir.ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+	lowered := mir.LowerFunc(&store.P, &store.S, &store.T, sym, empty[:], empty[:], cfg, &testMirFn)
+	t.Assert(lowered, "LowerFunc succeeds on foldAndReuse")
+	beforeInsts := testMirFn.NumInsts
+
+	mir.OptimizeFunc(&store.T, &testMirFn, cfg)
+	verified, failIdx := mir.VerifyFunc(&testMirFn)
+	t.Assert(verified, "VerifyFunc succeeds after OptimizeFunc")
+	t.AssertEqUint(u64(failIdx), 0, "no failing MIR inst index")
+	t.Assert(testMirFn.NumInsts < beforeInsts, "dead-branch elimination + const-folding shrinks MIR inst count")
+
+	// Compute naive sum of non-param local sizes and check lexical slot reuse
+	var naiveBytes u32 = 0
+	for id := u16(1); id < testMirFn.NumLocals; id++ {
+		if (testMirFn.Locals[id].Flags & mir.LocParam) == 0 {
+			naiveBytes += testMirFn.Locals[id].Size
+		}
+	}
+	t.Assert(testMirFn.FrameSize < naiveBytes, "LayoutFrame reuses dead temporary slots")
+
+	// Execute in pure MIR reference interpreter
+	testMirMod.Reset()
+	fidx, added := testMirMod.AddFunc(&testMirFn)
+	t.Assert(added, "AddFunc succeeds")
+	testMirVM.Reset()
+	var args [1]u64
+	args[0] = 10
+	got, evalOK := testMirVM.EvalFunc(&store.T, &testMirMod, fidx, args[:])
+	t.Assert(evalOK, "EvalVM evaluates foldAndReuse")
+	// sum = (10+0)+(10+1)+(10+2)+(10+3) = 46; c = 17; 46 + 17 = 63
+	t.AssertEqUint(got, 63, "EvalVM result matches expected 63")
+}
+
+const mirDiffKernel = "type Tag enum { Zero; Val(i16) }\n" +
+	"var gLog i16\n" +
+	"func bumpLog(d i16) { gLog = gLog * 10 + d }\n" +
+	"func evalTag(t Tag) i16 {\n" +
+	"  return match t {\n" +
+	"    Tag.Zero -> 5\n" +
+	"    Tag.Val(v) if v > 10 -> v * 2\n" +
+	"    Tag.Val(v) -> v + 1\n" +
+	"  }\n" +
+	"}\n" +
+	"func checkStep(x i16) (i16, error) {\n" +
+	"  if x < 0 { return 0, ErrParse }\n" +
+	"  return x + 3, nil\n" +
+	"}\n" +
+	"func runTry(x i16) (i16, error) {\n" +
+	"  defer bumpLog(1)\n" +
+	"  defer bumpLog(2)\n" +
+	"  a := checkStep(x)?\n" +
+	"  b := checkStep(a)?\n" +
+	"  return b * 2, nil\n" +
+	"}\n" +
+	"func diffKernel(seed i16) i16 {\n" +
+	"  gLog = 0\n" +
+	"  var acc i16 = 0\n" +
+	"  for i := i16(0); i < 6; i++ {\n" +
+	"    if i == 2 { continue }\n" +
+	"    if i == 5 { break }\n" +
+	"    acc += i\n" +
+	"  }\n" +
+	"  acc += evalTag(Tag.Zero)\n" +
+	"  acc += evalTag(Tag.Val(seed))\n" +
+	"  v, err := runTry(seed)\n" +
+	"  if err == nil { acc += v }\n" +
+	"  _, err2 := runTry(-1)\n" +
+	"  if err2 != nil { acc += 7 }\n" +
+	"  return acc + (gLog % 100)\n" +
+	"}\n"
+
+func TestMIRCrossTargetDifferential(t *testing.T, env Env) {
+	// 1. Pure MIR Reference Interpreter (`mir.EvalVM`)
+	evalSrc := "package main with Globals\n" + mirDiffKernel + "func main() { _ = diffKernel(12) }\n"
+	okEvalParse := mirDiffParseAndCheck(env, types.TargetAVR, evalSrc)
+	t.Assert(okEvalParse, "differential kernel parses for EvalVM")
+	if !okEvalParse {
+		return
+	}
+	mirDiffLowerAllFuncs(types.TargetAVR)
+	kSym := mirDiffFindSym("diffKernel")
+	kIdx, found := testMirMod.FindFunc(kSym)
+	t.Assert(found, "diffKernel lowered into MIR module")
+	testMirVM.Reset()
+	var kArgs [1]u64
+	kArgs[0] = 12
+	// Expected calculation:
+	//   loop i=0,1,3,4 => acc = 8
+	//   evalTag(Zero) => 5 (acc = 13)
+	//   evalTag(Val(12)) => 24 (acc = 37)
+	//   runTry(12): a=15, b=18 => v=36, gLog=21 (acc = 73)
+	//   runTry(-1): err!=nil => +7 (acc = 80), gLog=2121 -> gLog%100 = 21
+	//   total = 80 + 21 = 101
+	refVal, evalOK := testMirVM.EvalFunc(&store.T, &testMirMod, kIdx, kArgs[:])
+	t.Assert(evalOK, "EvalVM runs diffKernel cleanly")
+	t.AssertEqUint(refVal, 101, "EvalVM reference result == 101")
+
+	// 2. AVR Backend (`avr_mir.fc`) + live in-process ATmega32U4 VM execution
+	avrSrc := "package main with Unsafe, Globals\n" + mirDiffKernel +
+		"func main() with Unsafe {\n" +
+		"  res := diffKernel(12)\n" +
+		"  unsafe { mmioWrite8(0x80, u8(res & 0xFF)) }\n" +
+		"}\n"
+	MirEmittedCount = 0
+	okA := avrCompileTestSrc(env, avrSrc)
+	t.Assert(okA, "AVR compiles diffKernel via MIR")
+	if okA {
+		t.Assert(MirEmittedCount >= 4, "AVR emitted >= 4 functions via unified MIR")
+		var avm AvrVM
+		halted, badOp := avm.run(200000)
+		t.AssertEqUint(u64(badOp), 0, "AVR VM decoded all MIR-emitted instructions")
+		t.Assert(halted, "AVR VM halted cleanly")
+		t.AssertEqUint(u64(avm.mem[0x80]), refVal, "AVR VM output == EvalVM reference (101)")
+	}
+
+	// 3. ARM Thumb-2 / RP2040 Backend (`thumb_mir.fc`)
+	thumbSrc := "package main with Globals\n" + mirDiffKernel + "func main() { _ = diffKernel(12) }\n"
+	okT := mirDiffParseAndCheck(env, types.TargetRP2040, thumbSrc)
+	t.Assert(okT, "RP2040 Thumb parses diffKernel")
+	if okT {
+		MirEmittedCount = 0
+		t.Assert(GenerateRP2040Image(), "Thumb backend emits diffKernel image")
+		t.Assert(MirEmittedCount >= 4, "Thumb emitted >= 4 functions via unified MIR")
+		t.Assert(thPos > 16, "Thumb emitted non-empty code")
+	}
+
+	// 4. Wasm32 Backend (`wasm_mir.fc`)
+	wasmSrc := "package main with Globals\n" + mirDiffKernel +
+		"exportc func RunDiff() i32 { return i32(diffKernel(12)) }\n" +
+		"func main() {}\n"
+	MirEmittedCount = 0
+	okW := wasmCompileTestSrc(env, wasmSrc)
+	t.Assert(okW, "Wasm32 compiles diffKernel via MIR")
+	if okW {
+		t.Assert(MirEmittedCount >= 4, "Wasm32 emitted >= 4 functions via unified MIR")
+		t.Assert(WasmOutLen > 16 && WasmOutBuf[0] == 0x00 && WasmOutBuf[1] == 'a' && WasmOutBuf[2] == 's' && WasmOutBuf[3] == 'm', "Wasm32 valid binary header")
+	}
+
+	// 5. x86-64 Backend (`x64_from_mir.fc`)
+	x64Src := "package main with Globals\n" + mirDiffKernel + "func main() { _ = diffKernel(12) }\n"
+	okX := mirDiffParseAndCheck(env, types.TargetX86_64, x64Src)
+	t.Assert(okX, "x86-64 parses diffKernel")
+	if okX {
+		MirEmittedCount = 0
+		t.Assert(GenerateProgramAsm(), "x86-64 emits diffKernel assembly via MIR")
+		t.Assert(MirEmittedCount >= 4, "x86-64 emitted >= 4 functions via unified MIR")
+	}
+
+	store.T.SetTargetArch(types.TargetX86_64)
+}
+
+func TestMIRGPUCrossTargetWGSLAndSPIRV(t *testing.T, env Env) {
+	gpuSrc := "package main\n" +
+		"type UVec3 struct { X u32; Y u32; Z u32 }\n" +
+		"func mixScore(x u32) u32 {\n" +
+		"  var acc u32 = 0\n" +
+		"  for i := u32(0); i < 4; i++ {\n" +
+		"    if i == 2 { continue }\n" +
+		"    acc += x + i\n" +
+		"  }\n" +
+		"  return match x {\n" +
+		"    0 -> acc + 1\n" +
+		"    1 | 2 -> acc + 10\n" +
+		"    _ -> acc + 20\n" +
+		"  }\n" +
+		"}\n" +
+		"shader(compute) func MainCS(gid UVec3, out []u32) {\n" +
+		"  out[gid.X] = mixScore(gid.X)\n" +
+		"}\n" +
+		"func main() { _ = mixScore(2) }\n"
+
+	// 1. Evaluate `mixScore(2)` in MIR reference interpreter
+	okGPU := mirDiffParseAndCheck(env, types.TargetWGSL, gpuSrc)
+	if !okGPU && store.P.DiagCount > 0 {
+		t.AssertEqUint(u64(store.P.Diags[0].Code), 0, "first diag code in GPU test")
+	}
+	t.Assert(okGPU, "GPU shader parses cleanly")
+	if !okGPU {
+		store.T.SetTargetArch(types.TargetX86_64)
+		return
+	}
+	mirDiffLowerAllFuncs(types.TargetWGSL)
+	msSym := mirDiffFindSym("mixScore")
+	msIdx, found := testMirMod.FindFunc(msSym)
+	t.Assert(found, "mixScore lowered into MIR")
+	testMirVM.Reset()
+	var gArgs [1]u64
+	gArgs[0] = 2
+	// i=0,1,3 => (2+0)+(2+1)+(2+3) = 10; match 2 => +10 => 20
+	got, okEval := testMirVM.EvalFunc(&store.T, &testMirMod, msIdx, gArgs[:])
+	t.Assert(okEval, "EvalVM runs GPU helper mixScore")
+	t.AssertEqUint(got, 20, "EvalVM mixScore(2) == 20")
+
+	// 2. WGSL Backend (`wgsl_mir.fc`)
+	MirEmittedCount = 0
+	wgslBytes, okW := WgslCompileProgram()
+	t.Assert(okW, "WGSL compiles shader + MIR helper")
+	t.Assert(MirEmittedCount >= 1, "WGSL emitted mixScore via unified MIR")
+	t.Assert(pool.BytesContains(wgslBytes, strBytes("var _m_1: u32 = _p_0;")), "WGSL contains MIR-emitted helper body")
+	t.Assert(pool.BytesContains(wgslBytes, strBytes("continuing {")), "WGSL contains structured MIR loop continuing block")
+
+	// 3. SPIR-V 1.3 Backend (`spirv_mir.fc`)
+	csSym := mirDiffFindSym("MainCS")
+	t.Assert(csSym != 0, "found MainCS shader symbol")
+	MirEmittedCount = 0
+	spvBytes, okS := SpirvCompileFunc(csSym)
+	t.Assert(okS, "SPIR-V compiles shader + MIR helper")
+	t.Assert(MirEmittedCount >= 1, "SPIR-V emitted mixScore via unified MIR")
+	t.Assert(len(spvBytes) >= 20, "SPIR-V binary has full header")
+	magic := u32(spvBytes[0]) | (u32(spvBytes[1]) << 8) | (u32(spvBytes[2]) << 16) | (u32(spvBytes[3]) << 24)
+	ver := u32(spvBytes[4]) | (u32(spvBytes[5]) << 8) | (u32(spvBytes[6]) << 16) | (u32(spvBytes[7]) << 24)
+	t.AssertEqUint(u64(magic), u64(SpvMagic), "SPIR-V magic == 0x07230203")
+	t.AssertEqUint(u64(ver), u64(SpvVersion13), "SPIR-V version == 1.3")
+
+	store.T.SetTargetArch(types.TargetX86_64)
+}

@@ -1,0 +1,549 @@
+package mir pure
+
+import (
+	"finc/types"
+)
+
+// Unified Typed Structured MIR (`compiler/mir`, VISION.md §6).
+//
+// 100% pure & Layer-2 Total (zero Globals, zero Div, zero Unsafe).
+// Lowers `match`, `defer`, `?`, `select`, `handle`, zero-init, constant folding,
+// and lexical frame layout ONCE for all 6 FinCore backends:
+//   x86_64 (ELF64/PE32+), Wasm32, ARM Thumb-2 (RP2040), AVR, SPIR-V, WGSL.
+
+const (
+	MaxLocals     = 512
+	MaxInsts      = 8192
+	MaxCallArgs   = 4096
+	MaxModFuncs   = 128
+	MaxModLocals  = 4096
+	MaxModInsts   = 32768
+	MaxModArgs    = 16384
+	MaxLowerDepth = 256
+)
+
+// MIR Opcodes (compact, orthogonal, exhaustive set for all 6 targets).
+const (
+	OpNop         u8 = 0
+	OpConstInt    u8 = 1  // Dst = Imm (int/uint/bool of TypeID)
+	OpConstFloat  u8 = 2  // Dst = float bits Imm (f32/f64 of TypeID)
+	OpConstStr    u8 = 3  // Dst = string literal (Aux = StrID)
+	OpCopy        u8 = 4  // Dst = A (scalar or aggregate copy of Size(TypeID))
+	OpZeroInit    u8 = 5  // zero-fill local Dst (Imm = byte size)
+	OpUnary       u8 = 6  // Dst = SubOp(A)
+	OpBinary      u8 = 7  // Dst = A SubOp B
+	OpCast        u8 = 8  // Dst = cast<TypeID>(A)
+	OpAddrLocal   u8 = 9  // Dst = &local(A) + Imm
+	OpAddrGlobal  u8 = 10 // Dst = &global(Aux=SymID) + Imm
+	OpLoad        u8 = 11 // Dst = *(ptr=A + Imm) of TypeID
+	OpStore       u8 = 12 // *(ptr=A + Imm) = B of TypeID
+	OpFieldAddr   u8 = 13 // Dst = (SubOp==0 ? &local(A) : ptr(A)) + Imm
+	OpIndexAddr   u8 = 14 // Dst = &base(A)[idx(B)] (Imm=elemSize, SubOp: 0=array, 1=slice, 2=ptr)
+	OpSliceMake   u8 = 15 // Dst = slice(ptr=A, len=B)
+	OpSliceLen    u8 = 16 // Dst = len(A) (SubOp: 0=slice/str, 1=const array len Imm)
+	OpCall        u8 = 17 // Dst = call Aux(CalleeSym)(Args[A..A+B]), SubOp: 0=direct, 1=builtin, 2=indirect
+	OpMultiRetGet u8 = 18 // Dst = return value slot Imm from preceding call
+	OpIf          u8 = 19 // if (A != 0) {
+	OpElse        u8 = 20 // } else {
+	OpEndIf       u8 = 21 // }
+	OpLoop        u8 = 22 // loop {
+	OpLoopCont    u8 = 23 // continue target inside loop (before post-step)
+	OpEndLoop     u8 = 24 // } (back-edge to OpLoop)
+	OpBreak       u8 = 25 // break enclosing loop (Aux = nesting depth, 0 = innermost)
+	OpContinue    u8 = 26 // continue enclosing loop (Aux = nesting depth, 0 = innermost)
+	OpReturn      u8 = 27 // return (B==0: void; B==1: A; B>1: Args[A..A+B])
+	OpHandleBegin u8 = 28 // push effect handler frame (Aux = EffTypeID, Imm = handlerID)
+	OpHandleEnd   u8 = 29 // pop effect handler frame (Imm = handlerID)
+	OpPerform     u8 = 30 // Dst = perform effect op (Aux = opIdx, A..A+B = args, Imm = EffTypeID)
+	OpResume      u8 = 31 // resume(A) inside handler arm (B = 1 if value)
+)
+
+// Unary sub-opcodes (Inst.SubOp for OpUnary).
+const (
+	UnNeg    u8 = 1 // -x
+	UnNot    u8 = 2 // !x
+	UnBitNot u8 = 3 // ^x / ~x
+)
+
+// Binary sub-opcodes (Inst.SubOp for OpBinary).
+const (
+	BinAdd u8 = 1
+	BinSub u8 = 2
+	BinMul u8 = 3
+	BinDiv u8 = 4
+	BinRem u8 = 5
+	BinAnd u8 = 6
+	BinOr  u8 = 7
+	BinXor u8 = 8
+	BinShl u8 = 9
+	BinShr u8 = 10
+	BinEq  u8 = 11
+	BinNeq u8 = 12
+	BinLt  u8 = 13
+	BinLe  u8 = 14
+	BinGt  u8 = 15
+	BinGe  u8 = 16
+)
+
+// Call sub-opcodes (Inst.SubOp for OpCall).
+const (
+	CallDirect   u8 = 0
+	CallBuiltin  u8 = 1
+	CallIndirect u8 = 2
+)
+
+// Index base kinds (Inst.SubOp for OpIndexAddr).
+const (
+	IdxArray u8 = 0
+	IdxSlice u8 = 1
+	IdxPtr   u8 = 2
+)
+
+// Local flags.
+const (
+	LocParam     u8 = 1
+	LocRet       u8 = 2
+	LocAddrTaken u8 = 4
+	LocTemp      u8 = 8
+	LocDead      u8 = 16
+)
+
+// TargetConfig parameterizes target-specific frame layout once in MIR.
+type TargetConfig struct {
+	PtrSize     u32  // 8 (x86_64/Win64), 4 (Wasm32/Thumb/SPIR-V/WGSL), 2 (AVR)
+	StackAlign  u32  // 16 (x86_64/Wasm), 4 (Thumb), 1 (AVR)
+	ScalarFirst bool // true on AVR/Thumb to pack small scalars into short-displacement slots
+	MaxDisp     u32  // e.g. 63 for AVR LDD/STD Y+q, 124 for Thumb SP+imm
+}
+
+func ConfigForArch(arch u8) TargetConfig {
+	if arch == types.TargetAVR {
+		return TargetConfig{PtrSize: 2, StackAlign: 1, ScalarFirst: true, MaxDisp: 63}
+	}
+	if arch == types.TargetRP2040 {
+		return TargetConfig{PtrSize: 4, StackAlign: 4, ScalarFirst: true, MaxDisp: 124}
+	}
+	if arch == types.TargetWasm32 || arch == types.TargetWeb {
+		return TargetConfig{PtrSize: 4, StackAlign: 16, ScalarFirst: false, MaxDisp: 0}
+	}
+	if arch == types.TargetSpirv || arch == types.TargetWGSL {
+		return TargetConfig{PtrSize: 4, StackAlign: 4, ScalarFirst: false, MaxDisp: 0}
+	}
+	return TargetConfig{PtrSize: 8, StackAlign: 16, ScalarFirst: false, MaxDisp: 0}
+}
+
+// Local describes a single typed parameter, user variable, or lowered temporary.
+// LocalID 0 is reserved as invalid/none; valid IDs are 1..NumLocals-1.
+type Local struct {
+	SymID      u32 // 0 for compiler temp, >0 for named symbol
+	TypeID     u32 // concrete monomorphized TypeID
+	Size       u32 // byte size on target
+	Align      u16 // byte alignment on target
+	ScopeID    u16 // lexical scope ID for disjoint slot reuse
+	BirthInst  u16 // first instruction touching this local (liveness)
+	DeathInst  u16 // last instruction touching this local (liveness)
+	Flags      u8  // LocParam | LocRet | LocAddrTaken | LocTemp
+	Offset     i32 // assigned byte offset in stack frame (computed by LayoutFrame)
+}
+
+// Inst is a single flat 32-byte typed MIR instruction.
+type Inst struct {
+	Op     u8
+	SubOp  u8
+	Dst    u16
+	A      u16
+	B      u16
+	TypeID u32
+	Aux    u32
+	Imm    u64
+}
+
+// Func is a lowered, verified, frame-laid-out MIR function ready for any backend.
+type Func struct {
+	FuncSym    u32
+	DeclNode   u32
+	RetType    u32
+	NumParams  u16
+	NumRets    u16
+	NumLocals  u16 // includes reserved slot 0
+	NumInsts   u32
+	NumArgs    u32
+	FrameSize  u32
+	HasDefers  bool
+	HasSelect  bool
+	HasHandle  bool
+	HasMatch   bool
+	HasTry     bool
+	LowerOK    bool
+	FailNode   u32 // AST node that could not be lowered (0 if LowerOK)
+	Locals     [MaxLocals]Local
+	Insts      [MaxInsts]Inst
+	Args       [MaxCallArgs]u16
+}
+
+// FuncSlice indexes a function inside a packed Module (for inter-procedural eval/codegen).
+type FuncSlice struct {
+	FuncSym    u32
+	DeclNode   u32
+	RetType    u32
+	NumParams  u16
+	NumRets    u16
+	LocalStart u32
+	LocalCount u16
+	InstStart  u32
+	InstCount  u32
+	ArgStart   u32
+	ArgCount   u32
+	FrameSize  u32
+	LowerOK    bool
+}
+
+// Module holds a packed collection of lowered MIR functions (zero globals).
+type Module struct {
+	FuncCount  u32
+	LocalCount u32
+	InstCount  u32
+	ArgCount   u32
+	Funcs      [MaxModFuncs]FuncSlice
+	Locals     [MaxModLocals]Local
+	Insts      [MaxModInsts]Inst
+	Args       [MaxModArgs]u16
+}
+
+func (m *Module) Reset() {
+	m.FuncCount = 0
+	m.LocalCount = 0
+	m.InstCount = 0
+	m.ArgCount = 0
+}
+
+func (m *Module) AddFunc(f const *Func) (u32, bool) {
+	if m.FuncCount >= MaxModFuncs {
+		return 0, false
+	}
+	if m.LocalCount+u32(f.NumLocals) > MaxModLocals ||
+		m.InstCount+f.NumInsts > MaxModInsts ||
+		m.ArgCount+f.NumArgs > MaxModArgs {
+		return 0, false
+	}
+	idx := m.FuncCount
+	m.FuncCount++
+	ls := m.LocalCount
+	for i := u16(0); i < f.NumLocals; i++ {
+		m.Locals[ls+u32(i)] = f.Locals[i]
+	}
+	m.LocalCount += u32(f.NumLocals)
+	is := m.InstCount
+	for i := u32(0); i < f.NumInsts; i++ {
+		m.Insts[is+i] = f.Insts[i]
+	}
+	m.InstCount += f.NumInsts
+	as := m.ArgCount
+	for i := u32(0); i < f.NumArgs; i++ {
+		m.Args[as+i] = f.Args[i]
+	}
+	m.ArgCount += f.NumArgs
+	m.Funcs[idx] = FuncSlice{
+		FuncSym:    f.FuncSym,
+		DeclNode:   f.DeclNode,
+		RetType:    f.RetType,
+		NumParams:  f.NumParams,
+		NumRets:    f.NumRets,
+		LocalStart: ls,
+		LocalCount: f.NumLocals,
+		InstStart:  is,
+		InstCount:  f.NumInsts,
+		ArgStart:   as,
+		ArgCount:   f.NumArgs,
+		FrameSize:  f.FrameSize,
+		LowerOK:    f.LowerOK,
+	}
+	return idx, true
+}
+
+func (m const *Module) FindFunc(sym u32) (u32, bool) {
+	for i := u32(0); i < m.FuncCount; i++ {
+		if m.Funcs[i].FuncSym == sym {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func alignUpU32(n u32, a u32) u32 {
+	if a <= 1 {
+		return n
+	}
+	rem := n % a
+	if rem == 0 {
+		return n
+	}
+	return n + (a - rem)
+}
+
+func (f *Func) Reset(sym u32, declNode u32, retType u32) {
+	f.FuncSym = sym
+	f.DeclNode = declNode
+	f.RetType = retType
+	f.NumParams = 0
+	f.NumRets = 0
+	f.NumLocals = 1 // slot 0 reserved
+	f.Locals[0] = Local{}
+	f.NumInsts = 0
+	f.NumArgs = 0
+	f.FrameSize = 0
+	f.HasDefers = false
+	f.HasSelect = false
+	f.HasHandle = false
+	f.HasMatch = false
+	f.HasTry = false
+	f.LowerOK = true
+	f.FailNode = 0
+}
+
+func (f *Func) AllocLocal(ts *types.State, symID u32, ty u32, scopeID u16, flags u8) u16 {
+	if usize(f.NumLocals) >= MaxLocals {
+		f.LowerOK = false
+		return 0
+	}
+	if types.IsUntyped(ty) {
+		ty = types.DefaultType(ty)
+	}
+	id := f.NumLocals
+	f.NumLocals++
+	sz, al := ts.LayoutOf(ty)
+	if al == 0 {
+		al = 1
+	}
+	f.Locals[id] = Local{
+		SymID:   symID,
+		TypeID:  ty,
+		Size:    u32(sz),
+		Align:   u16(al),
+		ScopeID: scopeID,
+		Flags:   flags,
+		Offset:  0,
+	}
+	return id
+}
+
+func (f *Func) Emit(inst Inst) u32 {
+	if usize(f.NumInsts) >= MaxInsts {
+		f.LowerOK = false
+		return 0
+	}
+	idx := f.NumInsts
+	f.Insts[idx] = inst
+	f.NumInsts++
+	return idx
+}
+
+func (f *Func) PushArgs(items []u16) (u16, u16) {
+	n := len(items)
+	if n == 0 {
+		return 0, 0
+	}
+	if usize(f.NumArgs)+n > MaxCallArgs {
+		f.LowerOK = false
+		return 0, 0
+	}
+	start := u16(f.NumArgs)
+	for i := usize(0); i < n; i++ {
+		f.Args[usize(f.NumArgs)+i] = items[i]
+	}
+	f.NumArgs += u32(n)
+	return start, u16(n)
+}
+
+func markLocalUse(f *Func, loc u16, pc u16) {
+	if loc == 0 || loc >= f.NumLocals {
+		return
+	}
+	if f.Locals[loc].BirthInst == 0 && f.Locals[loc].DeathInst == 0 {
+		f.Locals[loc].BirthInst = pc
+		f.Locals[loc].DeathInst = pc
+	} else {
+		if pc < f.Locals[loc].BirthInst {
+			f.Locals[loc].BirthInst = pc
+		}
+		if pc > f.Locals[loc].DeathInst {
+			f.Locals[loc].DeathInst = pc
+		}
+	}
+}
+
+// ComputeLiveness computes conservative [BirthInst, DeathInst] intervals for
+// every local, extending any local referenced inside a loop across the full
+// enclosing loop span so lexical/interval slot reuse is 100% sound.
+func (f *Func) ComputeLiveness() {
+	for i := u16(1); i < f.NumLocals; i++ {
+		f.Locals[i].BirthInst = 0
+		f.Locals[i].DeathInst = 0
+		if (f.Locals[i].Flags & LocParam) != 0 {
+			f.Locals[i].BirthInst = 1
+		}
+	}
+	var loopStarts [64]u16
+	loopDepth := usize(0)
+	for idx := u32(0); idx < f.NumInsts; idx++ {
+		pc := u16(idx + 1)
+		ins := f.Insts[idx]
+		if ins.Op == OpNop {
+			continue
+		}
+		if ins.Op == OpLoop {
+			if loopDepth < len(loopStarts) {
+				loopStarts[loopDepth] = pc
+				loopDepth++
+			}
+			continue
+		}
+		if ins.Op == OpEndLoop {
+			if loopDepth > 0 {
+				loopDepth--
+				ls := loopStarts[loopDepth]
+				// Any local born before this loop and used inside must stay live until OpEndLoop
+				for li := u16(1); li < f.NumLocals; li++ {
+					if f.Locals[li].BirthInst != 0 && f.Locals[li].BirthInst < ls && f.Locals[li].DeathInst >= ls {
+						f.Locals[li].DeathInst = pc
+					}
+				}
+			}
+			continue
+		}
+		if ins.Dst != 0 {
+			markLocalUse(f, ins.Dst, pc)
+		}
+		if ins.Op == OpCall {
+			for k := u16(0); k < ins.B; k++ {
+				ai := usize(ins.A) + usize(k)
+				if ai < usize(f.NumArgs) {
+					markLocalUse(f, f.Args[ai], pc)
+				}
+			}
+		} else if ins.Op == OpReturn {
+			if ins.B == 1 {
+				markLocalUse(f, ins.A, pc)
+			} else if ins.B > 1 {
+				for k := u16(0); k < ins.B; k++ {
+					ai := usize(ins.A) + usize(k)
+					if ai < usize(f.NumArgs) {
+						markLocalUse(f, f.Args[ai], pc)
+					}
+				}
+			}
+		} else {
+			if ins.A != 0 && ins.Op != OpConstInt && ins.Op != OpConstFloat && ins.Op != OpConstStr && ins.Op != OpAddrGlobal && ins.Op != OpMultiRetGet {
+				markLocalUse(f, ins.A, pc)
+			}
+			if ins.B != 0 && (ins.Op == OpBinary || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpSliceMake) {
+				markLocalUse(f, ins.B, pc)
+			}
+		}
+		if ins.Op == OpAddrLocal || (ins.Op == OpFieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				f.Locals[ins.A].Flags |= LocAddrTaken
+			}
+		}
+	}
+	// Address-taken locals stay pinned to function exit so pointers never alias reused slots.
+	endPC := u16(f.NumInsts + 1)
+	for i := u16(1); i < f.NumLocals; i++ {
+		if (f.Locals[i].Flags & LocAddrTaken) != 0 {
+			if f.Locals[i].BirthInst == 0 {
+				f.Locals[i].BirthInst = 1
+			}
+			f.Locals[i].DeathInst = endPC
+		}
+	}
+}
+
+// LayoutFrame assigns deterministic frame offsets to all locals ONCE for all backends:
+//   - Scalar-first ordering on AVR/Thumb so small locals get 1-instruction Y+q / SP+imm access
+//   - Interval-based stack-slot reuse for non-overlapping, non-address-taken temporaries/locals
+//   - Exact target stack alignment reported in f.FrameSize.
+func (f *Func) LayoutFrame(cfg TargetConfig) {
+	f.ComputeLiveness()
+
+	// Build allocation order: params first, then (if ScalarFirst) scalars <= 8B before aggregates.
+	var order [MaxLocals]u16
+	nOrder := usize(0)
+	for pass := u8(0); pass < 3; pass++ {
+		for i := u16(1); i < f.NumLocals; i++ {
+			loc := f.Locals[i]
+			if (loc.Flags & LocDead) != 0 {
+				continue
+			}
+			isParam := (loc.Flags & LocParam) != 0
+			isSmall := loc.Size <= 8
+			want := false
+			if pass == 0 {
+				want = isParam
+			} else if pass == 1 {
+				want = !isParam && (!cfg.ScalarFirst || isSmall)
+			} else {
+				want = !isParam && cfg.ScalarFirst && !isSmall
+			}
+			if want && nOrder < MaxLocals {
+				order[nOrder] = i
+				nOrder++
+			}
+		}
+	}
+
+	// Track allocated intervals [slotOff, slotEnd) and active local ranges for safe reuse.
+	var slotOff [MaxLocals]u32
+	var slotSize [MaxLocals]u32
+	var slotEndPC [MaxLocals]u16
+	var slotAlign [MaxLocals]u16
+	nSlots := usize(0)
+	var curOff u32 = 0
+
+	for oi := usize(0); oi < nOrder; oi++ {
+		id := order[oi]
+		loc := f.Locals[id]
+		sz := loc.Size
+		if sz == 0 {
+			f.Locals[id].Offset = 0
+			continue
+		}
+		al := u32(loc.Align)
+		if al == 0 {
+			al = 1
+		}
+		if cfg.PtrSize == 2 && al > 1 {
+			al = 1 // AVR 8-bit byte-aligned stack frame
+		}
+
+		// Try to reuse a dead slot for non-param, non-address-taken locals
+		reused := false
+		canReuse := (loc.Flags&(LocParam|LocAddrTaken)) == 0 && loc.BirthInst > 0
+		if canReuse && al > 0 {
+			for si := usize(0); si < nSlots; si++ {
+				if slotEndPC[si] > 0 && slotEndPC[si] < loc.BirthInst && slotSize[si] >= sz && (slotOff[si]%al) == 0 {
+					f.Locals[id].Offset = i32(slotOff[si])
+					slotEndPC[si] = loc.DeathInst
+					reused = true
+					break
+				}
+			}
+		}
+		if !reused {
+			off := alignUpU32(curOff, al)
+			f.Locals[id].Offset = i32(off)
+			curOff = off + sz
+			if nSlots < MaxLocals {
+				slotOff[nSlots] = off
+				slotSize[nSlots] = sz
+				slotAlign[nSlots] = u16(al)
+				if (loc.Flags & (LocParam | LocAddrTaken)) != 0 {
+					slotEndPC[nSlots] = 65535
+				} else {
+					slotEndPC[nSlots] = loc.DeathInst
+				}
+				nSlots++
+			}
+		}
+	}
+	f.FrameSize = alignUpU32(curOff, cfg.StackAlign)
+}

@@ -1,17 +1,19 @@
-package pool with Globals
+package pool pure
 
 // Fixed-capacity arenas, string interner, source line map, and diagnostics.
-// Zero heap allocation: all storage lives in .bss (demand-paged by Linux).
+// Zero heap allocation, zero globals: all storage lives inside `pool.State`.
 
 const (
-	MaxFiles     = 256
-	MaxSrcBytes  = 4 * 1024 * 1024
-	MaxLines     = 131072
-	MaxStrBytes  = 512 * 1024
-	MaxStrs      = 16384
-	StrHashCap   = 32768 // power of 2, 2x MaxStrs
-	MaxDiags     = 512
-	MaxDiagBytes = 64 * 1024
+	MaxFiles          = 256
+	MaxSrcBytes       = 4 * 1024 * 1024
+	MaxLines          = 131072
+	MaxStrBytes       = 512 * 1024
+	MaxStrs           = 16384
+	StrHashCap        = 32768 // power of 2, 2x MaxStrs
+	MaxDiags          = 512
+	MaxDiagBytes      = 64 * 1024
+	MaxOverlayDocs    = 16
+	MaxOverlayDocSize = 131072
 )
 
 // Diagnostic codes (matching spec section 11).
@@ -57,9 +59,9 @@ const (
 
 type SourceFile struct {
 	PathID    u32 // StrID of display path
-	SrcOff    u32 // byte offset in srcBuf
-	SrcLen    u32 // byte length in srcBuf
-	LineStart u32 // first index in lineOffs
+	SrcOff    u32 // byte offset in SrcBuf
+	SrcLen    u32 // byte length in SrcBuf
+	LineStart u32 // first index in LineOffs
 	LineCount u32 // number of lines
 	TokStart  u32 // first index in toks
 	TokCount  u32 // number of tokens
@@ -75,40 +77,50 @@ type Diag struct {
 	MsgLen u32
 }
 
-var SrcBuf [MaxSrcBytes]byte
-var SrcUsed u32
-var Files [MaxFiles]SourceFile
-var FileCount u32
-var LineOffs [MaxLines]u32
-var lineCount u32
+// State holds all source buffers, string interning tables, diagnostics, and
+// LSP overlays with zero package-level globals.
+type State struct {
+	SrcBuf      [MaxSrcBytes]byte
+	SrcUsed     u32
+	Files       [MaxFiles]SourceFile
+	FileCount   u32
+	LineOffs    [MaxLines]u32
+	lineCount   u32
 
-var strData [MaxStrBytes]byte
-var StrDataUsed u32
-var strOffs [MaxStrs]u32
-var strLens [MaxStrs]u32
-var StrCount u32
-var strHash [StrHashCap]u32 // 1-based StrID (0 = empty)
+	strData     [MaxStrBytes]byte
+	StrDataUsed u32
+	strOffs     [MaxStrs]u32
+	strLens     [MaxStrs]u32
+	StrCount    u32
+	strHash     [StrHashCap]u32 // 1-based StrID (0 = empty)
 
-var Diags [MaxDiags]Diag
-var DiagCount u32
-var DiagMsgBuf [MaxDiagBytes]byte
-var diagMsgUsed u32
-var PrettyDiags bool
+	Diags       [MaxDiags]Diag
+	DiagCount   u32
+	DiagMsgBuf  [MaxDiagBytes]byte
+	diagMsgUsed u32
+	PrettyDiags bool
 
-// poolInit resets and initializes interned string 0 as "".
-func PoolInit() {
-	SrcUsed = 0
-	FileCount = 0
-	lineCount = 0
-	StrDataUsed = 0
-	StrCount = 1 // ID 0 is reserved for empty/none
-	strOffs[0] = 0
-	strLens[0] = 0
+	overlayDocPaths    [MaxOverlayDocs][512]byte
+	overlayDocPathLens [MaxOverlayDocs]usize
+	overlayDocData     [MaxOverlayDocs][MaxOverlayDocSize]byte
+	overlayDocLens     [MaxOverlayDocs]usize
+	overlayDocCount    usize
+}
+
+// PoolInit resets and initializes interned string 0 as "".
+func (p *State) PoolInit() {
+	p.SrcUsed = 0
+	p.FileCount = 0
+	p.lineCount = 0
+	p.StrDataUsed = 0
+	p.StrCount = 1 // ID 0 is reserved for empty/none
+	p.strOffs[0] = 0
+	p.strLens[0] = 0
 	for i := usize(0); i < StrHashCap; i++ {
-		strHash[i] = 0
+		p.strHash[i] = 0
 	}
-	DiagCount = 0
-	diagMsgUsed = 0
+	p.DiagCount = 0
+	p.diagMsgUsed = 0
 }
 
 func BytesContains(hay []byte, needle []byte) bool {
@@ -134,7 +146,7 @@ func BytesContains(hay []byte, needle []byte) bool {
 	return false
 }
 
-func Fnv1a(b []byte) u32 {
+func Fnv1a(b const []byte) u32 {
 	var h u32 = 2166136261
 	for i := usize(0); i < len(b); i++ {
 		h ^= u32(b[i])
@@ -177,39 +189,39 @@ func sliceCmp(a []byte, b []byte) i32 {
 	return 0
 }
 
-// internBytes returns a unique StrID (>0 for non-empty, 0 for empty).
-func InternBytes(b []byte) u32 {
+// InternBytes returns a unique StrID (>0 for non-empty, 0 for empty).
+func (p *State) InternBytes(b []byte) u32 {
 	if len(b) == 0 {
 		return 0
 	}
-	return InternBytesHashed(b, Fnv1a(b))
+	return p.InternBytesHashed(b, Fnv1a(b))
 }
 
-func InternBytesHashed(b []byte, h u32) u32 {
+func (p *State) InternBytesHashed(b []byte, h u32) u32 {
 	if len(b) == 0 {
 		return 0
 	}
 	mask := u32(StrHashCap - 1)
 	slot := h & mask
 	for step := usize(0); step < StrHashCap; step++ {
-		id := strHash[slot]
+		id := p.strHash[slot]
 		if id == 0 {
-			if StrCount >= MaxStrs || usize(StrDataUsed)+len(b) > MaxStrBytes {
+			if p.StrCount >= MaxStrs || usize(p.StrDataUsed)+len(b) > MaxStrBytes {
 				return 0
 			}
-			newID := StrCount
-			StrCount++
-			off := StrDataUsed
-			copy(strData[usize(off):usize(off)+len(b)], b)
-			StrDataUsed += u32(len(b))
-			strOffs[newID] = off
-			strLens[newID] = u32(len(b))
-			strHash[slot] = newID
+			newID := p.StrCount
+			p.StrCount++
+			off := p.StrDataUsed
+			copy(p.strData[usize(off):usize(off)+len(b)], b)
+			p.StrDataUsed += u32(len(b))
+			p.strOffs[newID] = off
+			p.strLens[newID] = u32(len(b))
+			p.strHash[slot] = newID
 			return newID
 		}
-		so := usize(strOffs[id])
-		sl := usize(strLens[id])
-		if SliceEq(strData[so:so+sl], b) {
+		so := usize(p.strOffs[id])
+		sl := usize(p.strLens[id])
+		if SliceEq(p.strData[so:so+sl], b) {
 			return id
 		}
 		slot = (slot + 1) & mask
@@ -217,8 +229,8 @@ func InternBytesHashed(b []byte, h u32) u32 {
 	return 0
 }
 
-// internStr interns a compile-time/small string literal.
-func InternStr(s string) u32 {
+// InternStr interns a compile-time/small string literal.
+func (p *State) InternStr(s string) u32 {
 	if len(s) == 0 {
 		return 0
 	}
@@ -227,56 +239,56 @@ func InternStr(s string) u32 {
 		for i := usize(0); i < len(s); i++ {
 			tmp[i] = s[i]
 		}
-		return InternBytes(tmp[:len(s)])
+		return p.InternBytes(tmp[:len(s)])
 	}
-	return InternBytes(strBytes(s))
+	return p.InternBytes(strBytes(s))
 }
 
-func StrSlice(id u32) []byte {
-	if id == 0 || id >= StrCount {
-		return strData[0:0]
+func (p *State) StrSlice(id u32) []byte {
+	if id == 0 || id >= p.StrCount {
+		return p.strData[0:0]
 	}
-	o := usize(strOffs[id])
-	l := usize(strLens[id])
-	return strData[o : o+l]
+	o := usize(p.strOffs[id])
+	l := usize(p.strLens[id])
+	return p.strData[o : o+l]
 }
 
-// addSourceFile registers a loaded file in srcBuf and builds its line offset table.
-func AddSourceFile(path []byte, srcOff u32, srcLen u32) u32 {
-	if FileCount >= MaxFiles {
+// AddSourceFile registers a loaded file in SrcBuf and builds its line offset table.
+func (p *State) AddSourceFile(path []byte, srcOff u32, srcLen u32) u32 {
+	if p.FileCount >= MaxFiles {
 		return 0
 	}
-	fid := FileCount
-	FileCount++
-	ls := lineCount
-	if lineCount < MaxLines {
-		LineOffs[lineCount] = 0
-		lineCount++
+	fid := p.FileCount
+	p.FileCount++
+	ls := p.lineCount
+	if p.lineCount < MaxLines {
+		p.LineOffs[p.lineCount] = 0
+		p.lineCount++
 	}
 	for i := u32(0); i < srcLen; i++ {
-		if SrcBuf[usize(srcOff+i)] == '\n' {
-			if lineCount < MaxLines {
-				LineOffs[lineCount] = i + 1
-				lineCount++
+		if p.SrcBuf[usize(srcOff+i)] == '\n' {
+			if p.lineCount < MaxLines {
+				p.LineOffs[p.lineCount] = i + 1
+				p.lineCount++
 			}
 		}
 	}
-	Files[fid] = SourceFile{
-		PathID:    InternBytes(path),
+	p.Files[fid] = SourceFile{
+		PathID:    p.InternBytes(path),
 		SrcOff:    srcOff,
 		SrcLen:    srcLen,
 		LineStart: ls,
-		LineCount: lineCount - ls,
+		LineCount: p.lineCount - ls,
 	}
 	return fid
 }
 
-// offsetToLineCol converts a 0-based byte offset in fileID to 1-based (line, col).
-func OffsetToLineCol(fileID u32, off u32) (u32, u32) {
-	if fileID >= FileCount {
+// OffsetToLineCol converts a 0-based byte offset in fileID to 1-based (line, col).
+func (p const *State) OffsetToLineCol(fileID u32, off u32) (u32, u32) {
+	if fileID >= p.FileCount {
 		return 1, 1
 	}
-	f := Files[fileID]
+	f := p.Files[fileID]
 	if f.LineCount == 0 {
 		return 1, 1
 	}
@@ -287,48 +299,48 @@ func OffsetToLineCol(fileID u32, off u32) (u32, u32) {
 			break
 		}
 		mid := lo + (hi-lo)/2
-		if LineOffs[usize(f.LineStart+mid)] <= off {
+		if p.LineOffs[usize(f.LineStart+mid)] <= off {
 			lo = mid
 		} else {
 			hi = mid
 		}
 	}
-	lineStartOff := LineOffs[usize(f.LineStart+lo)]
+	lineStartOff := p.LineOffs[usize(f.LineStart+lo)]
 	return lo + 1, off - lineStartOff + 1
 }
 
-func addDiag(code u16, fileID u32, off u32, msg []byte) {
-	if DiagCount >= MaxDiags {
+func (p *State) addDiag(code u16, fileID u32, off u32, msg []byte) {
+	if p.DiagCount >= MaxDiags {
 		return
 	}
 	// Deduplicate identical (fileID, off, code) diagnostics
-	for i := u32(0); i < DiagCount; i++ {
-		if Diags[i].FileID == fileID && Diags[i].Off == off && Diags[i].Code == code {
+	for i := u32(0); i < p.DiagCount; i++ {
+		if p.Diags[i].FileID == fileID && p.Diags[i].Off == off && p.Diags[i].Code == code {
 			return
 		}
 	}
-	mo := diagMsgUsed
+	mo := p.diagMsgUsed
 	ml := len(msg)
 	if usize(mo)+ml > MaxDiagBytes {
 		ml = MaxDiagBytes - usize(mo)
 	}
-	copy(DiagMsgBuf[usize(mo):usize(mo)+ml], msg[:ml])
-	diagMsgUsed += u32(ml)
-	Diags[DiagCount] = Diag{
+	copy(p.DiagMsgBuf[usize(mo):usize(mo)+ml], msg[:ml])
+	p.diagMsgUsed += u32(ml)
+	p.Diags[p.DiagCount] = Diag{
 		Code:   code,
 		FileID: fileID,
 		Off:    off,
 		MsgOff: mo,
 		MsgLen: u32(ml),
 	}
-	DiagCount++
+	p.DiagCount++
 }
 
-func AddDiagBytes(code u16, fileID u32, off u32, msg []byte) {
-	addDiag(code, fileID, off, msg)
+func (p *State) AddDiagBytes(code u16, fileID u32, off u32, msg []byte) {
+	p.addDiag(code, fileID, off, msg)
 }
 
-func AddDiagStr(code u16, fileID u32, off u32, msg string) {
+func (p *State) AddDiagStr(code u16, fileID u32, off u32, msg string) {
 	var tmp [256]byte
 	n := len(msg)
 	if n > len(tmp) {
@@ -337,12 +349,12 @@ func AddDiagStr(code u16, fileID u32, off u32, msg string) {
 	for i := usize(0); i < n; i++ {
 		tmp[i] = msg[i]
 	}
-	addDiag(code, fileID, off, tmp[:n])
+	p.addDiag(code, fileID, off, tmp[:n])
 }
 
-func diagLess(a Diag, b Diag) bool {
+func (p *State) diagLess(a Diag, b Diag) bool {
 	if a.FileID != b.FileID {
-		return sliceCmp(StrSlice(Files[a.FileID].PathID), StrSlice(Files[b.FileID].PathID)) < 0
+		return sliceCmp(p.StrSlice(p.Files[a.FileID].PathID), p.StrSlice(p.Files[b.FileID].PathID)) < 0
 	}
 	if a.Off != b.Off {
 		return a.Off < b.Off
@@ -350,22 +362,22 @@ func diagLess(a Diag, b Diag) bool {
 	return a.Code < b.Code
 }
 
-func SortDiags() {
-	dc := DiagCount
+func (p *State) SortDiags() {
+	dc := p.DiagCount
 	for i := u32(1); i < dc; i++ {
-		cur := Diags[i]
+		cur := p.Diags[i]
 		j := i
 		for step := u32(0); step < MaxDiags; step++ {
 			if j == 0 {
 				break
 			}
-			if !diagLess(cur, Diags[j-1]) {
+			if !p.diagLess(cur, p.Diags[j-1]) {
 				break
 			}
-			Diags[j] = Diags[j-1]
+			p.Diags[j] = p.Diags[j-1]
 			j--
 		}
-		Diags[j] = cur
+		p.Diags[j] = cur
 	}
 }
 
@@ -397,38 +409,27 @@ func BufAppendByte(dst []byte, pos usize, c byte) usize {
 }
 
 // Neutral in-memory file overlay table (populated by LSP or editor hosts; read by sema/resolve).
-const (
-	MaxOverlayDocs    = 16
-	MaxOverlayDocSize = 131072
-)
-
-var overlayDocPaths [MaxOverlayDocs][512]byte
-var overlayDocPathLens [MaxOverlayDocs]usize
-var overlayDocData [MaxOverlayDocs][MaxOverlayDocSize]byte
-var overlayDocLens [MaxOverlayDocs]usize
-var overlayDocCount usize
-
-func ResetOverlays() {
-	overlayDocCount = 0
+func (p *State) ResetOverlays() {
+	p.overlayDocCount = 0
 }
 
-func LookupOverlay(path []byte) (const []byte, bool) {
-	n := overlayDocCount
+func (p const *State) LookupOverlay(path []byte) (const []byte, bool) {
+	n := p.overlayDocCount
 	for i := usize(0); i < n; i++ {
-		if SliceEq(overlayDocPaths[i][:overlayDocPathLens[i]], path) {
-			return overlayDocData[i][:overlayDocLens[i]], true
+		if SliceEq(p.overlayDocPaths[i][:p.overlayDocPathLens[i]], path) {
+			return p.overlayDocData[i][:p.overlayDocLens[i]], true
 		}
 	}
-	return overlayDocData[0][:0], false
+	return p.overlayDocData[0][:0], false
 }
 
-func StoreOverlay(path const []byte, text const []byte) {
-	idx := overlayDocCount
-	for i := usize(0); i < overlayDocCount; i++ {
-		if len(path) == overlayDocPathLens[i] {
+func (p *State) StoreOverlay(path const []byte, text const []byte) {
+	idx := p.overlayDocCount
+	for i := usize(0); i < p.overlayDocCount; i++ {
+		if len(path) == p.overlayDocPathLens[i] {
 			same := true
 			for k := usize(0); k < len(path); k++ {
-				if overlayDocPaths[i][k] != path[k] {
+				if p.overlayDocPaths[i][k] != path[k] {
 					same = false
 					break
 				}
@@ -441,25 +442,25 @@ func StoreOverlay(path const []byte, text const []byte) {
 	}
 	if idx >= MaxOverlayDocs {
 		idx = MaxOverlayDocs - 1
-	} else if idx == overlayDocCount {
-		overlayDocCount++
+	} else if idx == p.overlayDocCount {
+		p.overlayDocCount++
 	}
 	pl := len(path)
 	if pl > 512 {
 		pl = 512
 	}
 	for i := usize(0); i < pl; i++ {
-		overlayDocPaths[idx][i] = path[i]
+		p.overlayDocPaths[idx][i] = path[i]
 	}
-	overlayDocPathLens[idx] = pl
+	p.overlayDocPathLens[idx] = pl
 	dl := len(text)
 	if dl > MaxOverlayDocSize {
 		dl = MaxOverlayDocSize
 	}
 	for i := usize(0); i < dl; i++ {
-		overlayDocData[idx][i] = text[i]
+		p.overlayDocData[idx][i] = text[i]
 	}
-	overlayDocLens[idx] = dl
+	p.overlayDocLens[idx] = dl
 }
 
 func BytesStartsWith(b []byte, prefix string) bool {

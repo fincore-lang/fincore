@@ -1,0 +1,178 @@
+package codegen with Globals
+
+import (
+	"finc/store"
+	"finc/mir"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Unified Typed MIR Bridge for all 6 FinCore backends:
+//   x86_64 (ELF64/PE32+), Wasm32, ARM Thumb-2 (RP2040), AVR, SPIR-V, WGSL.
+//
+// Lowers each eligible function ONCE through `mir.LowerFunc` -> `mir.OptimizeFunc`
+// -> `mir.VerifyFunc` and tracks `MirEmittedCount` so cross-target differential
+// tests can verify MIR emission directly.
+
+var mirCurFunc mir.Func
+var MirEmittedCount u32
+var MirDisableFlag bool
+
+func mirBridgeReset() {
+	MirEmittedCount = 0
+}
+
+// mirTryLowerMonoFunc lowers MonoItems[mi] into `mirCurFunc`, optimizes it,
+// and verifies MIR structural invariants.
+func mirTryLowerMonoFunc(mi u32, arch u8) bool {
+	if MirDisableFlag || mi >= MonoCount {
+		return false
+	}
+	it := MonoItems[mi]
+	if it.LitNode != 0 || it.FuncSym == 0 || it.FuncSym >= store.T.SymCount {
+		return false
+	}
+	// Skip generic/extern/exportc/driver-variadic functions that need specialized ABI
+	if it.TpCount > 0 {
+		return false
+	}
+	dn := store.T.Syms[it.FuncSym].DeclNode
+	if dn == 0 || store.S.Nodes[dn].Kind != syntax.NKFuncDecl || store.S.Nodes[dn].D == 0 {
+		return false
+	}
+	if (store.S.Nodes[dn].Flags&1) != 0 || store.S.FnIsExportC[dn] != 0 {
+		return false
+	}
+	if store.T.FnEvCount[dn] > 0 {
+		return false
+	}
+	cfg := mir.ConfigForArch(arch)
+	var empty [0]u32
+	if !mir.LowerFunc(&store.P, &store.S, &store.T, it.FuncSym, empty[:], empty[:], cfg, &mirCurFunc) {
+		return false
+	}
+	mir.OptimizeFunc(&store.T, &mirCurFunc, cfg)
+	ok, _ := mir.VerifyFunc(&mirCurFunc)
+	return ok
+}
+
+// mirTryLowerSym lowers a non-generic function symbol `fnSym` directly into
+// `mirCurFunc` (used by GPU backends WGSL & SPIR-V which compile helper symbols
+// without going through x86_64/CPU monomorphization).
+func mirTryLowerSym(fnSym u32, arch u8) bool {
+	if MirDisableFlag || fnSym == 0 || fnSym >= store.T.SymCount {
+		return false
+	}
+	if store.T.Syms[fnSym].Extra2 > 0 {
+		return false
+	}
+	dn := store.T.Syms[fnSym].DeclNode
+	if dn == 0 || store.S.Nodes[dn].Kind != syntax.NKFuncDecl || store.S.Nodes[dn].D == 0 {
+		return false
+	}
+	if (store.S.Nodes[dn].Flags&1) != 0 || store.S.FnIsExportC[dn] != 0 {
+		return false
+	}
+	if store.T.FnEvCount[dn] > 0 {
+		return false
+	}
+	cfg := mir.ConfigForArch(arch)
+	var empty [0]u32
+	if !mir.LowerFunc(&store.P, &store.S, &store.T, fnSym, empty[:], empty[:], cfg, &mirCurFunc) {
+		return false
+	}
+	mir.OptimizeFunc(&store.T, &mirCurFunc, cfg)
+	ok, _ := mir.VerifyFunc(&mirCurFunc)
+	return ok
+}
+
+// mirCheckSupport verifies that every instruction and local in `f` belongs to
+// the exact subset supported by a backend's MIR emitter.
+func mirCheckSupport(
+	f const *mir.Func,
+	maxScalarBytes u32,
+	allowFloat bool,
+	allowStr bool,
+	allowSlice bool,
+	allowGlobals bool,
+	allowCalls bool,
+	allowMultiRet bool,
+) bool {
+	if !f.LowerOK {
+		return false
+	}
+	if !allowMultiRet && f.NumRets > 1 {
+		return false
+	}
+	if f.HasHandle {
+		return false
+	}
+	for i := u16(1); i < f.NumLocals; i++ {
+		loc := f.Locals[i]
+		u := store.T.Under(loc.TypeID)
+		k := store.T.Types[u].Kind
+		if k == types.TKindTuple || k == types.TKindSig || k == types.TKindEffect || k == types.TKindBuiltin {
+			return false
+		}
+		if store.T.IsFloatType(u) && !allowFloat {
+			return false
+		}
+		if store.T.IsStringType(u) && !allowStr {
+			return false
+		}
+		if k == types.TKindSlice && !allowSlice {
+			return false
+		}
+		if (store.T.IsIntType(u) || store.T.IsBoolType(u)) && loc.Size > maxScalarBytes {
+			return false
+		}
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == mir.OpHandleBegin || op == mir.OpHandleEnd || op == mir.OpPerform || op == mir.OpResume {
+			return false
+		}
+		if op == mir.OpConstFloat && !allowFloat {
+			return false
+		}
+		if op == mir.OpConstStr && !allowStr {
+			return false
+		}
+		if (op == mir.OpSliceMake || op == mir.OpSliceLen) && !allowSlice {
+			return false
+		}
+		if op == mir.OpAddrGlobal && !allowGlobals {
+			return false
+		}
+		if op == mir.OpMultiRetGet && !allowMultiRet {
+			return false
+		}
+		if op == mir.OpCall {
+			if !allowCalls || ins.SubOp != mir.CallDirect {
+				return false
+			}
+			// Ensure callee is a normal defined FinCore function (not extern/generic/effectful)
+			csym := ins.Aux
+			if csym == 0 || csym >= store.T.SymCount {
+				return false
+			}
+			cdn := store.T.Syms[csym].DeclNode
+			if cdn == 0 || store.S.Nodes[cdn].Kind != syntax.NKFuncDecl || (store.S.Nodes[cdn].Flags&1) != 0 {
+				return false
+			}
+			if store.S.Nodes[cdn].D == 0 || store.T.Syms[csym].Extra2 > 0 || store.T.FnEvCount[cdn] > 0 {
+				return false
+			}
+			// Check callee doesn't take/return unsupported types
+			csig := store.T.Syms[csym].TypeID
+			if csig == 0 || store.T.Types[csig].Kind != types.TKindSig {
+				return false
+			}
+			if !allowMultiRet && store.T.Types[csig].D > 1 {
+				return false
+			}
+		}
+	}
+	return true
+}

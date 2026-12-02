@@ -1,0 +1,582 @@
+package codegen with Globals
+
+import (
+	"finc/mir"
+	"finc/pool"
+	"finc/store"
+	"finc/types"
+)
+
+// Unified Typed MIR -> SPIR-V 1.3 Helper Function Backend (`spirv_mir.fc`).
+//
+// Translates pure scalar/control-flow helper functions lowered ONCE through
+// `mir.LowerFunc` -> `mir.OptimizeFunc` -> `mir.VerifyFunc` into Khronos
+// SPIR-V 1.3 structured CFG binary words (`OpSelectionMerge`, `OpLoopMerge`,
+// `OpVariable Function`, GLSL.std.450 intrinsics).
+
+const (
+	SpvOpShiftRightLogical    u32 = 194
+	SpvOpShiftRightArithmetic u32 = 195
+	SpvOpShiftLeftLogical     u32 = 196
+	SpvOpBitwiseOr            u32 = 197
+	SpvOpBitwiseXor           u32 = 198
+	SpvOpBitwiseAnd           u32 = 199
+	SpvOpNot                  u32 = 200
+)
+
+func spvMirCheckFunc(f const *mir.Func) bool {
+	if !mirCheckSupport(f, 8, true, false, false, false, true, false) {
+		return false
+	}
+	for i := u16(1); i < f.NumLocals; i++ {
+		if !wgslMirIsScalarType(f.Locals[i].TypeID) {
+			return false
+		}
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == mir.OpAddrLocal || op == mir.OpFieldAddr || op == mir.OpIndexAddr || op == mir.OpLoad || op == mir.OpStore {
+			return false
+		}
+		if op == mir.OpCall {
+			csym := ins.Aux
+			ik := gpuIntrinsicKind(csym)
+			if ik == GpuIntrSample2D {
+				return false
+			}
+			if ik == GpuIntrNone {
+				if _, _, ok := spvFindHelper(csym); !ok {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func spvMirEmitGlslExt(ik u8, resSpv u32, args []u32) u32 {
+	var glslOp u32 = 0
+	if ik == GpuIntrSin {
+		glslOp = SpvGlslSin
+	} else if ik == GpuIntrCos {
+		glslOp = SpvGlslCos
+	} else if ik == GpuIntrTan {
+		glslOp = SpvGlslTan
+	} else if ik == GpuIntrSqrt {
+		glslOp = SpvGlslSqrt
+	} else if ik == GpuIntrAbs {
+		glslOp = SpvGlslFAbs
+	} else if ik == GpuIntrFloor {
+		glslOp = SpvGlslFloor
+	} else if ik == GpuIntrFract {
+		glslOp = SpvGlslFract
+	} else if ik == GpuIntrMin {
+		glslOp = SpvGlslFMin
+	} else if ik == GpuIntrMax {
+		glslOp = SpvGlslFMax
+	} else if ik == GpuIntrPow {
+		glslOp = SpvGlslPow
+	} else if ik == GpuIntrSmoothstep {
+		glslOp = SpvGlslSmoothStep
+	} else if ik == GpuIntrAtan2 {
+		glslOp = SpvGlslAtan2
+	} else if ik == GpuIntrExp {
+		glslOp = SpvGlslExp
+	}
+	extID := spvGetGlslExtID()
+	resID := spvAllocID()
+	wc := u32(5 + len(args))
+	spvPushW(spvCurBody[:], &spvCurBodyLen, (wc<<16)|SpvOpExtInst)
+	spvPushW(spvCurBody[:], &spvCurBodyLen, resSpv)
+	spvPushW(spvCurBody[:], &spvCurBodyLen, resID)
+	spvPushW(spvCurBody[:], &spvCurBodyLen, extID)
+	spvPushW(spvCurBody[:], &spvCurBodyLen, glslOp)
+	for i := usize(0); i < len(args); i++ {
+		spvPushW(spvCurBody[:], &spvCurBodyLen, args[i])
+	}
+	return resID
+}
+
+func spvMirLoadLocal(locVarIDs []u32, locSpvTys []u32, id u16) u32 {
+	ty := locSpvTys[id]
+	res := spvAllocID()
+	spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpLoad, ty, res, locVarIDs[id])
+	return res
+}
+
+func spvMirEmitBinary(subOp u8, opFcTy u32, dstSpv u32, lhsID u32, rhsID u32) u32 {
+	isF := wgslMirIsFloat(opFcTy)
+	isU := wgslMirIsUnsigned(opFcTy)
+	isB := store.T.Under(opFcTy) == types.TYBool
+	var spvOp u32 = SpvOpIAdd
+	if subOp == mir.BinAdd {
+		if isF {
+			spvOp = SpvOpFAdd
+		} else {
+			spvOp = SpvOpIAdd
+		}
+	} else if subOp == mir.BinSub {
+		if isF {
+			spvOp = SpvOpFSub
+		} else {
+			spvOp = SpvOpISub
+		}
+	} else if subOp == mir.BinMul {
+		if isF {
+			spvOp = SpvOpFMul
+		} else {
+			spvOp = SpvOpIMul
+		}
+	} else if subOp == mir.BinDiv {
+		if isF {
+			spvOp = SpvOpFDiv
+		} else if isU {
+			spvOp = SpvOpUDiv
+		} else {
+			spvOp = SpvOpSDiv
+		}
+	} else if subOp == mir.BinRem {
+		if isU {
+			spvOp = SpvOpUMod
+		} else {
+			spvOp = SpvOpSMod
+		}
+	} else if subOp == mir.BinAnd {
+		spvOp = SpvOpBitwiseAnd
+	} else if subOp == mir.BinOr {
+		spvOp = SpvOpBitwiseOr
+	} else if subOp == mir.BinXor {
+		spvOp = SpvOpBitwiseXor
+	} else if subOp == mir.BinShl {
+		spvOp = SpvOpShiftLeftLogical
+	} else if subOp == mir.BinShr {
+		if isU {
+			spvOp = SpvOpShiftRightLogical
+		} else {
+			spvOp = SpvOpShiftRightArithmetic
+		}
+	} else if subOp == mir.BinEq {
+		if isF {
+			spvOp = SpvOpFOrdEqual
+		} else if isB {
+			spvOp = SpvOpLogicalEqual
+		} else {
+			spvOp = SpvOpIEqual
+		}
+	} else if subOp == mir.BinNeq {
+		if isF {
+			spvOp = SpvOpFOrdNotEqual
+		} else if isB {
+			spvOp = SpvOpLogicalNotEqual
+		} else {
+			spvOp = SpvOpINotEqual
+		}
+	} else if subOp == mir.BinLt {
+		if isF {
+			spvOp = SpvOpFOrdLessThan
+		} else if isU {
+			spvOp = SpvOpULessThan
+		} else {
+			spvOp = SpvOpSLessThan
+		}
+	} else if subOp == mir.BinLe {
+		if isF {
+			spvOp = SpvOpFOrdLessThanEqual
+		} else if isU {
+			spvOp = SpvOpULessThanEqual
+		} else {
+			spvOp = SpvOpSLessThanEqual
+		}
+	} else if subOp == mir.BinGt {
+		if isF {
+			spvOp = SpvOpFOrdGreaterThan
+		} else if isU {
+			spvOp = SpvOpUGreaterThan
+		} else {
+			spvOp = SpvOpSGreaterThan
+		}
+	} else if subOp == mir.BinGe {
+		if isF {
+			spvOp = SpvOpFOrdGreaterThanEqual
+		} else if isU {
+			spvOp = SpvOpUGreaterThanEqual
+		} else {
+			spvOp = SpvOpSGreaterThanEqual
+		}
+	}
+	res := spvAllocID()
+	spvEmit5(spvCurBody[:], &spvCurBodyLen, spvOp, dstSpv, res, lhsID, rhsID)
+	return res
+}
+
+// spvTryEmitHelperFromMIR emits SPIR-V 1.3 helper function `spvHelperSyms[hIdx]`
+// directly from unified typed MIR. Returns true if emitted, false to fall back.
+func spvTryEmitHelperFromMIR(hIdx usize) bool {
+	sym := spvHelperSyms[hIdx]
+	fnID := spvHelperFnIDs[hIdx]
+	retSpv := spvHelperRetSpv[hIdx]
+	if !mirTryLowerSym(sym, types.TargetSpirv) {
+		return false
+	}
+	if !spvMirCheckFunc(&mirCurFunc) {
+		return false
+	}
+
+	var parSpv [16]u32
+	np := usize(mirCurFunc.NumParams)
+	if np > 16 {
+		return false
+	}
+	for i := usize(0); i < np; i++ {
+		parSpv[i] = spvMapType(mirCurFunc.Locals[i+1].TypeID, false)
+	}
+	fnTy := spvGetFuncType(retSpv, parSpv[:np])
+
+	spvCurVarsLen = 0
+	spvCurBodyLen = 0
+	spvLocCount = 0
+	spvLoopDepth = 0
+	spvBlockTerm = false
+	spvInEntryFunc = false
+
+	var parValIDs [16]u32
+	for i := usize(0); i < np; i++ {
+		parValIDs[i] = spvAllocID()
+	}
+	entryLbl := spvAllocID()
+
+	// Allocate one Function-scope OpVariable per MIR local
+	var locVarIDs [mir.MaxLocals]u32
+	var locSpvTys [mir.MaxLocals]u32
+	for id := u16(1); id < mirCurFunc.NumLocals; id++ {
+		st := spvMapType(mirCurFunc.Locals[id].TypeID, false)
+		ptrTy := spvGetPtr(SpvSCFunction, st)
+		vid := spvAllocID()
+		spvEmit4(spvCurVars[:], &spvCurVarsLen, SpvOpVariable, ptrTy, vid, SpvSCFunction)
+		locVarIDs[id] = vid
+		locSpvTys[id] = st
+		if (mirCurFunc.Locals[id].Flags & mir.LocParam) != 0 {
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, vid, parValIDs[usize(id-1)])
+		} else {
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, vid, spvZeroConst(st))
+		}
+	}
+
+	var ifElseLbl [64]u32
+	var ifEndLbl [64]u32
+	var ifHasElse [64]bool
+	ifSP := usize(0)
+
+	var loopHdrLbl [64]u32
+	var loopContLbl [64]u32
+	var loopEndLbl [64]u32
+	var loopSawCont [64]bool
+	loopSP := usize(0)
+	deadDepth := u32(0)
+
+	for idx := u32(0); idx < mirCurFunc.NumInsts; idx++ {
+		ins := mirCurFunc.Insts[idx]
+		op := ins.Op
+		if op == mir.OpNop {
+			continue
+		}
+		if deadDepth > 0 {
+			if op == mir.OpIf || op == mir.OpLoop {
+				deadDepth++
+			} else if op == mir.OpEndIf || op == mir.OpEndLoop {
+				deadDepth--
+			}
+			continue
+		}
+		if op == mir.OpElse {
+			if ifSP > 0 {
+				top := ifSP - 1
+				if !spvBlockTerm {
+					spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, ifEndLbl[top])
+				}
+				spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, ifElseLbl[top])
+				spvBlockTerm = false
+				ifHasElse[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndIf {
+			if ifSP > 0 {
+				ifSP--
+				if !spvBlockTerm {
+					spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, ifEndLbl[ifSP])
+				}
+				spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, ifEndLbl[ifSP])
+				spvBlockTerm = false
+			}
+			continue
+		}
+		if op == mir.OpLoopCont {
+			if loopSP > 0 {
+				top := loopSP - 1
+				if !spvBlockTerm {
+					spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, loopContLbl[top])
+				}
+				spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, loopContLbl[top])
+				spvBlockTerm = false
+				loopSawCont[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndLoop {
+			if loopSP > 0 {
+				loopSP--
+				if !loopSawCont[loopSP] {
+					if !spvBlockTerm {
+						spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, loopContLbl[loopSP])
+					}
+					spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, loopContLbl[loopSP])
+					spvBlockTerm = false
+				}
+				if !spvBlockTerm {
+					spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, loopHdrLbl[loopSP])
+				}
+				spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, loopEndLbl[loopSP])
+				spvBlockTerm = false
+			}
+			continue
+		}
+
+		if spvBlockTerm {
+			if op == mir.OpIf || op == mir.OpLoop {
+				deadDepth = 1
+			}
+			continue // unreachable code inside terminated basic block
+		}
+
+		if op == mir.OpConstInt {
+			dty := mirCurFunc.Locals[ins.Dst].TypeID
+			u := store.T.Under(dty)
+			var cid u32 = 0
+			if u == types.TYBool {
+				cid = spvGetConstBool(ins.Imm != 0)
+			} else if wgslMirIsFloat(dty) {
+				cid = spvEmitIntAsF32Const(i64(ins.Imm))
+			} else if wgslMirIsUnsigned(dty) {
+				cid = spvGetConstU32(u32(ins.Imm))
+			} else {
+				cid = spvGetConstI32(i32(ins.Imm))
+			}
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], cid)
+			continue
+		}
+		if op == mir.OpConstFloat {
+			bits32 := pool.F64BitsToF32Bits(ins.Imm)
+			cid := spvGetConstF32Bits(bits32)
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], cid)
+			continue
+		}
+		if op == mir.OpZeroInit {
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], spvZeroConst(locSpvTys[ins.Dst]))
+			continue
+		}
+		if op == mir.OpCopy {
+			if ins.Dst == ins.A {
+				continue
+			}
+			v := spvMirLoadLocal(locVarIDs[:], locSpvTys[:], ins.A)
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], v)
+			continue
+		}
+		if op == mir.OpCast {
+			srcTy := mirCurFunc.Locals[ins.A].TypeID
+			dstTy := mirCurFunc.Locals[ins.Dst].TypeID
+			dstSpv := locSpvTys[ins.Dst]
+			srcVal := spvMirLoadLocal(locVarIDs[:], locSpvTys[:], ins.A)
+			var outVal u32 = srcVal
+			if locSpvTys[ins.A] != dstSpv {
+				outVal = spvAllocID()
+				if wgslMirIsFloat(dstTy) && !wgslMirIsFloat(srcTy) {
+					if wgslMirIsUnsigned(srcTy) {
+						spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpConvertUToF, dstSpv, outVal, srcVal)
+					} else {
+						spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpConvertSToF, dstSpv, outVal, srcVal)
+					}
+				} else if !wgslMirIsFloat(dstTy) && wgslMirIsFloat(srcTy) {
+					if wgslMirIsUnsigned(dstTy) {
+						spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpConvertFToU, dstSpv, outVal, srcVal)
+					} else {
+						spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpConvertFToS, dstSpv, outVal, srcVal)
+					}
+				} else {
+					spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpBitcast, dstSpv, outVal, srcVal)
+				}
+			}
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], outVal)
+			continue
+		}
+		if op == mir.OpUnary {
+			srcVal := spvMirLoadLocal(locVarIDs[:], locSpvTys[:], ins.A)
+			dstTy := mirCurFunc.Locals[ins.Dst].TypeID
+			dstSpv := locSpvTys[ins.Dst]
+			res := spvAllocID()
+			if ins.SubOp == mir.UnNeg {
+				if wgslMirIsFloat(dstTy) {
+					spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpFNegate, dstSpv, res, srcVal)
+				} else {
+					spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpSNegate, dstSpv, res, srcVal)
+				}
+			} else if ins.SubOp == mir.UnNot {
+				spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpLogicalNot, dstSpv, res, srcVal)
+			} else if ins.SubOp == mir.UnBitNot {
+				spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpNot, dstSpv, res, srcVal)
+			}
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], res)
+			continue
+		}
+		if op == mir.OpBinary {
+			lhsVal := spvMirLoadLocal(locVarIDs[:], locSpvTys[:], ins.A)
+			rhsVal := spvMirLoadLocal(locVarIDs[:], locSpvTys[:], ins.B)
+			res := spvMirEmitBinary(ins.SubOp, mirCurFunc.Locals[ins.A].TypeID, locSpvTys[ins.Dst], lhsVal, rhsVal)
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], res)
+			continue
+		}
+		if op == mir.OpIf {
+			// Scan ahead to see if this OpIf has a matching OpElse at depth 0
+			hasElse := false
+			d := u32(0)
+			for j := idx + 1; j < mirCurFunc.NumInsts; j++ {
+				jop := mirCurFunc.Insts[j].Op
+				if jop == mir.OpIf {
+					d++
+				} else if jop == mir.OpElse && d == 0 {
+					hasElse = true
+					break
+				} else if jop == mir.OpEndIf {
+					if d == 0 {
+						break
+					}
+					d--
+				}
+			}
+			condVal := spvMirLoadLocal(locVarIDs[:], locSpvTys[:], ins.A)
+			thenLbl := spvAllocID()
+			endLbl := spvAllocID()
+			falseLbl := endLbl
+			if hasElse {
+				falseLbl = spvAllocID()
+			}
+			spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpSelectionMerge, endLbl, 0)
+			spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpBranchConditional, condVal, thenLbl, falseLbl)
+			spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, thenLbl)
+			spvBlockTerm = false
+			if ifSP < len(ifElseLbl) {
+				ifElseLbl[ifSP] = falseLbl
+				ifEndLbl[ifSP] = endLbl
+				ifHasElse[ifSP] = false
+				ifSP++
+			}
+			continue
+		}
+		if op == mir.OpLoop {
+			hdrLbl := spvAllocID()
+			bodyLbl := spvAllocID()
+			contLbl := spvAllocID()
+			endLbl := spvAllocID()
+			spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, hdrLbl)
+			spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, hdrLbl)
+			spvEmit4(spvCurBody[:], &spvCurBodyLen, SpvOpLoopMerge, endLbl, contLbl, 0)
+			spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, bodyLbl)
+			spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpLabel, bodyLbl)
+			spvBlockTerm = false
+			if loopSP < len(loopHdrLbl) {
+				loopHdrLbl[loopSP] = hdrLbl
+				loopContLbl[loopSP] = contLbl
+				loopEndLbl[loopSP] = endLbl
+				loopSawCont[loopSP] = false
+				loopSP++
+			}
+			continue
+		}
+		if op == mir.OpBreak {
+			if loopSP > usize(ins.Aux) {
+				spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, loopEndLbl[loopSP-1-usize(ins.Aux)])
+				spvBlockTerm = true
+			}
+			continue
+		}
+		if op == mir.OpContinue {
+			if loopSP > usize(ins.Aux) {
+				spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpBranch, loopContLbl[loopSP-1-usize(ins.Aux)])
+				spvBlockTerm = true
+			}
+			continue
+		}
+		if op == mir.OpCall {
+			var argIDs [16]u32
+			nA := usize(ins.B)
+			if nA > 16 {
+				nA = 16
+			}
+			for k := usize(0); k < nA; k++ {
+				aloc := mirCurFunc.Args[usize(ins.A)+k]
+				argIDs[k] = spvMirLoadLocal(locVarIDs[:], locSpvTys[:], aloc)
+			}
+			ik := gpuIntrinsicKind(ins.Aux)
+			var resID u32 = 0
+			if ik != GpuIntrNone {
+				resSpv := spvGetF32()
+				if ins.Dst != 0 {
+					resSpv = locSpvTys[ins.Dst]
+				}
+				resID = spvMirEmitGlslExt(ik, resSpv, argIDs[:nA])
+			} else {
+				cfnID, cretSpv, _ := spvFindHelper(ins.Aux)
+				resID = spvAllocID()
+				wc := u32(4 + nA)
+				spvPushW(spvCurBody[:], &spvCurBodyLen, (wc<<16)|SpvOpFunctionCall)
+				spvPushW(spvCurBody[:], &spvCurBodyLen, cretSpv)
+				spvPushW(spvCurBody[:], &spvCurBodyLen, resID)
+				spvPushW(spvCurBody[:], &spvCurBodyLen, cfnID)
+				for k := usize(0); k < nA; k++ {
+					spvPushW(spvCurBody[:], &spvCurBodyLen, argIDs[k])
+				}
+			}
+			if ins.Dst != 0 {
+				spvEmit3(spvCurBody[:], &spvCurBodyLen, SpvOpStore, locVarIDs[ins.Dst], resID)
+			}
+			continue
+		}
+		if op == mir.OpReturn {
+			if ins.B >= 1 && ins.A != 0 && retSpv != spvTyVoid {
+				rv := spvMirLoadLocal(locVarIDs[:], locSpvTys[:], ins.A)
+				spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpReturnValue, rv)
+			} else {
+				spvEmit1(spvCurBody[:], &spvCurBodyLen, SpvOpReturn)
+			}
+			spvBlockTerm = true
+			continue
+		}
+	}
+
+	if !spvBlockTerm {
+		if retSpv == spvTyVoid {
+			spvEmit1(spvCurBody[:], &spvCurBodyLen, SpvOpReturn)
+		} else {
+			spvEmit2(spvCurBody[:], &spvCurBodyLen, SpvOpReturnValue, spvZeroConst(retSpv))
+		}
+	}
+
+	// Emit complete function into spvFnBuf
+	spvEmit5(spvFnBuf[:], &spvFnLen, SpvOpFunction, retSpv, fnID, 0, fnTy)
+	for i := usize(0); i < np; i++ {
+		spvEmit3(spvFnBuf[:], &spvFnLen, SpvOpFunctionParameter, parSpv[i], parValIDs[i])
+	}
+	spvEmit2(spvFnBuf[:], &spvFnLen, SpvOpLabel, entryLbl)
+	for i := usize(0); i < spvCurVarsLen; i++ {
+		spvPushW(spvFnBuf[:], &spvFnLen, spvCurVars[i])
+	}
+	for i := usize(0); i < spvCurBodyLen; i++ {
+		spvPushW(spvFnBuf[:], &spvFnLen, spvCurBody[i])
+	}
+	spvEmit1(spvFnBuf[:], &spvFnLen, SpvOpFunctionEnd)
+
+	MirEmittedCount++
+	return true
+}

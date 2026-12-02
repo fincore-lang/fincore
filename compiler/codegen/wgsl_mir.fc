@@ -1,0 +1,415 @@
+package codegen with Globals
+
+import (
+	"finc/mir"
+	"finc/pool"
+	"finc/store"
+	"finc/types"
+)
+
+// Unified Typed MIR -> WebGPU 1.0 WGSL Helper Function Backend (`wgsl_mir.fc`).
+//
+// Translates pure scalar/control-flow helper functions lowered ONCE through
+// `mir.LowerFunc` -> `mir.OptimizeFunc` -> `mir.VerifyFunc` into structured
+// WGSL (matching MIR's `OpIf`/`OpElse`/`OpEndIf` and `OpLoop`/`OpLoopCont`/`OpEndLoop`
+// 1-to-1 with WGSL `if/else` and `loop { ... continuing { ... } }`).
+
+func wgslMirIsScalarType(ty u32) bool {
+	if ty == 0 {
+		return false
+	}
+	u := store.T.Under(ty)
+	return u == types.TYBool ||
+		u == types.TYI8 || u == types.TYI16 || u == types.TYI32 || u == types.TYInt || u == types.TYI64 ||
+		u == types.TYU8 || u == types.TYU16 || u == types.TYU32 || u == types.TYUsize || u == types.TYU64 ||
+		u == types.TYF32 || u == types.TYF64
+}
+
+func wgslMirIsUnsigned(ty u32) bool {
+	u := store.T.Under(ty)
+	return u == types.TYU8 || u == types.TYU16 || u == types.TYU32 || u == types.TYUsize || u == types.TYU64
+}
+
+func wgslMirIsFloat(ty u32) bool {
+	u := store.T.Under(ty)
+	return u == types.TYF32 || u == types.TYF64
+}
+
+func wgslMirCheckFunc(f const *mir.Func) bool {
+	if !mirCheckSupport(f, 8, true, false, false, false, true, false) {
+		return false
+	}
+	for i := u16(1); i < f.NumLocals; i++ {
+		if !wgslMirIsScalarType(f.Locals[i].TypeID) {
+			return false
+		}
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == mir.OpAddrLocal || op == mir.OpFieldAddr || op == mir.OpIndexAddr || op == mir.OpLoad || op == mir.OpStore {
+			return false
+		}
+		if op == mir.OpBreak || op == mir.OpContinue {
+			if ins.Aux != 0 {
+				return false // WGSL break/continue target innermost loop
+			}
+		}
+		if op == mir.OpCall {
+			csym := ins.Aux
+			ik := gpuIntrinsicKind(csym)
+			if ik == GpuIntrSample2D {
+				return false
+			}
+			if ik == GpuIntrNone {
+				if _, ok := wgslFindHelper(csym); !ok {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func wgslMirLocName(id u16) {
+	wgslPutStr("_m_")
+	wgslPutU64(u64(id))
+}
+
+func wgslMirEmitConstInt(ty u32, v u64) {
+	u := store.T.Under(ty)
+	if u == types.TYBool {
+		if v != 0 {
+			wgslPutStr("true")
+		} else {
+			wgslPutStr("false")
+		}
+		return
+	}
+	if wgslMirIsFloat(ty) {
+		wgslPutStr("f32(")
+		wgslPutI64(i64(v))
+		wgslPutB(')')
+		return
+	}
+	if wgslMirIsUnsigned(ty) {
+		wgslPutU64(u64(u32(v)))
+		wgslPutB('u')
+		return
+	}
+	wgslPutStr("i32(")
+	wgslPutI64(i64(i32(v)))
+	wgslPutB(')')
+}
+
+func wgslMirEmitIntrinsicName(ik u8) {
+	if ik == GpuIntrSin {
+		wgslPutStr("sin")
+	} else if ik == GpuIntrCos {
+		wgslPutStr("cos")
+	} else if ik == GpuIntrTan {
+		wgslPutStr("tan")
+	} else if ik == GpuIntrSqrt {
+		wgslPutStr("sqrt")
+	} else if ik == GpuIntrAbs {
+		wgslPutStr("abs")
+	} else if ik == GpuIntrFloor {
+		wgslPutStr("floor")
+	} else if ik == GpuIntrFract {
+		wgslPutStr("fract")
+	} else if ik == GpuIntrMin {
+		wgslPutStr("min")
+	} else if ik == GpuIntrMax {
+		wgslPutStr("max")
+	} else if ik == GpuIntrPow {
+		wgslPutStr("pow")
+	} else if ik == GpuIntrSmoothstep {
+		wgslPutStr("smoothstep")
+	} else if ik == GpuIntrAtan2 {
+		wgslPutStr("atan2")
+	} else if ik == GpuIntrExp {
+		wgslPutStr("exp")
+	}
+}
+
+// wgslTryEmitHelperFromMIR emits WGSL helper function `wgslHelperSyms[hIdx]`
+// directly from unified typed MIR. Returns true if emitted, false to fall back.
+func wgslTryEmitHelperFromMIR(hIdx usize) bool {
+	sym := wgslHelperSyms[hIdx]
+	if !mirTryLowerSym(sym, types.TargetWGSL) {
+		return false
+	}
+	if !wgslMirCheckFunc(&mirCurFunc) {
+		return false
+	}
+
+	sig := store.T.Types[store.T.Syms[sym].TypeID]
+	wgslPutStr("fn _fc_h_")
+	wgslPutU64(u64(sym))
+	wgslPutB('(')
+	for i := u16(0); i < mirCurFunc.NumParams; i++ {
+		if i > 0 {
+			wgslPutStr(", ")
+		}
+		wgslPutStr("_p_")
+		wgslPutU64(u64(i))
+		wgslPutStr(": ")
+		wgslEmitType(mirCurFunc.Locals[i+1].TypeID)
+	}
+	wgslPutB(')')
+	wgslCurRetTy = 0
+	if sig.D >= 1 {
+		wgslCurRetTy = store.T.TypeList[sig.C]
+		wgslPutStr(" -> ")
+		wgslEmitType(wgslCurRetTy)
+	}
+	wgslPutStr(" {\n")
+	wgslCurIndent = 1
+
+	// Declare all MIR locals (params initialized from _p_i, others zero-initialized)
+	for id := u16(1); id < mirCurFunc.NumLocals; id++ {
+		loc := mirCurFunc.Locals[id]
+		wgslPutIndent()
+		wgslPutStr("var ")
+		wgslMirLocName(id)
+		wgslPutStr(": ")
+		wgslEmitType(loc.TypeID)
+		wgslPutStr(" = ")
+		if (loc.Flags & mir.LocParam) != 0 {
+			wgslPutStr("_p_")
+			wgslPutU64(u64(id - 1))
+		} else {
+			wgslEmitZeroExpr(loc.TypeID)
+		}
+		wgslPutStr(";\n")
+	}
+
+	var loopHasCont [64]bool
+	loopSP := usize(0)
+
+	for idx := u32(0); idx < mirCurFunc.NumInsts; idx++ {
+		ins := mirCurFunc.Insts[idx]
+		op := ins.Op
+		if op == mir.OpNop {
+			continue
+		}
+		if op == mir.OpConstInt {
+			wgslPutIndent()
+			wgslMirLocName(ins.Dst)
+			wgslPutStr(" = ")
+			wgslMirEmitConstInt(mirCurFunc.Locals[ins.Dst].TypeID, ins.Imm)
+			wgslPutStr(";\n")
+			continue
+		}
+		if op == mir.OpConstFloat {
+			bits32 := pool.F64BitsToF32Bits(ins.Imm)
+			wgslPutIndent()
+			wgslMirLocName(ins.Dst)
+			wgslPutStr(" = bitcast<f32>(")
+			wgslPutHexU32(bits32)
+			wgslPutStr(");\n")
+			continue
+		}
+		if op == mir.OpZeroInit {
+			wgslPutIndent()
+			wgslMirLocName(ins.Dst)
+			wgslPutStr(" = ")
+			wgslEmitZeroExpr(mirCurFunc.Locals[ins.Dst].TypeID)
+			wgslPutStr(";\n")
+			continue
+		}
+		if op == mir.OpCopy {
+			if ins.Dst == ins.A {
+				continue
+			}
+			wgslPutIndent()
+			wgslMirLocName(ins.Dst)
+			wgslPutStr(" = ")
+			wgslMirLocName(ins.A)
+			wgslPutStr(";\n")
+			continue
+		}
+		if op == mir.OpCast {
+			wgslPutIndent()
+			wgslMirLocName(ins.Dst)
+			wgslPutStr(" = ")
+			wgslEmitType(mirCurFunc.Locals[ins.Dst].TypeID)
+			wgslPutB('(')
+			wgslMirLocName(ins.A)
+			wgslPutStr(");\n")
+			continue
+		}
+		if op == mir.OpUnary {
+			wgslPutIndent()
+			wgslMirLocName(ins.Dst)
+			wgslPutStr(" = ")
+			if ins.SubOp == mir.UnNeg {
+				wgslPutB('-')
+			} else if ins.SubOp == mir.UnNot {
+				wgslPutB('!')
+			} else if ins.SubOp == mir.UnBitNot {
+				wgslPutB('~')
+			}
+			wgslMirLocName(ins.A)
+			wgslPutStr(";\n")
+			continue
+		}
+		if op == mir.OpBinary {
+			wgslPutIndent()
+			wgslMirLocName(ins.Dst)
+			wgslPutStr(" = (")
+			wgslMirLocName(ins.A)
+			if ins.SubOp == mir.BinAdd {
+				wgslPutStr(" + ")
+			} else if ins.SubOp == mir.BinSub {
+				wgslPutStr(" - ")
+			} else if ins.SubOp == mir.BinMul {
+				wgslPutStr(" * ")
+			} else if ins.SubOp == mir.BinDiv {
+				wgslPutStr(" / ")
+			} else if ins.SubOp == mir.BinRem {
+				wgslPutStr(" % ")
+			} else if ins.SubOp == mir.BinAnd {
+				wgslPutStr(" & ")
+			} else if ins.SubOp == mir.BinOr {
+				wgslPutStr(" | ")
+			} else if ins.SubOp == mir.BinXor {
+				wgslPutStr(" ^ ")
+			} else if ins.SubOp == mir.BinShl {
+				wgslPutStr(" << u32(")
+			} else if ins.SubOp == mir.BinShr {
+				wgslPutStr(" >> u32(")
+			} else if ins.SubOp == mir.BinEq {
+				wgslPutStr(" == ")
+			} else if ins.SubOp == mir.BinNeq {
+				wgslPutStr(" != ")
+			} else if ins.SubOp == mir.BinLt {
+				wgslPutStr(" < ")
+			} else if ins.SubOp == mir.BinLe {
+				wgslPutStr(" <= ")
+			} else if ins.SubOp == mir.BinGt {
+				wgslPutStr(" > ")
+			} else if ins.SubOp == mir.BinGe {
+				wgslPutStr(" >= ")
+			}
+			wgslMirLocName(ins.B)
+			if ins.SubOp == mir.BinShl || ins.SubOp == mir.BinShr {
+				wgslPutB(')')
+			}
+			wgslPutStr(");\n")
+			continue
+		}
+		if op == mir.OpIf {
+			wgslPutIndent()
+			wgslPutStr("if (")
+			wgslMirLocName(ins.A)
+			wgslPutStr(") {\n")
+			wgslCurIndent++
+			continue
+		}
+		if op == mir.OpElse {
+			if wgslCurIndent > 0 {
+				wgslCurIndent--
+			}
+			wgslPutIndent()
+			wgslPutStr("} else {\n")
+			wgslCurIndent++
+			continue
+		}
+		if op == mir.OpEndIf {
+			if wgslCurIndent > 0 {
+				wgslCurIndent--
+			}
+			wgslPutIndent()
+			wgslPutStr("}\n")
+			continue
+		}
+		if op == mir.OpLoop {
+			wgslPutIndent()
+			wgslPutStr("loop {\n")
+			wgslCurIndent++
+			if loopSP < len(loopHasCont) {
+				loopHasCont[loopSP] = false
+				loopSP++
+			}
+			continue
+		}
+		if op == mir.OpLoopCont {
+			wgslPutIndent()
+			wgslPutStr("continuing {\n")
+			wgslCurIndent++
+			if loopSP > 0 {
+				loopHasCont[loopSP-1] = true
+			}
+			continue
+		}
+		if op == mir.OpEndLoop {
+			if loopSP > 0 {
+				loopSP--
+				if loopHasCont[loopSP] {
+					if wgslCurIndent > 0 {
+						wgslCurIndent--
+					}
+					wgslPutIndent()
+					wgslPutStr("}\n")
+				}
+			}
+			if wgslCurIndent > 0 {
+				wgslCurIndent--
+			}
+			wgslPutIndent()
+			wgslPutStr("}\n")
+			continue
+		}
+		if op == mir.OpBreak {
+			wgslPutIndent()
+			wgslPutStr("break;\n")
+			continue
+		}
+		if op == mir.OpContinue {
+			wgslPutIndent()
+			wgslPutStr("continue;\n")
+			continue
+		}
+		if op == mir.OpCall {
+			wgslPutIndent()
+			if ins.Dst != 0 {
+				wgslMirLocName(ins.Dst)
+				wgslPutStr(" = ")
+			}
+			ik := gpuIntrinsicKind(ins.Aux)
+			if ik != GpuIntrNone {
+				wgslMirEmitIntrinsicName(ik)
+			} else {
+				wgslPutStr("_fc_h_")
+				wgslPutU64(u64(ins.Aux))
+			}
+			wgslPutB('(')
+			for k := u16(0); k < ins.B; k++ {
+				if k > 0 {
+					wgslPutStr(", ")
+				}
+				wgslMirLocName(mirCurFunc.Args[usize(ins.A)+usize(k)])
+			}
+			wgslPutStr(");\n")
+			continue
+		}
+		if op == mir.OpReturn {
+			wgslPutIndent()
+			if ins.B >= 1 && ins.A != 0 && wgslCurRetTy != 0 {
+				wgslPutStr("return ")
+				wgslMirLocName(ins.A)
+				wgslPutStr(";\n")
+			} else {
+				wgslPutStr("return;\n")
+			}
+			continue
+		}
+	}
+
+	wgslCurIndent = 0
+	wgslCurRetTy = 0
+	wgslPutStr("}\n\n")
+	MirEmittedCount++
+	return true
+}

@@ -1,6 +1,7 @@
 package studio with Net, Clock, Signals, FS, Env, Stdio, Div, Context, Conn, Globals
 
 import (
+	"finc/store"
 	"finc/pool"
 	"finc/syntax"
 	"finc/types"
@@ -31,6 +32,8 @@ const (
 )
 
 var (
+	studioGraph     analysis.GraphState
+	studioMemAn     analysis.MemAnalyzer
 	studioSnapBuf   [StudioMaxSnapBytes]byte
 	studioSnapLen   usize
 	studioTargetBuf [512]byte
@@ -113,7 +116,7 @@ func sPutJSONStr(b const []byte) {
 }
 
 func studioAddFileEdge(fromFid u32, toFid u32) {
-	if fromFid == toFid || fromFid >= pool.FileCount || toFid >= pool.FileCount {
+	if fromFid == toFid || fromFid >= store.P.FileCount || toFid >= store.P.FileCount {
 		return
 	}
 	for i := u32(0); i < studioEdgeCount; i++ {
@@ -152,24 +155,24 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 		rtStrArenaReset()
 	}
 	t0 := clock.Now()
-	pool.PoolInit()
-	syntax.LexerInit()
-	syntax.AstInit()
-	types.TypesInit()
+	store.P.PoolInit()
+	store.S.LexerInit(&store.P)
+	store.S.AstInit()
+	store.T.TypesInit(&store.P, &store.S)
 	sema.ValsInit()
 	sema.ResolveInit(env)
 	sema.ComptimeFuelBudget = 1_000_000
-	types.SetTargetArch(types.TargetX86_64)
+	store.T.SetTargetArch(types.TargetX86_64)
 
 	target := studioTargetBuf[:studioTargetLen]
 	_ = sema.LoadProgram(fs, target)
-	if pool.DiagCount == 0 {
+	if store.P.DiagCount == 0 {
 		sema.CheckProgram()
 	}
-	analysis.GraphCollectProgram()
+	studioGraph.GraphCollectProgram(&store.P, &store.S, &store.T)
 	hasMem := false
 	var memRep analysis.MemReport
-	sc := types.SymCount
+	sc := store.T.SymCount
 	if sc > types.MaxSyms {
 		sc = types.MaxSyms
 	}
@@ -177,10 +180,10 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 		studioSymFrame[si] = 0
 		studioSymWCSE[si] = 0
 	}
-	if pool.DiagCount == 0 {
+	if store.P.DiagCount == 0 {
 		codegen.DirectBinMode = false
 		if codegen.GenerateProgramAsm() {
-			memRep = analysis.AnalyzeProgramMemory()
+			memRep = studioMemAn.AnalyzeProgramMemory(analysis.MemInputs{St: &store.S, Ts: &store.T, Ms: &codegen.Mem, MonoItems: codegen.MonoItems[:], MonoCount: codegen.MonoCount, Vals: sema.Vals[:], EmbedUsed: u64(sema.EmbedUsed)})
 			hasMem = true
 			mc := codegen.MonoCount
 			if mc > codegen.MaxMonoItems {
@@ -189,11 +192,11 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 			for mi := u32(0); mi < mc; mi++ {
 				fsym := codegen.MonoItems[mi].FuncSym
 				if fsym != 0 && fsym < types.MaxSyms {
-					fb := codegen.MonoFrameBytes[mi]
+					fb := codegen.Mem.MonoFrameBytes[mi]
 					if fb > studioSymFrame[fsym] {
 						studioSymFrame[fsym] = fb
 					}
-					ws := analysis.MonoWCSEStack(mi)
+					ws := studioMemAn.MonoWCSEStack(mi)
 					if ws > studioSymWCSE[fsym] {
 						studioSymWCSE[fsym] = ws
 					}
@@ -210,8 +213,8 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 	studioRev++
 
 	// Aggregate per-file metrics and cross-file dependency weights
-	for fid := u32(0); fid < pool.FileCount && fid < pool.MaxFiles; fid++ {
-		studioFilePaths[fid] = bytesToStr(pool.StrSlice(pool.Files[fid].PathID))
+	for fid := u32(0); fid < store.P.FileCount && fid < pool.MaxFiles; fid++ {
+		studioFilePaths[fid] = bytesToStr(store.P.StrSlice(store.P.Files[fid].PathID))
 		studioFileFns[fid] = 0
 		studioFileTotal[fid] = 0
 		studioFileDiv[fid] = 0
@@ -222,21 +225,21 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 	}
 	studioEdgeCount = 0
 
-	for i := u32(0); i < pool.DiagCount; i++ {
-		fid := pool.Diags[i].FileID
-		if fid < pool.FileCount && fid < pool.MaxFiles {
+	for i := u32(0); i < store.P.DiagCount; i++ {
+		fid := store.P.Diags[i].FileID
+		if fid < store.P.FileCount && fid < pool.MaxFiles {
 			studioFileErrs[fid]++
 		}
 	}
-	for i := u32(0); i < analysis.GraphFnCount; i++ {
-		s := types.Syms[analysis.GraphFnSyms[i]]
+	for i := u32(0); i < studioGraph.GraphFnCount; i++ {
+		s := store.T.Syms[studioGraph.GraphFnSyms[i]]
 		fid := s.FileID
-		if fid >= pool.FileCount || fid >= pool.MaxFiles {
+		if fid >= store.P.FileCount || fid >= pool.MaxFiles {
 			continue
 		}
 		studioFileFns[fid]++
-		if s.TypeID != 0 && types.Types[s.TypeID].Kind == types.TKindSig {
-			if types.Types[s.TypeID].Op == syntax.EffDriver {
+		if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+			if store.T.Types[s.TypeID].Op == syntax.EffDriver {
 				studioFileDiv[fid]++
 			} else {
 				studioFileTotal[fid]++
@@ -245,19 +248,19 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 		if (s.Flags & 32) != 0 {
 			studioFileUnsafe[fid]++
 		}
-		studioFileWhere[fid] += analysis.GraphFnWhereCnt[i]
-		studioFileBounds[fid] += analysis.GraphFnBoundsCnt[i]
+		studioFileWhere[fid] += studioGraph.GraphFnWhereCnt[i]
+		studioFileBounds[fid] += studioGraph.GraphFnBoundsCnt[i]
 	}
-	for i := u32(0); i < analysis.GraphEdgeCount; i++ {
-		f1 := types.Syms[analysis.GraphEdgeFrom[i]].FileID
-		f2 := types.Syms[analysis.GraphEdgeTo[i]].FileID
+	for i := u32(0); i < studioGraph.GraphEdgeCount; i++ {
+		f1 := store.T.Syms[studioGraph.GraphEdgeFrom[i]].FileID
+		f2 := store.T.Syms[studioGraph.GraphEdgeTo[i]].FileID
 		studioAddFileEdge(f1, f2)
 	}
 
 	// Build complete JSON snapshot into studioSnapBuf
 	studioSnapLen = 0
 	sPutStr("{\"ok\":")
-	if pool.DiagCount == 0 {
+	if store.P.DiagCount == 0 {
 		sPutStr("true")
 	} else {
 		sPutStr("false")
@@ -270,16 +273,16 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 	sPutJSONStr(target)
 
 	// Real diagnostics
-	pool.SortDiags()
+	store.P.SortDiags()
 	sPutStr(",\"errors\":[")
-	for i := u32(0); i < pool.DiagCount; i++ {
+	for i := u32(0); i < store.P.DiagCount; i++ {
 		if i > 0 {
 			sPutByte(',')
 		}
-		d := pool.Diags[i]
-		ln, col := pool.OffsetToLineCol(d.FileID, d.Off)
-		p := pool.StrSlice(pool.Files[d.FileID].PathID)
-		m := pool.DiagMsgBuf[usize(d.MsgOff) : usize(d.MsgOff+d.MsgLen)]
+		d := store.P.Diags[i]
+		ln, col := store.P.OffsetToLineCol(d.FileID, d.Off)
+		p := store.P.StrSlice(store.P.Files[d.FileID].PathID)
+		m := store.P.DiagMsgBuf[usize(d.MsgOff) : usize(d.MsgOff+d.MsgLen)]
 		var cb [16]byte
 		cn := formatTo(cb[:], "E%d", d.Code)
 		sPutStr("{\"code\":")
@@ -298,28 +301,28 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 
 	// Real compiler static arena high-water marks!
 	sPutStr(",\"arenas\":[")
-	studioPutArena("srcBuf", u64(pool.SrcUsed), u64(pool.MaxSrcBytes), "bytes", false)
-	studioPutArena("nodes (AST)", u64(syntax.NodeCount), u64(syntax.MaxNodes), "nodes", true)
-	studioPutArena("syms", u64(types.SymCount), u64(types.MaxSyms), "syms", true)
-	studioPutArena("types", u64(types.TypeCount), u64(types.MaxTypes), "types", true)
-	studioPutArena("calls", u64(types.CallCount), u64(types.MaxCalls), "calls", true)
-	studioPutArena("listPool", u64(syntax.ListUsed), u64(syntax.MaxListPool), "slots", true)
-	studioPutArena("typeList", u64(types.TypeListUsed), u64(types.MaxTypeList), "slots", true)
-	studioPutArena("strData", u64(pool.StrDataUsed), u64(pool.MaxStrBytes), "bytes", true)
-	studioPutArena("files", u64(pool.FileCount), u64(pool.MaxFiles), "files", true)
+	studioPutArena("srcBuf", u64(store.P.SrcUsed), u64(pool.MaxSrcBytes), "bytes", false)
+	studioPutArena("nodes (AST)", u64(store.S.NodeCount), u64(syntax.MaxNodes), "nodes", true)
+	studioPutArena("syms", u64(store.T.SymCount), u64(types.MaxSyms), "syms", true)
+	studioPutArena("types", u64(store.T.TypeCount), u64(types.MaxTypes), "types", true)
+	studioPutArena("calls", u64(store.T.CallCount), u64(types.MaxCalls), "calls", true)
+	studioPutArena("listPool", u64(store.S.ListUsed), u64(syntax.MaxListPool), "slots", true)
+	studioPutArena("typeList", u64(store.T.TypeListUsed), u64(types.MaxTypeList), "slots", true)
+	studioPutArena("strData", u64(store.P.StrDataUsed), u64(pool.MaxStrBytes), "bytes", true)
+	studioPutArena("files", u64(store.P.FileCount), u64(pool.MaxFiles), "files", true)
 	sPutByte(']')
 
 	// Files
 	sPutStr(",\"files\":[")
-	for fid := u32(0); fid < pool.FileCount; fid++ {
+	for fid := u32(0); fid < store.P.FileCount; fid++ {
 		if fid > 0 {
 			sPutByte(',')
 		}
-		f := pool.Files[fid]
+		f := store.P.Files[fid]
 		sPutStr("{\"id\":")
 		sPutU64(u64(fid))
 		sPutStr(",\"path\":")
-		sPutJSONStr(pool.StrSlice(f.PathID))
+		sPutJSONStr(store.P.StrSlice(f.PathID))
 		sPutStr(",\"bytes\":")
 		sPutU64(u64(f.SrcLen))
 		sPutStr(",\"lines\":")
@@ -339,18 +342,18 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 		sPutStr(",\"err_cnt\":")
 		sPutU64(u64(studioFileErrs[fid]))
 		sPutStr(",\"ceiling\":")
-		if syntax.FilePkgCeilMode[fid] == 1 {
+		if store.S.FilePkgCeilMode[fid] == 1 {
 			sPutStr("\"pure\"")
-		} else if syntax.FilePkgCeilMode[fid] == 2 {
+		} else if store.S.FilePkgCeilMode[fid] == 2 {
 			var cb [256]byte
 			cp := pool.BufAppendStr(cb[:], 0, "with ")
-			as := syntax.FilePkgAllowStart[fid]
-			ac := syntax.FilePkgAllowCount[fid]
+			as := store.S.FilePkgAllowStart[fid]
+			ac := store.S.FilePkgAllowCount[fid]
 			for ai := u32(0); ai < ac; ai++ {
 				if ai > 0 {
 					cp = pool.BufAppendStr(cb[:], cp, ", ")
 				}
-				cp = pool.BufAppend(cb[:], cp, pool.StrSlice(syntax.ListPool[as+ai]))
+				cp = pool.BufAppend(cb[:], cp, store.P.StrSlice(store.S.ListPool[as+ai]))
 			}
 			sPutJSONStr(cb[:cp])
 		} else {
@@ -380,25 +383,25 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 	sPutStr(",\"functions\":[")
 	var nameBuf [256]byte
 	var effBuf [128]byte
-	for i := u32(0); i < analysis.GraphFnCount; i++ {
+	for i := u32(0); i < studioGraph.GraphFnCount; i++ {
 		if i > 0 {
 			sPutByte(',')
 		}
-		sym := analysis.GraphFnSyms[i]
-		s := types.Syms[sym]
-		ln, _ := pool.OffsetToLineCol(s.FileID, s.Off)
-		nl := analysis.GraphQualFnName(nameBuf[:], sym)
+		sym := studioGraph.GraphFnSyms[i]
+		s := store.T.Syms[sym]
+		ln, _ := store.P.OffsetToLineCol(s.FileID, s.Off)
+		nl := analysis.GraphQualFnName(&store.P, &store.T, nameBuf[:], sym)
 		var layer u8 = syntax.EffTotal
-		if s.TypeID != 0 && types.Types[s.TypeID].Kind == types.TKindSig {
-			layer = types.Types[s.TypeID].Op
+		if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+			layer = store.T.Types[s.TypeID].Op
 		}
 		sPutStr("{\"id\":")
 		sPutU64(u64(sym))
 		sPutStr(",\"file_id\":")
 		sPutU64(u64(s.FileID))
 		sPutStr(",\"file\":")
-		if s.FileID < pool.FileCount {
-			sPutJSONStr(pool.StrSlice(pool.Files[s.FileID].PathID))
+		if s.FileID < store.P.FileCount {
+			sPutJSONStr(store.P.StrSlice(store.P.Files[s.FileID].PathID))
 		} else {
 			sPutStr("\"\"")
 		}
@@ -415,9 +418,9 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 			sPutStr("false")
 		}
 		sPutStr(",\"where_count\":")
-		sPutU64(u64(analysis.GraphFnWhereCnt[i]))
+		sPutU64(u64(studioGraph.GraphFnWhereCnt[i]))
 		sPutStr(",\"bounds_proven\":")
-		sPutU64(u64(analysis.GraphFnBoundsCnt[i]))
+		sPutU64(u64(studioGraph.GraphFnBoundsCnt[i]))
 		sPutStr(",\"frame_bytes\":")
 		if sym < types.MaxSyms {
 			sPutU64(studioSymFrame[sym])
@@ -433,24 +436,24 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 
 		sPutStr(",\"effects\":[")
 		efFirst := true
-		if s.TypeID != 0 && types.Types[s.TypeID].Kind == types.TKindSig {
-			es := types.SigTypeEffStart[s.TypeID]
-			ec := types.SigTypeEffCount[s.TypeID]
+		if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+			es := store.T.SigTypeEffStart[s.TypeID]
+			ec := store.T.SigTypeEffCount[s.TypeID]
 			for ei := u32(0); ei < ec; ei++ {
 				if !efFirst {
 					sPutByte(',')
 				}
 				efFirst = false
-				el := types.GraphEffectName(effBuf[:], types.TypeList[es+ei])
+				el := store.T.GraphEffectName(&store.P, effBuf[:], store.T.TypeList[es+ei])
 				sPutJSONStr(effBuf[:el])
 			}
 		}
 		sPutStr("],\"capabilities\":[")
 		capFirst := true
-		if s.TypeID != 0 && types.Types[s.TypeID].Kind == types.TKindSig {
-			sig := types.Types[s.TypeID]
+		if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+			sig := store.T.Types[s.TypeID]
 			for pi := u32(0); pi < sig.B; pi++ {
-				cn := types.GraphCapParamName(types.TypeList[sig.A+pi])
+				cn := types.GraphCapParamName(store.T.TypeList[sig.A+pi])
 				if len(cn) > 0 {
 					if !capFirst {
 						sPutByte(',')
@@ -466,14 +469,14 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 
 	// Function-to-function call edges
 	sPutStr(",\"calls\":[")
-	for i := u32(0); i < analysis.GraphEdgeCount; i++ {
+	for i := u32(0); i < studioGraph.GraphEdgeCount; i++ {
 		if i > 0 {
 			sPutByte(',')
 		}
 		sPutStr("{\"from\":")
-		sPutU64(u64(analysis.GraphEdgeFrom[i]))
+		sPutU64(u64(studioGraph.GraphEdgeFrom[i]))
 		sPutStr(",\"to\":")
-		sPutU64(u64(analysis.GraphEdgeTo[i]))
+		sPutU64(u64(studioGraph.GraphEdgeTo[i]))
 		sPutByte('}')
 	}
 	sPutByte(']')
@@ -562,7 +565,7 @@ func studioAnalyze(env Env, fs FS, clock Clock) with Div {
 // Live Watch detects edits in milliseconds with ZERO runtime string allocation.
 func studioComputeFingerprint(fs FS) u64 {
 	var h u64 = 14695981039346656037
-	fc := pool.FileCount
+	fc := store.P.FileCount
 	if fc > pool.MaxFiles {
 		fc = pool.MaxFiles
 	}
@@ -635,31 +638,31 @@ func studioBuildDatalog(dst []byte) usize {
 	pos = pool.BufAppendStr(dst, pos, "% FinCore Living Studio — Datalog Facts\n")
 	var nb [256]byte
 	var eb [128]byte
-	for i := u32(0); i < analysis.GraphFnCount; i++ {
+	for i := u32(0); i < studioGraph.GraphFnCount; i++ {
 		if pos+256 >= len(dst) {
 			break
 		}
-		sym := analysis.GraphFnSyms[i]
-		s := types.Syms[sym]
-		nl := analysis.GraphQualFnName(nb[:], sym)
+		sym := studioGraph.GraphFnSyms[i]
+		s := store.T.Syms[sym]
+		nl := analysis.GraphQualFnName(&store.P, &store.T, nb[:], sym)
 		var layer u8 = syntax.EffTotal
-		if s.TypeID != 0 && types.Types[s.TypeID].Kind == types.TKindSig {
-			layer = types.Types[s.TypeID].Op
+		if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+			layer = store.T.Types[s.TypeID].Op
 		}
 		pos += formatTo(dst[pos:], "fn(%d, %q, %q).\n", sym, nb[:nl], analysis.GraphLayerName(layer))
-		if s.TypeID != 0 && types.Types[s.TypeID].Kind == types.TKindSig {
-			es := types.SigTypeEffStart[s.TypeID]
-			ec := types.SigTypeEffCount[s.TypeID]
+		if s.TypeID != 0 && store.T.Types[s.TypeID].Kind == types.TKindSig {
+			es := store.T.SigTypeEffStart[s.TypeID]
+			ec := store.T.SigTypeEffCount[s.TypeID]
 			for ei := u32(0); ei < ec; ei++ {
 				if pos+160 >= len(dst) {
 					break
 				}
-				el := types.GraphEffectName(eb[:], types.TypeList[es+ei])
+				el := store.T.GraphEffectName(&store.P, eb[:], store.T.TypeList[es+ei])
 				pos += formatTo(dst[pos:], "fn_effect(%q, %q).\n", nb[:nl], eb[:el])
 			}
-			sig := types.Types[s.TypeID]
+			sig := store.T.Types[s.TypeID]
 			for pi := u32(0); pi < sig.B; pi++ {
-				cn := types.GraphCapParamName(types.TypeList[sig.A+pi])
+				cn := types.GraphCapParamName(store.T.TypeList[sig.A+pi])
 				if len(cn) > 0 && pos+160 < len(dst) {
 					pos += formatTo(dst[pos:], "fn_cap(%q, %q).\n", nb[:nl], cn)
 				}
@@ -668,12 +671,12 @@ func studioBuildDatalog(dst []byte) usize {
 	}
 	var c1 [256]byte
 	var c2 [256]byte
-	for i := u32(0); i < analysis.GraphEdgeCount; i++ {
+	for i := u32(0); i < studioGraph.GraphEdgeCount; i++ {
 		if pos+256 >= len(dst) {
 			break
 		}
-		l1 := analysis.GraphQualFnName(c1[:], analysis.GraphEdgeFrom[i])
-		l2 := analysis.GraphQualFnName(c2[:], analysis.GraphEdgeTo[i])
+		l1 := analysis.GraphQualFnName(&store.P, &store.T, c1[:], studioGraph.GraphEdgeFrom[i])
+		l2 := analysis.GraphQualFnName(&store.P, &store.T, c2[:], studioGraph.GraphEdgeTo[i])
 		pos += formatTo(dst[pos:], "calls(%q, %q).\n", c1[:l1], c2[:l2])
 	}
 	return pos
@@ -730,9 +733,9 @@ func studioHandleConn(ctx Context, conn Conn, env Env, fs FS, clock Clock) with 
 	}
 	if len(path) > 13 && studioPathEq(path[:13], "/api/file?id=") {
 		fidVal, ok := syntax.ParseIntLit(path[13:])
-		if ok && u32(fidVal) < pool.FileCount {
-			f := pool.Files[u32(fidVal)]
-			src := pool.SrcBuf[usize(f.SrcOff) : usize(f.SrcOff+f.SrcLen)]
+		if ok && u32(fidVal) < store.P.FileCount {
+			f := store.P.Files[u32(fidVal)]
+			src := store.P.SrcBuf[usize(f.SrcOff) : usize(f.SrcOff+f.SrcLen)]
 			studioWriteHTTP(ctx, conn, "200 OK", "text/plain; charset=utf-8", src)
 			return
 		}
@@ -781,7 +784,7 @@ func CmdStudio(io Stdio, env Env, fs FS, clock Clock, net Net, sig Signals) erro
 
 	var msg [256]byte
 	mn := formatTo(msg[:], "FinCore Living Studio listening at http://%s/ (target: %s, %d files, %d fns, %dms)\n",
-		addrBuf[:addrLen], studioTargetBuf[:studioTargetLen], pool.FileCount, analysis.GraphFnCount, studioCheckMs)
+		addrBuf[:addrLen], studioTargetBuf[:studioTargetLen], store.P.FileCount, studioGraph.GraphFnCount, studioCheckMs)
 	_ = io.WriteStdout(msg[:mn])
 
 	drainCtx, stopSig := sig.NotifyContext(SIGINT, SIGTERM)

@@ -1,0 +1,681 @@
+package codegen with Globals
+
+import (
+	"finc/store"
+	"finc/mir"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Unified Typed MIR -> x86_64 Machine IR (`MInst`) Backend (`x64_from_mir.fc`).
+//
+// Translates `mirCurFunc` directly into `x64_mir.fc` MInst instructions,
+// feeding into the existing x86_64 peephole optimizer, callee-saved register
+// promoter, and direct ELF64 / PE32+ / GAS binary emitters.
+
+func x64MirFrameOff(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) i64 {
+	loc := f.Locals[id]
+	if (loc.Flags & mir.LocParam) != 0 {
+		pidx := id - 1
+		if hasRecv {
+			if pidx == 0 {
+				return 16 + i64(abi.recvOff)
+			}
+			return 16 + i64(abi.argOffs[pidx-1])
+		}
+		return 16 + i64(abi.argOffs[pidx])
+	}
+	// Locals live below saved %rbx/%r12 (-16(%rbp)), at -(16 + Offset + Size)(%rbp)
+	return -i64(16 + u64(loc.Offset) + u64(loc.Size))
+}
+
+func x64MirLoadToReg(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16, reg u8) {
+	loc := f.Locals[id]
+	sz := loc.Size
+	if sz == 0 {
+		miMovIR(8, 0, reg)
+		return
+	}
+	off := x64MirFrameOff(f, abi, hasRecv, id)
+	isS := store.T.IsSignedInt(loc.TypeID)
+	if sz == 1 {
+		if isS {
+			miMovSXFR(1, off, reg)
+		} else {
+			miMovZXFR(1, off, reg)
+		}
+	} else if sz == 2 {
+		if isS {
+			miMovSXFR(2, off, reg)
+		} else {
+			miMovZXFR(2, off, reg)
+		}
+	} else if sz == 4 {
+		if isS {
+			miMovSXFR(4, off, reg)
+		} else {
+			miMovFR(4, off, reg)
+		}
+	} else {
+		miMovFR(8, off, reg)
+	}
+}
+
+func x64MirStoreReg(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16, reg u8) {
+	loc := f.Locals[id]
+	sz := loc.Size
+	if sz == 0 {
+		return
+	}
+	off := x64MirFrameOff(f, abi, hasRecv, id)
+	if sz == 1 {
+		miMovRF(1, reg, off)
+	} else if sz == 2 {
+		miMovRF(2, reg, off)
+	} else if sz == 4 {
+		miMovRF(4, reg, off)
+	} else {
+		miMovRF(8, reg, off)
+	}
+}
+
+func x64MirLoadMemToReg(base u8, disp i64, ty u32, sz u32, dst u8) {
+	isS := store.T.IsSignedInt(ty)
+	if sz == 1 {
+		if isS {
+			miMovSXMR(1, base, disp, dst)
+		} else {
+			miMovZXMR(1, base, disp, dst)
+		}
+	} else if sz == 2 {
+		if isS {
+			miMovSXMR(2, base, disp, dst)
+		} else {
+			miMovZXMR(2, base, disp, dst)
+		}
+	} else if sz == 4 {
+		if isS {
+			miMovSXMR(4, base, disp, dst)
+		} else {
+			miMovMR(4, base, disp, dst)
+		}
+	} else {
+		miMovMR(8, base, disp, dst)
+	}
+}
+
+func x64MirStoreRegToMem(src u8, base u8, disp i64, sz u32) {
+	if sz == 1 {
+		miMovRM(1, src, base, disp)
+	} else if sz == 2 {
+		miMovRM(2, src, base, disp)
+	} else if sz == 4 {
+		miMovRM(4, src, base, disp)
+	} else {
+		miMovRM(8, src, base, disp)
+	}
+}
+
+func x64MirZeroBytesAtRdi(sz u32) {
+	if sz == 0 {
+		return
+	}
+	if sz <= 32 {
+		var p u32 = 0
+		for step := u32(0); step < 4; step++ {
+			if p+8 > sz {
+				break
+			}
+			miMovIM(8, 0, MRdi, i64(p))
+			p += 8
+		}
+		for step := u32(0); step < 8; step++ {
+			if p >= sz {
+				break
+			}
+			miMovIM(1, 0, MRdi, i64(p))
+			p++
+		}
+		return
+	}
+	miMovIR(8, 0, MRax)
+	miMovIR(8, i64(sz), MRcx)
+	miCld()
+	miRepStosb()
+}
+
+func x64MirCopyRsiToRdi(sz u32) {
+	if sz == 0 {
+		return
+	}
+	if sz == 8 {
+		miMovMR(8, MRsi, 0, MRax)
+		miMovRM(8, MRax, MRdi, 0)
+		return
+	}
+	if sz == 4 {
+		miMovMR(4, MRsi, 0, MRax)
+		miMovRM(4, MRax, MRdi, 0)
+		return
+	}
+	if sz == 2 {
+		miMovMR(2, MRsi, 0, MRax)
+		miMovRM(2, MRax, MRdi, 0)
+		return
+	}
+	if sz == 1 {
+		miMovMR(1, MRsi, 0, MRax)
+		miMovRM(1, MRax, MRdi, 0)
+		return
+	}
+	miMovIR(8, i64(sz), MRcx)
+	miCld()
+	miRepMovsb()
+}
+
+func x64MirEmitBinary(subOp u8, opTy u32) {
+	// rax = lhs, rcx = rhs -> result in rax
+	isS := store.T.IsSignedInt(opTy)
+	if subOp == mir.BinAdd {
+		miAluRR(0, 8, MRcx, MRax)
+		return
+	}
+	if subOp == mir.BinSub {
+		miAluRR(5, 8, MRcx, MRax)
+		return
+	}
+	if subOp == mir.BinMul {
+		miImulRR(MRcx, MRax)
+		return
+	}
+	if subOp == mir.BinDiv || subOp == mir.BinRem {
+		if isS {
+			miCqto()
+			miUnaryR(7, 8, MRcx) // idivq %rcx
+		} else {
+			miAluRR(6, 4, MRdx, MRdx) // xorl %edx, %edx
+			miUnaryR(6, 8, MRcx)      // divq %rcx
+		}
+		if subOp == mir.BinRem {
+			miMovRR(8, MRdx, MRax)
+		}
+		return
+	}
+	if subOp == mir.BinAnd {
+		miAluRR(4, 8, MRcx, MRax)
+		return
+	}
+	if subOp == mir.BinOr {
+		miAluRR(1, 8, MRcx, MRax)
+		return
+	}
+	if subOp == mir.BinXor {
+		miAluRR(6, 8, MRcx, MRax)
+		return
+	}
+	if subOp == mir.BinShl {
+		miShiftClR(4, 8, MRax)
+		return
+	}
+	if subOp == mir.BinShr {
+		if isS {
+			miShiftClR(7, 8, MRax) // sarq %cl, %rax
+		} else {
+			miShiftClR(5, 8, MRax) // shrq %cl, %rax
+		}
+		return
+	}
+	// Comparisons: cmpq %rcx, %rax -> setcc %al -> movzbq %al, %rax
+	miAluRR(7, 8, MRcx, MRax)
+	var cc u8 = MCCE
+	if subOp == mir.BinEq {
+		cc = MCCE
+	} else if subOp == mir.BinNeq {
+		cc = MCCNE
+	} else if subOp == mir.BinLt {
+		if isS {
+			cc = MCCL
+		} else {
+			cc = MCCB
+		}
+	} else if subOp == mir.BinLe {
+		if isS {
+			cc = MCCLE
+		} else {
+			cc = MCCBE
+		}
+	} else if subOp == mir.BinGt {
+		if isS {
+			cc = MCCG
+		} else {
+			cc = MCCA
+		}
+	} else if subOp == mir.BinGe {
+		if isS {
+			cc = MCCGE
+		} else {
+			cc = MCCAE
+		}
+	}
+	miSetccR(cc, MRax)
+	miMovZXRR(1, MRax, MRax)
+}
+
+func x64MirIsScalar(ty u32) bool {
+	u := store.T.Under(ty)
+	k := store.T.Types[u].Kind
+	return store.T.IsScalarType(ty) || k == types.TKindPtr
+}
+
+// x64TryEmitFromMIR lowers MonoItems[monoIdx] via unified typed MIR and emits
+// x86_64 MInst into x64_mir.fc, reusing the full peephole/reg-promo/ELF64/PE32+ pipeline!
+func x64TryEmitFromMIR(monoIdx u32) bool decreases(MaxCodegenDepth - codegenRecDepth) {
+	if EmitDebugInfo {
+		return false // keep line-level DWARF source locs on legacy path when -g is active
+	}
+	if !mirTryLowerMonoFunc(monoIdx, store.T.TargetArch) {
+		return false
+	}
+	if !mirCheckSupport(&mirCurFunc, 8, false, false, false, true, true, true) {
+		return false
+	}
+	it := MonoItems[monoIdx]
+	// Skip main (which may take OS capability args / special exit handling)
+	if it.FuncSym == store.T.MainFuncSym {
+		return false
+	}
+	// Skip functions with AutoDrop locals (handled by emitNodeDrops on AST path)
+	dn := store.T.Syms[it.FuncSym].DeclNode
+	if dn != 0 && store.T.NodeDropCount[dn] > 0 {
+		return false
+	}
+	// Skip if any local is a linear/scoped type needing AutoDrop or special runtime handling
+	for i := u16(1); i < mirCurFunc.NumLocals; i++ {
+		if store.T.HasAutoDrop(mirCurFunc.Locals[i].TypeID) {
+			return false
+		}
+	}
+
+	var f FnGen
+	f.monoIdx = monoIdx
+	f.FuncSym = it.FuncSym
+	f.LitNode = 0
+	f.isMain = false
+	f.epilogueLbl = freshLabel()
+
+	recvNode := store.S.Nodes[dn].B
+	hasRecv := recvNode != 0
+	sigTy := store.T.Syms[it.FuncSym].TypeID
+	sig := store.T.Types[sigTy]
+	if hasRecv {
+		f.RecvType = store.T.NodeType[recvNode]
+	}
+	f.nParams = sig.B
+	if f.nParams > 32 {
+		f.nParams = 32
+	}
+	for i := u32(0); i < f.nParams; i++ {
+		f.params[i] = store.T.TypeList[sig.A+i]
+	}
+	f.nResults = sig.D
+	if f.nResults > 16 {
+		f.nResults = 16
+	}
+	for i := u32(0); i < f.nResults; i++ {
+		f.results[i] = store.T.TypeList[sig.C+i]
+	}
+	f.abi = computeCallABI(f.RecvType, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+	f.frameUsed = u64(mirCurFunc.FrameSize)
+	f.maxFrame = f.frameUsed
+	f.pinFrame = f.frameUsed
+
+	mResetFunc()
+
+	var ifElseLbl [64]u32
+	var ifEndLbl [64]u32
+	var ifHasElse [64]bool
+	ifSP := usize(0)
+
+	var loopStartLbl [64]u32
+	var loopContLbl [64]u32
+	var loopEndLbl [64]u32
+	var loopSawCont [64]bool
+	loopSP := usize(0)
+
+	for idx := u32(0); idx < mirCurFunc.NumInsts; idx++ {
+		ins := mirCurFunc.Insts[idx]
+		op := ins.Op
+
+		if op == mir.OpNop {
+			continue
+		}
+		if op == mir.OpConstInt {
+			miMovIR(8, i64(ins.Imm), MRax)
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpZeroInit {
+			off := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.Dst)
+			miLeaF(off, MRdi)
+			x64MirZeroBytesAtRdi(mirCurFunc.Locals[ins.Dst].Size)
+			continue
+		}
+		if op == mir.OpCopy {
+			if ins.Dst == ins.A {
+				continue
+			}
+			dloc := mirCurFunc.Locals[ins.Dst]
+			if dloc.Size == 0 {
+				continue
+			}
+			if x64MirIsScalar(dloc.TypeID) {
+				x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRax)
+				x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			} else {
+				doff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.Dst)
+				soff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.A)
+				miLeaF(doff, MRdi)
+				miLeaF(soff, MRsi)
+				x64MirCopyRsiToRdi(dloc.Size)
+			}
+			continue
+		}
+		if op == mir.OpUnary {
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRax)
+			if ins.SubOp == mir.UnNeg {
+				miUnaryR(3, 8, MRax) // negq %rax
+			} else if ins.SubOp == mir.UnBitNot {
+				miUnaryR(2, 8, MRax) // notq %rax
+			} else if ins.SubOp == mir.UnNot {
+				miTestRR(8, MRax, MRax)
+				miSetccR(MCCE, MRax)
+				miMovZXRR(1, MRax, MRax)
+			}
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpBinary {
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRax)
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.B, MRcx)
+			x64MirEmitBinary(ins.SubOp, mirCurFunc.Locals[ins.A].TypeID)
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpCast {
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRax)
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpAddrLocal {
+			off := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.A) + i64(ins.Imm)
+			miLeaF(off, MRax)
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpAddrGlobal {
+			miLeaSym(MSymGlobal, ins.Aux, MRax)
+			if ins.Imm != 0 {
+				miAluIR(0, 8, i64(ins.Imm), MRax)
+			}
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpFieldAddr {
+			if ins.SubOp == 0 {
+				off := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.A) + i64(ins.Imm)
+				miLeaF(off, MRax)
+			} else {
+				x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRax)
+				if ins.Imm != 0 {
+					miAluIR(0, 8, i64(ins.Imm), MRax)
+				}
+			}
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpIndexAddr {
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRax)
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.B, MRcx)
+			if ins.Imm != 1 {
+				miImulIR(i64(ins.Imm), MRcx)
+			}
+			miAluRR(0, 8, MRcx, MRax)
+			x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			continue
+		}
+		if op == mir.OpLoad {
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRsi)
+			dloc := mirCurFunc.Locals[ins.Dst]
+			if x64MirIsScalar(dloc.TypeID) {
+				x64MirLoadMemToReg(MRsi, i64(ins.Imm), dloc.TypeID, dloc.Size, MRax)
+				x64MirStoreReg(&mirCurFunc, &f.abi, hasRecv, ins.Dst, MRax)
+			} else if dloc.Size > 0 {
+				if ins.Imm != 0 {
+					miAluIR(0, 8, i64(ins.Imm), MRsi)
+				}
+				doff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.Dst)
+				miLeaF(doff, MRdi)
+				x64MirCopyRsiToRdi(dloc.Size)
+			}
+			continue
+		}
+		if op == mir.OpStore {
+			bloc := mirCurFunc.Locals[ins.B]
+			sz64, _ := store.T.LayoutOf(ins.TypeID)
+			sz := u32(sz64)
+			if sz == 0 {
+				sz = bloc.Size
+			}
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRdi)
+			if x64MirIsScalar(ins.TypeID) {
+				x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.B, MRax)
+				x64MirStoreRegToMem(MRax, MRdi, i64(ins.Imm), sz)
+			} else if sz > 0 {
+				if ins.Imm != 0 {
+					miAluIR(0, 8, i64(ins.Imm), MRdi)
+				}
+				soff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.B)
+				miLeaF(soff, MRsi)
+				x64MirCopyRsiToRdi(sz)
+			}
+			continue
+		}
+		if op == mir.OpIf {
+			elseLbl := freshLabel()
+			endLbl := freshLabel()
+			x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, ins.A, MRax)
+			miTestRR(8, MRax, MRax)
+			miJcc(MCCE, elseLbl)
+			if ifSP < len(ifElseLbl) {
+				ifElseLbl[ifSP] = elseLbl
+				ifEndLbl[ifSP] = endLbl
+				ifHasElse[ifSP] = false
+				ifSP++
+			}
+			continue
+		}
+		if op == mir.OpElse {
+			if ifSP > 0 {
+				top := ifSP - 1
+				miJmp(ifEndLbl[top])
+				miLbl(ifElseLbl[top])
+				ifHasElse[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndIf {
+			if ifSP > 0 {
+				ifSP--
+				if !ifHasElse[ifSP] {
+					miLbl(ifElseLbl[ifSP])
+				}
+				miLbl(ifEndLbl[ifSP])
+			}
+			continue
+		}
+		if op == mir.OpLoop {
+			sl := freshLabel()
+			cl := freshLabel()
+			el := freshLabel()
+			miLbl(sl)
+			if loopSP < len(loopStartLbl) {
+				loopStartLbl[loopSP] = sl
+				loopContLbl[loopSP] = cl
+				loopEndLbl[loopSP] = el
+				loopSawCont[loopSP] = false
+				loopSP++
+			}
+			continue
+		}
+		if op == mir.OpLoopCont {
+			if loopSP > 0 {
+				top := loopSP - 1
+				miLbl(loopContLbl[top])
+				loopSawCont[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndLoop {
+			if loopSP > 0 {
+				loopSP--
+				if !loopSawCont[loopSP] {
+					miLbl(loopContLbl[loopSP])
+				}
+				miJmp(loopStartLbl[loopSP])
+				miLbl(loopEndLbl[loopSP])
+			}
+			continue
+		}
+		if op == mir.OpBreak {
+			if loopSP > usize(ins.Aux) {
+				miJmp(loopEndLbl[loopSP-1-usize(ins.Aux)])
+			}
+			continue
+		}
+		if op == mir.OpContinue {
+			if loopSP > usize(ins.Aux) {
+				miJmp(loopContLbl[loopSP-1-usize(ins.Aux)])
+			}
+			continue
+		}
+		if op == mir.OpCall {
+			csym := ins.Aux
+			var empty [0]u32
+			cmi := requestFunc(csym, empty[:])
+			cdn := store.T.Syms[csym].DeclNode
+			crecvNode := store.S.Nodes[cdn].B
+			var crecvTy u32 = 0
+			if crecvNode != 0 {
+				crecvTy = store.T.NodeType[crecvNode]
+			}
+			csig := store.T.Types[store.T.Syms[csym].TypeID]
+			var cparams [32]u32
+			cnP := csig.B
+			if cnP > 32 {
+				cnP = 32
+			}
+			for k := u32(0); k < cnP; k++ {
+				cparams[k] = store.T.TypeList[csig.A+k]
+			}
+			var crets [16]u32
+			cnR := csig.D
+			if cnR > 16 {
+				cnR = 16
+			}
+			for k := u32(0); k < cnR; k++ {
+				crets[k] = store.T.TypeList[csig.C+k]
+			}
+			cabi := computeCallABI(crecvTy, cparams[:usize(cnP)], crets[:usize(cnR)])
+			memRecordCallEdge(monoIdx, cmi, cabi.totalSize)
+			outBytes := types.AlignUp64Safe(cabi.totalSize, 16)
+			if outBytes > 0 {
+				miAluIR(5, 8, i64(outBytes), MRsp) // subq $outBytes, %rsp
+			}
+			// Populate outgoing stack arguments
+			argBase := usize(ins.A)
+			for k := u16(0); k < ins.B; k++ {
+				aloc := mirCurFunc.Args[argBase+usize(k)]
+				var targetOff u64 = 0
+				var paramTy u32 = mirCurFunc.Locals[aloc].TypeID
+				if crecvNode != 0 {
+					if k == 0 {
+						targetOff = cabi.recvOff
+						paramTy = crecvTy
+					} else {
+						targetOff = cabi.argOffs[k-1]
+						if u32(k-1) < cnP {
+							paramTy = cparams[k-1]
+						}
+					}
+				} else {
+					targetOff = cabi.argOffs[k]
+					if u32(k) < cnP {
+						paramTy = cparams[k]
+					}
+				}
+				psz, _ := store.T.LayoutOf(paramTy)
+				miLeaS(i64(targetOff), MRdi)
+				if x64MirIsScalar(paramTy) && x64MirIsScalar(mirCurFunc.Locals[aloc].TypeID) {
+					x64MirLoadToReg(&mirCurFunc, &f.abi, hasRecv, aloc, MRax)
+					x64MirStoreRegToMem(MRax, MRdi, 0, u32(psz))
+				} else {
+					soff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, aloc)
+					miLeaF(soff, MRsi)
+					x64MirCopyRsiToRdi(u32(psz))
+				}
+			}
+			miCallSym(MSymMono, cmi, false)
+			// Extract return value 0
+			if ins.Dst != 0 && cnR >= 1 {
+				doff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.Dst)
+				miLeaF(doff, MRdi)
+				miLeaS(i64(cabi.retOffs[0]), MRsi)
+				x64MirCopyRsiToRdi(mirCurFunc.Locals[ins.Dst].Size)
+			}
+			// Drain consecutive OpMultiRetGet before popping outgoing frame
+			for mrStep := u32(0); mrStep < 16; mrStep++ {
+				if idx+1 >= mirCurFunc.NumInsts || mirCurFunc.Insts[idx+1].Op != mir.OpMultiRetGet {
+					break
+				}
+				idx++
+				mr := mirCurFunc.Insts[idx]
+				ri := u32(mr.Imm)
+				if mr.Dst != 0 && ri < cnR {
+					doff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, mr.Dst)
+					miLeaF(doff, MRdi)
+					miLeaS(i64(cabi.retOffs[ri]), MRsi)
+					x64MirCopyRsiToRdi(mirCurFunc.Locals[mr.Dst].Size)
+				}
+			}
+			if outBytes > 0 {
+				miAluIR(0, 8, i64(outBytes), MRsp) // addq $outBytes, %rsp
+			}
+			continue
+		}
+		if op == mir.OpReturn {
+			if ins.B == 1 && f.nResults >= 1 {
+				doff := 16 + i64(f.abi.retOffs[0])
+				soff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, ins.A)
+				miLeaF(doff, MRdi)
+				miLeaF(soff, MRsi)
+				x64MirCopyRsiToRdi(mirCurFunc.Locals[ins.A].Size)
+			} else if ins.B > 1 {
+				argBase := usize(ins.A)
+				for ri := u16(0); ri < ins.B && u32(ri) < f.nResults; ri++ {
+					lid := mirCurFunc.Args[argBase+usize(ri)]
+					doff := 16 + i64(f.abi.retOffs[ri])
+					soff := x64MirFrameOff(&mirCurFunc, &f.abi, hasRecv, lid)
+					miLeaF(doff, MRdi)
+					miLeaF(soff, MRsi)
+					x64MirCopyRsiToRdi(mirCurFunc.Locals[lid].Size)
+				}
+			}
+			miJmp(f.epilogueLbl)
+			continue
+		}
+	}
+
+	f.emitFinishedFunc()
+	MirEmittedCount++
+	return true
+}

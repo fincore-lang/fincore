@@ -1,0 +1,584 @@
+package codegen with Globals
+
+import (
+	"finc/store"
+	"finc/mir"
+	"finc/types"
+)
+
+// Unified Typed MIR -> ARM Cortex-M0+ Thumb-2 / RP2040 Backend (`thumb_mir.fc`).
+//
+// Consumes `mirCurFunc` (already lowered for match, defer, ?, select, zero-init,
+// constant-folded, and scalar-first frame-laid-out via `mir.LayoutFrame`) and
+// records exact WCSE frame & call-graph edges for RP2040 264 KiB SRAM proofs.
+
+func thMirLocInfo(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) (u32, u8) {
+	loc := f.Locals[id]
+	if (loc.Flags & mir.LocParam) != 0 {
+		pidx := id - 1
+		if hasRecv {
+			if pidx == 0 {
+				return 20 + u32(abi.recvOff), 5
+			}
+			return 20 + u32(abi.argOffs[pidx-1]), 5
+		}
+		return 20 + u32(abi.argOffs[pidx]), 5
+	}
+	return u32(loc.Offset), 7
+}
+
+func thMirLoadToR0(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) decreases(MaxCodegenDepth - codegenRecDepth) {
+	off, base := thMirLocInfo(f, abi, hasRecv, id)
+	thBaseAddr(3, base, off)
+	thLoadScalarFromReg(3, f.Locals[id].TypeID)
+}
+
+func thMirStoreR0(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) decreases(MaxCodegenDepth - codegenRecDepth) {
+	off, base := thMirLocInfo(f, abi, hasRecv, id)
+	thBaseAddr(3, base, off)
+	thStoreScalarToReg(3, f.Locals[id].TypeID)
+}
+
+func thMirCopyBytes(dstReg u8, srcReg u8, sz u32) {
+	if sz == 0 {
+		return
+	}
+	if sz == 4 {
+		thLdr(2, srcReg, 0)
+		thStr(2, dstReg, 0)
+		return
+	}
+	if dstReg != 0 {
+		if srcReg == 0 {
+			thMovReg(2, srcReg)
+			thMovReg(0, dstReg)
+			thMovReg(1, 2)
+		} else {
+			thMovReg(0, dstReg)
+			if srcReg != 1 {
+				thMovReg(1, srcReg)
+			}
+		}
+	} else if srcReg != 1 {
+		thMovReg(1, srcReg)
+	}
+	thLoadU32(2, sz)
+	thBL(thLblMemcpy)
+}
+
+func thMirCopyLoc(f const *mir.Func, abi const *CallABI, hasRecv bool, dst u16, src u16) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if dst == src {
+		return
+	}
+	dloc := f.Locals[dst]
+	if dloc.Size == 0 {
+		return
+	}
+	if dloc.Size <= 4 && (store.T.IsScalarType(dloc.TypeID) || store.T.Types[store.T.Under(dloc.TypeID)].Kind == types.TKindPtr) {
+		thMirLoadToR0(f, abi, hasRecv, src)
+		thMirStoreR0(f, abi, hasRecv, dst)
+		return
+	}
+	doff, dbase := thMirLocInfo(f, abi, hasRecv, dst)
+	soff, sbase := thMirLocInfo(f, abi, hasRecv, src)
+	thBaseAddr(0, dbase, doff)
+	thBaseAddr(1, sbase, soff)
+	thMirCopyBytes(0, 1, dloc.Size)
+}
+
+func thMirEmitBinary(subOp u8, isSigned bool) {
+	// r0 = lhs, r1 = rhs -> result in r0
+	if subOp == mir.BinAdd {
+		thAddReg(0, 0, 1)
+		return
+	}
+	if subOp == mir.BinSub {
+		thSubReg(0, 0, 1)
+		return
+	}
+	if subOp == mir.BinMul {
+		thMul(0, 1)
+		return
+	}
+	if subOp == mir.BinDiv {
+		if isSigned {
+			thBL(thLblSdivmod)
+		} else {
+			thBL(thLblUdivmod)
+		}
+		return
+	}
+	if subOp == mir.BinRem {
+		if isSigned {
+			thBL(thLblSdivmod)
+		} else {
+			thBL(thLblUdivmod)
+		}
+		thMovReg(0, 1)
+		return
+	}
+	if subOp == mir.BinAnd {
+		thAnd(0, 1)
+		return
+	}
+	if subOp == mir.BinOr {
+		thOrr(0, 1)
+		return
+	}
+	if subOp == mir.BinXor {
+		thEor(0, 1)
+		return
+	}
+	if subOp == mir.BinShl {
+		thLslReg(0, 1)
+		return
+	}
+	if subOp == mir.BinShr {
+		if isSigned {
+			thAsrReg(0, 1)
+		} else {
+			thLsrReg(0, 1)
+		}
+		return
+	}
+	// Comparisons: cmp r0, r1 -> 0 or 1 in r0
+	thCmpReg(0, 1)
+	var cond u8 = ThCondEQ
+	if subOp == mir.BinEq {
+		cond = ThCondEQ
+	} else if subOp == mir.BinNeq {
+		cond = ThCondNE
+	} else if subOp == mir.BinLt {
+		if isSigned {
+			cond = ThCondLT
+		} else {
+			cond = ThCondCC
+		}
+	} else if subOp == mir.BinLe {
+		if isSigned {
+			cond = ThCondLE
+		} else {
+			cond = ThCondLS
+		}
+	} else if subOp == mir.BinGt {
+		if isSigned {
+			cond = ThCondGT
+		} else {
+			cond = ThCondHI
+		}
+	} else if subOp == mir.BinGe {
+		if isSigned {
+			cond = ThCondGE
+		} else {
+			cond = ThCondCS
+		}
+	}
+	trueLbl := thNewLabel()
+	doneLbl := thNewLabel()
+	thBcc(cond, trueLbl)
+	thMovImm(0, 0)
+	thB(doneLbl)
+	thBindLabel(trueLbl)
+	thMovImm(0, 1)
+	thBindLabel(doneLbl)
+}
+
+// thTryEmitFromMIR lowers MonoItems[mi] via unified typed MIR and emits Thumb-16 code.
+func thTryEmitFromMIR(mi u32) bool decreases(MaxCodegenDepth - codegenRecDepth) {
+	if !mirTryLowerMonoFunc(mi, types.TargetRP2040) {
+		return false
+	}
+	if !mirCheckSupport(&mirCurFunc, 4, false, false, false, true, true, true) {
+		return false
+	}
+	it := MonoItems[mi]
+	dn := store.T.Syms[it.FuncSym].DeclNode
+	recvNode := store.S.Nodes[dn].B
+	hasRecv := recvNode != 0
+	isMain := it.FuncSym == store.T.MainFuncSym && it.FuncSym != 0
+	sigTy := store.T.Syms[it.FuncSym].TypeID
+	sig := store.T.Types[sigTy]
+
+	var recvTy u32 = 0
+	if hasRecv {
+		recvTy = store.T.NodeType[recvNode]
+	}
+	var params [32]u32
+	nParams := sig.B
+	if nParams > 32 {
+		nParams = 32
+	}
+	for i := u32(0); i < nParams; i++ {
+		params[i] = store.T.TypeList[sig.A+i]
+	}
+	var results [16]u32
+	nResults := sig.D
+	if nResults > 16 {
+		nResults = 16
+	}
+	for i := u32(0); i < nResults; i++ {
+		results[i] = store.T.TypeList[sig.C+i]
+	}
+	abi := computeCallABI(recvTy, params[:usize(nParams)], results[:usize(nResults)])
+	epilogueLbl := thNewLabel()
+	frameBytes := u32(types.AlignUp64Safe(u64(mirCurFunc.FrameSize), 4))
+
+	// Prologue matching emitThumbMonoFunc ABI
+	thAlign4()
+	thBindLabel(thGetMonoLbl(mi))
+	thPush(0xF0, true) // push {r4, r5, r6, r7, lr} (20 bytes)
+	thMovReg(5, 13)    // r5 = SP anchor for incoming args/results
+	if frameBytes > 0 {
+		thLoadU32(3, frameBytes)
+		thMovReg(4, 13)
+		thSubReg(4, 4, 3)
+		thMovReg(13, 4)
+	}
+	thMovReg(7, 13) // r7 = local frame base
+
+	var ifElseLbl [64]u32
+	var ifEndLbl [64]u32
+	var ifHasElse [64]bool
+	ifSP := usize(0)
+
+	var loopStartLbl [64]u32
+	var loopContLbl [64]u32
+	var loopEndLbl [64]u32
+	var loopSawCont [64]bool
+	loopSP := usize(0)
+
+	for idx := u32(0); idx < mirCurFunc.NumInsts; idx++ {
+		thMaybeFlushLitPool()
+		ins := mirCurFunc.Insts[idx]
+		op := ins.Op
+
+		if op == mir.OpNop {
+			continue
+		}
+		if op == mir.OpConstInt {
+			thLoadU32(0, u32(ins.Imm))
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpZeroInit {
+			off, base := thMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			thBaseAddr(0, base, off)
+			thEmitZeroAddr(0, u64(mirCurFunc.Locals[ins.Dst].Size))
+			continue
+		}
+		if op == mir.OpCopy {
+			thMirCopyLoc(&mirCurFunc, &abi, hasRecv, ins.Dst, ins.A)
+			continue
+		}
+		if op == mir.OpUnary {
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+			if ins.SubOp == mir.UnNeg {
+				thNeg(0, 0)
+			} else if ins.SubOp == mir.UnBitNot {
+				thMvn(0, 0)
+			} else if ins.SubOp == mir.UnNot {
+				thCmpImm(0, 0)
+				isZero := thNewLabel()
+				done := thNewLabel()
+				thBcc(ThCondEQ, isZero)
+				thMovImm(0, 0)
+				thB(done)
+				thBindLabel(isZero)
+				thMovImm(0, 1)
+				thBindLabel(done)
+			}
+			thMaskScalar(ins.TypeID)
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpBinary {
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.B)
+			thMovReg(1, 0)
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+			isS := store.T.IsSignedInt(mirCurFunc.Locals[ins.A].TypeID)
+			thMirEmitBinary(ins.SubOp, isS)
+			thMaskScalar(ins.TypeID)
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpCast {
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+			thMaskScalar(ins.TypeID)
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpAddrLocal {
+			off, base := thMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.A)
+			thBaseAddr(0, base, off+u32(ins.Imm))
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpAddrGlobal {
+			thLoadU32(0, thGlobalAddr[ins.Aux]+u32(ins.Imm))
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpFieldAddr {
+			if ins.SubOp == 0 {
+				off, base := thMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.A)
+				thBaseAddr(0, base, off+u32(ins.Imm))
+			} else {
+				thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+				if ins.Imm != 0 {
+					thLoadU32(1, u32(ins.Imm))
+					thAddReg(0, 0, 1)
+				}
+			}
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpIndexAddr {
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.B)
+			if ins.Imm != 1 {
+				thLoadU32(1, u32(ins.Imm))
+				thMul(0, 1)
+			}
+			thMovReg(1, 0)
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+			thAddReg(0, 0, 1)
+			thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpLoad {
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+			if ins.Imm != 0 {
+				thLoadU32(1, u32(ins.Imm))
+				thAddReg(0, 0, 1)
+			}
+			dloc := mirCurFunc.Locals[ins.Dst]
+			if dloc.Size <= 4 && (store.T.IsScalarType(dloc.TypeID) || store.T.Types[store.T.Under(dloc.TypeID)].Kind == types.TKindPtr) {
+				thMovReg(3, 0)
+				thLoadScalarFromReg(3, dloc.TypeID)
+				thMirStoreR0(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			} else {
+				thMovReg(1, 0)
+				doff, dbase := thMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.Dst)
+				thBaseAddr(0, dbase, doff)
+				thMirCopyBytes(0, 1, dloc.Size)
+			}
+			continue
+		}
+		if op == mir.OpStore {
+			bloc := mirCurFunc.Locals[ins.B]
+			if bloc.Size <= 4 && (store.T.IsScalarType(bloc.TypeID) || store.T.Types[store.T.Under(bloc.TypeID)].Kind == types.TKindPtr) {
+				thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+				if ins.Imm != 0 {
+					thLoadU32(1, u32(ins.Imm))
+					thAddReg(0, 0, 1)
+				}
+				thMovReg(4, 0) // r4 = dst ptr (callee-saved, preserved by LoadToR0)
+				thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.B)
+				thStoreScalarToReg(4, bloc.TypeID)
+			} else {
+				thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+				if ins.Imm != 0 {
+					thLoadU32(1, u32(ins.Imm))
+					thAddReg(0, 0, 1)
+				}
+				soff, sbase := thMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.B)
+				thBaseAddr(1, sbase, soff)
+				thMirCopyBytes(0, 1, bloc.Size)
+			}
+			continue
+		}
+		if op == mir.OpIf {
+			elseLbl := thNewLabel()
+			endLbl := thNewLabel()
+			thMirLoadToR0(&mirCurFunc, &abi, hasRecv, ins.A)
+			thCmpImm(0, 0)
+			thBcc(ThCondEQ, elseLbl)
+			if ifSP < len(ifElseLbl) {
+				ifElseLbl[ifSP] = elseLbl
+				ifEndLbl[ifSP] = endLbl
+				ifHasElse[ifSP] = false
+				ifSP++
+			}
+			continue
+		}
+		if op == mir.OpElse {
+			if ifSP > 0 {
+				top := ifSP - 1
+				thB(ifEndLbl[top])
+				thBindLabel(ifElseLbl[top])
+				ifHasElse[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndIf {
+			if ifSP > 0 {
+				ifSP--
+				if !ifHasElse[ifSP] {
+					thBindLabel(ifElseLbl[ifSP])
+				}
+				thBindLabel(ifEndLbl[ifSP])
+			}
+			continue
+		}
+		if op == mir.OpLoop {
+			sl := thNewLabel()
+			cl := thNewLabel()
+			el := thNewLabel()
+			thBindLabel(sl)
+			if loopSP < len(loopStartLbl) {
+				loopStartLbl[loopSP] = sl
+				loopContLbl[loopSP] = cl
+				loopEndLbl[loopSP] = el
+				loopSawCont[loopSP] = false
+				loopSP++
+			}
+			continue
+		}
+		if op == mir.OpLoopCont {
+			if loopSP > 0 {
+				top := loopSP - 1
+				thBindLabel(loopContLbl[top])
+				loopSawCont[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndLoop {
+			if loopSP > 0 {
+				loopSP--
+				if !loopSawCont[loopSP] {
+					thBindLabel(loopContLbl[loopSP])
+				}
+				thB(loopStartLbl[loopSP])
+				thBindLabel(loopEndLbl[loopSP])
+			}
+			continue
+		}
+		if op == mir.OpBreak {
+			if loopSP > usize(ins.Aux) {
+				thB(loopEndLbl[loopSP-1-usize(ins.Aux)])
+			}
+			continue
+		}
+		if op == mir.OpContinue {
+			if loopSP > usize(ins.Aux) {
+				thB(loopContLbl[loopSP-1-usize(ins.Aux)])
+			}
+			continue
+		}
+		if op == mir.OpCall {
+			csym := ins.Aux
+			var empty [0]u32
+			cmi := requestFunc(csym, empty[:])
+			cdn := store.T.Syms[csym].DeclNode
+			crecvNode := store.S.Nodes[cdn].B
+			var crecvTy u32 = 0
+			if crecvNode != 0 {
+				crecvTy = store.T.NodeType[crecvNode]
+			}
+			csig := store.T.Types[store.T.Syms[csym].TypeID]
+			var cparams [32]u32
+			cnP := csig.B
+			if cnP > 32 {
+				cnP = 32
+			}
+			for k := u32(0); k < cnP; k++ {
+				cparams[k] = store.T.TypeList[csig.A+k]
+			}
+			var crets [16]u32
+			cnR := csig.D
+			if cnR > 16 {
+				cnR = 16
+			}
+			for k := u32(0); k < cnR; k++ {
+				crets[k] = store.T.TypeList[csig.C+k]
+			}
+			cabi := computeCallABI(crecvTy, cparams[:usize(cnP)], crets[:usize(cnR)])
+			memRecordCallEdge(mi, cmi, cabi.totalSize)
+			outBytes := u32(types.AlignUp64Safe(cabi.totalSize, 4))
+			if outBytes > 0 {
+				thLoadU32(3, outBytes)
+				thMovReg(4, 13)
+				thSubReg(4, 4, 3)
+				thMovReg(13, 4)
+			}
+			// Copy arguments into [SP + targetOff]
+			argBase := usize(ins.A)
+			for k := u16(0); k < ins.B; k++ {
+				aloc := mirCurFunc.Args[argBase+usize(k)]
+				var targetOff u32 = 0
+				if crecvNode != 0 {
+					if k == 0 {
+						targetOff = u32(cabi.recvOff)
+					} else {
+						targetOff = u32(cabi.argOffs[k-1])
+					}
+				} else {
+					targetOff = u32(cabi.argOffs[k])
+				}
+				thMovReg(4, 13)
+				thBaseAddr(0, 4, targetOff)
+				soff, sbase := thMirLocInfo(&mirCurFunc, &abi, hasRecv, aloc)
+				thBaseAddr(1, sbase, soff)
+				thMirCopyBytes(0, 1, mirCurFunc.Locals[aloc].Size)
+			}
+			thBL(thGetMonoLbl(cmi))
+			if ins.Dst != 0 && cnR >= 1 {
+				thMovReg(4, 13)
+				thBaseAddr(1, 4, u32(cabi.retOffs[0]))
+				doff, dbase := thMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.Dst)
+				thBaseAddr(0, dbase, doff)
+				thMirCopyBytes(0, 1, mirCurFunc.Locals[ins.Dst].Size)
+			}
+			// Drain consecutive OpMultiRetGet while outgoing call frame is on stack
+			for mrStep := u32(0); mrStep < 16; mrStep++ {
+				if idx+1 >= mirCurFunc.NumInsts || mirCurFunc.Insts[idx+1].Op != mir.OpMultiRetGet {
+					break
+				}
+				idx++
+				mr := mirCurFunc.Insts[idx]
+				ri := u32(mr.Imm)
+				if mr.Dst != 0 && ri < cnR {
+					thMovReg(4, 13)
+					thBaseAddr(1, 4, u32(cabi.retOffs[ri]))
+					doff, dbase := thMirLocInfo(&mirCurFunc, &abi, hasRecv, mr.Dst)
+					thBaseAddr(0, dbase, doff)
+					thMirCopyBytes(0, 1, mirCurFunc.Locals[mr.Dst].Size)
+				}
+			}
+			if outBytes > 0 {
+				thLoadU32(3, outBytes)
+				thMovReg(4, 13)
+				thAddReg(4, 4, 3)
+				thMovReg(13, 4)
+			}
+			continue
+		}
+		if op == mir.OpReturn {
+			if ins.B == 1 && nResults >= 1 {
+				thBaseAddr(0, 5, 20+u32(abi.retOffs[0]))
+				soff, sbase := thMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.A)
+				thBaseAddr(1, sbase, soff)
+				thMirCopyBytes(0, 1, mirCurFunc.Locals[ins.A].Size)
+			} else if ins.B > 1 {
+				argBase := usize(ins.A)
+				for ri := u16(0); ri < ins.B && u32(ri) < nResults; ri++ {
+					aloc := mirCurFunc.Args[argBase+usize(ri)]
+					thBaseAddr(0, 5, 20+u32(abi.retOffs[ri]))
+					soff, sbase := thMirLocInfo(&mirCurFunc, &abi, hasRecv, aloc)
+					thBaseAddr(1, sbase, soff)
+					thMirCopyBytes(0, 1, mirCurFunc.Locals[aloc].Size)
+				}
+			}
+			thB(epilogueLbl)
+			continue
+		}
+	}
+
+	thBindLabel(epilogueLbl)
+	thMovReg(13, 5)
+	thPop(0xF0, true)
+	thFlushLitPool(false)
+
+	memRecordFuncFrame(mi, u64(frameBytes)+20, isMain, false)
+	MirEmittedCount++
+	return true
+}

@@ -1,0 +1,469 @@
+package mir pure
+
+import (
+	"finc/types"
+)
+
+// Shared MIR Optimization & Structural Verification Pass (`package mir pure`).
+//
+// Runs ONCE on lowered MIR before ANY backend emits machine code:
+//   1. Constant propagation & integer/boolean constant folding
+//   2. Algebraic identities (`x + 0 -> x`, `x * 1 -> x`, `x * 0 -> 0`, `x ^ 0 -> x`)
+//   3. Dead branch elimination (`if true` / `if false`)
+//   4. Structural & type verifier (`VerifyFunc`: balanced control flow, valid locals)
+
+func evalConstBin(op u8, a u64, b u64, isSigned bool) (u64, bool) {
+	if op == BinAdd {
+		return a + b, true
+	}
+	if op == BinSub {
+		return a - b, true
+	}
+	if op == BinMul {
+		return a * b, true
+	}
+	if op == BinDiv {
+		if b == 0 {
+			return 0, false
+		}
+		if isSigned {
+			if i64(a) == -9223372036854775808 && i64(b) == -1 {
+				return 0, false
+			}
+			return u64(i64(a) / i64(b)), true
+		}
+		return a / b, true
+	}
+	if op == BinRem {
+		if b == 0 {
+			return 0, false
+		}
+		if isSigned {
+			if i64(a) == -9223372036854775808 && i64(b) == -1 {
+				return 0, false
+			}
+			return u64(i64(a) % i64(b)), true
+		}
+		return a % b, true
+	}
+	if op == BinAnd {
+		return a & b, true
+	}
+	if op == BinOr {
+		return a | b, true
+	}
+	if op == BinXor {
+		return a ^ b, true
+	}
+	if op == BinShl {
+		return a << (b & 63), true
+	}
+	if op == BinShr {
+		if isSigned {
+			return u64(i64(a) >> (b & 63)), true
+		}
+		return a >> (b & 63), true
+	}
+	if op == BinEq {
+		if a == b {
+			return 1, true
+		}
+		return 0, true
+	}
+	if op == BinNeq {
+		if a != b {
+			return 1, true
+		}
+		return 0, true
+	}
+	if op == BinLt {
+		if isSigned {
+			if i64(a) < i64(b) {
+				return 1, true
+			}
+			return 0, true
+		}
+		if a < b {
+			return 1, true
+		}
+		return 0, true
+	}
+	if op == BinLe {
+		if isSigned {
+			if i64(a) <= i64(b) {
+				return 1, true
+			}
+			return 0, true
+		}
+		if a <= b {
+			return 1, true
+		}
+		return 0, true
+	}
+	if op == BinGt {
+		if isSigned {
+			if i64(a) > i64(b) {
+				return 1, true
+			}
+			return 0, true
+		}
+		if a > b {
+			return 1, true
+		}
+		return 0, true
+	}
+	if op == BinGe {
+		if isSigned {
+			if i64(a) >= i64(b) {
+				return 1, true
+			}
+			return 0, true
+		}
+		if a >= b {
+			return 1, true
+		}
+		return 0, true
+	}
+	return 0, false
+}
+
+func maskForIntType(ts *types.State, ty u32, v u64) u64 {
+	u := ts.Under(ty)
+	if u == types.TYBool {
+		if v != 0 {
+			return 1
+		}
+		return 0
+	}
+	if u == types.TYU8 {
+		return v & 0xFF
+	}
+	if u == types.TYI8 {
+		return u64(i64(i8(v)))
+	}
+	if u == types.TYU16 {
+		return v & 0xFFFF
+	}
+	if u == types.TYI16 {
+		return u64(i64(i16(v)))
+	}
+	if u == types.TYU32 {
+		return v & 0xFFFFFFFF
+	}
+	if u == types.TYI32 {
+		return u64(i64(i32(v)))
+	}
+	return v
+}
+
+// OptimizeFunc performs constant folding, algebraic simplification, and
+// dead-branch elimination on a lowered MIR function, then recomputes layout.
+func OptimizeFunc(ts *types.State, f *Func, cfg TargetConfig) {
+	if !f.LowerOK || f.NumInsts == 0 {
+		return
+	}
+	// Track locals that are single-assignment constants outside control flow.
+	var isConst [MaxLocals]bool
+	var constVal [MaxLocals]u64
+	var writeCount [MaxLocals]u16
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			writeCount[ins.Dst]++
+		}
+		if ins.Op == OpAddrLocal || (ins.Op == OpFieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				writeCount[ins.A] += 2 // address taken -> never treat as pure const
+			}
+		}
+	}
+
+	cfDepth := u32(0)
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == OpIf || ins.Op == OpLoop {
+			cfDepth++
+			continue
+		}
+		if ins.Op == OpEndIf || ins.Op == OpEndLoop {
+			if cfDepth > 0 {
+				cfDepth--
+			}
+			continue
+		}
+		if ins.Op == OpElse || ins.Op == OpLoopCont {
+			continue
+		}
+
+		if ins.Op == OpConstInt && ins.Dst != 0 && ins.Dst < f.NumLocals {
+			if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+				isConst[ins.Dst] = true
+				constVal[ins.Dst] = maskForIntType(ts, ins.TypeID, ins.Imm)
+			}
+			continue
+		}
+
+		if ins.Op == OpCopy && ins.Dst != 0 && ins.A != 0 && ins.A < f.NumLocals {
+			if ins.Dst == ins.A {
+				f.Insts[i].Op = OpNop
+				continue
+			}
+			if isConst[ins.A] && ts.IsIntType(ins.TypeID) || (isConst[ins.A] && ts.IsBoolType(ins.TypeID)) {
+				v := maskForIntType(ts, ins.TypeID, constVal[ins.A])
+				f.Insts[i] = Inst{Op: OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+				if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+					isConst[ins.Dst] = true
+					constVal[ins.Dst] = v
+				}
+			}
+			continue
+		}
+
+		if ins.Op == OpUnary && ins.Dst != 0 && ins.A != 0 && ins.A < f.NumLocals && isConst[ins.A] {
+			a := constVal[ins.A]
+			var v u64 = 0
+			folded := false
+			if ins.SubOp == UnNeg && ts.IsIntType(ins.TypeID) {
+				v = maskForIntType(ts, ins.TypeID, u64(-i64(a)))
+				folded = true
+			} else if ins.SubOp == UnNot && ts.IsBoolType(ins.TypeID) {
+				if a == 0 {
+					v = 1
+				} else {
+					v = 0
+				}
+				folded = true
+			} else if ins.SubOp == UnBitNot && ts.IsIntType(ins.TypeID) {
+				v = maskForIntType(ts, ins.TypeID, ^a)
+				folded = true
+			}
+			if folded {
+				f.Insts[i] = Inst{Op: OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+				if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+					isConst[ins.Dst] = true
+					constVal[ins.Dst] = v
+				}
+			}
+			continue
+		}
+
+		if ins.Op == OpBinary && ins.Dst != 0 && ins.A < f.NumLocals && ins.B < f.NumLocals {
+			opTy := f.Locals[ins.A].TypeID
+			if ts.IsIntType(opTy) || ts.IsBoolType(opTy) {
+				if isConst[ins.A] && isConst[ins.B] {
+					isS := ts.IsSignedInt(opTy)
+					if v, ok := evalConstBin(ins.SubOp, constVal[ins.A], constVal[ins.B], isS); ok {
+						v = maskForIntType(ts, ins.TypeID, v)
+						f.Insts[i] = Inst{Op: OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+							isConst[ins.Dst] = true
+							constVal[ins.Dst] = v
+						}
+						continue
+					}
+				}
+				// Algebraic identities with constant RHS
+				if isConst[ins.B] {
+					bv := constVal[ins.B]
+					if (ins.SubOp == BinAdd || ins.SubOp == BinSub || ins.SubOp == BinOr || ins.SubOp == BinXor || ins.SubOp == BinShl || ins.SubOp == BinShr) && bv == 0 {
+						f.Insts[i] = Inst{Op: OpCopy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+						continue
+					}
+					if (ins.SubOp == BinMul || ins.SubOp == BinDiv) && bv == 1 {
+						f.Insts[i] = Inst{Op: OpCopy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+						continue
+					}
+					if (ins.SubOp == BinMul || ins.SubOp == BinAnd) && bv == 0 {
+						f.Insts[i] = Inst{Op: OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
+						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
+							isConst[ins.Dst] = true
+							constVal[ins.Dst] = 0
+						}
+						continue
+					}
+				}
+			}
+		}
+	}
+
+	// Dead-branch elimination for `OpIf` with constant condition at top level
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op != OpIf || ins.A == 0 || ins.A >= f.NumLocals || !isConst[ins.A] {
+			continue
+		}
+		condTrue := constVal[ins.A] != 0
+		// Find matching OpElse (optional) and OpEndIf
+		depth := u32(0)
+		elseIdx := u32(0)
+		hasElse := false
+		endIdx := u32(0)
+		for j := i + 1; j < f.NumInsts; j++ {
+			op := f.Insts[j].Op
+			if op == OpIf {
+				depth++
+			} else if op == OpElse && depth == 0 {
+				elseIdx = j
+				hasElse = true
+			} else if op == OpEndIf {
+				if depth == 0 {
+					endIdx = j
+					break
+				}
+				depth--
+			}
+		}
+		if endIdx == 0 {
+			continue
+		}
+		f.Insts[i].Op = OpNop
+		f.Insts[endIdx].Op = OpNop
+		if hasElse {
+			f.Insts[elseIdx].Op = OpNop
+			if condTrue {
+				for k := elseIdx + 1; k < endIdx; k++ {
+					f.Insts[k].Op = OpNop
+				}
+			} else {
+				for k := i + 1; k < elseIdx; k++ {
+					f.Insts[k].Op = OpNop
+				}
+			}
+		} else {
+			if !condTrue {
+				for k := i + 1; k < endIdx; k++ {
+					f.Insts[k].Op = OpNop
+				}
+			}
+		}
+	}
+
+	// Compact out OpNop instructions so backends iterate over dense, clean MIR
+	w := u32(0)
+	for r := u32(0); r < f.NumInsts; r++ {
+		if f.Insts[r].Op != OpNop {
+			if w != r {
+				f.Insts[w] = f.Insts[r]
+			}
+			w++
+		}
+	}
+	f.NumInsts = w
+	f.LayoutFrame(cfg)
+}
+
+// VerifyFunc validates MIR invariants:
+//   - balanced OpIf/OpElse/OpEndIf and OpLoop/OpEndLoop
+//   - OpBreak/OpContinue only inside an enclosing OpLoop
+//   - every referenced LocalID < NumLocals
+//   - every OpCall/OpReturn arg slice within NumArgs
+// Returns (ok, failingInstIndex).
+func VerifyFunc(f const *Func) (bool, u32) {
+	if !f.LowerOK {
+		return false, 0
+	}
+	var stackKind [128]u8 // 1=if, 2=if-else-seen, 3=loop
+	sp := usize(0)
+	loopDepth := u32(0)
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Dst >= f.NumLocals {
+			return false, i
+		}
+		if ins.Op == OpIf {
+			if ins.A == 0 || ins.A >= f.NumLocals || sp >= len(stackKind) {
+				return false, i
+			}
+			stackKind[sp] = 1
+			sp++
+			continue
+		}
+		if ins.Op == OpElse {
+			if sp == 0 || stackKind[sp-1] != 1 {
+				return false, i
+			}
+			stackKind[sp-1] = 2
+			continue
+		}
+		if ins.Op == OpEndIf {
+			if sp == 0 || (stackKind[sp-1] != 1 && stackKind[sp-1] != 2) {
+				return false, i
+			}
+			sp--
+			continue
+		}
+		if ins.Op == OpLoop {
+			if sp >= len(stackKind) {
+				return false, i
+			}
+			stackKind[sp] = 3
+			sp++
+			loopDepth++
+			continue
+		}
+		if ins.Op == OpLoopCont {
+			if sp == 0 || stackKind[sp-1] != 3 {
+				return false, i
+			}
+			continue
+		}
+		if ins.Op == OpEndLoop {
+			if sp == 0 || stackKind[sp-1] != 3 || loopDepth == 0 {
+				return false, i
+			}
+			sp--
+			loopDepth--
+			continue
+		}
+		if ins.Op == OpBreak || ins.Op == OpContinue {
+			if loopDepth == 0 || ins.Aux >= loopDepth {
+				return false, i
+			}
+			continue
+		}
+		if ins.Op == OpCall {
+			if u32(ins.A)+u32(ins.B) > f.NumArgs {
+				return false, i
+			}
+			for k := u16(0); k < ins.B; k++ {
+				if f.Args[usize(ins.A)+usize(k)] >= f.NumLocals {
+					return false, i
+				}
+			}
+			continue
+		}
+		if ins.Op == OpReturn {
+			if ins.B == 1 {
+				if ins.A >= f.NumLocals {
+					return false, i
+				}
+			} else if ins.B > 1 {
+				if u32(ins.A)+u32(ins.B) > f.NumArgs {
+					return false, i
+				}
+				for k := u16(0); k < ins.B; k++ {
+					if f.Args[usize(ins.A)+usize(k)] >= f.NumLocals {
+						return false, i
+					}
+				}
+			}
+			continue
+		}
+		if ins.Op == OpCopy || ins.Op == OpUnary || ins.Op == OpCast || ins.Op == OpAddrLocal || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpSliceLen {
+			if ins.A >= f.NumLocals {
+				return false, i
+			}
+		}
+		if ins.Op == OpBinary || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpSliceMake {
+			if ins.A >= f.NumLocals || ins.B >= f.NumLocals {
+				return false, i
+			}
+		}
+	}
+	if sp != 0 {
+		return false, f.NumInsts
+	}
+	return true, 0
+}

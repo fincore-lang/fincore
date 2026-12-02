@@ -1,0 +1,511 @@
+package mir pure
+
+import (
+	"finc/types"
+)
+
+// Pure Layer-2 Total MIR Reference Interpreter (`compiler/mir/eval.fc`).
+//
+// Executes lowered `mir.Module` functions on a flat byte-addressed linear stack
+// memory with fuel-bounded steps — serving as an independent semantic oracle
+// for cross-target differential testing (MIR Eval == x86_64 == Wasm32 == Thumb == AVR)!
+
+const (
+	EvalMemBytes  = 65536
+	EvalMaxSteps  = 200000
+	EvalMaxDepth  = 64
+	EvalMaxGlobals = 128
+)
+
+type EvalVM struct {
+	mem       [EvalMemBytes]byte
+	sp        u32
+	steps     u32
+	depth     u32
+	ok        bool
+	lastRets  [16]u64
+	lastNRet  u16
+	gSyms     [EvalMaxGlobals]u32
+	gAddrs    [EvalMaxGlobals]u32
+	gCount    u32
+	globalTop u32
+}
+
+func (vm *EvalVM) Reset() {
+	vm.sp = 4096 // 0..4095 reserved for globals
+	vm.globalTop = 16
+	vm.gCount = 0
+	vm.steps = 0
+	vm.depth = 0
+	vm.ok = true
+	vm.lastNRet = 0
+}
+
+func (vm *EvalVM) globalAddr(ts *types.State, sym u32) u32 {
+	for i := u32(0); i < vm.gCount; i++ {
+		if vm.gSyms[i] == sym {
+			return vm.gAddrs[i]
+		}
+	}
+	var sz u32 = 8
+	if sym < ts.SymCount {
+		s, _ := ts.LayoutOf(ts.Syms[sym].TypeID)
+		if s > 0 {
+			sz = u32(s)
+		}
+	}
+	addr := alignUpU32(vm.globalTop, 8)
+	if addr+sz >= 4096 || vm.gCount >= EvalMaxGlobals {
+		vm.ok = false
+		return 0
+	}
+	for i := u32(0); i < sz; i++ {
+		vm.mem[addr+i] = 0
+	}
+	vm.gSyms[vm.gCount] = sym
+	vm.gAddrs[vm.gCount] = addr
+	vm.gCount++
+	vm.globalTop = addr + sz
+	return addr
+}
+
+func (vm *EvalVM) readU64(addr u32, sz u32, isSigned bool) u64 {
+	if sz == 0 || usize(addr)+usize(sz) > EvalMemBytes {
+		return 0
+	}
+	var v u64 = 0
+	n := sz
+	if n > 8 {
+		n = 8
+	}
+	for i := u32(0); i < n; i++ {
+		v |= u64(vm.mem[addr+i]) << (u64(i) * 8)
+	}
+	if isSigned {
+		if sz == 1 {
+			return u64(i64(i8(v)))
+		}
+		if sz == 2 {
+			return u64(i64(i16(v)))
+		}
+		if sz == 4 {
+			return u64(i64(i32(v)))
+		}
+	}
+	return v
+}
+
+func (vm *EvalVM) writeU64(addr u32, sz u32, v u64) {
+	if sz == 0 || usize(addr)+usize(sz) > EvalMemBytes {
+		return
+	}
+	n := sz
+	if n > 8 {
+		n = 8
+	}
+	for i := u32(0); i < n; i++ {
+		vm.mem[addr+i] = byte((v >> (u64(i) * 8)) & 0xFF)
+	}
+}
+
+func (vm *EvalVM) copyBytes(dst u32, src u32, sz u32) {
+	if sz == 0 || usize(dst)+usize(sz) > EvalMemBytes || usize(src)+usize(sz) > EvalMemBytes {
+		return
+	}
+	for i := u32(0); i < sz; i++ {
+		vm.mem[dst+i] = vm.mem[src+i]
+	}
+}
+
+func (vm *EvalVM) zeroBytes(dst u32, sz u32) {
+	if sz == 0 || usize(dst)+usize(sz) > EvalMemBytes {
+		return
+	}
+	for i := u32(0); i < sz; i++ {
+		vm.mem[dst+i] = 0
+	}
+}
+
+func findMatchEndIf(mod const *Module, start u32, end u32, from u32) (u32, u32) {
+	depth := u32(0)
+	var elseIdx u32 = 0
+	for j := from + 1; j < end; j++ {
+		op := mod.Insts[start+j].Op
+		if op == OpIf {
+			depth++
+		} else if op == OpElse && depth == 0 {
+			elseIdx = j
+		} else if op == OpEndIf {
+			if depth == 0 {
+				return elseIdx, j
+			}
+			depth--
+		}
+	}
+	return 0, end
+}
+
+func findEnclosingLoop(mod const *Module, start u32, end u32, cur u32) (u32, u32, u32) {
+	// Walk backward to find enclosing OpLoop, then forward for its OpLoopCont and OpEndLoop
+	depth := u32(0)
+	loopStart := u32(0)
+	found := false
+	for k := cur; k > 0; k-- {
+		idx := k - 1
+		op := mod.Insts[start+idx].Op
+		if op == OpEndLoop {
+			depth++
+		} else if op == OpLoop {
+			if depth == 0 {
+				loopStart = idx
+				found = true
+				break
+			}
+			depth--
+		}
+	}
+	if !found {
+		return 0, 0, end
+	}
+	depth = 0
+	var contIdx u32 = loopStart
+	for j := loopStart + 1; j < end; j++ {
+		op := mod.Insts[start+j].Op
+		if op == OpLoop {
+			depth++
+		} else if op == OpLoopCont && depth == 0 {
+			contIdx = j
+		} else if op == OpEndLoop {
+			if depth == 0 {
+				return loopStart, contIdx, j
+			}
+			depth--
+		}
+	}
+	return loopStart, contIdx, end
+}
+
+// EvalFunc executes `mod.Funcs[fnIdx]` with scalar/pointer arguments `argVals`
+// and returns `(retVal0, ok)`.
+func (vm *EvalVM) EvalFunc(ts *types.State, mod const *Module, fnIdx u32, argVals []u64) (u64, bool) decreases(EvalMaxDepth - vm.depth) {
+	if fnIdx >= mod.FuncCount || vm.depth >= EvalMaxDepth {
+		vm.ok = false
+		return 0, false
+	}
+	fs := mod.Funcs[fnIdx]
+	if !fs.LowerOK {
+		vm.ok = false
+		return 0, false
+	}
+	frameBase := alignUpU32(vm.sp, 16)
+	frameSz := fs.FrameSize
+	if frameSz < 16 {
+		frameSz = 16
+	}
+	if usize(frameBase)+usize(frameSz) >= EvalMemBytes {
+		vm.ok = false
+		return 0, false
+	}
+	vm.zeroBytes(frameBase, frameSz)
+	savedSP := vm.sp
+	vm.sp = frameBase + frameSz
+	vm.depth++
+
+	// Copy arguments into parameter local slots (LocalID 1..NumParams)
+	for pi := u16(0); pi < fs.NumParams && usize(pi) < len(argVals); pi++ {
+		loc := mod.Locals[fs.LocalStart+u32(pi)+1]
+		vm.writeU64(frameBase+u32(loc.Offset), loc.Size, argVals[pi])
+	}
+
+	pc := u32(0)
+	ic := fs.InstCount
+	istart := fs.InstStart
+	lstart := fs.LocalStart
+	astart := fs.ArgStart
+
+	for step := u32(0); step < EvalMaxSteps; step++ {
+		if !vm.ok || pc >= ic {
+			break
+		}
+		vm.steps++
+		if vm.steps >= EvalMaxSteps {
+			vm.ok = false
+			break
+		}
+		ins := mod.Insts[istart+pc]
+		op := ins.Op
+
+		if op == OpNop || op == OpEndIf || op == OpLoop || op == OpLoopCont || op == OpHandleBegin || op == OpHandleEnd {
+			pc++
+			continue
+		}
+		if op == OpConstInt || op == OpConstFloat {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, ins.Imm)
+			pc++
+			continue
+		}
+		if op == OpZeroInit {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			vm.zeroBytes(frameBase+u32(dl.Offset), dl.Size)
+			pc++
+			continue
+		}
+		if op == OpCopy {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			vm.copyBytes(frameBase+u32(dl.Offset), frameBase+u32(al.Offset), dl.Size)
+			pc++
+			continue
+		}
+		if op == OpUnary {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			av := vm.readU64(frameBase+u32(al.Offset), al.Size, ts.IsSignedInt(al.TypeID))
+			var rv u64 = 0
+			if ins.SubOp == UnNeg {
+				rv = u64(-i64(av))
+			} else if ins.SubOp == UnNot {
+				if av == 0 {
+					rv = 1
+				}
+			} else if ins.SubOp == UnBitNot {
+				rv = ^av
+			}
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, maskForIntType(ts, dl.TypeID, rv))
+			pc++
+			continue
+		}
+		if op == OpBinary {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			bl := mod.Locals[lstart+u32(ins.B)]
+			isS := ts.IsSignedInt(al.TypeID)
+			av := vm.readU64(frameBase+u32(al.Offset), al.Size, isS)
+			bv := vm.readU64(frameBase+u32(bl.Offset), bl.Size, isS)
+			rv, ok := evalConstBin(ins.SubOp, av, bv, isS)
+			if !ok {
+				vm.ok = false
+				break
+			}
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, maskForIntType(ts, dl.TypeID, rv))
+			pc++
+			continue
+		}
+		if op == OpCast {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			av := vm.readU64(frameBase+u32(al.Offset), al.Size, ts.IsSignedInt(al.TypeID))
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, maskForIntType(ts, dl.TypeID, av))
+			pc++
+			continue
+		}
+		if op == OpAddrLocal {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			addr := frameBase + u32(al.Offset) + u32(ins.Imm)
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, u64(addr))
+			pc++
+			continue
+		}
+		if op == OpAddrGlobal {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			addr := vm.globalAddr(ts, ins.Aux) + u32(ins.Imm)
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, u64(addr))
+			pc++
+			continue
+		}
+		if op == OpFieldAddr {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			var base u32 = 0
+			if ins.SubOp == 0 {
+				base = frameBase + u32(al.Offset)
+			} else {
+				base = u32(vm.readU64(frameBase+u32(al.Offset), al.Size, false))
+			}
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, u64(base+u32(ins.Imm)))
+			pc++
+			continue
+		}
+		if op == OpIndexAddr {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			bl := mod.Locals[lstart+u32(ins.B)]
+			idx := vm.readU64(frameBase+u32(bl.Offset), bl.Size, false)
+			var base u32 = 0
+			if ins.SubOp == IdxSlice {
+				// Slice layout: [ptr (ptrSize), len (ptrSize)]
+				ptrSz := al.Size / 2
+				base = u32(vm.readU64(frameBase+u32(al.Offset), ptrSz, false))
+			} else {
+				base = u32(vm.readU64(frameBase+u32(al.Offset), al.Size, false))
+			}
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, u64(base)+idx*ins.Imm)
+			pc++
+			continue
+		}
+		if op == OpSliceMake {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			bl := mod.Locals[lstart+u32(ins.B)]
+			ptrSz := dl.Size / 2
+			pv := vm.readU64(frameBase+u32(al.Offset), al.Size, false)
+			lv := vm.readU64(frameBase+u32(bl.Offset), bl.Size, false)
+			vm.writeU64(frameBase+u32(dl.Offset), ptrSz, pv)
+			vm.writeU64(frameBase+u32(dl.Offset)+ptrSz, ptrSz, lv)
+			pc++
+			continue
+		}
+		if op == OpSliceLen {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			ptrSz := al.Size / 2
+			lv := vm.readU64(frameBase+u32(al.Offset)+ptrSz, ptrSz, false)
+			vm.writeU64(frameBase+u32(dl.Offset), dl.Size, lv)
+			pc++
+			continue
+		}
+		if op == OpLoad {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			al := mod.Locals[lstart+u32(ins.A)]
+			addr := u32(vm.readU64(frameBase+u32(al.Offset), al.Size, false)) + u32(ins.Imm)
+			vm.copyBytes(frameBase+u32(dl.Offset), addr, dl.Size)
+			pc++
+			continue
+		}
+		if op == OpStore {
+			al := mod.Locals[lstart+u32(ins.A)]
+			bl := mod.Locals[lstart+u32(ins.B)]
+			addr := u32(vm.readU64(frameBase+u32(al.Offset), al.Size, false)) + u32(ins.Imm)
+			vm.copyBytes(addr, frameBase+u32(bl.Offset), bl.Size)
+			pc++
+			continue
+		}
+		if op == OpIf {
+			al := mod.Locals[lstart+u32(ins.A)]
+			cond := vm.readU64(frameBase+u32(al.Offset), al.Size, false)
+			if cond != 0 {
+				pc++
+			} else {
+				elseIdx, endIdx := findMatchEndIf(mod, istart, ic, pc)
+				if elseIdx != 0 {
+					pc = elseIdx + 1
+				} else {
+					pc = endIdx + 1
+				}
+			}
+			continue
+		}
+		if op == OpElse {
+			// Skip to matching OpEndIf
+			depth := u32(0)
+			j := pc + 1
+			for scan := u32(0); scan < ic; scan++ {
+				if j >= ic {
+					break
+				}
+				op2 := mod.Insts[istart+j].Op
+				if op2 == OpIf {
+					depth++
+				} else if op2 == OpEndIf {
+					if depth == 0 {
+						break
+					}
+					depth--
+				}
+				j++
+			}
+			pc = j + 1
+			continue
+		}
+		if op == OpEndLoop {
+			ls, _, _ := findEnclosingLoop(mod, istart, ic, pc)
+			pc = ls + 1
+			continue
+		}
+		if op == OpBreak {
+			_, _, le := findEnclosingLoop(mod, istart, ic, pc)
+			pc = le + 1
+			continue
+		}
+		if op == OpContinue {
+			_, lc, _ := findEnclosingLoop(mod, istart, ic, pc)
+			pc = lc + 1
+			continue
+		}
+		if op == OpCall {
+			if ins.SubOp == CallDirect {
+				calleeIdx, found := mod.FindFunc(ins.Aux)
+				if !found {
+					vm.ok = false
+					break
+				}
+				var cargs [32]u64
+				for k := u16(0); k < ins.B && k < 32; k++ {
+					aloc := mod.Args[astart+u32(ins.A)+u32(k)]
+					al := mod.Locals[lstart+u32(aloc)]
+					cargs[k] = vm.readU64(frameBase+u32(al.Offset), al.Size, ts.IsSignedInt(al.TypeID))
+				}
+				r0, ok := vm.EvalFunc(ts, mod, calleeIdx, cargs[:usize(ins.B)])
+				if !ok {
+					vm.ok = false
+					break
+				}
+				if ins.Dst != 0 {
+					dl := mod.Locals[lstart+u32(ins.Dst)]
+					if dl.Size <= 8 {
+						vm.writeU64(frameBase+u32(dl.Offset), dl.Size, r0)
+					} else {
+						// Aggregate return copied via temp address in lastRets[0]
+						vm.copyBytes(frameBase+u32(dl.Offset), u32(r0), dl.Size)
+					}
+				}
+				pc++
+				continue
+			}
+			vm.ok = false
+			break
+		}
+		if op == OpMultiRetGet {
+			dl := mod.Locals[lstart+u32(ins.Dst)]
+			if ins.Imm < u64(vm.lastNRet) {
+				vm.writeU64(frameBase+u32(dl.Offset), dl.Size, vm.lastRets[ins.Imm])
+			}
+			pc++
+			continue
+		}
+		if op == OpReturn {
+			vm.lastNRet = ins.B
+			var r0 u64 = 0
+			if ins.B == 1 {
+				al := mod.Locals[lstart+u32(ins.A)]
+				if al.Size <= 8 {
+					r0 = vm.readU64(frameBase+u32(al.Offset), al.Size, ts.IsSignedInt(al.TypeID))
+				} else {
+					r0 = u64(frameBase + u32(al.Offset))
+				}
+				vm.lastRets[0] = r0
+			} else if ins.B > 1 {
+				for k := u16(0); k < ins.B && k < 16; k++ {
+					aloc := mod.Args[astart+u32(ins.A)+u32(k)]
+					al := mod.Locals[lstart+u32(aloc)]
+					v := vm.readU64(frameBase+u32(al.Offset), al.Size, ts.IsSignedInt(al.TypeID))
+					vm.lastRets[k] = v
+					if k == 0 {
+						r0 = v
+					}
+				}
+			}
+			vm.depth--
+			vm.sp = savedSP
+			return r0, vm.ok
+		}
+		vm.ok = false
+		break
+	}
+
+	vm.depth--
+	vm.sp = savedSP
+	return 0, vm.ok
+}

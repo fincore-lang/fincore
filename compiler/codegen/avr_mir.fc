@@ -1,0 +1,736 @@
+package codegen with Globals
+
+import (
+	"finc/store"
+	"finc/mir"
+	"finc/types"
+)
+
+// Unified Typed MIR -> ATmega32U4 AVR Machine Code Backend (`avr_mir.fc`).
+//
+// Consumes `mirCurFunc` (already lowered for match, defer, ?, select, zero-init,
+// constant-folded, and scalar-first frame-laid-out via `mir.LayoutFrame`).
+
+func avrMirLocInfo(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) (u32, bool) {
+	loc := f.Locals[id]
+	if (loc.Flags & mir.LocParam) != 0 {
+		// Param LocalIDs are 1..NumParams
+		pidx := id - 1
+		if hasRecv {
+			if pidx == 0 {
+				return u32(abi.recvOff), true
+			}
+			return u32(abi.argOffs[pidx-1]), true
+		}
+		return u32(abi.argOffs[pidx]), true
+	}
+	return u32(loc.Offset), false
+}
+
+func avrMirLoadA(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) decreases(MaxCodegenDepth - codegenRecDepth) {
+	off, isArg := avrMirLocInfo(f, abi, hasRecv, id)
+	avrLoadSlotToA(off, isArg, f.Locals[id].TypeID)
+}
+
+func avrMirStoreA(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) decreases(MaxCodegenDepth - codegenRecDepth) {
+	off, isArg := avrMirLocInfo(f, abi, hasRecv, id)
+	avrStoreAToSlot(off, isArg, f.Locals[id].TypeID)
+}
+
+func avrMirCopyLoc(f const *mir.Func, abi const *CallABI, hasRecv bool, dst u16, src u16) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if dst == src {
+		return
+	}
+	dloc := f.Locals[dst]
+	if dloc.Size == 0 {
+		return
+	}
+	if dloc.Size <= 4 && (store.T.IsScalarType(dloc.TypeID) || store.T.Types[store.T.Under(dloc.TypeID)].Kind == types.TKindPtr) {
+		avrMirLoadA(f, abi, hasRecv, src)
+		avrMirStoreA(f, abi, hasRecv, dst)
+		return
+	}
+	doff, dArg := avrMirLocInfo(f, abi, hasRecv, dst)
+	soff, sArg := avrMirLocInfo(f, abi, hasRecv, src)
+	avrLeaSlotToZ(doff, dArg)
+	avrMovw(AR26, AR30) // X = dst
+	avrLeaSlotToZ(soff, sArg)
+	avrCopyZToX(dloc.Size)
+}
+
+func avrMirEmitBinary(subOp u8, isSigned bool) {
+	// A = R25:R22 (lhs), B = R21:R18 (rhs) -> result in A (R25:R22)
+	if subOp == mir.BinAdd {
+		avrAdd(AR22, AR18)
+		avrAdc(AR23, AR19)
+		avrAdc(AR24, AR20)
+		avrAdc(AR25, AR21)
+		return
+	}
+	if subOp == mir.BinSub {
+		avrSub(AR22, AR18)
+		avrSbc(AR23, AR19)
+		avrSbc(AR24, AR20)
+		avrSbc(AR25, AR21)
+		return
+	}
+	if subOp == mir.BinMul {
+		avrCall(avrLblMul32)
+		return
+	}
+	if subOp == mir.BinDiv || subOp == mir.BinRem {
+		if isSigned {
+			// Sign-handling wrapper around unsigned 32-bit divmod
+			// Save signs in R16 (bit0 = lhs neg, bit1 = rhs neg)
+			avrClr(AR16)
+			lPos := avrNewLabel()
+			avrTst(AR25)
+			avrBrge(lPos)
+			AvrLdi(AR17, 1)
+			avrOr(AR16, AR17)
+			avrCom(AR22)
+			avrCom(AR23)
+			avrCom(AR24)
+			avrCom(AR25)
+			avrSubi(AR22, 0xFF)
+			avrSbci(AR23, 0xFF)
+			avrSbci(AR24, 0xFF)
+			avrSbci(AR25, 0xFF)
+			avrBindLabel(lPos)
+			rPos := avrNewLabel()
+			avrTst(AR21)
+			avrBrge(rPos)
+			AvrLdi(AR17, 2)
+			avrOr(AR16, AR17)
+			avrCom(AR18)
+			avrCom(AR19)
+			avrCom(AR20)
+			avrCom(AR21)
+			avrSubi(AR18, 0xFF)
+			avrSbci(AR19, 0xFF)
+			avrSbci(AR20, 0xFF)
+			avrSbci(AR21, 0xFF)
+			avrBindLabel(rPos)
+			AvrPush(AR16)
+			avrCall(avrLblUdiv32)
+			AvrPop(AR16)
+			if subOp == mir.BinRem {
+				avrMovw(AR22, AR18)
+				avrMovw(AR24, AR20)
+				avrAndi(AR16, 1)
+			} else {
+				// negate quotient if bit0 != bit1
+				avrMov(AR17, AR16)
+				avrLsr(AR17)
+				avrEor(AR16, AR17)
+				avrAndi(AR16, 1)
+			}
+			doneLbl := avrNewLabel()
+			avrBreq(doneLbl)
+			avrCom(AR22)
+			avrCom(AR23)
+			avrCom(AR24)
+			avrCom(AR25)
+			avrSubi(AR22, 0xFF)
+			avrSbci(AR23, 0xFF)
+			avrSbci(AR24, 0xFF)
+			avrSbci(AR25, 0xFF)
+			avrBindLabel(doneLbl)
+			return
+		}
+		avrCall(avrLblUdiv32)
+		if subOp == mir.BinRem {
+			avrMovw(AR22, AR18)
+			avrMovw(AR24, AR20)
+		}
+		return
+	}
+	if subOp == mir.BinAnd {
+		avrAnd(AR22, AR18)
+		avrAnd(AR23, AR19)
+		avrAnd(AR24, AR20)
+		avrAnd(AR25, AR21)
+		return
+	}
+	if subOp == mir.BinOr {
+		avrOr(AR22, AR18)
+		avrOr(AR23, AR19)
+		avrOr(AR24, AR20)
+		avrOr(AR25, AR21)
+		return
+	}
+	if subOp == mir.BinXor {
+		avrEor(AR22, AR18)
+		avrEor(AR23, AR19)
+		avrEor(AR24, AR20)
+		avrEor(AR25, AR21)
+		return
+	}
+	if subOp == mir.BinShl || subOp == mir.BinShr {
+		avrAndi(AR18, 31)
+		shLoop := avrNewLabel()
+		shDone := avrNewLabel()
+		avrBindLabel(shLoop)
+		avrTst(AR18)
+		avrBreq(shDone)
+		if subOp == mir.BinShl {
+			avrLsl(AR22)
+			avrRol(AR23)
+			avrRol(AR24)
+			avrRol(AR25)
+		} else if isSigned {
+			avrAsr(AR25)
+			avrRor(AR24)
+			avrRor(AR23)
+			avrRor(AR22)
+		} else {
+			avrLsr(AR25)
+			avrRor(AR24)
+			avrRor(AR23)
+			avrRor(AR22)
+		}
+		avrDec(AR18)
+		avrRjmp(shLoop)
+		avrBindLabel(shDone)
+		return
+	}
+	// Comparisons: compare A (r25:r22) vs B (r21:r18) -> 0 or 1 in A
+	trueLbl := avrNewLabel()
+	doneLbl := avrNewLabel()
+	if subOp == mir.BinEq || subOp == mir.BinNeq {
+		avrCp(AR22, AR18)
+		avrCpc(AR23, AR19)
+		avrCpc(AR24, AR20)
+		avrCpc(AR25, AR21)
+		if subOp == mir.BinEq {
+			avrBreq(trueLbl)
+		} else {
+			avrBrne(trueLbl)
+		}
+	} else if subOp == mir.BinLt || subOp == mir.BinGe {
+		avrCp(AR22, AR18)
+		avrCpc(AR23, AR19)
+		avrCpc(AR24, AR20)
+		avrCpc(AR25, AR21)
+		if subOp == mir.BinLt {
+			if isSigned {
+				avrBrlt(trueLbl)
+			} else {
+				avrBrcs(trueLbl)
+			}
+		} else {
+			if isSigned {
+				avrBrge(trueLbl)
+			} else {
+				avrBrcc(trueLbl)
+			}
+		}
+	} else if subOp == mir.BinGt || subOp == mir.BinLe {
+		// Compare B vs A: (A > B) iff (B < A), (A <= B) iff (B >= A)
+		avrCp(AR18, AR22)
+		avrCpc(AR19, AR23)
+		avrCpc(AR20, AR24)
+		avrCpc(AR21, AR25)
+		if subOp == mir.BinGt {
+			if isSigned {
+				avrBrlt(trueLbl)
+			} else {
+				avrBrcs(trueLbl)
+			}
+		} else {
+			if isSigned {
+				avrBrge(trueLbl)
+			} else {
+				avrBrcc(trueLbl)
+			}
+		}
+	}
+	avrLdi32(AR22, 0)
+	avrRjmp(doneLbl)
+	avrBindLabel(trueLbl)
+	avrLdi32(AR22, 1)
+	avrBindLabel(doneLbl)
+}
+
+// avrTryEmitFromMIR lowers MonoItems[mi] via unified typed MIR and emits AVR machine code.
+func avrTryEmitFromMIR(mi u32) bool decreases(MaxCodegenDepth - codegenRecDepth) {
+	if !mirTryLowerMonoFunc(mi, types.TargetAVR) {
+		return false
+	}
+	if !mirCheckSupport(&mirCurFunc, 4, false, false, false, true, true, true) {
+		return false
+	}
+	// Make sure every local fits in 16-bit frame and no aggregate > 256 bytes in copies
+	if mirCurFunc.FrameSize > 1024 {
+		return false
+	}
+
+	it := MonoItems[mi]
+	dn := store.T.Syms[it.FuncSym].DeclNode
+	recvNode := store.S.Nodes[dn].B
+	hasRecv := recvNode != 0
+	sigTy := store.T.Syms[it.FuncSym].TypeID
+	sig := store.T.Types[sigTy]
+
+	var recvTy u32 = 0
+	if hasRecv {
+		recvTy = store.T.NodeType[recvNode]
+	}
+	var params [32]u32
+	nParams := sig.B
+	if nParams > 32 {
+		nParams = 32
+	}
+	for i := u32(0); i < nParams; i++ {
+		params[i] = store.T.TypeList[sig.A+i]
+	}
+	var results [16]u32
+	nResults := sig.D
+	if nResults > 16 {
+		nResults = 16
+	}
+	for i := u32(0); i < nResults; i++ {
+		results[i] = store.T.TypeList[sig.C+i]
+	}
+	abi := avrComputeCallABI(recvTy, params[:usize(nParams)], results[:usize(nResults)])
+	epilogueLbl := avrNewLabel()
+
+	// Prologue (exact AVR calling convention matching avrEmitMonoFunc)
+	avrBindLabel(avrGetMonoLbl(mi))
+	AvrPush(AR14)
+	AvrPush(AR15)
+	AvrPush(AR28)
+	AvrPush(AR29)
+
+	AvrIn(AR14, AVRIoSPL)
+	AvrIn(AR15, AVRIoSPH)
+	AvrLdi(AR16, 7)
+	avrAdd(AR14, AR16)
+	avrAdc(AR15, AR1)
+
+	frameBytes := mirCurFunc.FrameSize
+	AvrIn(AR28, AVRIoSPL)
+	AvrIn(AR29, AVRIoSPH)
+	avrSubi(AR28, u8(frameBytes&0xFF))
+	avrSbci(AR29, u8((frameBytes>>8)&0xFF))
+	AvrCli()
+	AvrOut(AVRIoSPH, AR29)
+	AvrOut(AVRIoSPL, AR28)
+	AvrSei()
+	avrAdiw(28, 1)
+
+	// Structured control-flow label stacks
+	var ifElseLbl [64]u32
+	var ifEndLbl [64]u32
+	var ifHasElse [64]bool
+	ifSP := usize(0)
+
+	var loopStartLbl [64]u32
+	var loopContLbl [64]u32
+	var loopEndLbl [64]u32
+	var loopSawCont [64]bool
+	loopSP := usize(0)
+
+	// Track last multi-return call stack layout (saved into temps or scratch)
+	var lastCallRetOff [16]u32
+	var lastCallRetTy [16]u32
+	var lastCallNRet u32 = 0
+
+	for idx := u32(0); idx < mirCurFunc.NumInsts; idx++ {
+		ins := mirCurFunc.Insts[idx]
+		op := ins.Op
+
+		if op == mir.OpNop {
+			continue
+		}
+		if op == mir.OpConstInt {
+			avrLdi32(AR22, u32(ins.Imm))
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpZeroInit {
+			off, isArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			avrZeroSlot(off, isArg, u64(mirCurFunc.Locals[ins.Dst].Size))
+			continue
+		}
+		if op == mir.OpCopy {
+			avrMirCopyLoc(&mirCurFunc, &abi, hasRecv, ins.Dst, ins.A)
+			continue
+		}
+		if op == mir.OpUnary {
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+			if ins.SubOp == mir.UnNeg {
+				avrCom(AR22)
+				avrCom(AR23)
+				avrCom(AR24)
+				avrCom(AR25)
+				avrSubi(AR22, 0xFF)
+				avrSbci(AR23, 0xFF)
+				avrSbci(AR24, 0xFF)
+				avrSbci(AR25, 0xFF)
+			} else if ins.SubOp == mir.UnNot {
+				avrOr(AR22, AR23)
+				avrOr(AR22, AR24)
+				avrOr(AR22, AR25)
+				isZero := avrNewLabel()
+				done := avrNewLabel()
+				avrTst(AR22)
+				avrBreq(isZero)
+				avrLdi32(AR22, 0)
+				avrRjmp(done)
+				avrBindLabel(isZero)
+				avrLdi32(AR22, 1)
+				avrBindLabel(done)
+			} else if ins.SubOp == mir.UnBitNot {
+				avrCom(AR22)
+				avrCom(AR23)
+				avrCom(AR24)
+				avrCom(AR25)
+			}
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpBinary {
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.B)
+			avrMovw(AR18, AR22)
+			avrMovw(AR20, AR24)
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+			isS := avrIsSigned(mirCurFunc.Locals[ins.A].TypeID)
+			avrMirEmitBinary(ins.SubOp, isS)
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpCast {
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+			nb := avrScalarBytes(ins.TypeID)
+			avrSignZeroExtA(nb, avrIsSigned(ins.TypeID))
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpAddrLocal {
+			off, isArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.A)
+			avrLeaSlotToZ(off+u32(ins.Imm), isArg)
+			avrMovw(AR22, AR30)
+			avrClr(AR24)
+			avrClr(AR25)
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpAddrGlobal {
+			addr := avrGetGlobalAddr(ins.Aux) + u16(ins.Imm)
+			avrLdi32(AR22, u32(addr))
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpFieldAddr {
+			if ins.SubOp == 0 {
+				off, isArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.A)
+				avrLeaSlotToZ(off+u32(ins.Imm), isArg)
+				avrMovw(AR22, AR30)
+			} else {
+				avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+				if ins.Imm != 0 {
+					avrLdi16(AR18, AR19, u16(ins.Imm))
+					avrAdd(AR22, AR18)
+					avrAdc(AR23, AR19)
+				}
+			}
+			avrClr(AR24)
+			avrClr(AR25)
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpIndexAddr {
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.B)
+			if ins.Imm != 1 {
+				avrLdi32(AR18, u32(ins.Imm))
+				avrCall(avrLblMul32)
+			}
+			avrMovw(AR18, AR22)
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+			avrAdd(AR22, AR18)
+			avrAdc(AR23, AR19)
+			avrClr(AR24)
+			avrClr(AR25)
+			avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			continue
+		}
+		if op == mir.OpLoad {
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+			if ins.Imm != 0 {
+				avrLdi16(AR18, AR19, u16(ins.Imm))
+				avrAdd(AR22, AR18)
+				avrAdc(AR23, AR19)
+			}
+			avrMovw(AR30, AR22) // Z = ptr
+			dloc := mirCurFunc.Locals[ins.Dst]
+			if dloc.Size <= 4 && (store.T.IsScalarType(dloc.TypeID) || store.T.Types[store.T.Under(dloc.TypeID)].Kind == types.TKindPtr) {
+				avrLoadZToA(dloc.TypeID)
+				avrMirStoreA(&mirCurFunc, &abi, hasRecv, ins.Dst)
+			} else {
+				// Save Z, compute X = &dst, restore Z, copy
+				AvrPush(AR30)
+				AvrPush(AR31)
+				doff, dArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.Dst)
+				avrLeaSlotToZ(doff, dArg)
+				avrMovw(AR26, AR30)
+				AvrPop(AR31)
+				AvrPop(AR30)
+				avrCopyZToX(dloc.Size)
+			}
+			continue
+		}
+		if op == mir.OpStore {
+			bloc := mirCurFunc.Locals[ins.B]
+			if bloc.Size <= 4 && (store.T.IsScalarType(bloc.TypeID) || store.T.Types[store.T.Under(bloc.TypeID)].Kind == types.TKindPtr) {
+				avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+				if ins.Imm != 0 {
+					avrLdi16(AR18, AR19, u16(ins.Imm))
+					avrAdd(AR22, AR18)
+					avrAdc(AR23, AR19)
+				}
+				AvrPush(AR22)
+				AvrPush(AR23)
+				avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.B)
+				AvrPop(AR31)
+				AvrPop(AR30)
+				avrStoreAToZ(bloc.TypeID)
+			} else {
+				avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+				if ins.Imm != 0 {
+					avrLdi16(AR18, AR19, u16(ins.Imm))
+					avrAdd(AR22, AR18)
+					avrAdc(AR23, AR19)
+				}
+				avrMovw(AR26, AR22) // X = dst ptr
+				soff, sArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.B)
+				avrLeaSlotToZ(soff, sArg)
+				avrCopyZToX(bloc.Size)
+			}
+			continue
+		}
+		if op == mir.OpIf {
+			elseLbl := avrNewLabel()
+			endLbl := avrNewLabel()
+			avrMirLoadA(&mirCurFunc, &abi, hasRecv, ins.A)
+			avrOr(AR22, AR23)
+			avrOr(AR22, AR24)
+			avrOr(AR22, AR25)
+			avrTst(AR22)
+			avrJeq(elseLbl)
+			if ifSP < len(ifElseLbl) {
+				ifElseLbl[ifSP] = elseLbl
+				ifEndLbl[ifSP] = endLbl
+				ifHasElse[ifSP] = false
+				ifSP++
+			}
+			continue
+		}
+		if op == mir.OpElse {
+			if ifSP > 0 {
+				top := ifSP - 1
+				avrJmp(ifEndLbl[top])
+				avrBindLabel(ifElseLbl[top])
+				ifHasElse[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndIf {
+			if ifSP > 0 {
+				ifSP--
+				if !ifHasElse[ifSP] {
+					avrBindLabel(ifElseLbl[ifSP])
+				}
+				avrBindLabel(ifEndLbl[ifSP])
+			}
+			continue
+		}
+		if op == mir.OpLoop {
+			sl := avrNewLabel()
+			cl := avrNewLabel()
+			el := avrNewLabel()
+			avrBindLabel(sl)
+			if loopSP < len(loopStartLbl) {
+				loopStartLbl[loopSP] = sl
+				loopContLbl[loopSP] = cl
+				loopEndLbl[loopSP] = el
+				loopSawCont[loopSP] = false
+				loopSP++
+			}
+			continue
+		}
+		if op == mir.OpLoopCont {
+			if loopSP > 0 {
+				top := loopSP - 1
+				avrBindLabel(loopContLbl[top])
+				loopSawCont[top] = true
+			}
+			continue
+		}
+		if op == mir.OpEndLoop {
+			if loopSP > 0 {
+				loopSP--
+				if !loopSawCont[loopSP] {
+					avrBindLabel(loopContLbl[loopSP])
+				}
+				avrJmp(loopStartLbl[loopSP])
+				avrBindLabel(loopEndLbl[loopSP])
+			}
+			continue
+		}
+		if op == mir.OpBreak {
+			if loopSP > usize(ins.Aux) {
+				avrJmp(loopEndLbl[loopSP-1-usize(ins.Aux)])
+			}
+			continue
+		}
+		if op == mir.OpContinue {
+			if loopSP > usize(ins.Aux) {
+				avrJmp(loopContLbl[loopSP-1-usize(ins.Aux)])
+			}
+			continue
+		}
+		if op == mir.OpCall {
+			csym := ins.Aux
+			var empty [0]u32
+			cmi := requestFunc(csym, empty[:])
+			cdn := store.T.Syms[csym].DeclNode
+			crecvNode := store.S.Nodes[cdn].B
+			var crecvTy u32 = 0
+			if crecvNode != 0 {
+				crecvTy = store.T.NodeType[crecvNode]
+			}
+			csig := store.T.Types[store.T.Syms[csym].TypeID]
+			var cparams [32]u32
+			cnP := csig.B
+			if cnP > 32 {
+				cnP = 32
+			}
+			for k := u32(0); k < cnP; k++ {
+				cparams[k] = store.T.TypeList[csig.A+k]
+			}
+			var crets [16]u32
+			cnR := csig.D
+			if cnR > 16 {
+				cnR = 16
+			}
+			for k := u32(0); k < cnR; k++ {
+				crets[k] = store.T.TypeList[csig.C+k]
+			}
+			cabi := avrComputeCallABI(crecvTy, cparams[:usize(cnP)], crets[:usize(cnR)])
+			if cabi.totalSize > 0 {
+				avrSubSP(u32(cabi.totalSize))
+			}
+			// Populate args into outgoing stack area ([SP + 1 + off])
+			argBase := usize(ins.A)
+			for k := u16(0); k < ins.B; k++ {
+				aloc := mirCurFunc.Args[argBase+usize(k)]
+				var targetOff u32 = 0
+				if crecvNode != 0 {
+					if k == 0 {
+						targetOff = u32(cabi.recvOff)
+					} else {
+						targetOff = u32(cabi.argOffs[k-1])
+					}
+				} else {
+					targetOff = u32(cabi.argOffs[k])
+				}
+				// X = SP + 1 + targetOff
+				AvrIn(AR26, AVRIoSPL)
+				AvrIn(AR27, AVRIoSPH)
+				avrLdi16(AR16, AR17, u16(targetOff+1))
+				avrAdd(AR26, AR16)
+				avrAdc(AR27, AR17)
+				soff, sArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, aloc)
+				avrLeaSlotToZ(soff, sArg)
+				avrCopyZToX(mirCurFunc.Locals[aloc].Size)
+			}
+			avrCall(avrGetMonoLbl(cmi))
+			// Extract return value 0 into ins.Dst (if any)
+			if ins.Dst != 0 && cnR >= 1 {
+				// Z = SP + 1 + cabi.retOffs[0], X = &ins.Dst
+				AvrIn(AR30, AVRIoSPL)
+				AvrIn(AR31, AVRIoSPH)
+				avrLdi16(AR16, AR17, u16(cabi.retOffs[0]+1))
+				avrAdd(AR30, AR16)
+				avrAdc(AR31, AR17)
+				AvrPush(AR30)
+				AvrPush(AR31)
+				doff, dArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, ins.Dst)
+				avrLeaSlotToZ(doff, dArg)
+				avrMovw(AR26, AR30)
+				AvrPop(AR31)
+				AvrPop(AR30)
+				avrCopyZToX(mirCurFunc.Locals[ins.Dst].Size)
+			}
+			// If multi-return, inspect upcoming OpMultiRetGet instructions BEFORE popping SP!
+			lastCallNRet = cnR
+			for ri := u32(0); ri < cnR && ri < 16; ri++ {
+				lastCallRetOff[ri] = u32(cabi.retOffs[ri])
+				lastCallRetTy[ri] = crets[ri]
+			}
+			// Drain consecutive OpMultiRetGet while outgoing frame is still on stack
+			for mrStep := u32(0); mrStep < 16; mrStep++ {
+				if idx+1 >= mirCurFunc.NumInsts || mirCurFunc.Insts[idx+1].Op != mir.OpMultiRetGet {
+					break
+				}
+				idx++
+				mr := mirCurFunc.Insts[idx]
+				ri := u32(mr.Imm)
+				if mr.Dst != 0 && ri < lastCallNRet {
+					AvrIn(AR30, AVRIoSPL)
+					AvrIn(AR31, AVRIoSPH)
+					avrLdi16(AR16, AR17, u16(lastCallRetOff[ri]+1))
+					avrAdd(AR30, AR16)
+					avrAdc(AR31, AR17)
+					AvrPush(AR30)
+					AvrPush(AR31)
+					doff, dArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, mr.Dst)
+					avrLeaSlotToZ(doff, dArg)
+					avrMovw(AR26, AR30)
+					AvrPop(AR31)
+					AvrPop(AR30)
+					avrCopyZToX(mirCurFunc.Locals[mr.Dst].Size)
+				}
+			}
+			if cabi.totalSize > 0 {
+				avrAddSP(u32(cabi.totalSize))
+			}
+			continue
+		}
+		if op == mir.OpReturn {
+			if ins.B == 1 && nResults >= 1 {
+				aloc := ins.A
+				avrLeaSlotToZ(u32(abi.retOffs[0]), true)
+				avrMovw(AR26, AR30)
+				soff, sArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, aloc)
+				avrLeaSlotToZ(soff, sArg)
+				avrCopyZToX(mirCurFunc.Locals[aloc].Size)
+			} else if ins.B > 1 {
+				argBase := usize(ins.A)
+				for ri := u16(0); ri < ins.B && u32(ri) < nResults; ri++ {
+					aloc := mirCurFunc.Args[argBase+usize(ri)]
+					avrLeaSlotToZ(u32(abi.retOffs[ri]), true)
+					avrMovw(AR26, AR30)
+					soff, sArg := avrMirLocInfo(&mirCurFunc, &abi, hasRecv, aloc)
+					avrLeaSlotToZ(soff, sArg)
+					avrCopyZToX(mirCurFunc.Locals[aloc].Size)
+				}
+			}
+			avrJmp(epilogueLbl)
+			continue
+		}
+	}
+
+	avrBindLabel(epilogueLbl)
+	avrAddSP(frameBytes)
+	AvrPop(AR29)
+	AvrPop(AR28)
+	AvrPop(AR15)
+	AvrPop(AR14)
+	AvrRet()
+
+	avrStaticStack += frameBytes + 16
+	MirEmittedCount++
+	return true
+}

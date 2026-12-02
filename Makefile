@@ -10,12 +10,12 @@ FINC    := $(BIN)/finc
 SEED_GZ := bootstrap/seed/finc_seed.s.gz
 FUEL    ?= 1000000
 GIT_TAG := $(shell git describe --tags --abbrev=0 2>/dev/null)
-VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.15.1)
+VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.16.0)
 DEFINE_VERSION := --define=finc/version.Current=$(VERSION)
 
 export CGO_ENABLED ?= 0
 
-.PHONY: all build finc0 finc-seed update-seed finc1 finc bootstrap test test-compiler vet fmt fmt-check lint test-corpus test-examples integration ci clean help
+.PHONY: all build finc0 finc-seed bundle update-seed finc1 finc bootstrap test test-compiler test-std vet fmt fmt-check lint test-corpus test-examples integration ci clean help
 
 all: vet test build finc ## vet, test, build finc0 and self-hosted finc
 
@@ -39,16 +39,19 @@ finc-seed: ## assemble rolling self-hosting seed compiler from bootstrap/seed/fi
 	ld -static -z noexecstack --build-id=none -o $(FINCSEED) \
 	  "$$d/rt_sys.o" "$$d/rt_fmt.o" "$$d/rt_net.o" "$$d/rt_scope.o" "$$d/rt_effect.o" "$$d/rt_fiber.o" "$$d/seed.o"
 
-finc1: finc-seed ## build Stage 1 native compiler (bin/finc1) using rolling seed
+bundle: ## pack embedded runtime/*.s and std/*.fc archives into compiler/bundle/*.bin
+	@./scripts/pack_bundle.sh
+
+finc1: finc-seed bundle ## build Stage 1 native compiler (bin/finc1) using rolling seed
 	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINCSEED) build -o $(FINC1) ./compiler
 
-finc: finc1 ## build self-hosted native compiler (bin/finc = finc2)
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC1) build $(DEFINE_VERSION) -o $(FINC) ./compiler
+finc: finc1 ## build self-hosted native compiler (bin/finc = finc2, 100% self-contained)
+	$(FINC1) build $(DEFINE_VERSION) -o $(FINC) ./compiler
 
 bootstrap: finc1 ## full 3-stage native fixed-point check (finc1 -> finc2 == finc3) + integration
 	@set -eo pipefail; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC1) build $(DEFINE_VERSION) --emit-asm="$$d/stage2.s" -o $(FINC2) ./compiler; \
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC2) build $(DEFINE_VERSION) --emit-asm="$$d/stage3.s" -o $(FINC3) ./compiler; \
+	$(FINC1) build $(DEFINE_VERSION) --emit-asm="$$d/stage2.s" -o $(FINC2) ./compiler; \
+	$(FINC2) build $(DEFINE_VERSION) --emit-asm="$$d/stage3.s" -o $(FINC3) ./compiler; \
 	cmp -s "$$d/stage2.s" "$$d/stage3.s" || { echo "bootstrap: stage2.s != stage3.s"; exit 1; }; \
 	cmp -s $(FINC2) $(FINC3) || { echo "bootstrap: finc2 != finc3"; exit 1; }; \
 	cp $(FINC2) $(FINC); \
@@ -59,7 +62,7 @@ bootstrap: finc1 ## full 3-stage native fixed-point check (finc1 -> finc2 == fin
 update-seed: bootstrap ## promote verified fixed-point finc2 assembly to bootstrap/seed/finc_seed.s.gz
 	@mkdir -p bootstrap/seed
 	@set -eo pipefail; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
-	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC2) build $(DEFINE_VERSION) --emit-asm="$$d/seed.s" -o "$$d/seed_bin" ./compiler; \
+	$(FINC2) build $(DEFINE_VERSION) --emit-asm="$$d/seed.s" -o "$$d/seed_bin" ./compiler; \
 	gzip -n -9 -c "$$d/seed.s" > $(SEED_GZ); \
 	echo "update-seed: updated $(SEED_GZ) ($$(stat -c%s $(SEED_GZ)) bytes)"
 
@@ -95,12 +98,20 @@ test-examples: finc ## compile all examples/*.fc and versioned examples/v0{3,4,5
 integration: finc0 ## run end-to-end native TCP echo + corpus integration tests
 	FINC0=$$(pwd)/$(FINC0) $(GO) test -count=1 -v ./testdata/integration/
 
-test-compiler: finc ## run native FinCore compiler unit tests (codegen, AVR VM, RP2040 Emu, Wasm32, sema)
-	@set -eo pipefail; for p in ./compiler/codegen ./compiler/analysis ./compiler/sema ./compiler/cmd/build; do \
-	  FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINC) test -v "$$p"; \
+test-compiler: finc ## run native FinCore compiler unit tests (bundle, codegen, AVR VM, RP2040 Emu, Wasm32, sema)
+	@set -eo pipefail; for p in ./compiler/bundle ./compiler/codegen ./compiler/analysis ./compiler/sema ./compiler/cmd/build; do \
+	  $(FINC) test -v "$$p"; \
 	done
 
-ci: lint test build test-corpus test-compiler test-examples integration bootstrap ## full CI + self-hosting fixed-point pipeline
+test-std: finc ## run all native FinCore stdlib unit tests (std/*)
+	@set -eo pipefail; count=0; for p in $$(find std -name '*_test.fc' -exec dirname {} \; | sort -u); do \
+	  $(FINC) test -v "./$$p"; \
+	  count=$$((count + 1)); \
+	done; \
+	echo "test-std: $$count packages passed"; \
+	test "$$count" -ge 20
+
+ci: lint test build test-corpus test-compiler test-std test-examples integration bootstrap ## full CI + self-hosting fixed-point pipeline
 
 clean: ## remove build outputs
-	rm -rf $(BIN)
+	rm -rf $(BIN) compiler/bundle/*.bin
