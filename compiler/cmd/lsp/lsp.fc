@@ -1,7 +1,6 @@
-package lsp with Stdio, Env, FS, Div, Globals
+package lsp with Stdio, Env, FS, Div
 
 import (
-	"finc/store"
 	"std/json"
 	"std/strings"
 	"finc/pool"
@@ -21,12 +20,21 @@ const (
 	MaxLspBuf = 262144
 )
 
-var lspInBuf [MaxLspBuf]byte
-var lspInLen usize
-var lspMsgBuf [MaxLspBuf]byte
-var lspOutRaw [MaxLspBuf]byte
-var lspTextBuf [pool.MaxOverlayDocSize]byte
-var lspJsonBuf json.Builder[65536]
+type State struct {
+	inBuf   [MaxLspBuf]byte
+	inLen   usize
+	msgBuf  [MaxLspBuf]byte
+	textBuf [pool.MaxOverlayDocSize]byte
+	jsonBuf json.Builder[65536]
+}
+
+scoped type Server struct {
+	P   *pool.State
+	S   *syntax.State
+	T   *types.State
+	Sem *sema.State
+	LS  *State
+}
 
 func lspUriToPath(uri const []byte, dst []byte) usize {
 	s := uri
@@ -92,36 +100,36 @@ func lspParseContentLength(hdr const []byte) (usize, bool) {
 	return 0, false
 }
 
-func lspReadMessage(io Stdio) (usize, error) with Div {
+func (srv *Server) lspReadMessage(io Stdio) (usize, error) with Div {
 	for {
-		if hdrEnd, ok := lspFindHeaderEnd(lspInBuf[:lspInLen]); ok {
-			clen, cok := lspParseContentLength(lspInBuf[:hdrEnd])
+		if hdrEnd, ok := lspFindHeaderEnd(srv.LS.inBuf[:srv.LS.inLen]); ok {
+			clen, cok := lspParseContentLength(srv.LS.inBuf[:hdrEnd])
 			if !cok {
 				return 0, ErrParse
 			}
 			bodyStart := hdrEnd + 4
 			total := bodyStart + clen
-			if lspInLen >= total {
+			if srv.LS.inLen >= total {
 				if clen > MaxLspBuf {
 					return 0, ErrArenaFull
 				}
-				copy(lspMsgBuf[:clen], lspInBuf[bodyStart:total])
-				rem := lspInLen - total
+				copy(srv.LS.msgBuf[:clen], srv.LS.inBuf[bodyStart:total])
+				rem := srv.LS.inLen - total
 				if rem > 0 {
-					copy(lspInBuf[:rem], lspInBuf[total:lspInLen])
+					copy(srv.LS.inBuf[:rem], srv.LS.inBuf[total:srv.LS.inLen])
 				}
-				lspInLen = rem
+				srv.LS.inLen = rem
 				return clen, nil
 			}
 		}
-		if lspInLen >= MaxLspBuf {
+		if srv.LS.inLen >= MaxLspBuf {
 			return 0, ErrArenaFull
 		}
-		nr := io.ReadStdin(lspInBuf[lspInLen:])?
+		nr := io.ReadStdin(srv.LS.inBuf[srv.LS.inLen:])?
 		if nr == 0 {
 			return 0, ErrEOF
 		}
-		lspInLen += nr
+		srv.LS.inLen += nr
 	}
 }
 
@@ -132,26 +140,27 @@ func lspWriteMessage(io Stdio, body const []byte) error {
 	return io.WriteStdout(body)
 }
 
-func lspAnalyzePath(fs FS, env Env, path []byte) {
-	store.P.PoolInit()
-	store.S.LexerInit(&store.P)
-	store.S.AstInit()
-	store.T.TypesInit(&store.P, &store.S)
-	sema.ValsInit()
-	sema.ResolveInit(env)
-	sema.ComptimeFuelBudget = 1_000_000
-	if err := sema.LoadProgram(fs, path); err != nil {
+func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) {
+	srv.P.PoolInit()
+	srv.S.LexerInit(srv.P)
+	srv.S.AstInit()
+	srv.T.TypesInit(srv.P, srv.S)
+	sCtx := sema.NewCtx(srv.P, srv.S, srv.T, srv.Sem)
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	srv.Sem.ComptimeFuelBudget = 1_000_000
+	if err := sCtx.LoadProgram(fs, path); err != nil {
 		return
 	}
-	if store.P.DiagCount == 0 {
-		sema.CheckProgram()
+	if srv.P.DiagCount == 0 {
+		sCtx.CheckProgram()
 	}
 }
 
-func lspFindFileID(path []byte) (u32, bool) {
-	fc := store.P.FileCount
+func (srv *Server) lspFindFileID(path []byte) (u32, bool) {
+	fc := srv.P.FileCount
 	for i := u32(0); i < fc; i++ {
-		if pool.SliceEq(store.P.StrSlice(store.P.Files[i].PathID), path) {
+		if pool.SliceEq(srv.P.StrSlice(srv.P.Files[i].PathID), path) {
 			return i, true
 		}
 	}
@@ -161,29 +170,29 @@ func lspFindFileID(path []byte) (u32, bool) {
 	return 0, false
 }
 
-func lspLineColToOff(fid u32, line0 u32, col0 u32) u32 {
-	if fid >= store.P.FileCount {
+func (srv *Server) lspLineColToOff(fid u32, line0 u32, col0 u32) u32 {
+	if fid >= srv.P.FileCount {
 		return 0
 	}
-	f := store.P.Files[fid]
+	f := srv.P.Files[fid]
 	if f.LineCount == 0 {
 		return 0
 	}
 	if line0 >= f.LineCount {
 		line0 = f.LineCount - 1
 	}
-	return store.P.LineOffs[usize(f.LineStart+line0)] + col0
+	return srv.P.LineOffs[usize(f.LineStart+line0)] + col0
 }
 
-func lspFindNodeAt(fid u32, off u32) (u32, u32) {
-	if fid >= store.P.FileCount {
+func (srv *Server) lspFindNodeAt(fid u32, off u32) (u32, u32) {
+	if fid >= srv.P.FileCount {
 		return 0, 0
 	}
-	f := store.P.Files[fid]
+	f := srv.P.Files[fid]
 	tokOff := off
 	foundTok := false
 	for i := u32(0); i < f.TokCount; i++ {
-		tk := store.S.Toks[f.TokStart+i]
+		tk := srv.S.Toks[f.TokStart+i]
 		if tk.Off <= off && off <= tk.End {
 			tokOff = tk.Off
 			foundTok = true
@@ -195,16 +204,16 @@ func lspFindNodeAt(fid u32, off u32) (u32, u32) {
 	}
 	var bestNode u32 = 0
 	var bestSym u32 = 0
-	nc := store.S.NodeCount
+	nc := srv.S.NodeCount
 	for id := u32(1); id < nc; id++ {
-		n := store.S.Nodes[id]
+		n := srv.S.Nodes[id]
 		if n.FileID != fid {
 			continue
 		}
-		if n.Kind == syntax.NKCall && store.T.NodeCall[id] != 0 {
-			ci := store.T.Calls[store.T.NodeCall[id]]
+		if n.Kind == syntax.NKCall && srv.T.NodeCall[id] != 0 {
+			ci := srv.T.Calls[srv.T.NodeCall[id]]
 			if ci.CalleeSym != 0 {
-				fnNode := store.S.Nodes[n.A]
+				fnNode := srv.S.Nodes[n.A]
 				if fnNode.Off == tokOff || n.Off == tokOff {
 					return id, ci.CalleeSym
 				}
@@ -213,21 +222,21 @@ func lspFindNodeAt(fid u32, off u32) (u32, u32) {
 		if n.Off != tokOff {
 			continue
 		}
-		if store.T.NodeSym[id] != 0 {
+		if srv.T.NodeSym[id] != 0 {
 			bestNode = id
-			bestSym = store.T.NodeSym[id]
+			bestSym = srv.T.NodeSym[id]
 			if n.Kind == syntax.NKIdent || n.Kind == syntax.NKSelector {
 				return bestNode, bestSym
 			}
-		} else if bestNode == 0 && store.T.NodeType[id] != 0 {
+		} else if bestNode == 0 && srv.T.NodeType[id] != 0 {
 			bestNode = id
 		}
 	}
 	return bestNode, bestSym
 }
 
-func lspPublishDiagnostics(io Stdio, uri const []byte, fid u32) error {
-	jb := &lspJsonBuf
+func (srv *Server) lspPublishDiagnostics(io Stdio, uri const []byte, fid u32) error {
+	jb := &srv.LS.jsonBuf
 	jb.Reset()
 	jb.BeginObject()
 	jb.FieldStr("jsonrpc", "2.0")
@@ -235,13 +244,13 @@ func lspPublishDiagnostics(io Stdio, uri const []byte, fid u32) error {
 	jb.BeginObjectField("params")
 	jb.FieldBytes("uri", uri)
 	jb.BeginArrayField("diagnostics")
-	dc := store.P.DiagCount
+	dc := srv.P.DiagCount
 	for i := u32(0); i < dc; i++ {
-		d := store.P.Diags[i]
+		d := srv.P.Diags[i]
 		if d.FileID != fid {
 			continue
 		}
-		ln, col := store.P.OffsetToLineCol(d.FileID, d.Off)
+		ln, col := srv.P.OffsetToLineCol(d.FileID, d.Off)
 		l0 := u64(0)
 		c0 := u64(0)
 		if ln > 0 {
@@ -280,7 +289,7 @@ func lspPublishDiagnostics(io Stdio, uri const []byte, fid u32) error {
 		jb.FieldInt("severity", sev)
 		jb.FieldBytes("code", codeBuf[:cn])
 		jb.FieldStr("source", "finc")
-		jb.FieldBytes("message", store.P.DiagMsgBuf[usize(d.MsgOff):usize(d.MsgOff+d.MsgLen)])
+		jb.FieldBytes("message", srv.P.DiagMsgBuf[usize(d.MsgOff):usize(d.MsgOff+d.MsgLen)])
 		jb.EndObject()
 	}
 	jb.EndArray()
@@ -299,29 +308,30 @@ func lspWriteId(jb *json.Builder[65536], msg const []byte) {
 	}
 }
 
-func CmdLsp(io Stdio, env Env, fs FS) error with Div {
-	store.P.ResetOverlays()
-	lspInLen = 0
+func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, ls *State, io Stdio, env Env, fs FS) error with Div {
+	srv := Server{P: ps, S: st, T: ts, Sem: sem, LS: ls}
+	srv.P.ResetOverlays()
+	srv.LS.inLen = 0
 	shutdownReq := false
 	var pathBuf [512]byte
 	var uriBuf [512]byte
 
 	for {
-		mlen, rerr := lspReadMessage(io)
+		mlen, rerr := srv.lspReadMessage(io)
 		if rerr != nil {
 			if rerr == ErrEOF {
 				return nil
 			}
 			return rerr
 		}
-		msg := lspMsgBuf[:mlen]
+		msg := srv.LS.msgBuf[:mlen]
 		meth, hasMeth := json.GetString(msg, "method")
 		if !hasMeth {
 			continue
 		}
 
 		if strings.EqualStr(meth, "initialize") {
-			jb := &lspJsonBuf
+			jb := &srv.LS.jsonBuf
 			jb.Reset()
 			jb.BeginObject()
 			jb.FieldStr("jsonrpc", "2.0")
@@ -348,7 +358,7 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 
 		if strings.EqualStr(meth, "shutdown") {
 			shutdownReq = true
-			jb := &lspJsonBuf
+			jb := &srv.LS.jsonBuf
 			jb.Reset()
 			jb.BeginObject()
 			jb.FieldStr("jsonrpc", "2.0")
@@ -377,12 +387,12 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 					ul := json.UnescapeInto(uriBuf[:], rawUri)
 					pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
 					if rawText, tok := json.GetString(td, "text"); tok {
-						tl := json.UnescapeInto(lspTextBuf[:], rawText)
-						store.P.StoreOverlay(pathBuf[:pl], lspTextBuf[:tl])
+						tl := json.UnescapeInto(srv.LS.textBuf[:], rawText)
+						srv.P.StoreOverlay(pathBuf[:pl], srv.LS.textBuf[:tl])
 					}
-					lspAnalyzePath(fs, env, pathBuf[:pl])
-					if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
-						lspPublishDiagnostics(io, uriBuf[:ul], fid)?
+					srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+					if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
+						srv.lspPublishDiagnostics(io, uriBuf[:ul], fid)?
 					}
 				}
 			}
@@ -407,14 +417,14 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 						}
 						if foundObj {
 							if rawText, tok := json.GetString(cc[objStart:], "text"); tok {
-								tl := json.UnescapeInto(lspTextBuf[:], rawText)
-								store.P.StoreOverlay(pathBuf[:pl], lspTextBuf[:tl])
+								tl := json.UnescapeInto(srv.LS.textBuf[:], rawText)
+								srv.P.StoreOverlay(pathBuf[:pl], srv.LS.textBuf[:tl])
 							}
 						}
 					}
-					lspAnalyzePath(fs, env, pathBuf[:pl])
-					if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
-						lspPublishDiagnostics(io, uriBuf[:ul], fid)?
+					srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+					if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
+						srv.lspPublishDiagnostics(io, uriBuf[:ul], fid)?
 					}
 				}
 			}
@@ -426,9 +436,9 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 				if rawUri, uok := json.GetString(td, "uri"); uok {
 					ul := json.UnescapeInto(uriBuf[:], rawUri)
 					pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
-					lspAnalyzePath(fs, env, pathBuf[:pl])
-					if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
-						lspPublishDiagnostics(io, uriBuf[:ul], fid)?
+					srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+					if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
+						srv.lspPublishDiagnostics(io, uriBuf[:ul], fid)?
 					}
 				}
 			}
@@ -436,7 +446,7 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 		}
 
 		if strings.EqualStr(meth, "textDocument/hover") {
-			jb := &lspJsonBuf
+			jb := &srv.LS.jsonBuf
 			jb.Reset()
 			jb.BeginObject()
 			jb.FieldStr("jsonrpc", "2.0")
@@ -450,12 +460,12 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 						if lok && cok {
 							ul := json.UnescapeInto(uriBuf[:], rawUri)
 							pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
-							lspAnalyzePath(fs, env, pathBuf[:pl])
-							if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
-								off := lspLineColToOff(fid, u32(l0), u32(c0))
-								hitNode, hitSym := lspFindNodeAt(fid, off)
+							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
+								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
+								hitNode, hitSym := srv.lspFindNodeAt(fid, off)
 								var hbuf [2048]byte
-								hp := lspBuildHoverMarkdown(hitNode, hitSym, hbuf[:])
+								hp := srv.lspBuildHoverMarkdown(hitNode, hitSym, hbuf[:])
 								if hp > 0 {
 									jb.BeginObjectField("result")
 									jb.BeginObjectField("contents")
@@ -479,7 +489,7 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 		}
 
 		if strings.EqualStr(meth, "textDocument/definition") {
-			jb := &lspJsonBuf
+			jb := &srv.LS.jsonBuf
 			jb.Reset()
 			jb.BeginObject()
 			jb.FieldStr("jsonrpc", "2.0")
@@ -493,13 +503,13 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 						if lok && cok {
 							ul := json.UnescapeInto(uriBuf[:], rawUri)
 							pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
-							lspAnalyzePath(fs, env, pathBuf[:pl])
-							if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
-								off := lspLineColToOff(fid, u32(l0), u32(c0))
-								_, hitSym := lspFindNodeAt(fid, off)
-								if hitSym != 0 && store.T.Syms[hitSym].FileID < store.P.FileCount {
-									s := store.T.Syms[hitSym]
-									dln, dcol := store.P.OffsetToLineCol(s.FileID, s.Off)
+							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
+								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
+								_, hitSym := srv.lspFindNodeAt(fid, off)
+								if hitSym != 0 && srv.T.Syms[hitSym].FileID < srv.P.FileCount {
+									s := srv.T.Syms[hitSym]
+									dln, dcol := srv.P.OffsetToLineCol(s.FileID, s.Off)
 									dl0 := u64(0)
 									dc0 := u64(0)
 									if dln > 0 {
@@ -510,8 +520,8 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 									}
 									var defUri [600]byte
 									du := pool.BufAppendStr(defUri[:], 0, "file://")
-									du = pool.BufAppend(defUri[:], du, store.P.StrSlice(store.P.Files[s.FileID].PathID))
-									nameLen := u64(len(store.P.StrSlice(s.NameStr)))
+									du = pool.BufAppend(defUri[:], du, srv.P.StrSlice(srv.P.Files[s.FileID].PathID))
+									nameLen := u64(len(srv.P.StrSlice(s.NameStr)))
 									if nameLen == 0 {
 										nameLen = 1
 									}
@@ -544,7 +554,7 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 		}
 
 		if strings.EqualStr(meth, "textDocument/prepareRename") {
-			jb := &lspJsonBuf
+			jb := &srv.LS.jsonBuf
 			jb.Reset()
 			jb.BeginObject()
 			jb.FieldStr("jsonrpc", "2.0")
@@ -558,14 +568,14 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 						if lok && cok {
 							ul := json.UnescapeInto(uriBuf[:], rawUri)
 							pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
-							lspAnalyzePath(fs, env, pathBuf[:pl])
-							if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
-								off := lspLineColToOff(fid, u32(l0), u32(c0))
-								_, hitSym := lspFindNodeAt(fid, off)
-								if hitSym != 0 && store.T.Syms[hitSym].FileID < store.P.FileCount && store.T.Syms[hitSym].NameStr != 0 {
-									nm := store.P.StrSlice(store.T.Syms[hitSym].NameStr)
-									if tokOff, tokOk := lspFindNameTokenNear(fid, off, store.T.Syms[hitSym].NameStr); tokOk {
-										tln, tcol := store.P.OffsetToLineCol(fid, tokOff)
+							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
+								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
+								_, hitSym := srv.lspFindNodeAt(fid, off)
+								if hitSym != 0 && srv.T.Syms[hitSym].FileID < srv.P.FileCount && srv.T.Syms[hitSym].NameStr != 0 {
+									nm := srv.P.StrSlice(srv.T.Syms[hitSym].NameStr)
+									if tokOff, tokOk := srv.lspFindNameTokenNear(fid, off, srv.T.Syms[hitSym].NameStr); tokOk {
+										tln, tcol := srv.P.OffsetToLineCol(fid, tokOff)
 										tl0 := u64(0)
 										tc0 := u64(0)
 										if tln > 0 {
@@ -604,7 +614,7 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 		}
 
 		if strings.EqualStr(meth, "textDocument/rename") {
-			jb := &lspJsonBuf
+			jb := &srv.LS.jsonBuf
 			jb.Reset()
 			jb.BeginObject()
 			jb.FieldStr("jsonrpc", "2.0")
@@ -620,15 +630,15 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 							nnLen := json.UnescapeInto(newNameBuf[:], newNameRaw)
 							ul := json.UnescapeInto(uriBuf[:], rawUri)
 							pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
-							lspAnalyzePath(fs, env, pathBuf[:pl])
-							if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
-								off := lspLineColToOff(fid, u32(l0), u32(c0))
-								_, hitSym := lspFindNodeAt(fid, off)
-								if hitSym != 0 && store.T.Syms[hitSym].FileID < store.P.FileCount && store.T.Syms[hitSym].NameStr != 0 {
-									oldLen := u64(len(store.P.StrSlice(store.T.Syms[hitSym].NameStr)))
+							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
+								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
+								_, hitSym := srv.lspFindNodeAt(fid, off)
+								if hitSym != 0 && srv.T.Syms[hitSym].FileID < srv.P.FileCount && srv.T.Syms[hitSym].NameStr != 0 {
+									oldLen := u64(len(srv.P.StrSlice(srv.T.Syms[hitSym].NameStr)))
 									var hitFiles [256]u32
 									var hitOffs [256]u32
-									nHits := lspCollectRenameEdits(hitSym, hitFiles[:], hitOffs[:])
+									nHits := srv.lspCollectRenameEdits(hitSym, hitFiles[:], hitOffs[:])
 									if nHits > 0 {
 										jb.BeginObjectField("result")
 										jb.BeginObjectField("changes")
@@ -642,13 +652,13 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 											}
 											emittedFile[efid] = true
 											eu := pool.BufAppendStr(editUri[:], 0, "file://")
-											eu = pool.BufAppend(editUri[:], eu, store.P.StrSlice(store.P.Files[efid].PathID))
+											eu = pool.BufAppend(editUri[:], eu, srv.P.StrSlice(srv.P.Files[efid].PathID))
 											jb.BeginArrayField(bytesToStr(editUri[:eu]))
 											for hj := hi; hj < nHits; hj++ {
 												if hitFiles[hj] != efid {
 													continue
 												}
-												eln, ecol := store.P.OffsetToLineCol(efid, hitOffs[hj])
+												eln, ecol := srv.P.OffsetToLineCol(efid, hitOffs[hj])
 												el0 := u64(0)
 												ec0 := u64(0)
 												if eln > 0 {
@@ -680,7 +690,7 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 		}
 
 		if strings.EqualStr(meth, "textDocument/codeAction") {
-			jb := &lspJsonBuf
+			jb := &srv.LS.jsonBuf
 			jb.Reset()
 			jb.BeginObject()
 			jb.FieldStr("jsonrpc", "2.0")
@@ -690,8 +700,8 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 				if rawUri, uok := json.GetString(td, "uri"); uok {
 					ul := json.UnescapeInto(uriBuf[:], rawUri)
 					pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
-					lspAnalyzePath(fs, env, pathBuf[:pl])
-					if fid, fok := lspFindFileID(pathBuf[:pl]); fok {
+					srv.lspAnalyzePath(fs, env, pathBuf[:pl])
+					if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 						var startLine u32 = 0
 						var endLine u32 = 1_000_000
 						if rngObj, rok := json.GetRaw(params, "range"); rok {
@@ -706,7 +716,7 @@ func CmdLsp(io Stdio, env Env, fs FS) error with Div {
 								}
 							}
 						}
-						lspEmitCodeActions(jb, uriBuf[:ul], fid, startLine, endLine)
+						srv.lspEmitCodeActions(jb, uriBuf[:ul], fid, startLine, endLine)
 					}
 				}
 			}

@@ -217,11 +217,14 @@
 ## Категория G — Паралелизация и производителност на компилатора
 
 ### G1. Премахване на `Globals` в `compiler/sema` и `compiler/codegen`
-- **Статус:** `[ ] оставащ голям рефактор (~54k LOC: 108 var в sema, 222 var в codegen)` | **Сложност:** `L`
-- **Проблем:** След Фаза 2 само `store`, `sema` и `codegen` (и горните `cmd/*` обвивки транзитивно заради тях) все още държат `Globals`.
-- **Предложение:**
-  - `sema`: `type State struct` (държащ `Vals`, `Embeds`, `ModCache`, `PkgSymHash`, текущ scope), позволяващ **паралелен typecheck на независими пакети** по топологичните слоеве на ацикличния DAG.
-  - `codegen`: изнасяне на per-function state (`mirCurFunc`, `mInsts`, `FnGen`) в per-worker буфер (първата стъпка вече е направена в G2 с `MirParJob` + `x64EmitFromLoweredMIR`).
+- **Статус:** `[~] Част 1 завършена (compiler/sema: 111 var -> sema.State + sema.Ctx, 0 Globals; cmd/{check,get,lsp} също 0 Globals -> 17/27 пакета без Globals); остава Част 2 (compiler/codegen: 222 var)` | **Сложност:** `L`
+- **Реализация (Част 1 — `compiler/sema`):**
+  - `compiler/sema/state.fc`: `type State struct` (100% Value struct за `.bss` без `E3001`) + `scoped type Ctx struct { P *pool.State; S *syntax.State; T *types.State; Sem *State }`.
+  - Всички 8 не-тестови файла в `compiler/sema/` (`~13.6k LOC`) рефакторирани до `package sema with FS, Env` (0 `Globals`, 0 `import "finc/store"`).
+  - Автоматично запечатани без `Globals`: `cmd/check`, `cmd/get`, `cmd/lsp` (`lsp.State` + `scoped type Server`).
+  - `compiler/sema/test_helpers_test.fc` премахва цикличната зависимост `store <-> sema` в unit тестовете.
+- **Остава (Част 2 — `compiler/codegen`):**
+  - `codegen`: `type State struct` + `scoped type Ctx` за 222-те `var` в `compiler/codegen/`, което ще премахне `Globals` и от последните `cmd/{build,graph,mem,run,studio,test,watch}`.
 
 ### G2. Паралелен MIR Pipeline (`NewParScope` за `LowerFuncRaw` → `OptimizeFunc` → `VerifyFunc`)
 - **Статус:** `[x] завършено` (`compiler/types/types.fc`, `compiler/mir/lower.fc`, `compiler/codegen/{mir_bridge,x64_from_mir,asm_buf,codegen_func,mir_diff_test}.fc`) | **Сложност:** `M`
