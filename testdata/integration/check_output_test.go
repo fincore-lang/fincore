@@ -13,8 +13,11 @@ import (
 	"testing"
 )
 
-// diagLineRE matches one diagnostic line.
-var diagLineRE = regexp.MustCompile(`^\S+\.fc:\d+:\d+: error\[E\d{4}\]: \S`)
+// diagLineRE matches one diagnostic header line.
+var diagLineRE = regexp.MustCompile(`^\S+\.fc:\d+:\d+: (?:error\[E\d{4}\]|warning\[W\d{4}\]|note): \S`)
+
+// snippetLineRE matches a pretty-diagnostic source or caret line ("   4 | ...").
+var snippetLineRE = regexp.MustCompile(`^\s*\d*\s+\|`)
 
 // TestCheckFailureOutput verifies that a failing `finc0 check` prints only
 // diagnostics on stderr, nothing on stdout, and exits with status 1.
@@ -46,10 +49,19 @@ func TestCheckFailureOutput(t *testing.T) {
 			if stderr == "" || !strings.HasSuffix(stderr, "\n") {
 				t.Fatalf("stderr %q: want diagnostic lines", stderr)
 			}
+			diagCount := 0
 			for _, l := range lines {
-				if !diagLineRE.MatchString(l) {
-					t.Errorf("stderr line %q is not a diagnostic; stderr:\n%s", l, stderr)
+				if diagLineRE.MatchString(l) {
+					diagCount++
+					continue
 				}
+				if snippetLineRE.MatchString(l) {
+					continue
+				}
+				t.Errorf("stderr line %q is neither a diagnostic nor a source snippet; stderr:\n%s", l, stderr)
+			}
+			if diagCount == 0 {
+				t.Errorf("expected at least one diagnostic line; stderr:\n%s", stderr)
 			}
 		})
 	}

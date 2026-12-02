@@ -1,0 +1,266 @@
+package sema with FS, Env, Globals
+
+import (
+	"finc/pool"
+	"finc/store"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Rich Compiler Diagnostics (B1 + B5):
+//   - E2001: symbol names, highlight span, and Levenshtein <= 2 / prefix "did you mean '...'?"
+//   - E2002: exact "got <T>, want <U>" type rendering via types.State.FormatType
+//   - E2003: exact "(got N, want M)" arity counts
+//   - E4002/E4004: concrete loop termination reason and mutual-recursion SCC cycle chain
+//   - E5001/E5004: concrete function/symbol names causing Div / Globals violations
+
+func spanForName(name const []byte) u8 {
+	n := len(name)
+	if n == 0 {
+		return 1
+	}
+	if n > 64 {
+		return 64
+	}
+	return u8(n)
+}
+
+func diagStartsWith(s const []byte, pfx const []byte) bool {
+	if len(pfx) == 0 || len(s) < len(pfx) {
+		return false
+	}
+	for i := usize(0); i < len(pfx); i++ {
+		if s[i] != pfx[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func considerSuggestion(want const []byte, candStr u32, bestDist *u32, bestStr *u32) {
+	if candStr == 0 {
+		return
+	}
+	cand := store.P.StrSlice(candStr)
+	if len(cand) == 0 || (len(cand) == 1 && cand[0] == '_') {
+		return
+	}
+	d := pool.EditDistance(want, cand)
+	// Also treat prefix extensions (e.g. "Marshal" -> "MarshalStruct") as distance 2
+	if d > 2 && len(want) >= 3 && diagStartsWith(cand, want) {
+		d = 2
+	}
+	maxD := u32(2)
+	if len(want) <= 2 {
+		maxD = 1
+	}
+	if d <= maxD && d < *bestDist {
+		*bestDist = d
+		*bestStr = candStr
+	}
+}
+
+func emitUndefIdent(c *Checker, fileID u32, off u32, nameStr u32) {
+	want := store.P.StrSlice(nameStr)
+	var bestDist u32 = 99
+	var bestStr u32 = 0
+
+	// 1. Search current function locals/params
+	for i := u32(0); i < c.nLocals; i++ {
+		considerSuggestion(want, c.locals[i].NameStr, &bestDist, &bestStr)
+	}
+	// 2. Search current package symbols
+	if c.PkgID < store.T.PkgCount {
+		p := store.T.Pkgs[c.PkgID]
+		for i := u32(0); i < p.SymCount; i++ {
+			sid := store.T.PkgSyms[p.SymStart+i]
+			if sid < store.T.SymCount {
+				considerSuggestion(want, store.T.Syms[sid].NameStr, &bestDist, &bestStr)
+			}
+		}
+	}
+	// 3. Search universe symbols
+	for i := u32(0); i < UniSymCount; i++ {
+		sid := uniSyms[i]
+		if sid < store.T.SymCount {
+			considerSuggestion(want, store.T.Syms[sid].NameStr, &bestDist, &bestStr)
+		}
+	}
+
+	var buf [256]byte
+	pos := pool.BufAppendStr(buf[:], 0, "undefined identifier '")
+	pos = pool.BufAppend(buf[:], pos, want)
+	pos = pool.BufAppendByte(buf[:], pos, '\'')
+	if bestStr != 0 {
+		pos = pool.BufAppendStr(buf[:], pos, "; did you mean '")
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(bestStr))
+		pos = pool.BufAppendStr(buf[:], pos, "'?")
+	}
+	store.P.AddDiagSpan(pool.E2001, fileID, off, spanForName(want), buf[:pos])
+}
+
+func emitUndefField(fileID u32, off u32, baseTy u32, fieldStr u32) {
+	want := store.P.StrSlice(fieldStr)
+	var bestDist u32 = 99
+	var bestStr u32 = 0
+	u := store.T.Under(baseTy)
+	if u < store.T.TypeCount && store.T.Types[u].Kind == types.TKindStruct {
+		st := store.T.Types[u]
+		for i := u32(0); i < st.B; i++ {
+			f := store.T.Fields[st.A+i]
+			considerSuggestion(want, f.NameStr, &bestDist, &bestStr)
+		}
+	}
+	var tyBuf [96]byte
+	tyLen := store.T.FormatType(&store.P, baseTy, tyBuf[:])
+	var buf [256]byte
+	pos := pool.BufAppendStr(buf[:], 0, "undefined field '")
+	pos = pool.BufAppend(buf[:], pos, want)
+	pos = pool.BufAppendStr(buf[:], pos, "' on type ")
+	pos = pool.BufAppend(buf[:], pos, tyBuf[:tyLen])
+	if bestStr != 0 {
+		pos = pool.BufAppendStr(buf[:], pos, "; did you mean '")
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(bestStr))
+		pos = pool.BufAppendStr(buf[:], pos, "'?")
+	}
+	store.P.AddDiagSpan(pool.E2001, fileID, off, spanForName(want), buf[:pos])
+}
+
+func emitUndefPkgSym(fileID u32, off u32, targetPkg u32, nameStr u32) {
+	want := store.P.StrSlice(nameStr)
+	var bestDist u32 = 99
+	var bestStr u32 = 0
+
+	if targetPkg < store.T.PkgCount {
+		p := store.T.Pkgs[targetPkg]
+		for i := u32(0); i < p.SymCount; i++ {
+			sid := store.T.PkgSyms[p.SymStart+i]
+			if sid < store.T.SymCount {
+				ns := store.T.Syms[sid].NameStr
+				if types.IsExportedName(&store.P, ns) {
+					considerSuggestion(want, ns, &bestDist, &bestStr)
+				}
+			}
+		}
+	}
+
+	var buf [256]byte
+	pos := pool.BufAppendStr(buf[:], 0, "undefined symbol '")
+	pos = pool.BufAppend(buf[:], pos, want)
+	if targetPkg < store.T.PkgCount && store.T.Pkgs[targetPkg].NameStr != 0 {
+		pos = pool.BufAppendStr(buf[:], pos, "' in package '")
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(store.T.Pkgs[targetPkg].NameStr))
+		pos = pool.BufAppendByte(buf[:], pos, '\'')
+	} else {
+		pos = pool.BufAppendStr(buf[:], pos, "' in imported package")
+	}
+	if bestStr != 0 {
+		pos = pool.BufAppendStr(buf[:], pos, "; did you mean '")
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(bestStr))
+		pos = pool.BufAppendStr(buf[:], pos, "'?")
+	}
+	store.P.AddDiagSpan(pool.E2001, fileID, off, spanForName(want), buf[:pos])
+}
+
+func emitTypeMismatch(fileID u32, off u32, ctx string, gotTy u32, wantTy u32) {
+	var buf [320]byte
+	var gtBuf [96]byte
+	var wtBuf [96]byte
+	gl := store.T.FormatType(&store.P, gotTy, gtBuf[:])
+	wl := store.T.FormatType(&store.P, wantTy, wtBuf[:])
+	pos := pool.BufAppendStr(buf[:], 0, ctx)
+	pos = pool.BufAppendStr(buf[:], pos, ": got ")
+	pos = pool.BufAppend(buf[:], pos, gtBuf[:gl])
+	pos = pool.BufAppendStr(buf[:], pos, ", want ")
+	pos = pool.BufAppend(buf[:], pos, wtBuf[:wl])
+	store.P.AddDiagSpan(pool.E2002, fileID, off, 1, buf[:pos])
+}
+
+func emitArityMismatch(fileID u32, off u32, ctx string, got u32, want u32) {
+	var buf [192]byte
+	pos := pool.BufAppendStr(buf[:], 0, ctx)
+	pos += formatTo(buf[pos:], " (got %d, want %d)", got, want)
+	store.P.AddDiagSpan(pool.E2003, fileID, off, 1, buf[:pos])
+}
+
+func emitGlobalsViolation(fileID u32, off u32, fnSym u32, isPure bool, isDirect bool) {
+	var buf [256]byte
+	pos := pool.BufAppendStr(buf[:], 0, "function '")
+	if fnSym != 0 && fnSym < store.T.SymCount {
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(store.T.Syms[fnSym].NameStr))
+	}
+	if isDirect {
+		pos = pool.BufAppendStr(buf[:], pos, "' accesses mutable global state")
+	} else {
+		pos = pool.BufAppendStr(buf[:], pos, "' calls a function that accesses mutable global state")
+	}
+	if isPure {
+		pos = pool.BufAppendStr(buf[:], pos, " (forbidden in 'pure' package)")
+	} else {
+		pos = pool.BufAppendStr(buf[:], pos, " (requires 'Globals' in package capability ceiling)")
+	}
+	store.P.AddDiagSpan(pool.E5004, fileID, off, 1, buf[:pos])
+}
+
+func emitDivCallViolation(fileID u32, off u32, calleeSym u32, callerSym u32) {
+	var buf [256]byte
+	pos := pool.BufAppendStr(buf[:], 0, "cannot call Div function '")
+	if calleeSym != 0 && calleeSym < store.T.SymCount {
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(store.T.Syms[calleeSym].NameStr))
+	}
+	pos = pool.BufAppendStr(buf[:], pos, "' from total function")
+	if callerSym != 0 && callerSym < store.T.SymCount {
+		pos = pool.BufAppendStr(buf[:], pos, " '")
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(store.T.Syms[callerSym].NameStr))
+		pos = pool.BufAppendByte(buf[:], pos, '\'')
+	}
+	pos = pool.BufAppendStr(buf[:], pos, " (mark caller 'with Div')")
+	store.P.AddDiagSpan(pool.E5001, fileID, off, 1, buf[:pos])
+}
+
+func emitForTotalityDiag(fn u32) {
+	s := store.S.Nodes[fn]
+	if s.B == 0 {
+		store.P.AddDiagSpan(pool.E4002, s.FileID, s.Off, 3, strView("unbounded 'for { ... }' loop in total function (add a bounded condition or mark 'with Div')"))
+		return
+	}
+	if s.C == 0 {
+		store.P.AddDiagSpan(pool.E4002, s.FileID, s.Off, 3, strView("cannot prove termination of 'for' loop in total function (no shrinking slice T2 or monotonic progress T3; add 'with Div' or use a bounded counter)"))
+		return
+	}
+	store.P.AddDiagSpan(pool.E4002, s.FileID, s.Off, 3, strView("cannot prove termination of 'for' loop in total function (counter must have constant/invariant bound and not be mutated in body; add 'with Div' or simplify bound)"))
+}
+
+func emitSelfRecursionDiag(rootSym u32) {
+	var buf [256]byte
+	s := store.T.Syms[rootSym]
+	name := store.P.StrSlice(s.NameStr)
+	pos := pool.BufAppendStr(buf[:], 0, "recursive total function '")
+	pos = pool.BufAppend(buf[:], pos, name)
+	pos = pool.BufAppendStr(buf[:], pos, "' requires decreases(...) clause (or mark 'with Div')")
+	store.P.AddDiagSpan(pool.E4002, s.FileID, s.Off, spanForName(name), buf[:pos])
+}
+
+func emitMutualRecursionDiag(firstSym u32, members []u32) {
+	var buf [320]byte
+	s0 := store.T.Syms[firstSym]
+	pos := pool.BufAppendStr(buf[:], 0, "mutually recursive cycle '")
+	lim := len(members)
+	if lim > 6 {
+		lim = 6
+	}
+	for i := usize(0); i < lim; i++ {
+		if i > 0 {
+			pos = pool.BufAppendStr(buf[:], pos, " -> ")
+		}
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(store.T.Syms[members[i]].NameStr))
+	}
+	if len(members) > lim {
+		pos = pool.BufAppendStr(buf[:], pos, " -> ...")
+	} else if lim > 0 {
+		pos = pool.BufAppendStr(buf[:], pos, " -> ")
+		pos = pool.BufAppend(buf[:], pos, store.P.StrSlice(store.T.Syms[members[0]].NameStr))
+	}
+	pos = pool.BufAppendStr(buf[:], pos, "' requires decreases(...) clause on every member (or mark 'with Div')")
+	store.P.AddDiagSpan(pool.E4004, s0.FileID, s0.Off, spanForName(store.P.StrSlice(s0.NameStr)), buf[:pos])
+}

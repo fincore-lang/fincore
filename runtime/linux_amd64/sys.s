@@ -150,23 +150,197 @@ _fc_rt_print_err:
     ret
 
 # ---------------------------------------------------------------------------
+# Panic formatting & backtrace helpers (Linux x86_64)
+# _fc_rt_write_u64_dec(%rdi = val) — writes unsigned decimal to fd 2
+_fc_rt_write_u64_dec:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    subq    $32, %rsp
+    leaq    32(%rsp), %r9
+    movq    %r9, %r8
+    movq    %rdi, %rax
+    movq    $10, %rcx
+.L_pdec_loop:
+    xorq    %rdx, %rdx
+    divq    %rcx
+    addq    $48, %rdx
+    decq    %r9
+    movb    %dl, (%r9)
+    testq   %rax, %rax
+    jnz     .L_pdec_loop
+    movq    $2, %rdi
+    movq    %r9, %rsi
+    movq    %r8, %rdx
+    subq    %r9, %rdx
+    call    _fc_rt_write_all
+    addq    $32, %rsp
+    popq    %rbp
+    ret
+
+# _fc_rt_write_u64_hex(%rdi = val) — writes 16-digit lowercase hex to fd 2
+_fc_rt_write_u64_hex:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    subq    $32, %rsp
+    leaq    32(%rsp), %r9
+    leaq    .L_hex_digits(%rip), %r8
+    movq    %rdi, %rax
+    movq    $16, %r10
+.L_phex_loop:
+    movq    %rax, %rcx
+    andq    $15, %rcx
+    movb    (%r8, %rcx), %dl
+    decq    %r9
+    movb    %dl, (%r9)
+    shrq    $4, %rax
+    decq    %r10
+    jnz     .L_phex_loop
+    movq    $2, %rdi
+    movq    %r9, %rsi
+    movq    $16, %rdx
+    call    _fc_rt_write_all
+    addq    $32, %rsp
+    popq    %rbp
+    ret
+
+# _fc_rt_print_backtrace(%rdi = start_rbp) — walks %rbp chain safely (max 16 frames)
+_fc_rt_print_backtrace:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    movq    %rdi, %rbx
+    xorq    %r12, %r12
+    movq    $2, %rdi
+    leaq    .L_panic_bt(%rip), %rsi
+    movq    $11, %rdx
+    call    _fc_rt_write_all
+.L_bt_loop:
+    testq   %rbx, %rbx
+    jz      .L_bt_done
+    testq   $7, %rbx
+    jnz     .L_bt_done
+    cmpq    %rsp, %rbx
+    jb      .L_bt_done
+    movq    %rsp, %rax
+    addq    $8388608, %rax
+    cmpq    %rax, %rbx
+    jae     .L_bt_done
+    movq    8(%rbx), %r13
+    movq    0(%rbx), %r14
+    testq   %r13, %r13
+    jz      .L_bt_done
+    movq    $2, %rdi
+    leaq    .L_panic_frame(%rip), %rsi
+    movq    $3, %rdx
+    call    _fc_rt_write_all
+    movq    %r12, %rdi
+    call    _fc_rt_write_u64_dec
+    movq    $2, %rdi
+    leaq    .L_panic_hex(%rip), %rsi
+    movq    $3, %rdx
+    call    _fc_rt_write_all
+    movq    %r13, %rdi
+    call    _fc_rt_write_u64_hex
+    movq    $2, %rdi
+    leaq    .L_nl(%rip), %rsi
+    movq    $1, %rdx
+    call    _fc_rt_write_all
+    cmpq    %rbx, %r14
+    jbe     .L_bt_done
+    movq    %r14, %rbx
+    incq    %r12
+    cmpq    $16, %r12
+    jb      .L_bt_loop
+.L_bt_done:
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# ---------------------------------------------------------------------------
 # Panic traps
+# _fc_rt_panic_bounds_loc(%rdi=file_ptr, %rsi=file_len, %rdx=line, %rcx=idx, %r8=len)
+.global _fc_rt_panic_bounds_loc
+_fc_rt_panic_bounds_loc:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8, %rsp
+    movq    %rdi, %rbx
+    movq    %rsi, %r12
+    movq    %rdx, %r13
+    movq    %rcx, %r14
+    movq    %r8, %r15
+    movq    $2, %rdi
+    leaq    .L_panic_at(%rip), %rsi
+    movq    $9, %rdx
+    call    _fc_rt_write_all
+    testq   %r12, %r12
+    jz      .L_pbl_no_file
+    movq    $2, %rdi
+    movq    %rbx, %rsi
+    movq    %r12, %rdx
+    call    _fc_rt_write_all
+.L_pbl_no_file:
+    movq    $2, %rdi
+    leaq    .L_panic_colon(%rip), %rsi
+    movq    $1, %rdx
+    call    _fc_rt_write_all
+    movq    %r13, %rdi
+    call    _fc_rt_write_u64_dec
+    movq    $2, %rdi
+    leaq    .L_panic_idx(%rip), %rsi
+    movq    $8, %rdx
+    call    _fc_rt_write_all
+    movq    %r14, %rdi
+    call    _fc_rt_write_u64_dec
+    movq    $2, %rdi
+    leaq    .L_panic_oor(%rip), %rsi
+    movq    $18, %rdx
+    call    _fc_rt_write_all
+    movq    %r15, %rdi
+    call    _fc_rt_write_u64_dec
+    movq    $2, %rdi
+    leaq    .L_panic_rbr(%rip), %rsi
+    movq    $2, %rdx
+    call    _fc_rt_write_all
+    movq    %rbp, %rdi
+    call    _fc_rt_print_backtrace
+    movq    $2, %rdi
+    movq    $SYS_exit_group, %rax
+    syscall
+
 .global _fc_rt_panic_bounds
 _fc_rt_panic_bounds:
+    andq    $-16, %rsp
     movq    $2, %rdi
     leaq    .L_panic_bounds(%rip), %rsi
-    movq    $31, %rdx
+    movq    $32, %rdx
     call    _fc_rt_write_all
+    movq    %rbp, %rdi
+    call    _fc_rt_print_backtrace
     movq    $2, %rdi
     movq    $SYS_exit_group, %rax
     syscall
 
 .global _fc_rt_panic_div0
 _fc_rt_panic_div0:
+    andq    $-16, %rsp
     movq    $2, %rdi
     leaq    .L_panic_div0(%rip), %rsi
-    movq    $28, %rdx
+    movq    $30, %rdx
     call    _fc_rt_write_all
+    movq    %rbp, %rdi
+    call    _fc_rt_print_backtrace
     movq    $2, %rdi
     movq    $SYS_exit_group, %rax
     syscall
@@ -174,6 +348,8 @@ _fc_rt_panic_div0:
 .global _fc_rt_panic
 # _fc_rt_panic(%rdi = msg_ptr, %rsi = msg_len)
 _fc_rt_panic:
+    pushq   %rbp
+    movq    %rsp, %rbp
     pushq   %rdi
     pushq   %rsi
     movq    $2, %rdi
@@ -188,6 +364,8 @@ _fc_rt_panic:
     leaq    .L_nl(%rip), %rsi
     movq    $1, %rdx
     call    _fc_rt_write_all
+    movq    %rbp, %rdi
+    call    _fc_rt_print_backtrace
     movq    $2, %rdi
     movq    $SYS_exit_group, %rax
     syscall
@@ -2204,6 +2382,15 @@ _fc_rt_exec_run:
 .L_panic_bounds:  .ascii "panic: index/slice out of range\n"
 .L_panic_div0:    .ascii "panic: integer divide by zero\n"
 .L_panic_arena:   .ascii "panic: runtime str arena full\n"
+.L_panic_at:      .ascii "panic at "
+.L_panic_colon:   .ascii ":"
+.L_panic_idx:     .ascii ": index "
+.L_panic_oor:     .ascii " out of range [0.."
+.L_panic_rbr:     .ascii "]\n"
+.L_panic_bt:      .ascii "backtrace:\n"
+.L_panic_frame:   .ascii "  #"
+.L_panic_hex:     .ascii " 0x"
+.L_hex_digits:    .ascii "0123456789abcdef"
 
 .L_err_msg_0:     .ascii "nil"
 .L_err_msg_1:     .ascii "fincore: EOF"

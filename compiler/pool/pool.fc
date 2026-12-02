@@ -44,6 +44,7 @@ const (
 	E3012 u16 = 3012 // PAR_DETERMINISM
 	E3013 u16 = 3013 // FIBER_STACK_OVERFLOW
 	E3014 u16 = 3014 // UNBOUNDED_SCOPE_CAPACITY
+	E3015 u16 = 3015 // LARGE_HOST_STACK_FRAME
 	E4001 u16 = 4001 // COMPTIME_OUT_OF_FUEL
 	E4002 u16 = 4002 // UNPROVEN_TERMINATION
 	E4003 u16 = 4003 // ARRAY_BOUNDS_COMPTIME
@@ -68,13 +69,20 @@ type SourceFile struct {
 	AstNode   u32 // NKFile node ID
 }
 
+const (
+	DiagError   u8 = 0
+	DiagWarning u8 = 1
+	DiagNote    u8 = 2
+)
+
 type Diag struct {
-	Code   u16
-	Pad    u16
-	FileID u32
-	Off    u32 // byte offset within file
-	MsgOff u32
-	MsgLen u32
+	Code     u16
+	Severity u8 // DiagError / DiagWarning / DiagNote
+	SpanLen  u8 // highlight length (0 or 1 -> single '^', >1 -> '^~~~')
+	FileID   u32
+	Off      u32 // byte offset within file
+	MsgOff   u32
+	MsgLen   u32
 }
 
 // State holds all source buffers, string interning tables, diagnostics, and
@@ -94,11 +102,14 @@ type State struct {
 	StrCount    u32
 	strHash     [StrHashCap]u32 // 1-based StrID (0 = empty)
 
-	Diags       [MaxDiags]Diag
-	DiagCount   u32
-	DiagMsgBuf  [MaxDiagBytes]byte
-	diagMsgUsed u32
-	PrettyDiags bool
+	Diags        [MaxDiags]Diag
+	DiagCount    u32
+	ErrorCount   u32
+	WarnCount    u32
+	DiagMsgBuf   [MaxDiagBytes]byte
+	diagMsgUsed  u32
+	PrettyDiags  bool
+	DenyWarnings bool
 
 	overlayDocPaths    [MaxOverlayDocs][512]byte
 	overlayDocPathLens [MaxOverlayDocs]usize
@@ -120,7 +131,14 @@ func (p *State) PoolInit() {
 		p.strHash[i] = 0
 	}
 	p.DiagCount = 0
+	p.ErrorCount = 0
+	p.WarnCount = 0
 	p.diagMsgUsed = 0
+	p.PrettyDiags = true
+}
+
+func (p const *State) HasErrors() bool {
+	return p.ErrorCount > 0 || (p.DenyWarnings && p.WarnCount > 0)
 }
 
 func BytesContains(hay []byte, needle []byte) bool {
@@ -309,14 +327,16 @@ func (p const *State) OffsetToLineCol(fileID u32, off u32) (u32, u32) {
 	return lo + 1, off - lineStartOff + 1
 }
 
-func (p *State) addDiag(code u16, fileID u32, off u32, msg []byte) {
+func (p *State) AddDiagEx(sev u8, code u16, fileID u32, off u32, spanLen u8, msg const []byte) {
 	if p.DiagCount >= MaxDiags {
 		return
 	}
-	// Deduplicate identical (fileID, off, code) diagnostics
-	for i := u32(0); i < p.DiagCount; i++ {
-		if p.Diags[i].FileID == fileID && p.Diags[i].Off == off && p.Diags[i].Code == code {
-			return
+	// Deduplicate identical (fileID, off, code, sev) diagnostics (allow multiple distinct notes)
+	if sev != DiagNote {
+		for i := u32(0); i < p.DiagCount; i++ {
+			if p.Diags[i].FileID == fileID && p.Diags[i].Off == off && p.Diags[i].Code == code && p.Diags[i].Severity == sev {
+				return
+			}
 		}
 	}
 	mo := p.diagMsgUsed
@@ -324,32 +344,105 @@ func (p *State) addDiag(code u16, fileID u32, off u32, msg []byte) {
 	if usize(mo)+ml > MaxDiagBytes {
 		ml = MaxDiagBytes - usize(mo)
 	}
-	copy(p.DiagMsgBuf[usize(mo):usize(mo)+ml], msg[:ml])
+	for i := usize(0); i < ml; i++ {
+		p.DiagMsgBuf[usize(mo)+i] = msg[i]
+	}
 	p.diagMsgUsed += u32(ml)
 	p.Diags[p.DiagCount] = Diag{
-		Code:   code,
-		FileID: fileID,
-		Off:    off,
-		MsgOff: mo,
-		MsgLen: u32(ml),
+		Code:     code,
+		Severity: sev,
+		SpanLen:  spanLen,
+		FileID:   fileID,
+		Off:      off,
+		MsgOff:   mo,
+		MsgLen:   u32(ml),
 	}
 	p.DiagCount++
+	if sev == DiagError {
+		p.ErrorCount++
+	} else if sev == DiagWarning {
+		p.WarnCount++
+	}
+}
+
+func (p *State) AddDiagSpan(code u16, fileID u32, off u32, spanLen u8, msg const []byte) {
+	p.AddDiagEx(DiagError, code, fileID, off, spanLen, msg)
 }
 
 func (p *State) AddDiagBytes(code u16, fileID u32, off u32, msg []byte) {
-	p.addDiag(code, fileID, off, msg)
+	p.AddDiagEx(DiagError, code, fileID, off, 0, msg)
 }
 
 func (p *State) AddDiagStr(code u16, fileID u32, off u32, msg string) {
-	var tmp [256]byte
-	n := len(msg)
-	if n > len(tmp) {
-		n = len(tmp)
+	p.AddDiagEx(DiagError, code, fileID, off, 0, strView(msg))
+}
+
+func (p *State) AddWarningBytes(code u16, fileID u32, off u32, msg const []byte) {
+	p.AddDiagEx(DiagWarning, code, fileID, off, 0, msg)
+}
+
+func (p *State) AddWarningStr(code u16, fileID u32, off u32, msg string) {
+	p.AddDiagEx(DiagWarning, code, fileID, off, 0, strView(msg))
+}
+
+func (p *State) AddNoteBytes(fileID u32, off u32, msg const []byte) {
+	p.AddDiagEx(DiagNote, 0, fileID, off, 0, msg)
+}
+
+func (p *State) AddNoteStr(fileID u32, off u32, msg string) {
+	p.AddDiagEx(DiagNote, 0, fileID, off, 0, strView(msg))
+}
+
+// EditDistance computes bounded Levenshtein edit distance (up to 64 bytes)
+// in O(|a|*|b|) with zero allocation for "did you mean ...?" suggestions.
+func EditDistance(a const []byte, b const []byte) u32 {
+	la := len(a)
+	lb := len(b)
+	if la > 64 {
+		la = 64
 	}
-	for i := usize(0); i < n; i++ {
-		tmp[i] = msg[i]
+	if lb > 64 {
+		lb = 64
 	}
-	p.addDiag(code, fileID, off, tmp[:n])
+	if la == 0 {
+		return u32(lb)
+	}
+	if lb == 0 {
+		return u32(la)
+	}
+	var prev [65]u8
+	var cur [65]u8
+	for j := usize(0); j <= lb; j++ {
+		prev[j] = u8(j)
+	}
+	for i := usize(1); i <= la; i++ {
+		cur[0] = u8(i)
+		ca := a[i-1]
+		for j := usize(1); j <= lb; j++ {
+			cb := b[j-1]
+			var cost u8 = 1
+			if ca == cb {
+				cost = 0
+			} else if (ca >= 'A' && ca <= 'Z' && ca+32 == cb) || (cb >= 'A' && cb <= 'Z' && cb+32 == ca) {
+				cost = 1
+			}
+			del := prev[j] + 1
+			ins := cur[j-1] + 1
+			sub := prev[j-1] + cost
+			best := del
+			if ins < best {
+				best = ins
+			}
+			if sub < best {
+				best = sub
+			}
+			cur[j] = best
+		}
+		for j := usize(0); j <= lb; j++ {
+			prev[j] = cur[j]
+		}
+	}
+	return u32(prev[lb])
 }
 
 func (p *State) diagLess(a Diag, b Diag) bool {
@@ -358,6 +451,9 @@ func (p *State) diagLess(a Diag, b Diag) bool {
 	}
 	if a.Off != b.Off {
 		return a.Off < b.Off
+	}
+	if a.Severity != b.Severity {
+		return a.Severity < b.Severity
 	}
 	return a.Code < b.Code
 }

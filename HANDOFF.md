@@ -46,38 +46,39 @@
 ## Категория B — Диагностики, Stack Traces и Developer Experience (DX)
 
 ### B1. Богати компилаторни диагностики (сорс ред, `^~~~`, имена на символи, типове, `did you mean`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** Текущи грешки като:
-  - `error[E2001]: undefined identifier` (не казва **кой** идентификатор!)
-  - `error[E2001]: undefined symbol in imported package` (не казва нито пакета, нито символа!)
-  - `error[E2002]: type mismatch` (не казва `got u32, want i64`!)
-  - `error[E5004]: ...` (не казва **коя** променлива/функция нарушава `pure`!)
-- **Предложение:**
-  - `pool.Diag` да поддържа структурирани аргументи или форматиран текст (`AddDiagFmt`), плюс рендиране в `cli/diag_io.fc` на **реда от файла + `^~~~` caret** + **Levenshtein ≤ 2 `did you mean ...?`** при `E2001`.
-  - В `--json` режим да включва `expected`, `found`, `symbol`, `suggestion`, `span_end`, `fix_hint` — директно машинно-четимо за AI агенти и LSP quick-fixes.
-- **Полза:** Намалява с 50–70% итерациите и на хора, и на агенти.
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `compiler/pool/pool.fc`: `SpanLen` в `Diag`, включен `PrettyDiags = true` по подразбиране, и Layer-2 Total `EditDistance`.
+  - `compiler/types/types.fc`: чист `FormatType` форматър за типове.
+  - `compiler/sema/diag_helpers.fc` + `compiler/sema/check.fc`: `E2001` с име и Levenshtein ≤ 2 / prefix `did you mean '...'?` (локали, пакет, universe, импортиран пакет), `E2002` с `got T, want U`, `E2003` с `(got N, want M)`, `E5001`/`E5004` с конкретните имена на функции/символи.
+  - `compiler/cli/diag_io.fc`: сорс ред + `^~~~` caret по подразбиране; `--json` с `severity`, `span_len`, `source_line`, `warnings`.
+  - Тестове: `compiler/sema/diag_test.fc` (`TestPoolEditDistanceAndSeverity`, `TestRichDiagnosticsB1AndB5`).
 
 ### B2. Runtime `panic` с файл, ред, функция и граници (`index 5 out of range [0..4]`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** В момента bounds panic печата само `panic: index/slice out of range` без никаква локация. При голям тест (като `compiler/codegen`) намирането на реда изисква бинарно търсене или `gdb`.
-- **Предложение:**
-  - Подаване на `(fileID, line, index, len)` към `_fc_rt_panic_bounds` (или компактна PC → `file:line` таблица в `.rodata`, споделена с DWARF `-g`).
-  - Разпечатване на кратък stack unwind (walking `%rbp` веригата — вече имаме `%rbp` frame pointers във всяка функция!).
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `runtime/linux_amd64/sys.s` & `runtime/windows_amd64/sys.s`: `_fc_rt_panic_bounds_loc(file_ptr, file_len, line, idx, len)` печата `panic at <file>:<line>: index <idx> out of range [0..<len>]`, плюс безопасен `%rbp` stack unwind (`_fc_rt_print_backtrace`, до 16 фрейма) и за `_fc_rt_panic`, `_fc_rt_panic_bounds`, `_fc_rt_panic_div0`.
+  - `compiler/codegen/codegen_expr.fc`: `emitBoundsTrapLoc` за всички 9 не-доказани bounds checks (array/ptr-array/slice/string indexing + 3-way slicing), с нулев overhead на hot path (`jb`/`jbe` към `.L_ok`).
 
 ### B3. Предупреждения (`Warning` ниво в `pool.Diag`) vs фатални грешки
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** Някои проверки (напр. неизползвана частна функция `E2016`, голям stack frame на host, deprecated API) или са твърда грешка, или въобще ги няма. При писане на тестове/прототипи `E2016` понякога пречи, а в CI трябва да е строго.
-- **Предложение:** `DiagSeverity` (`Error` / `Warning` / `Note`) + флаг `--deny-warnings` за CI и прикрепяне на `Note:` редове към грешките (напр. `note: declared here at foo.fc:42`).
+- **Статус:** `[x] завършено` | **Сложност:** `S`
+- **Реализация:**
+  - `compiler/pool/pool.fc`: `DiagError` / `DiagWarning` / `DiagNote`, `ErrorCount` / `WarnCount`, `DenyWarnings`, `HasErrors()`, `AddWarningBytes`/`AddWarningStr`/`AddNoteBytes`/`AddNoteStr`.
+  - `compiler/cli/diag_io.fc`: рендиране на `warning[W<code>]:` / `note:` и JSON `warnings` масив.
+  - `compiler/cmd/check/check_cmd.fc` & `compiler/cmd/build/build.fc`: флаг `--deny-warnings`.
 
 ### B4. Compile-time Stack-Frame Guard на Host (x86-64 / Win64)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** В тази сесия видяхме как функция с 43 MiB stack frame се компилира тихо и гърми със segfault на Linux (8 MiB стек) и Windows (1 MiB стек).
-- **Предложение:** `analysis/mem.fc` вече изчислява точния WCSE стек за всяка функция! Добавяне на диагностика (`E3015` или warning) когато единична функция или WCSE call-tree на host надвишава праг (напр. `512 KiB` default, конфигурируем с `--max-stack=...`), с подсказка да се премести в `.bss`/arena/pointer.
+- **Статус:** `[x] завършено` | **Сложност:** `S`
+- **Реализация:**
+  - `compiler/analysis/mem.fc`: `CheckHostStackSafety` с `W3015` предупреждение над `1 MiB` (`DefaultHostStackWarnLimit`) и твърда грешка `E3015` над `6 MiB` (`HostStackHardLimit`) или при `--deny-warnings`.
+  - `compiler/cmd/build/build.fc`: конфигурируем флаг `--max-stack=<bytes>` (`0` изключва проверката), интегриран в direct-bin и text-asm режимите за Linux x86-64 / Win64.
+  - Тестове: `compiler/analysis/mem_test.fc` (`TestHostStackGuardW3015AndE3015`).
 
 ### B5. По-информативни грешки за `E4002` (Layer-2 Totality)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** Когато даден `for` цикъл не мине T1–T3, потребителят вижда само, че функцията изисква `with Div`, без обяснение **кой точно цикъл** и **защо** (напр. `loop variable 'i' is modified inside body`, или `no decreasing measure on cycle A -> B -> A`).
-- **Предложение:** Точна причина и списък на функциите в SCC цикъла при рекурсия + примерна подсказка (`add decreases(N - i)` или `with Div`).
+- **Статус:** `[x] завършено` | **Сложност:** `S`
+- **Реализация:**
+  - `compiler/sema/diag_helpers.fc` + `compiler/sema/check.fc`: конкретна причина защо `for` цикълът не е доказано терминиращ (`E4002`) с подсказка за `with Div` / bounded counter, и точна верига на взаимно-рекурсивния SCC цикъл (`'a -> b -> a'`) при `E4004`.
+  - Тестове: `compiler/sema/diag_test.fc` (`TestRichDiagnosticsB1AndB5`).
 
 ---
 

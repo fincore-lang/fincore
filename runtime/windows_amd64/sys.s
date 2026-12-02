@@ -621,6 +621,160 @@ _fc_rt_term_size:
     popq    %rbp
     ret
 
+# _fc_rt_write_u64_dec(%rdi = val) — writes unsigned decimal to stderr
+_fc_rt_write_u64_dec:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    subq    $32, %rsp
+    leaq    32(%rsp), %r9
+    movq    %r9, %r8
+    movq    %rdi, %rax
+    movq    $10, %rcx
+.L_pdec_loop:
+    xorq    %rdx, %rdx
+    divq    %rcx
+    addq    $48, %rdx
+    decq    %r9
+    movb    %dl, (%r9)
+    testq   %rax, %rax
+    jnz     .L_pdec_loop
+    movq    %r9, %rdi
+    movq    %r8, %rsi
+    subq    %r9, %rsi
+    call    _fc_rt_write_stderr
+    addq    $32, %rsp
+    popq    %rbp
+    ret
+
+# _fc_rt_write_u64_hex(%rdi = val) — writes 16-digit lowercase hex to stderr
+_fc_rt_write_u64_hex:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    subq    $32, %rsp
+    leaq    32(%rsp), %r9
+    leaq    .L_hex_digits(%rip), %r8
+    movq    %rdi, %rax
+    movq    $16, %r10
+.L_phex_loop:
+    movq    %rax, %rcx
+    andq    $15, %rcx
+    movb    (%r8, %rcx), %dl
+    decq    %r9
+    movb    %dl, (%r9)
+    shrq    $4, %rax
+    decq    %r10
+    jnz     .L_phex_loop
+    movq    %r9, %rdi
+    movq    $16, %rsi
+    call    _fc_rt_write_stderr
+    addq    $32, %rsp
+    popq    %rbp
+    ret
+
+# _fc_rt_print_backtrace(%rdi = start_rbp) — walks %rbp chain safely (max 16 frames)
+_fc_rt_print_backtrace:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    movq    %rdi, %rbx
+    xorq    %r12, %r12
+    leaq    .L_panic_bt(%rip), %rdi
+    movq    $11, %rsi
+    call    _fc_rt_write_stderr
+.L_bt_loop:
+    testq   %rbx, %rbx
+    jz      .L_bt_done
+    testq   $7, %rbx
+    jnz     .L_bt_done
+    cmpq    %rsp, %rbx
+    jb      .L_bt_done
+    movq    %rsp, %rax
+    addq    $8388608, %rax
+    cmpq    %rax, %rbx
+    jae     .L_bt_done
+    movq    8(%rbx), %r13
+    movq    0(%rbx), %r14
+    testq   %r13, %r13
+    jz      .L_bt_done
+    leaq    .L_panic_frame(%rip), %rdi
+    movq    $3, %rsi
+    call    _fc_rt_write_stderr
+    movq    %r12, %rdi
+    call    _fc_rt_write_u64_dec
+    leaq    .L_panic_hex(%rip), %rdi
+    movq    $3, %rsi
+    call    _fc_rt_write_stderr
+    movq    %r13, %rdi
+    call    _fc_rt_write_u64_hex
+    leaq    .L_nl(%rip), %rdi
+    movq    $1, %rsi
+    call    _fc_rt_write_stderr
+    cmpq    %rbx, %r14
+    jbe     .L_bt_done
+    movq    %r14, %rbx
+    incq    %r12
+    cmpq    $16, %r12
+    jb      .L_bt_loop
+.L_bt_done:
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+.global _fc_rt_panic_bounds_loc
+# _fc_rt_panic_bounds_loc(%rdi=file_ptr, %rsi=file_len, %rdx=line, %rcx=idx, %r8=len)
+_fc_rt_panic_bounds_loc:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $40, %rsp
+    movq    %rdi, %rbx
+    movq    %rsi, %r12
+    movq    %rdx, %r13
+    movq    %rcx, %r14
+    movq    %r8, %r15
+    leaq    .L_panic_at(%rip), %rdi
+    movq    $9, %rsi
+    call    _fc_rt_write_stderr
+    testq   %r12, %r12
+    jz      .L_pbl_no_file
+    movq    %rbx, %rdi
+    movq    %r12, %rsi
+    call    _fc_rt_write_stderr
+.L_pbl_no_file:
+    leaq    .L_panic_colon(%rip), %rdi
+    movq    $1, %rsi
+    call    _fc_rt_write_stderr
+    movq    %r13, %rdi
+    call    _fc_rt_write_u64_dec
+    leaq    .L_panic_idx(%rip), %rdi
+    movq    $8, %rsi
+    call    _fc_rt_write_stderr
+    movq    %r14, %rdi
+    call    _fc_rt_write_u64_dec
+    leaq    .L_panic_oor(%rip), %rdi
+    movq    $18, %rsi
+    call    _fc_rt_write_stderr
+    movq    %r15, %rdi
+    call    _fc_rt_write_u64_dec
+    leaq    .L_panic_rbr(%rip), %rdi
+    movq    $2, %rsi
+    call    _fc_rt_write_stderr
+    movq    %rbp, %rdi
+    call    _fc_rt_print_backtrace
+    movq    $2, %rcx
+    call    *__imp_ExitProcess(%rip)
+    ud2
+
 .global _fc_rt_panic
 _fc_rt_panic:
     pushq   %rbp
@@ -639,6 +793,8 @@ _fc_rt_panic:
     leaq    .L_nl(%rip), %rdi
     movq    $1, %rsi
     call    _fc_rt_write_stderr
+    movq    %rbp, %rdi
+    call    _fc_rt_print_backtrace
     movq    $2, %rcx
     call    *__imp_ExitProcess(%rip)
     ud2
@@ -1643,6 +1799,15 @@ _fc_rt_exec_run:
 .L_panic_bounds: .ascii "index out of bounds"
 .L_panic_div0:   .ascii "division by zero"
 .L_panic_arena:  .ascii "panic: scratch arena overflow"
+.L_panic_at:     .ascii "panic at "
+.L_panic_colon:  .ascii ":"
+.L_panic_idx:    .ascii ": index "
+.L_panic_oor:    .ascii " out of range [0.."
+.L_panic_rbr:    .ascii "]\n"
+.L_panic_bt:     .ascii "backtrace:\n"
+.L_panic_frame:  .ascii "  #"
+.L_panic_hex:    .ascii " 0x"
+.L_hex_digits:   .ascii "0123456789abcdef"
 .L_err_prefix:   .ascii "error: "
 .L_err_msg_io:   .ascii "i/o error\n"
 .L_err_msg_nf:   .ascii "not found"
