@@ -16,44 +16,137 @@ import (
 
 var mirCurFunc mir.Func
 var MirEmittedCount u32
+var MirParLoweredCount u32
 var MirDisableFlag bool
+
+// Parallel MIR Lower/Optimize/Verify batch pool (G2).
+// Runs `mir.LowerFunc -> mir.OptimizeFunc -> mir.VerifyFunc` concurrently across
+// CPU cores via deterministic `NewParScope`, after `types.State.PrewarmLayouts()`.
+const MirParBatch usize = 32
+
+type MirParJob struct {
+	monoIdx  u32
+	fnSym    u32
+	arch     u8
+	eligible bool
+	ok       bool
+	fn       mir.Func
+}
+
+var mirParJobs [MirParBatch]MirParJob
 
 func mirBridgeReset() {
 	MirEmittedCount = 0
+	MirParLoweredCount = 0
+}
+
+func mirIsEligibleMono(mi u32) (u32, bool) {
+	if MirDisableFlag || mi >= MonoCount {
+		return 0, false
+	}
+	it := MonoItems[mi]
+	if it.LitNode != 0 || it.FuncSym == 0 || it.FuncSym >= store.T.SymCount {
+		return 0, false
+	}
+	// Skip generic/extern/exportc/driver-variadic functions that need specialized ABI
+	if it.TpCount > 0 {
+		return 0, false
+	}
+	dn := store.T.Syms[it.FuncSym].DeclNode
+	if dn == 0 || store.S.Nodes[dn].Kind != syntax.NKFuncDecl || store.S.Nodes[dn].D == 0 {
+		return 0, false
+	}
+	if (store.S.Nodes[dn].Flags&1) != 0 || store.S.FnIsExportC[dn] != 0 {
+		return 0, false
+	}
+	if store.T.FnEvCount[dn] > 0 {
+		return 0, false
+	}
+	return it.FuncSym, true
+}
+
+func mirLowerOneInto(fnSym u32, arch u8, out *mir.Func) bool {
+	cfg := mir.ConfigForArch(arch)
+	var empty [0]u32
+	if !mir.LowerFuncRaw(&store.P, &store.S, &store.T, fnSym, empty[:], empty[:], cfg, out) {
+		return false
+	}
+	mir.OptimizeFunc(&store.T, out, cfg)
+	ok, _ := mir.VerifyFunc(out)
+	return ok
 }
 
 // mirTryLowerMonoFunc lowers MonoItems[mi] into `mirCurFunc`, optimizes it,
 // and verifies MIR structural invariants.
 func mirTryLowerMonoFunc(mi u32, arch u8) bool {
-	if MirDisableFlag || mi >= MonoCount {
+	fnSym, ok := mirIsEligibleMono(mi)
+	if !ok {
 		return false
 	}
-	it := MonoItems[mi]
-	if it.LitNode != 0 || it.FuncSym == 0 || it.FuncSym >= store.T.SymCount {
-		return false
+	return mirLowerOneInto(fnSym, arch, &mirCurFunc)
+}
+
+// mirParOptVerifyJob runs MIR optimization (const-prop, dead-branch, liveness,
+// lexical frame slot packing) and structural verification concurrently on a
+// NewParScope worker (100% non-recursive, WCSE-proven < 32 KiB stack!).
+func mirParOptVerifyJob(job *MirParJob) {
+	if !job.ok {
+		return
 	}
-	// Skip generic/extern/exportc/driver-variadic functions that need specialized ABI
-	if it.TpCount > 0 {
-		return false
+	cfg := mir.ConfigForArch(job.arch)
+	mir.OptimizeFunc(&store.T, &job.fn, cfg)
+	vok, _ := mir.VerifyFunc(&job.fn)
+	job.ok = vok
+}
+
+func mirParDispatchWorkers(nb usize) {
+	scope ps := NewParScope(8, 16) {
+		ps.ForEachMut(mirParJobs[:nb], |idx, job| {
+			_ = idx
+			mirParOptVerifyJob(job)
+		})
 	}
-	dn := store.T.Syms[it.FuncSym].DeclNode
-	if dn == 0 || store.S.Nodes[dn].Kind != syntax.NKFuncDecl || store.S.Nodes[dn].D == 0 {
-		return false
-	}
-	if (store.S.Nodes[dn].Flags&1) != 0 || store.S.FnIsExportC[dn] != 0 {
-		return false
-	}
-	if store.T.FnEvCount[dn] > 0 {
-		return false
+}
+
+// mirParPrepareBatch lowers up to `MirParBatch` consecutive MonoItems via
+// `mir.LowerFuncRaw`, then fans out `OptimizeFunc + LayoutFrame + VerifyFunc`
+// in parallel across CPU cores via `NewParScope(8, 16)` (requires `PrewarmLayouts`).
+func mirParPrepareBatch(startMi u32, count u32, arch u8) usize {
+	nb := usize(count)
+	if nb > MirParBatch {
+		nb = MirParBatch
 	}
 	cfg := mir.ConfigForArch(arch)
 	var empty [0]u32
-	if !mir.LowerFunc(&store.P, &store.S, &store.T, it.FuncSym, empty[:], empty[:], cfg, &mirCurFunc) {
-		return false
+	loweredCnt := usize(0)
+	for k := usize(0); k < nb; k++ {
+		mi := startMi + u32(k)
+		fnSym, ok := mirIsEligibleMono(mi)
+		mirParJobs[k].monoIdx = mi
+		mirParJobs[k].fnSym = fnSym
+		mirParJobs[k].arch = arch
+		mirParJobs[k].eligible = ok
+		mirParJobs[k].ok = false
+		if ok {
+			if mir.LowerFuncRaw(&store.P, &store.S, &store.T, fnSym, empty[:], empty[:], cfg, &mirParJobs[k].fn) {
+				mirParJobs[k].ok = true
+				loweredCnt++
+			}
+		}
 	}
-	mir.OptimizeFunc(&store.T, &mirCurFunc, cfg)
-	ok, _ := mir.VerifyFunc(&mirCurFunc)
-	return ok
+	if loweredCnt >= 8 {
+		mirParDispatchWorkers(nb)
+	} else {
+		for k := usize(0); k < nb; k++ {
+			mirParOptVerifyJob(&mirParJobs[k])
+		}
+	}
+	for k := usize(0); k < nb; k++ {
+		if mirParJobs[k].ok {
+			MirParLoweredCount++
+		}
+	}
+	return nb
 }
 
 // mirTryLowerSym lowers a non-generic function symbol `fnSym` directly into

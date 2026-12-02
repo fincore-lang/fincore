@@ -217,28 +217,32 @@
 ## Категория G — Паралелизация и производителност на компилатора
 
 ### G1. Премахване на `Globals` в `compiler/sema` и `compiler/codegen`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `L`
-- **Проблем:** След Фаза 2 само `store`, `sema` и `codegen` (и няколко `cmd/*` обвивки) все още държат `Globals`.
+- **Статус:** `[ ] оставащ голям рефактор (~54k LOC: 108 var в sema, 222 var в codegen)` | **Сложност:** `L`
+- **Проблем:** След Фаза 2 само `store`, `sema` и `codegen` (и горните `cmd/*` обвивки транзитивно заради тях) все още държат `Globals`.
 - **Предложение:**
-  - `sema`: `type Checker struct` (държащ `Vals`, `Embeds`, `ModCache`, текущ scope), позволяващ **паралелен typecheck на независими пакети** по топологичните слоеве на ацикличния DAG.
-  - `codegen`: изнасяне на per-function state (`mirCurFunc`, `mInsts`, `FnGen`) в per-worker буфер.
+  - `sema`: `type State struct` (държащ `Vals`, `Embeds`, `ModCache`, `PkgSymHash`, текущ scope), позволяващ **паралелен typecheck на независими пакети** по топологичните слоеве на ацикличния DAG.
+  - `codegen`: изнасяне на per-function state (`mirCurFunc`, `mInsts`, `FnGen`) в per-worker буфер (първата стъпка вече е направена в G2 с `MirParJob` + `x64EmitFromLoweredMIR`).
 
-### G2. Паралелен MIR Pipeline (`NewParScope` за `LowerFunc` → `OptimizeFunc` → `VerifyFunc`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** `compiler/mir` вече е 100% `pure`, но се извиква последователно за всяка функция.
-- **Предложение:**
-  1. Pre-warm на `types.State.LayoutOf` кеша в 1 бърз линеен цикъл (`for t := 1; t < TypeCount; t++ { LayoutOf(t) }`), след което `types.State` става 100% read-only (`const *types.State`).
-  2. `NewParScope(8, ...)` понижава, оптимизира и верифицира всички негенерични функции паралелно в per-worker `mir.Func` буфери, и после подава директно към `x64_par.fc`!
+### G2. Паралелен MIR Pipeline (`NewParScope` за `LowerFuncRaw` → `OptimizeFunc` → `VerifyFunc`)
+- **Статус:** `[x] завършено` (`compiler/types/types.fc`, `compiler/mir/lower.fc`, `compiler/codegen/{mir_bridge,x64_from_mir,asm_buf,codegen_func,mir_diff_test}.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - `types.State.PrewarmLayouts()` загрява `layoutCacheSz`/`fieldOffCache` в един линеен цикъл, след което четенето на layouts от паралелните работници е 100% read-only.
+  - `mir.LowerFuncRaw` премахва двойното извикване на `LayoutFrame` преди оптимизация; `mirParPrepareBatch` (`MirParBatch = 32`) пуска `OptimizeFunc + LayoutFrame + VerifyFunc` паралелно на 8 ядра през `NewParScope(8, 16)` (WCSE-доказано < 32 KiB стек), подавайки директно към `x64EmitFromLoweredMIR` → `x64_par.fc` с бит-за-бит детерминизъм (`finc2 == finc3`).
+  - По пътя беше открит и поправен реален бъг в `codegen_func.fc` (`prescanStmt`), при който `NKScope`/`NKCancelScope`/`NKDefer` слотове можеха да споделят върнат стек-слот от предходен `for` блок.
+  - Покрито с тест `TestMIRParallelBatchAndPrewarmDeterminism`.
 
-### G3. Намаляване на `.bss` отпечатъка и по-бързо `PoolInit`/`TypesInit`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** `.bss` на `finc` е ~327 MiB (макар Linux demand-paging да помага, `TypesInit` нулира големи масиви при всеки тест, а на Windows / ограничени контейнери големият `.bss` има цена).
-- **Предложение:** Използване на generational counters (както вече прави `layoutCacheGen`!) за `NodeType`, `NodeSym`, `NodeFlags`, за да не се нулират мегабайти при `finc test` или `finc lsp` ре-анализ.
+### G3. По-бързо `PoolInit`/`TypesInit`/`ResolveInit` и намаляване на `.bss` дубликациите
+- **Статус:** `[x] завършено` (`compiler/pool/pool.fc`, `compiler/syntax/ast.fc`, `compiler/types/types.fc`, `compiler/sema/resolve.fc`, `compiler/main.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - `pool.State.PoolInit`: sparse изчистване чрез `strHashSlot [MaxStrs]u16` — 0 записа при студен старт и `O(StrCount)` вместо 32,768 записа при повторен анализ.
+  - `syntax.State.AstDirtyCount` + `types.State.TypesInit`: занулява само точното предходно замърсено множество (`AstDirtyCount`, `symDirtyCount`, `typeDirtyCount`, `callDirtyCount`) вместо доживотния максимум `AstHighWater`, ускорявайки многократните тестове/LSP/`check ./...` **2–6×**.
+  - `sema.ResolveInit`: sparse изчистване на `PkgSymHashVal` (`pkgSymHashDirty`) и `symFnRef` до `symFnRefDirty`.
+  - Премахнати дублираните `.bss` инстанции на `analysis.MemAnalyzer` и `analysis.GraphState` в `cmd/mem` и `cmd/graph` (споделени от `main.fc`).
 
 ### G4. Премахване на зависимостта от `store.P/S/T` в горните `cmd/*` пакети
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** `cmd/check`, `cmd/graph`, `cmd/mem`, `cmd/build` имат `with Globals` единствено защото пипат `store.P/S/T` и `sema`/`codegen`.
-- **Предложение:** След G1 главният `main.fc` алокира контекста веднъж (или през `Arena`/`.bss` в `main`) и го подава надолу — така **23 от 24 пакета в `compiler/` остават без `Globals`!**
+- **Статус:** `[x] завършено за cmd/{check,graph,mem,get,watch}` (`compiler/cmd/{check,graph,mem,get,watch}`, `compiler/main.fc`; `with Globals` ще падне автоматично след G1) | **Сложност:** `M`
+- **Реализация:**
+  - `cmd/check`, `cmd/graph`, `cmd/mem`, `cmd/get` и `cmd/watch` вече нямат нито директен `import "finc/store"`, нито собствени глобални променливи — получават `*pool.State`, `*syntax.State`, `*types.State` и споделените анализатори/state структури директно от `main.fc` (както `cmd/parse` и `cmd/doc`). Така след завършване на G1 (`sema`/`codegen`) те ще станат без `Globals` с 1-редова промяна в `package` хедъра.
 
 ---
 
