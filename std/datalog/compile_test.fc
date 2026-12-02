@@ -1,6 +1,7 @@
 package datalog with Emit
 
 import (
+	"std/ad"
 	"std/algebra"
 	"std/testing"
 )
@@ -104,4 +105,167 @@ func TestSemiringDatalogShortestPathsAndDifferentiableLogic(t *testing.T) {
 	r3 := dOut.Get(3)
 	t.Assert(dlAbs64(r3.Val-0.46) < 1e-12, "differentiable datalog risk(3) == 0.46")
 	t.Assert(dlAbs64(r3.Der-0.80) < 1e-12, "differentiable datalog d(risk(3))/dp == 0.80")
+}
+
+const dlMinAmt i64 = 500
+
+type dlTestEdge struct {
+	From u64
+	To   u64
+	Amt  i64
+}
+
+func dlIsHighRisk(acc u64) bool {
+	return acc >= 100
+}
+
+func dlEvalFraudAlerts(seeds const []u64, edges const []dlTestEdge, white const []u64) u64 {
+	sum := u64(0)
+	datalog {
+		sanctioned(x) <- for x in seeds
+		transfer(e.From, e.To, e.Amt) <- for e in edges
+		whitelisted(x) <- for x in white
+
+		tainted(x) :- sanctioned(x).
+		tainted(y) :- tainted(x), transfer(x, y, amt), amt > dlMinAmt.
+		alert(acc) :- tainted(acc), !whitelisted(acc), dlIsHighRisk(acc).
+
+		emit alert(acc) {
+			sum = sum + acc
+		}
+	}
+	return sum
+}
+
+func dlNeuroSymbolicLoss(wHop f64, wDir f64) f64 {
+	pred := datalog[f64, 4] {
+		seed(1)    = 1.0.
+		edge(1, 2) = wHop.
+		edge(2, 3) = wHop.
+		edge(1, 3) = wDir.
+
+		risk(x) :- seed(x).
+		risk(y) :- risk(x), edge(x, y).
+
+		query risk(3)
+	}
+	diff := pred - 0.75
+	return diff * diff
+}
+
+func TestFirstClassDatalogPureGuardsAndNeuroSymbolicTraining(t *testing.T) {
+	seeds := [1]u64{10}
+	edges := [3]dlTestEdge{
+			dlTestEdge{From: 10, To: 101, Amt: 1000},
+			dlTestEdge{From: 101, To: 202, Amt: 900},
+			dlTestEdge{From: 101, To: 303, Amt: 100},
+	}
+	white := [1]u64{101}
+	t.Assert(dlEvalFraudAlerts(seeds[:], edges[:], white[:]) == 202, "first-class datalog pure guards + negation + emit == 202")
+
+	// Train Datalog rule weights (wHop, wDir) using reverse-mode MIR `grad` + zero-GC Adam2!
+	opt := ad.NewAdam2(0.02)
+	wHop := 0.2
+	wDir := 0.1
+	for step := u32(0); step < 250; step++ {
+		gHop, gDir := grad(dlNeuroSymbolicLoss, wHop, wDir)
+		wHop, wDir = opt.Step(wHop, wDir, gHop, gDir)
+	}
+	t.Assert(dlNeuroSymbolicLoss(wHop, wDir) < 1e-8, "reverse-mode grad through first-class datalog trains weights to < 1e-8 loss!")
+}
+
+type dlAlertPair struct {
+	From u64
+	To   u64
+}
+
+effect dlEmitAlert {
+	OnAlert(u64)
+}
+
+func dlFindAlertsShorthand(
+	sanctioned const []u64,
+	transfers const []dlTestEdge,
+	whitelist const []u64,
+	out []u64,
+) usize {
+	return datalog[256] {
+		sanctioned(x)     <- sanctioned
+		transfer(f, t, a) <- for e in transfers { (e.From, e.To, e.Amt) }
+		whitelisted(x)    <- whitelist
+
+		tainted(x) :- sanctioned(x).
+		tainted(y) :- tainted(x), transfer(x, y, amt), amt > dlMinAmt.
+		alert(acc) :- tainted(acc), !whitelisted(acc), dlIsHighRisk(acc).
+
+		emit alert -> out
+	}
+}
+
+func dlFindTaintedPairs(
+	sanctioned const []u64,
+	transfers const []dlTestEdge,
+	out []dlAlertPair,
+) usize {
+	return datalog[64] {
+		sanctioned(x)     <- sanctioned
+		transfer(f, t, a) <- transfers
+
+		tainted(x) :- sanctioned(x).
+		tainted(y) :- tainted(x), transfer(x, y, amt), amt > dlMinAmt.
+		pair(x, y) :- tainted(x), transfer(x, y, amt), amt > dlMinAmt.
+
+		emit pair -> out
+	}
+}
+
+func TestFirstClassDatalogShorthandEmitSliceStructAndEffect(t *testing.T) {
+	seeds := [1]u64{10}
+	edges := [3]dlTestEdge{
+			dlTestEdge{From: 10, To: 101, Amt: 1000},
+			dlTestEdge{From: 101, To: 202, Amt: 900},
+			dlTestEdge{From: 101, To: 303, Amt: 100},
+	}
+	white := [1]u64{101}
+
+	// 1. `return datalog[256] { ... emit alert -> out }` into plain `[]u64` slice
+	var out [8]u64
+	n := dlFindAlertsShorthand(seeds[:], edges[:], white[:], out[:])
+	t.AssertEqUint(u64(n), 1, "emit alert -> out returns exact count 1")
+	t.AssertEqUint(out[0], 202, "emit alert -> out writes account 202")
+
+	// Bounds-safe truncation when caller passes a smaller slice
+	var tiny [0]u64
+	nTiny := dlFindAlertsShorthand(seeds[:], edges[:], white[:], tiny[:])
+	t.AssertEqUint(u64(nTiny), 0, "emit alert -> empty slice safely truncates to 0")
+
+	// 2. Multi-column struct source (`<- transfers`) + multi-column struct sink (`emit pair -> outPairs`)
+	var pairs [8]dlAlertPair
+	np := dlFindTaintedPairs(seeds[:], edges[:], pairs[:])
+	t.AssertEqUint(u64(np), 2, "multi-column emit pair -> []StructType writes 2 high-value tainted pairs")
+	t.AssertEqUint(pairs[0].From, 10, "pair[0].From == 10")
+	t.AssertEqUint(pairs[0].To, 101, "pair[0].To == 101")
+	t.AssertEqUint(pairs[1].From, 101, "pair[1].From == 101")
+	t.AssertEqUint(pairs[1].To, 202, "pair[1].To == 202")
+
+	// 3. Zero-cost Tier-1 algebraic effect sink (`emit alert -> OnAlert`) discharged locally inside `pure`!
+	var sum u64 = 0
+	emitted := handle datalog[64] {
+		sanctioned(x)     <- seeds
+		transfer(f, t, a) <- for e in edges { (e.From, e.To, e.Amt) }
+		whitelisted(x)    <- white
+
+		tainted(x) :- sanctioned(x).
+		tainted(y) :- tainted(x), transfer(x, y, amt), amt > dlMinAmt.
+		alert(acc) :- tainted(acc), !whitelisted(acc), dlIsHighRisk(acc).
+
+		emit alert -> OnAlert
+	} {
+		OnAlert(acc) -> {
+			sum += acc
+			resume()
+		}
+	}
+	t.AssertEqUint(u64(emitted), 1, "Tier-1 effect sink emitted 1 alert")
+	t.AssertEqUint(sum, 202, "Tier-1 effect handler received exact alerted account 202")
 }

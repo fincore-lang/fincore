@@ -1,0 +1,726 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// First-Class Unified Datalog Typechecker & Stratification Verifier (`compiler/sema/datalog.fc`).
+//
+// Supports:
+//   - Classical Boolean Datalog (`datalog { ... }`, default weight = `bool`)
+//   - Weighted & Reverse-Mode Differentiable Datalog (`datalog[f64, 4] { ... }`, `datalog[f32] { ... }`)
+//   - Generic Semiring Datalog (`datalog[algebra.MinPlus] { ... }`)
+//
+// Guarantees statically with exact source-span `^~~~` diagnostics:
+//   1. Arity & column type consistency across all facts, rules, queries, and emits
+//   2. Range-restriction (every head/negated variable bound by a positive body atom)
+//   3. Exact Bellman-Ford negation stratification (`E2002` pointing directly at the offending rule!)
+//   4. Purity of all embedded FinCore guard expressions (`amt > MinLimit`, `isHighRisk(acc)`)
+
+const (
+	MaxDLCheckRels  usize = 32
+	MaxDLCheckArity usize = 4
+	MaxDLCheckEdges usize = 128
+)
+
+type dlCheckRel struct {
+	nameStr  u32
+	arity    u32
+	colTypes [MaxDLCheckArity]u32
+	stratum  u32
+	declNode u32
+}
+
+func dlFindRel(rels []dlCheckRel, nameStr u32) (usize, bool) {
+	for i := usize(0); i < len(rels); i++ {
+		if rels[i].nameStr == nameStr {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func dlAddOrCheckRel(
+	c *Checker,
+	rels []dlCheckRel,
+	nRels *usize,
+	nameStr u32,
+	arity u32,
+	node u32,
+) usize {
+	if idx, ok := dlFindRel(rels[:*nRels], nameStr); ok {
+		if rels[idx].arity != arity {
+			nd := c.x.S.Nodes[node]
+			c.x.emitArityMismatch(nd.FileID, nd.Off, "datalog predicate arity mismatch", arity, rels[idx].arity)
+		}
+		return idx
+	}
+	if arity == 0 || usize(arity) > MaxDLCheckArity {
+		nd := c.x.S.Nodes[node]
+		c.x.P.AddDiagStr(pool.E2002, nd.FileID, nd.Off, "datalog predicate arity must be between 1 and 4")
+	}
+	if *nRels >= MaxDLCheckRels {
+		nd := c.x.S.Nodes[node]
+		c.x.P.AddDiagStr(pool.E2002, nd.FileID, nd.Off, "too many relations in datalog block (max 32)")
+		return 0
+	}
+	idx := *nRels
+	rels[idx] = dlCheckRel{
+			nameStr:  nameStr,
+			arity:    arity,
+			declNode: node,
+	}
+	*nRels = idx + 1
+	return idx
+}
+
+func dlIsRuleAtom(st *syntax.State, rels []dlCheckRel, itemNode u32) (usize, bool, u32, bool) {
+	// Returns (relIdx, isNeg, callNode, isAtom)
+	cur := itemNode
+	isNeg := false
+	if st.Nodes[cur].Kind == syntax.NKUnary && st.Nodes[cur].Op == syntax.TKNot {
+		isNeg = true
+		cur = st.Nodes[cur].A
+	}
+	if st.Nodes[cur].Kind == syntax.NKCall {
+		fn := st.Nodes[st.Nodes[cur].A]
+		if fn.Kind == syntax.NKIdent {
+			if ridx, ok := dlFindRel(rels, fn.A); ok {
+				return ridx, isNeg, cur, true
+			}
+		}
+	}
+	return 0, false, 0, false
+}
+
+func (c *Checker) dlCheckWeightType(weightTy u32, node u32) bool {
+	u := c.x.T.Under(weightTy)
+	if u == types.TYBool || u == types.TYF32 || u == types.TYF64 {
+		return true
+	}
+	// Any named type implementing Semiring methods (Zero, One, Add, Mul)
+	if weightTy != 0 && c.x.T.TypeOriginSym(weightTy) != 0 {
+		zStr := c.x.P.InternStr("Zero")
+		oStr := c.x.P.InternStr("One")
+		aStr := c.x.P.InternStr("Add")
+		mStr := c.x.P.InternStr("Mul")
+		_, okZ := c.x.T.FindUserMethodForType(weightTy, zStr)
+		_, okO := c.x.T.FindUserMethodForType(weightTy, oStr)
+		_, okA := c.x.T.FindUserMethodForType(weightTy, aStr)
+		_, okM := c.x.T.FindUserMethodForType(weightTy, mStr)
+		if okZ && okO && okA && okM {
+			return true
+		}
+	}
+	nd := c.x.S.Nodes[node]
+	c.x.P.AddDiagStr(pool.E2002, nd.FileID, nd.Off, "datalog weight type must be bool, f32, f64, or a Semiring type (Zero/One/Add/Mul)")
+	return false
+}
+
+func (c *Checker) checkDatalog(nid u32, isExpr bool) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[nid]
+	weightTy := types.TYBool
+	capVal := u32(64)
+	if n.A != 0 {
+		handledCapConst := false
+		if n.B == 0 && n.E == 0 && c.x.S.Nodes[n.A].Kind == syntax.NKTypeName && c.x.S.Nodes[n.A].B == 0 {
+			if sym := c.x.lookupPkgOrUniverse(c.PkgID, c.x.S.Nodes[n.A].A); sym != 0 && c.x.T.Syms[sym].Kind == types.SymConst {
+				dn := c.x.T.Syms[sym].DeclNode
+				if dn != 0 && c.x.S.Nodes[dn].Kind == syntax.NKConstDecl && c.x.S.Nodes[dn].C != 0 {
+					if cv, cok := c.x.evalConstExpr(c.x.T.Syms[sym].PkgID, c.x.S.Nodes[dn].C, 0); cok && cv != 0 && c.x.Sem.Vals[cv].Kind == VKInt {
+						v := c.x.Sem.Vals[cv].U64Val
+						if v < 1 || v > 256 {
+							an := c.x.S.Nodes[n.A]
+							c.x.P.AddDiagStr(pool.E2002, an.FileID, an.Off, "datalog capacity must be between 1 and 256")
+						} else {
+							capVal = u32(v)
+						}
+						c.x.T.NodeType[n.A] = types.TYBool
+						handledCapConst = true
+					}
+				}
+			}
+		}
+		if !handledCapConst {
+			weightTy = c.x.resolveTypeNode(c.PkgID, n.A)
+			_ = c.dlCheckWeightType(weightTy, n.A)
+			c.x.T.NodeType[n.A] = weightTy
+		}
+	}
+	hops := u32(8)
+	if n.B != 0 {
+		_ = c.checkExpr(n.B, types.TYU32)
+		if hv, hok := c.x.evalConstExpr(c.PkgID, n.B, 0); hok && hv != 0 && c.x.Sem.Vals[hv].Kind == VKInt {
+			v := c.x.Sem.Vals[hv].U64Val
+			if v < 1 || v > 64 {
+				bn := c.x.S.Nodes[n.B]
+				c.x.P.AddDiagStr(pool.E2002, bn.FileID, bn.Off, "datalog hops bound must be between 1 and 64")
+			} else {
+				hops = u32(v)
+			}
+		} else {
+			bn := c.x.S.Nodes[n.B]
+			c.x.P.AddDiagStr(pool.E2002, bn.FileID, bn.Off, "datalog hops bound must be a compile-time constant integer")
+		}
+	}
+	if n.E != 0 {
+		_ = c.checkExpr(n.E, types.TYU32)
+		if cv, cok := c.x.evalConstExpr(c.PkgID, n.E, 0); cok && cv != 0 && c.x.Sem.Vals[cv].Kind == VKInt {
+			v := c.x.Sem.Vals[cv].U64Val
+			if v < 1 || v > 256 {
+				en := c.x.S.Nodes[n.E]
+				c.x.P.AddDiagStr(pool.E2002, en.FileID, en.Off, "datalog capacity must be between 1 and 256")
+			} else {
+				capVal = u32(v)
+			}
+		} else {
+			en := c.x.S.Nodes[n.E]
+			c.x.P.AddDiagStr(pool.E2002, en.FileID, en.Off, "datalog capacity must be a compile-time constant integer")
+		}
+	}
+	// Pack (capVal << 16) | hops into NodeSelIdx[nid] for MIR lowering!
+	c.x.T.NodeSelIdx[nid] = (capVal << 16) | (hops & 0xFFFF)
+	c.x.T.NodeType[nid] = weightTy
+
+	var rels [MaxDLCheckRels]dlCheckRel
+	nRels := usize(0)
+
+	// --- PASS 1: Register all predicates from facts & rule heads, and check facts ---
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := c.x.S.ListPool[n.C+ci]
+		cl := c.x.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact {
+			ridx := dlAddOrCheckRel(c, rels[:], &nRels, cl.A, cl.C, cn)
+			c.x.T.NodeSelIdx[cn] = u32(ridx) + 1
+			savedLoc := c.nLocals
+			if (cl.Flags & 2) != 0 && cl.E != 0 {
+				// Direct slice/array source: `sanctioned(x) <- sanctioned` or `transfer(f, t, a) <- transfers`
+				st := c.checkExpr(cl.E, 0)
+				su := c.x.T.Under(st)
+				var elemTy u32 = types.TYInvalid
+				if c.x.T.Types[su].Kind == types.TKindSlice || c.x.T.Types[su].Kind == types.TKindArray {
+					elemTy = c.x.T.Types[su].A
+				} else {
+					sn := c.x.S.Nodes[cl.E]
+					c.x.P.AddDiagStr(pool.E2002, sn.FileID, sn.Off, "datalog source '<- expr' requires a slice or array")
+				}
+				if elemTy != types.TYInvalid {
+					if cl.C == 1 {
+						ae := c.x.S.ListPool[cl.B]
+						c.x.T.NodeType[ae] = elemTy
+						if rels[ridx].colTypes[0] == 0 {
+							rels[ridx].colTypes[0] = elemTy
+						} else if !c.x.T.TypeEqual(elemTy, rels[ridx].colTypes[0]) {
+							sn := c.x.S.Nodes[cl.E]
+							c.x.emitTypeMismatch(sn.FileID, sn.Off, "datalog source element type mismatch", elemTy, rels[ridx].colTypes[0])
+						}
+					} else {
+						eu := c.x.T.Under(elemTy)
+						if c.x.T.Types[eu].Kind != types.TKindStruct || c.x.T.Types[eu].B != cl.C {
+							sn := c.x.S.Nodes[cl.E]
+							c.x.P.AddDiagStr(pool.E2002, sn.FileID, sn.Off, "multi-column datalog source '<- expr' requires a slice/array of structs with matching field count")
+						} else {
+							fStart := c.x.T.Types[eu].A
+							for ai := u32(0); ai < cl.C && usize(ai) < MaxDLCheckArity; ai++ {
+								fty := c.x.T.Fields[fStart+ai].TypeID
+								ae := c.x.S.ListPool[cl.B+ai]
+								c.x.T.NodeType[ae] = fty
+								if rels[ridx].colTypes[ai] == 0 {
+									rels[ridx].colTypes[ai] = fty
+								} else if !c.x.T.TypeEqual(fty, rels[ridx].colTypes[ai]) {
+									sn := c.x.S.Nodes[cl.E]
+									c.x.emitTypeMismatch(sn.FileID, sn.Off, "datalog source struct field type mismatch", fty, rels[ridx].colTypes[ai])
+								}
+							}
+						}
+					}
+				}
+				if cl.D != 0 {
+					wt := c.checkExpr(cl.D, weightTy)
+					if !c.checkAssignable(cl.D, wt, weightTy) {
+						wn := c.x.S.Nodes[cl.D]
+						c.x.emitTypeMismatch(wn.FileID, wn.Off, "datalog fact weight type mismatch", wt, weightTy)
+					}
+				}
+				c.nLocals = savedLoc
+				continue
+			}
+			if (cl.Flags & 1) != 0 && cl.E != 0 {
+				// Bulk-ingest `pred(e.A, e.B) <- for e in sliceExpr [= w]`
+				bn := c.x.S.Nodes[cl.E]
+				st := c.checkExpr(bn.C, 0)
+				su := c.x.T.Under(st)
+				var elemTy u32 = types.TYInvalid
+				if c.x.T.Types[su].Kind == types.TKindSlice || c.x.T.Types[su].Kind == types.TKindArray {
+					elemTy = c.x.T.Types[su].A
+				} else {
+					sn := c.x.S.Nodes[bn.C]
+					c.x.P.AddDiagStr(pool.E2002, sn.FileID, sn.Off, "datalog bulk-ingest '<- for' requires a slice or array")
+				}
+				vnode := bn.A
+				vn := c.x.S.Nodes[vnode]
+				vsym := c.x.addSym(types.Sym{
+						Kind:     types.SymLocal,
+						NameStr:  vn.A,
+						TypeID:   elemTy,
+						PkgID:    c.PkgID,
+						FileID:   vn.FileID,
+						Off:      vn.Off,
+						DeclNode: vnode,
+				})
+				c.x.T.NodeSym[vnode] = vsym
+				c.x.T.NodeType[vnode] = elemTy
+				_ = c.pushLocal(vn.A, vsym, elemTy, 0)
+			}
+			for ai := u32(0); ai < cl.C && usize(ai) < MaxDLCheckArity; ai++ {
+				ae := c.x.S.ListPool[cl.B+ai]
+				hint := rels[ridx].colTypes[ai]
+				if hint == 0 {
+					hint = types.TYU64
+				}
+				at := c.checkExpr(ae, hint)
+				if types.IsUntyped(at) {
+					if at == types.TYUntypedInt {
+						at = types.TYU64
+					} else {
+						at = types.DefaultType(at)
+					}
+					c.x.T.NodeType[ae] = at
+				}
+				if rels[ridx].colTypes[ai] == 0 {
+					rels[ridx].colTypes[ai] = at
+				} else if !c.checkAssignable(ae, at, rels[ridx].colTypes[ai]) {
+					an := c.x.S.Nodes[ae]
+					c.x.emitTypeMismatch(an.FileID, an.Off, "datalog fact column type mismatch", at, rels[ridx].colTypes[ai])
+				}
+			}
+			if cl.D != 0 {
+				wt := c.checkExpr(cl.D, weightTy)
+				if !c.checkAssignable(cl.D, wt, weightTy) {
+					wn := c.x.S.Nodes[cl.D]
+					c.x.emitTypeMismatch(wn.FileID, wn.Off, "datalog fact weight type mismatch", wt, weightTy)
+				}
+			}
+			c.nLocals = savedLoc
+		} else if cl.Kind == syntax.NKDLRule {
+			hn := c.x.S.Nodes[cl.A]
+			ridx := dlAddOrCheckRel(c, rels[:], &nRels, hn.A, hn.C, cl.A)
+			c.x.T.NodeSelIdx[cl.A] = u32(ridx) + 1
+		}
+	}
+
+	// --- PASS 2: Propagate column types from positive body atoms to rule heads ---
+	for round := usize(0); round < nRels+2; round++ {
+		changed := false
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := c.x.S.ListPool[n.C+ci]
+			cl := c.x.S.Nodes[cn]
+			if cl.Kind != syntax.NKDLRule {
+				continue
+			}
+			// Collect variable -> type bindings from known positive body atoms
+			var varNames [32]u32
+			var varTypes [32]u32
+			nVars := usize(0)
+			for bi := u32(0); bi < cl.C; bi++ {
+				item := c.x.S.ListPool[cl.B+bi]
+				ridx, isNeg, callN, isAtom := dlIsRuleAtom(c.x.S, rels[:nRels], item)
+				if !isAtom || isNeg {
+					continue
+				}
+				call := c.x.S.Nodes[callN]
+				for ai := u32(0); ai < call.C && usize(ai) < MaxDLCheckArity; ai++ {
+					ae := c.x.S.ListPool[call.B+ai]
+					if c.x.S.Nodes[ae].Kind == syntax.NKIdent && rels[ridx].colTypes[ai] != 0 {
+						vn := c.x.S.Nodes[ae].A
+						found := false
+						for vi := usize(0); vi < nVars; vi++ {
+							if varNames[vi] == vn {
+								found = true
+								break
+							}
+						}
+						if !found && nVars < 32 {
+							varNames[nVars] = vn
+							varTypes[nVars] = rels[ridx].colTypes[ai]
+							nVars++
+						}
+					}
+				}
+			}
+			// Propagate inferred variable types into head relation columns
+			hn := c.x.S.Nodes[cl.A]
+			hIdx := usize(c.x.T.NodeSelIdx[cl.A] - 1)
+			for ai := u32(0); ai < hn.C && usize(ai) < MaxDLCheckArity; ai++ {
+				if rels[hIdx].colTypes[ai] != 0 {
+					continue
+				}
+				ae := c.x.S.ListPool[hn.B+ai]
+				if c.x.S.Nodes[ae].Kind == syntax.NKIdent {
+					vn := c.x.S.Nodes[ae].A
+					for vi := usize(0); vi < nVars; vi++ {
+						if varNames[vi] == vn && varTypes[vi] != 0 {
+							rels[hIdx].colTypes[ai] = varTypes[vi]
+							changed = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// Default any still-untyped relation columns to TYU64
+	for ri := usize(0); ri < nRels; ri++ {
+		for ai := u32(0); ai < rels[ri].arity && usize(ai) < MaxDLCheckArity; ai++ {
+			if rels[ri].colTypes[ai] == 0 {
+				rels[ri].colTypes[ai] = types.TYU64
+			}
+		}
+	}
+
+	// --- PASS 3: Typecheck all rules (bindings, range-restriction, pure guards) & build stratification graph ---
+	var edgeHead [MaxDLCheckEdges]usize
+	var edgeBody [MaxDLCheckEdges]usize
+	var edgeNeg [MaxDLCheckEdges]bool
+	var edgeNode [MaxDLCheckEdges]u32
+	nEdges := usize(0)
+
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := c.x.S.ListPool[n.C+ci]
+		cl := c.x.S.Nodes[cn]
+		if cl.Kind != syntax.NKDLRule {
+			continue
+		}
+		hn := c.x.S.Nodes[cl.A]
+		hIdx := usize(c.x.T.NodeSelIdx[cl.A] - 1)
+
+		savedLoc := c.nLocals
+		var boundNames [32]u32
+		var boundSyms [32]u32
+		var boundTys [32]u32
+		nBound := usize(0)
+
+		// 3a. Bind logic variables from positive body atoms first
+		for bi := u32(0); bi < cl.C; bi++ {
+			item := c.x.S.ListPool[cl.B+bi]
+			ridx, isNeg, callN, isAtom := dlIsRuleAtom(c.x.S, rels[:nRels], item)
+			if !isAtom {
+				c.x.T.NodeSelIdx[item] = 0 // FinCore guard expression
+				continue
+			}
+			call := c.x.S.Nodes[callN]
+			if call.C != rels[ridx].arity {
+				c.x.emitArityMismatch(call.FileID, call.Off, "datalog atom arity mismatch", call.C, rels[ridx].arity)
+			}
+			if isNeg {
+				c.x.T.NodeSelIdx[item] = (u32(ridx) + 1) | 0x80000000
+				if c.x.T.Under(weightTy) != types.TYBool {
+					itN := c.x.S.Nodes[item]
+					c.x.P.AddDiagStr(pool.E2002, itN.FileID, itN.Off, "negation '!pred(...)' is only valid in boolean datalog blocks")
+				}
+			} else {
+				c.x.T.NodeSelIdx[item] = u32(ridx) + 1
+			}
+			if nEdges < MaxDLCheckEdges {
+				edgeHead[nEdges] = hIdx
+				edgeBody[nEdges] = ridx
+				edgeNeg[nEdges] = isNeg
+				edgeNode[nEdges] = item
+				nEdges++
+			}
+			if isNeg {
+				continue
+			}
+			for ai := u32(0); ai < call.C && usize(ai) < MaxDLCheckArity; ai++ {
+				ae := c.x.S.ListPool[call.B+ai]
+				colTy := rels[ridx].colTypes[ai]
+				if c.x.S.Nodes[ae].Kind == syntax.NKIdent && c.x.S.Nodes[ae].A != c.x.S.KwBlank {
+					vn := c.x.S.Nodes[ae].A
+					// Check if already bound in this rule
+					found := false
+					for vi := usize(0); vi < nBound; vi++ {
+						if boundNames[vi] == vn {
+							found = true
+							c.x.T.NodeSym[ae] = boundSyms[vi]
+							c.x.T.NodeType[ae] = boundTys[vi]
+							if !c.x.T.TypeEqual(boundTys[vi], colTy) {
+								an := c.x.S.Nodes[ae]
+								c.x.emitTypeMismatch(an.FileID, an.Off, "datalog join variable type mismatch", boundTys[vi], colTy)
+							}
+							break
+						}
+					}
+					if !found && nBound < 32 {
+						an := c.x.S.Nodes[ae]
+						vsym := c.x.addSym(types.Sym{
+								Kind:     types.SymLocal,
+								NameStr:  vn,
+								TypeID:   colTy,
+								PkgID:    c.PkgID,
+								FileID:   an.FileID,
+								Off:      an.Off,
+								DeclNode: ae,
+						})
+						c.x.T.NodeSym[ae] = vsym
+						c.x.T.NodeType[ae] = colTy
+						_ = c.pushLocal(vn, vsym, colTy, 0)
+						boundNames[nBound] = vn
+						boundSyms[nBound] = vsym
+						boundTys[nBound] = colTy
+						nBound++
+					}
+				} else if c.x.S.Nodes[ae].Kind != syntax.NKIdent {
+					at := c.checkExpr(ae, colTy)
+					if !c.checkAssignable(ae, at, colTy) {
+						an := c.x.S.Nodes[ae]
+						c.x.emitTypeMismatch(an.FileID, an.Off, "datalog atom argument type mismatch", at, colTy)
+					}
+				}
+			}
+		}
+
+		// 3b. Check negated atoms & pure FinCore guard expressions!
+		savedEff := c.fnEff
+		c.fnEff = syntax.EffTotal
+		for bi := u32(0); bi < cl.C; bi++ {
+			item := c.x.S.ListPool[cl.B+bi]
+			sel := c.x.T.NodeSelIdx[item]
+			if sel == 0 {
+				// Pure FinCore guard expression (e.g. `amt > MinAmt`, `isHighRisk(acc)`)
+				gt := c.checkExpr(item, types.TYBool)
+				if gt != 0 && gt != types.TYInvalid && !c.x.T.IsBoolType(gt) {
+					gn := c.x.S.Nodes[item]
+					c.x.emitTypeMismatch(gn.FileID, gn.Off, "datalog guard expression must return bool", gt, types.TYBool)
+				}
+			} else if (sel & 0x80000000) != 0 {
+				// Negated atom `!pred(args...)` — all arguments must be bound & type-compatible
+				ridx := usize((sel & 0x7FFFFFFF) - 1)
+				callN := c.x.S.Nodes[item].A
+				call := c.x.S.Nodes[callN]
+				for ai := u32(0); ai < call.C && usize(ai) < MaxDLCheckArity; ai++ {
+					ae := c.x.S.ListPool[call.B+ai]
+					colTy := rels[ridx].colTypes[ai]
+					at := c.checkExpr(ae, colTy)
+					if !c.checkAssignable(ae, at, colTy) {
+						an := c.x.S.Nodes[ae]
+						c.x.emitTypeMismatch(an.FileID, an.Off, "datalog negated atom argument type mismatch", at, colTy)
+					}
+				}
+			}
+		}
+		// 3c. Check rule head expressions (range-restriction + column types!)
+		for ai := u32(0); ai < hn.C && usize(ai) < MaxDLCheckArity; ai++ {
+			ae := c.x.S.ListPool[hn.B+ai]
+			colTy := rels[hIdx].colTypes[ai]
+			at := c.checkExpr(ae, colTy)
+			if !c.checkAssignable(ae, at, colTy) {
+				an := c.x.S.Nodes[ae]
+				c.x.emitTypeMismatch(an.FileID, an.Off, "datalog rule head argument type mismatch", at, colTy)
+			}
+		}
+		c.fnEff = savedEff
+		c.nLocals = savedLoc
+	}
+
+	// --- PASS 4: Bellman-Ford Negation Stratification with exact `^~~~` source span! ---
+	for round := usize(0); round < nRels+2; round++ {
+		changed := false
+		for ei := usize(0); ei < nEdges; ei++ {
+			h := edgeHead[ei]
+			b := edgeBody[ei]
+			need := rels[b].stratum
+			if edgeNeg[ei] {
+				need = need + 1
+			}
+			if rels[h].stratum < need {
+				rels[h].stratum = need
+				changed = true
+				if usize(need) > nRels {
+					en := c.x.S.Nodes[edgeNode[ei]]
+					c.x.P.AddDiagStr(pool.E2002, en.FileID, en.Off, "non-stratified negation cycle in datalog rule")
+					break
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// --- PASS 5: Check `query` and `emit` clauses ---
+	hasQuery := false
+	hasEmitSink := false
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := c.x.S.ListPool[n.C+ci]
+		cl := c.x.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLQuery {
+			hasQuery = true
+			ridx, ok := dlFindRel(rels[:nRels], cl.A)
+			if !ok {
+				c.x.P.AddDiagStr(pool.E2001, cl.FileID, cl.Off, "undefined datalog relation in query")
+				continue
+			}
+			c.x.T.NodeSelIdx[cn] = u32(ridx) + 1
+			if cl.C != rels[ridx].arity {
+				c.x.emitArityMismatch(cl.FileID, cl.Off, "datalog query arity mismatch", cl.C, rels[ridx].arity)
+			}
+			for ai := u32(0); ai < cl.C && usize(ai) < MaxDLCheckArity; ai++ {
+				ae := c.x.S.ListPool[cl.B+ai]
+				colTy := rels[ridx].colTypes[ai]
+				at := c.checkExpr(ae, colTy)
+				if !c.checkAssignable(ae, at, colTy) {
+					an := c.x.S.Nodes[ae]
+					c.x.emitTypeMismatch(an.FileID, an.Off, "datalog query argument type mismatch", at, colTy)
+				}
+			}
+		} else if cl.Kind == syntax.NKDLEmit {
+			ridx, ok := dlFindRel(rels[:nRels], cl.A)
+			if !ok {
+				c.x.P.AddDiagStr(pool.E2001, cl.FileID, cl.Off, "undefined datalog relation in emit")
+				continue
+			}
+			c.x.T.NodeSelIdx[cn] = u32(ridx) + 1
+			if (cl.Flags & 1) != 0 {
+				// Sink mode: `emit rel -> outSlice` (writable `[]T` or `[]StructT`) OR `emit rel -> EffectOp`
+				hasEmitSink = true
+				sn := c.x.S.Nodes[cl.D]
+				handledEff := false
+				if sn.Kind == syntax.NKIdent {
+					if _, isLoc := c.lookupLocal(sn.A); !isLoc {
+						if evSym, effTy, opIdx, opSig, eok := c.findActiveEffectOp(sn.A); eok {
+							handledEff = true
+							sig := c.x.T.Types[opSig]
+							if sig.Kind == types.TKindSig {
+								if sig.B == rels[ridx].arity {
+									for ai := u32(0); ai < rels[ridx].arity && usize(ai) < MaxDLCheckArity; ai++ {
+										pty := c.x.T.TypeList[sig.A+ai]
+										if !c.x.T.TypeEqual(rels[ridx].colTypes[ai], pty) {
+											c.x.emitTypeMismatch(sn.FileID, sn.Off, "datalog emit effect parameter type mismatch", rels[ridx].colTypes[ai], pty)
+										}
+									}
+								} else if sig.B == 1 && rels[ridx].arity > 1 {
+									pty := c.x.T.TypeList[sig.A]
+									pu := c.x.T.Under(pty)
+									if c.x.T.Types[pu].Kind != types.TKindStruct || c.x.T.Types[pu].B != rels[ridx].arity {
+										c.x.P.AddDiagStr(pool.E2002, sn.FileID, sn.Off, "datalog emit effect operation signature does not match relation columns")
+									} else {
+										fStart := c.x.T.Types[pu].A
+										for ai := u32(0); ai < rels[ridx].arity && usize(ai) < MaxDLCheckArity; ai++ {
+											fty := c.x.T.Fields[fStart+ai].TypeID
+											if !c.x.T.TypeEqual(rels[ridx].colTypes[ai], fty) {
+												c.x.emitTypeMismatch(sn.FileID, sn.Off, "datalog emit effect struct field type mismatch", rels[ridx].colTypes[ai], fty)
+											}
+										}
+									}
+								} else {
+									c.x.emitArityMismatch(sn.FileID, sn.Off, "datalog emit effect parameter count mismatch", rels[ridx].arity, sig.B)
+								}
+							}
+							c.x.T.NodeCall[cn] = c.x.newCallInfo(types.CallInfo{
+									Kind:      types.CKEffectOp,
+									CalleeSym: evSym,
+									RecvType:  effTy,
+									VarIdx:    opIdx,
+									SigType:   opSig,
+							})
+						}
+					}
+				}
+				if !handledEff {
+					st := c.checkExpr(cl.D, 0)
+					su := c.x.T.Under(st)
+					if c.x.T.Types[su].Kind != types.TKindSlice {
+						c.x.P.AddDiagStr(pool.E2002, sn.FileID, sn.Off, "datalog 'emit ... -> target' requires a writable slice or active effect operation")
+					} else if c.x.T.IsConstView(st) {
+						c.x.P.AddDiagStr(pool.E2014, sn.FileID, sn.Off, "cannot emit datalog facts into read-only const slice")
+					} else {
+						elemTy := c.x.T.Types[su].A
+						if rels[ridx].arity == 1 {
+							if !c.x.T.TypeEqual(rels[ridx].colTypes[0], elemTy) {
+								c.x.emitTypeMismatch(sn.FileID, sn.Off, "datalog emit target slice element type mismatch", rels[ridx].colTypes[0], elemTy)
+							}
+						} else {
+							eu := c.x.T.Under(elemTy)
+							if c.x.T.Types[eu].Kind != types.TKindStruct || c.x.T.Types[eu].B != rels[ridx].arity {
+								c.x.P.AddDiagStr(pool.E2002, sn.FileID, sn.Off, "multi-column datalog emit target slice element must be a struct with matching field count")
+							} else {
+								fStart := c.x.T.Types[eu].A
+								for ai := u32(0); ai < rels[ridx].arity && usize(ai) < MaxDLCheckArity; ai++ {
+									fty := c.x.T.Fields[fStart+ai].TypeID
+									if !c.x.T.TypeEqual(rels[ridx].colTypes[ai], fty) {
+										c.x.emitTypeMismatch(sn.FileID, sn.Off, "datalog emit struct field type mismatch", rels[ridx].colTypes[ai], fty)
+									}
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+			if cl.C != rels[ridx].arity {
+				c.x.emitArityMismatch(cl.FileID, cl.Off, "datalog emit binding count mismatch", cl.C, rels[ridx].arity)
+			}
+			savedLoc := c.nLocals
+			for ai := u32(0); ai < cl.C && usize(ai) < MaxDLCheckArity; ai++ {
+				vn := c.x.S.ListPool[cl.B+ai]
+				vnode := c.x.S.Nodes[vn]
+				colTy := rels[ridx].colTypes[ai]
+				vsym := c.x.addSym(types.Sym{
+						Kind:     types.SymLocal,
+						NameStr:  vnode.A,
+						TypeID:   colTy,
+						PkgID:    c.PkgID,
+						FileID:   vnode.FileID,
+						Off:      vnode.Off,
+						DeclNode: vn,
+				})
+				c.x.T.NodeSym[vn] = vsym
+				c.x.T.NodeType[vn] = colTy
+				_ = c.pushLocal(vnode.A, vsym, colTy, 0)
+			}
+			if cl.E != 0 {
+				wn := c.x.S.Nodes[cl.E]
+				wsym := c.x.addSym(types.Sym{
+						Kind:     types.SymLocal,
+						NameStr:  wn.A,
+						TypeID:   weightTy,
+						PkgID:    c.PkgID,
+						FileID:   wn.FileID,
+						Off:      wn.Off,
+						DeclNode: cl.E,
+				})
+				c.x.T.NodeSym[cl.E] = wsym
+				c.x.T.NodeType[cl.E] = weightTy
+				_ = c.pushLocal(wn.A, wsym, weightTy, 0)
+			}
+			c.checkBlock(cl.D)
+			c.nLocals = savedLoc
+		}
+	}
+
+	if hasQuery {
+		c.x.T.NodeType[nid] = weightTy
+		if isExpr {
+			return weightTy
+		}
+		return types.TYInvalid
+	}
+	if hasEmitSink {
+		c.x.T.NodeType[nid] = types.TYUsize
+		if isExpr {
+			return types.TYUsize
+		}
+		return types.TYInvalid
+	}
+	if isExpr {
+		c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "datalog expression must contain a 'query' or 'emit ... -> target' clause")
+		return weightTy
+	}
+	return types.TYInvalid
+}

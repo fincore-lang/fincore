@@ -448,3 +448,96 @@ func TestK3MIRAutoDiffForwardAndReverse(t *testing.T, env Env) {
 	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, jSym, empty[:], empty[:], cfg, &mirTestFn), "jvp lowers & verifies in pure MIR")
 	t.AssertEqUint(u64(mirTestFn.NumRets), 2, "jvpRosen returns (val, dval)")
 }
+
+func TestL1FirstClassDatalogMIRAndStratification(t *testing.T, env Env) {
+	src := "package main\n" +
+		"const MinAmt i64 = 500\n" +
+		"func isRisky(a u64) bool { return a >= 100 }\n" +
+		"func hasAlert(target u64) bool {\n" +
+		"  return datalog {\n" +
+		"    sanctioned(10).\n" +
+		"    edge(10, 101, i64(1000)).\n" +
+		"    edge(101, 202, i64(800)).\n" +
+		"    whitelisted(101).\n" +
+		"    tainted(x) :- sanctioned(x).\n" +
+		"    tainted(y) :- tainted(x), edge(x, y, amt), amt > MinAmt.\n" +
+		"    alert(a)   :- tainted(a), !whitelisted(a), isRisky(a).\n" +
+		"    query alert(target)\n" +
+		"  }\n" +
+		"}\n" +
+		"func riskScore(wHop f64, wDir f64) f64 {\n" +
+		"  return datalog[f64, 4] {\n" +
+		"    seed(1) = 1.0.\n" +
+		"    edge(1, 2) = wHop.\n" +
+		"    edge(2, 3) = wHop.\n" +
+		"    edge(1, 3) = wDir.\n" +
+		"    risk(x) :- seed(x).\n" +
+		"    risk(y) :- risk(x), edge(x, y).\n" +
+		"    query risk(3)\n" +
+		"  }\n" +
+		"}\n" +
+		"func gradRisk(wHop f64, wDir f64) (f64, f64) { return grad(riskScore, wHop, wDir) }\n" +
+		"func main() { _ = hasAlert(202); _, _ = gradRisk(0.4, 0.3) }\n"
+
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "L1 first-class datalog + pure guards + differentiable grad typechecks")
+	if !ok {
+		return
+	}
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+
+	aSym := mirTestFindFn("hasAlert")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, aSym, empty[:], empty[:], cfg, &mirTestFn), "boolean datalog with pure guard & negation lowers to verified MIR")
+
+	gSym := mirTestFindFn("gradRisk")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, gSym, empty[:], empty[:], cfg, &mirTestFn), "reverse-mode grad through datalog[f64, 4] lowers to verified MIR")
+	t.AssertEqUint(u64(mirTestFn.NumRets), 2, "gradRisk returns 2 partial derivatives")
+
+	// Verify unstratified negation cycles (self and mutual) are statically rejected!
+	badStrat := "package main\n" +
+		"func bad() bool {\n" +
+		"  return datalog {\n" +
+		"    base(1).\n" +
+		"    p(x) :- base(x), !p(x).\n" +
+		"    query p(1)\n" +
+		"  }\n" +
+		"}\n" +
+		"func main() { _ = bad() }\n"
+	t.Assert(!mirTestCheckSrc(env, badStrat), "self unstratified negation cycle rejected statically")
+
+	badMutual := "package main\n" +
+		"func bad() bool {\n" +
+		"  return datalog {\n" +
+		"    base(1).\n" +
+		"    a(x) :- base(x), !b(x).\n" +
+		"    b(x) :- a(x).\n" +
+		"    query a(1)\n" +
+		"  }\n" +
+		"}\n" +
+		"func main() { _ = bad() }\n"
+	t.Assert(!mirTestCheckSrc(env, badMutual), "mutual unstratified negation cycle rejected statically")
+
+	// Verify range-restriction (unbound variable in head) is rejected statically!
+	badRange := "package main\n" +
+		"func bad() bool {\n" +
+		"  return datalog {\n" +
+		"    base(1).\n" +
+		"    a(z) :- base(x).\n" +
+		"    query a(1)\n" +
+		"  }\n" +
+		"}\n" +
+		"func main() { _ = bad() }\n"
+	t.Assert(!mirTestCheckSrc(env, badRange), "unbound head variable rejected statically (range-restriction)")
+
+	// Verify emitting into a read-only `const []u64` slice is rejected statically!
+	badConstSink := "package main\n" +
+		"func bad(out const []u64) usize {\n" +
+		"  return datalog[16] {\n" +
+		"    a(1).\n" +
+		"    emit a -> out\n" +
+		"  }\n" +
+		"}\n" +
+		"func main() {}\n"
+	t.Assert(!mirTestCheckSrc(env, badConstSink), "emit into read-only const slice rejected statically")
+}

@@ -1,0 +1,1448 @@
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// First-Class Unified Datalog -> Typed Structured MIR Lowerer (`compiler/mir/datalog.fc`).
+//
+// 100% pure, Layer-2 Total, zero-GC, WCSE-bounded!
+// Lowers `datalog { ... }` and `datalog[W, hops, cap] { ... }` ONCE into Unified MIR,
+// automatically compiling to x86-64, Wasm32, RP2040 Thumb-16, AVR, WGSL, and `EvalVM`.
+//
+// Two seamlessly unified lowering regimes:
+//   1. Static-Key Differentiable / Weighted Datalog (`W = f32|f64`, constant fact keys):
+//      Unrolls the finite Herbrand derivation graph into pure scalar MIR (`Add`/`Mul`),
+//      so FinCore's reverse-mode `grad(...)` differentiates DIRECTLY through Datalog
+//      rules with ZERO loops, ZERO arrays, and ZERO heap tape!
+//   2. Dynamic Relational Datalog (`W = bool|f32|f64|Semiring`, runtime `<- for` slices,
+//      arbitrary `pure` FinCore guard expressions/calls, stratified negation `!pred(...)`,
+//      `query`, and `emit`):
+//      Lowers into stack-allocated bounded tables, stratified fixpoint loops, equi-joins,
+//      and zero-GC `emit` loops!
+
+const (
+	MaxMirDLRels    usize = 16
+	MaxMirDLArity   usize = 4
+	MaxMirDLGround  usize = 32
+	MaxMirDLPosBody usize = 6
+)
+
+type mirDLRel struct {
+	nameStr   u32
+	arity     u32
+	colTypes  [MaxMirDLArity]u32
+	stratum   u32
+	isRec     bool
+	// Dynamic table locals (Regime B)
+	colArrLoc [MaxMirDLArity]u16
+	colArrTy  [MaxMirDLArity]u32
+	wArrLoc   u16
+	wArrTy    u32
+	lenLoc    u16
+}
+
+// ---------------------------------------------------------------------------
+// Shared Metadata & Stratification Reconstruction
+
+func dlMirFindRel(rels []mirDLRel, nameStr u32) (usize, bool) {
+	for i := usize(0); i < len(rels); i++ {
+		if rels[i].nameStr == nameStr {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (l *Lowerer) dlCollectMeta(nid u32, rels []mirDLRel) (usize, u32) {
+	n := l.st.Nodes[nid]
+	nRels := usize(0)
+
+	// 1. Collect relations & arities/types in the EXACT same order as sema/datalog.fc
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact {
+			ridx, ok := dlMirFindRel(rels[:nRels], cl.A)
+			if !ok && nRels < MaxMirDLRels {
+				ridx = nRels
+				rels[ridx] = mirDLRel{nameStr: cl.A, arity: cl.C}
+				nRels++
+			}
+			for ai := u32(0); ai < cl.C && usize(ai) < MaxMirDLArity; ai++ {
+				if rels[ridx].colTypes[ai] == 0 {
+					at := l.typeOf(l.st.ListPool[cl.B+ai])
+					if at != 0 {
+						rels[ridx].colTypes[ai] = at
+					}
+				}
+			}
+		} else if cl.Kind == syntax.NKDLRule {
+			hn := l.st.Nodes[cl.A]
+			ridx, ok := dlMirFindRel(rels[:nRels], hn.A)
+			if !ok && nRels < MaxMirDLRels {
+				ridx = nRels
+				rels[ridx] = mirDLRel{nameStr: hn.A, arity: hn.C}
+				nRels++
+			}
+			for ai := u32(0); ai < hn.C && usize(ai) < MaxMirDLArity; ai++ {
+				if rels[ridx].colTypes[ai] == 0 {
+					at := l.typeOf(l.st.ListPool[hn.B+ai])
+					if at != 0 {
+						rels[ridx].colTypes[ai] = at
+					}
+				}
+			}
+		}
+	}
+	for ri := usize(0); ri < nRels; ri++ {
+		for ai := u32(0); ai < rels[ri].arity && usize(ai) < MaxMirDLArity; ai++ {
+			if rels[ri].colTypes[ai] == 0 {
+				rels[ri].colTypes[ai] = types.TYU64
+			}
+		}
+	}
+
+	// 2. Compute strata & detect recursive strata
+	for round := usize(0); round < nRels+2; round++ {
+		changed := false
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := l.st.ListPool[n.C+ci]
+			cl := l.st.Nodes[cn]
+			if cl.Kind != syntax.NKDLRule {
+				continue
+			}
+			hIdx := usize(l.ts.NodeSelIdx[cl.A] - 1)
+			if hIdx >= nRels {
+				continue
+			}
+			for bi := u32(0); bi < cl.C; bi++ {
+				item := l.st.ListPool[cl.B+bi]
+				sel := l.ts.NodeSelIdx[item]
+				if sel == 0 {
+					continue
+				}
+				isNeg := (sel & 0x80000000) != 0
+				bIdx := usize((sel & 0x7FFFFFFF) - 1)
+				if bIdx >= nRels {
+					continue
+				}
+				need := rels[bIdx].stratum
+				if isNeg {
+					need = need + 1
+				}
+				if rels[hIdx].stratum < need {
+					rels[hIdx].stratum = need
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	maxStratum := u32(0)
+	for ri := usize(0); ri < nRels; ri++ {
+		if rels[ri].stratum > maxStratum {
+			maxStratum = rels[ri].stratum
+		}
+	}
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind != syntax.NKDLRule {
+			continue
+		}
+		hIdx := usize(l.ts.NodeSelIdx[cl.A] - 1)
+		if hIdx >= nRels {
+			continue
+		}
+		for bi := u32(0); bi < cl.C; bi++ {
+			item := l.st.ListPool[cl.B+bi]
+			sel := l.ts.NodeSelIdx[item]
+			if sel == 0 || (sel&0x80000000) != 0 {
+				continue
+			}
+			bIdx := usize((sel & 0x7FFFFFFF) - 1)
+			if bIdx < nRels && rels[bIdx].stratum == rels[hIdx].stratum {
+				if bIdx == hIdx {
+					rels[hIdx].isRec = true
+				}
+			}
+		}
+	}
+	return nRels, maxStratum
+}
+
+// ---------------------------------------------------------------------------
+// Regime A: Static-Key Differentiable / Weighted Datalog (Flat Scalar MIR -> `grad`!)
+
+type dlGroundRow struct {
+	keys [MaxMirDLArity]u64
+	wLoc u16
+}
+
+type dlGroundRel struct {
+	rows  [MaxMirDLGround]dlGroundRow
+	count usize
+}
+
+func dlGroundFind(gr const *dlGroundRel, arity u32, keys []u64) (usize, bool) {
+	for i := usize(0); i < gr.count; i++ {
+		same := true
+		for c := u32(0); c < arity && usize(c) < MaxMirDLArity; c++ {
+			if gr.rows[i].keys[c] != keys[c] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (l *Lowerer) dlGroundAdd(gr *dlGroundRel, arity u32, keys []u64, wLoc u16, floatTy u32) {
+	if idx, ok := dlGroundFind(gr, arity, keys); ok {
+		sum := l.allocTemp(floatTy)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: sum, A: gr.rows[idx].wLoc, B: wLoc, TypeID: floatTy})
+		gr.rows[idx].wLoc = sum
+		return
+	}
+	if gr.count >= MaxMirDLGround {
+		return
+	}
+	var row dlGroundRow
+	for c := u32(0); c < arity && usize(c) < MaxMirDLArity; c++ {
+		row.keys[c] = keys[c]
+	}
+	row.wLoc = wLoc
+	gr.rows[gr.count] = row
+	gr.count++
+}
+
+func (l *Lowerer) dlTryConstIntKey(en u32) (u64, bool) {
+	if en == 0 {
+		return 0, false
+	}
+	nd := l.st.Nodes[en]
+	if nd.Kind == syntax.NKIntLit {
+		return l.st.U64Pool[nd.B], true
+	}
+	return 0, false
+}
+
+func (l *Lowerer) dlCanUseStaticDiff(nid u32, weightTy u32) bool {
+	wu := l.ts.Under(weightTy)
+	if wu != types.TYF32 && wu != types.TYF64 {
+		return false
+	}
+	n := l.st.Nodes[nid]
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind == syntax.NKDLEmit {
+			return false
+		}
+		if cl.Kind == syntax.NKDLFact {
+			if (cl.Flags & 3) != 0 {
+				return false // bulk `<- for` / `<- slice` is dynamic
+			}
+			for ai := u32(0); ai < cl.C; ai++ {
+				if _, ok := l.dlTryConstIntKey(l.st.ListPool[cl.B+ai]); !ok {
+					return false
+				}
+			}
+		} else if cl.Kind == syntax.NKDLQuery {
+			for ai := u32(0); ai < cl.C; ai++ {
+				if _, ok := l.dlTryConstIntKey(l.st.ListPool[cl.B+ai]); !ok {
+					return false
+				}
+			}
+		} else if cl.Kind == syntax.NKDLRule {
+			for bi := u32(0); bi < cl.C; bi++ {
+				item := l.st.ListPool[cl.B+bi]
+				if l.ts.NodeSelIdx[item] == 0 {
+					return false // guard expression -> use dynamic regime
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (l *Lowerer) dlEvalStaticRule(
+	cl syntax.Node,
+	rels []mirDLRel,
+	srcTables []dlGroundRel,
+	dstTable *dlGroundRel,
+	floatTy u32,
+) {
+	// Collect positive body atoms (up to 2 atoms: base `h(x) :- a(x)` or binary join `h(y) :- a(x), b(x, y)`)
+	var posRel [4]usize
+	var posCall [4]u32
+	nPos := usize(0)
+	for bi := u32(0); bi < cl.C && nPos < 4; bi++ {
+		item := l.st.ListPool[cl.B+bi]
+		sel := l.ts.NodeSelIdx[item]
+		if sel != 0 && (sel&0x80000000) == 0 {
+			posRel[nPos] = usize(sel - 1)
+			posCall[nPos] = item
+			nPos++
+		}
+	}
+	if nPos == 0 {
+		return
+	}
+	hn := l.st.Nodes[cl.A]
+	hIdx := usize(l.ts.NodeSelIdx[cl.A] - 1)
+
+	if nPos == 1 {
+		r0 := posRel[0]
+		c0 := l.st.Nodes[posCall[0]]
+		t0 := &srcTables[r0]
+		for i := usize(0); i < t0.count; i++ {
+			var varSyms [8]u32
+			var varVals [8]u64
+			nVar := usize(0)
+			okMatch := true
+			for ai := u32(0); ai < c0.C && usize(ai) < MaxMirDLArity; ai++ {
+				ae := l.st.ListPool[c0.B+ai]
+				if kv, isK := l.dlTryConstIntKey(ae); isK {
+					if t0.rows[i].keys[ai] != kv {
+						okMatch = false
+						break
+					}
+				} else if sym := l.ts.NodeSym[ae]; sym != 0 {
+					found := false
+					for vi := usize(0); vi < nVar; vi++ {
+						if varSyms[vi] == sym {
+							if varVals[vi] != t0.rows[i].keys[ai] {
+								okMatch = false
+							}
+							found = true
+							break
+						}
+					}
+					if !found && nVar < 8 {
+						varSyms[nVar] = sym
+						varVals[nVar] = t0.rows[i].keys[ai]
+						nVar++
+					}
+				}
+			}
+			if !okMatch {
+				continue
+			}
+			var hKeys [MaxMirDLArity]u64
+			for ai := u32(0); ai < hn.C && usize(ai) < MaxMirDLArity; ai++ {
+				ae := l.st.ListPool[hn.B+ai]
+				if kv, isK := l.dlTryConstIntKey(ae); isK {
+					hKeys[ai] = kv
+				} else if sym := l.ts.NodeSym[ae]; sym != 0 {
+					for vi := usize(0); vi < nVar; vi++ {
+						if varSyms[vi] == sym {
+							hKeys[ai] = varVals[vi]
+							break
+						}
+					}
+				}
+			}
+			l.dlGroundAdd(dstTable, rels[hIdx].arity, hKeys[:], t0.rows[i].wLoc, floatTy)
+		}
+		return
+	}
+
+	if nPos == 2 {
+		r0 := posRel[0]
+		r1 := posRel[1]
+		c0 := l.st.Nodes[posCall[0]]
+		c1 := l.st.Nodes[posCall[1]]
+		t0 := &srcTables[r0]
+		t1 := &srcTables[r1]
+		for i := usize(0); i < t0.count; i++ {
+			for j := usize(0); j < t1.count; j++ {
+				var varSyms [8]u32
+				var varVals [8]u64
+				nVar := usize(0)
+				okMatch := true
+				for ai := u32(0); ai < c0.C && usize(ai) < MaxMirDLArity; ai++ {
+					ae := l.st.ListPool[c0.B+ai]
+					if kv, isK := l.dlTryConstIntKey(ae); isK {
+						if t0.rows[i].keys[ai] != kv {
+							okMatch = false
+							break
+						}
+					} else if sym := l.ts.NodeSym[ae]; sym != 0 {
+						found := false
+						for vi := usize(0); vi < nVar; vi++ {
+							if varSyms[vi] == sym {
+								if varVals[vi] != t0.rows[i].keys[ai] {
+									okMatch = false
+								}
+								found = true
+								break
+							}
+						}
+						if !found && nVar < 8 {
+							varSyms[nVar] = sym
+							varVals[nVar] = t0.rows[i].keys[ai]
+							nVar++
+						}
+					}
+				}
+				if !okMatch {
+					continue
+				}
+				for ai := u32(0); ai < c1.C && usize(ai) < MaxMirDLArity; ai++ {
+					ae := l.st.ListPool[c1.B+ai]
+					if kv, isK := l.dlTryConstIntKey(ae); isK {
+						if t1.rows[j].keys[ai] != kv {
+							okMatch = false
+							break
+						}
+					} else if sym := l.ts.NodeSym[ae]; sym != 0 {
+						found := false
+						for vi := usize(0); vi < nVar; vi++ {
+							if varSyms[vi] == sym {
+								if varVals[vi] != t1.rows[j].keys[ai] {
+									okMatch = false
+								}
+								found = true
+								break
+							}
+						}
+						if !found && nVar < 8 {
+							varSyms[nVar] = sym
+							varVals[nVar] = t1.rows[j].keys[ai]
+							nVar++
+						}
+					}
+				}
+				if !okMatch {
+					continue
+				}
+				var hKeys [MaxMirDLArity]u64
+				for ai := u32(0); ai < hn.C && usize(ai) < MaxMirDLArity; ai++ {
+					ae := l.st.ListPool[hn.B+ai]
+					if kv, isK := l.dlTryConstIntKey(ae); isK {
+						hKeys[ai] = kv
+					} else if sym := l.ts.NodeSym[ae]; sym != 0 {
+						for vi := usize(0); vi < nVar; vi++ {
+							if varSyms[vi] == sym {
+								hKeys[ai] = varVals[vi]
+								break
+							}
+						}
+					}
+				}
+				prod := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: prod, A: t0.rows[i].wLoc, B: t1.rows[j].wLoc, TypeID: floatTy})
+				l.dlGroundAdd(dstTable, rels[hIdx].arity, hKeys[:], prod, floatTy)
+			}
+		}
+	}
+}
+
+func (l *Lowerer) lowerDatalogStaticDiff(
+	nid u32,
+	rels []mirDLRel,
+	nRels usize,
+	maxStratum u32,
+	floatTy u32,
+	hops u32,
+) u16 {
+	n := l.st.Nodes[nid]
+	var tables [MaxMirDLRels]dlGroundRel
+	var frontier [MaxMirDLRels]dlGroundRel
+	var nextFront [MaxMirDLRels]dlGroundRel
+
+	// 1. Ingest all ground facts with scalar float weights
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind != syntax.NKDLFact {
+			continue
+		}
+		ridx := usize(l.ts.NodeSelIdx[cn] - 1)
+		var keys [MaxMirDLArity]u64
+		for ai := u32(0); ai < cl.C && usize(ai) < MaxMirDLArity; ai++ {
+			keys[ai], _ = l.dlTryConstIntKey(l.st.ListPool[cl.B+ai])
+		}
+		var wLoc u16 = 0
+		if cl.D != 0 {
+			wLoc = l.lowerExprForType(cl.D, floatTy)
+		} else {
+			wLoc = l.adConstFloat(floatTy, adFloatOneBits)
+		}
+		l.dlGroundAdd(&tables[ridx], rels[ridx].arity, keys[:], wLoc, floatTy)
+	}
+
+	// 2. Stratified semi-naive frontier evaluation (unrolled at compile time -> pure scalar MIR!)
+	for strat := u32(0); strat <= maxStratum; strat++ {
+		hasRec := false
+		for ri := usize(0); ri < nRels; ri++ {
+			if rels[ri].stratum == strat && rels[ri].isRec {
+				hasRec = true
+			}
+			frontier[ri].count = 0
+		}
+		// Base (non-self-recursive) rules in this stratum seed both `tables` and `frontier`
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := l.st.ListPool[n.C+ci]
+			cl := l.st.Nodes[cn]
+			if cl.Kind != syntax.NKDLRule {
+				continue
+			}
+			hIdx := usize(l.ts.NodeSelIdx[cl.A] - 1)
+			if rels[hIdx].stratum != strat {
+				continue
+			}
+			usesRec := false
+			for bi := u32(0); bi < cl.C; bi++ {
+				sel := l.ts.NodeSelIdx[l.st.ListPool[cl.B+bi]]
+				if sel != 0 && (sel&0x80000000) == 0 && rels[usize(sel-1)].stratum == strat && rels[usize(sel-1)].isRec {
+					usesRec = true
+				}
+			}
+			if !usesRec {
+				l.dlEvalStaticRule(cl, rels[:nRels], tables[:nRels], &frontier[hIdx], floatTy)
+			}
+		}
+		for ri := usize(0); ri < nRels; ri++ {
+			if rels[ri].stratum == strat {
+				for k := usize(0); k < frontier[ri].count; k++ {
+					l.dlGroundAdd(&tables[ri], rels[ri].arity, frontier[ri].rows[k].keys[:], frontier[ri].rows[k].wLoc, floatTy)
+				}
+			}
+		}
+		if hasRec {
+			for step := u32(0); step < hops; step++ {
+				anyNew := false
+				for ri := usize(0); ri < nRels; ri++ {
+					nextFront[ri].count = 0
+				}
+				// Build source table view where recursive relations read from `frontier`, others from `tables`
+				var stepSrc [MaxMirDLRels]dlGroundRel
+				for ri := usize(0); ri < nRels; ri++ {
+					if rels[ri].stratum == strat && rels[ri].isRec {
+						stepSrc[ri] = frontier[ri]
+					} else {
+						stepSrc[ri] = tables[ri]
+					}
+				}
+				for ci := u32(0); ci < n.D; ci++ {
+					cn := l.st.ListPool[n.C+ci]
+					cl := l.st.Nodes[cn]
+					if cl.Kind != syntax.NKDLRule {
+						continue
+					}
+					hIdx := usize(l.ts.NodeSelIdx[cl.A] - 1)
+					if rels[hIdx].stratum != strat {
+						continue
+					}
+					usesRec := false
+					for bi := u32(0); bi < cl.C; bi++ {
+						sel := l.ts.NodeSelIdx[l.st.ListPool[cl.B+bi]]
+						if sel != 0 && (sel&0x80000000) == 0 && rels[usize(sel-1)].stratum == strat && rels[usize(sel-1)].isRec {
+							usesRec = true
+						}
+					}
+					if usesRec {
+						l.dlEvalStaticRule(cl, rels[:nRels], stepSrc[:nRels], &nextFront[hIdx], floatTy)
+					}
+				}
+				for ri := usize(0); ri < nRels; ri++ {
+					if rels[ri].stratum == strat {
+						frontier[ri] = nextFront[ri]
+						if nextFront[ri].count > 0 {
+							anyNew = true
+							for k := usize(0); k < nextFront[ri].count; k++ {
+								l.dlGroundAdd(&tables[ri], rels[ri].arity, nextFront[ri].rows[k].keys[:], nextFront[ri].rows[k].wLoc, floatTy)
+							}
+						}
+					}
+				}
+				if !anyNew {
+					break
+				}
+			}
+		}
+	}
+
+	// 3. Evaluate `query pred(k0, ...)`
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind != syntax.NKDLQuery {
+			continue
+		}
+		ridx := usize(l.ts.NodeSelIdx[cn] - 1)
+		var qKeys [MaxMirDLArity]u64
+		for ai := u32(0); ai < cl.C && usize(ai) < MaxMirDLArity; ai++ {
+			qKeys[ai], _ = l.dlTryConstIntKey(l.st.ListPool[cl.B+ai])
+		}
+		if idx, ok := dlGroundFind(&tables[ridx], rels[ridx].arity, qKeys[:]); ok {
+			return tables[ridx].rows[idx].wLoc
+		}
+		return l.adConstFloat(floatTy, adFloatZeroBits)
+	}
+	return l.adConstFloat(floatTy, adFloatZeroBits)
+}
+
+// ---------------------------------------------------------------------------
+// Regime B: Dynamic Relational Datalog (bool / f32 / f64 / Semiring, `<- for`, pure guards, `!neg`, `emit`)
+
+func (l *Lowerer) dlEmitLoadCol(rel mirDLRel, col u32, idxLoc u16) u16 {
+	elemTy := rel.colTypes[col]
+	esz, eal := l.ts.LayoutOf(elemTy)
+	stride := types.AlignUp64Safe(esz, eal)
+	ptrTy := l.ts.MakePtrType(elemTy)
+	addr := l.allocTemp(ptrTy)
+	l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: addr, A: rel.colArrLoc[col], B: idxLoc, TypeID: ptrTy, Imm: stride})
+	val := l.allocTemp(elemTy)
+	l.fn.Emit(Inst{Op: Opcode.Load, Dst: val, A: addr, TypeID: elemTy, Imm: 0})
+	return val
+}
+
+func (l *Lowerer) dlEmitStoreCol(rel mirDLRel, col u32, idxLoc u16, valLoc u16) {
+	elemTy := rel.colTypes[col]
+	esz, eal := l.ts.LayoutOf(elemTy)
+	stride := types.AlignUp64Safe(esz, eal)
+	ptrTy := l.ts.MakePtrType(elemTy)
+	addr := l.allocTemp(ptrTy)
+	l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: addr, A: rel.colArrLoc[col], B: idxLoc, TypeID: ptrTy, Imm: stride})
+	l.fn.Emit(Inst{Op: Opcode.Store, A: addr, B: valLoc, TypeID: elemTy, Imm: 0})
+}
+
+func (l *Lowerer) dlEmitLoadW(rel mirDLRel, weightTy u32, idxLoc u16) u16 {
+	esz, eal := l.ts.LayoutOf(weightTy)
+	stride := types.AlignUp64Safe(esz, eal)
+	ptrTy := l.ts.MakePtrType(weightTy)
+	addr := l.allocTemp(ptrTy)
+	l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: addr, A: rel.wArrLoc, B: idxLoc, TypeID: ptrTy, Imm: stride})
+	val := l.allocTemp(weightTy)
+	l.fn.Emit(Inst{Op: Opcode.Load, Dst: val, A: addr, TypeID: weightTy, Imm: 0})
+	return val
+}
+
+func (l *Lowerer) dlEmitStoreW(rel mirDLRel, weightTy u32, idxLoc u16, valLoc u16) {
+	esz, eal := l.ts.LayoutOf(weightTy)
+	stride := types.AlignUp64Safe(esz, eal)
+	ptrTy := l.ts.MakePtrType(weightTy)
+	addr := l.allocTemp(ptrTy)
+	l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: addr, A: rel.wArrLoc, B: idxLoc, TypeID: ptrTy, Imm: stride})
+	l.fn.Emit(Inst{Op: Opcode.Store, A: addr, B: valLoc, TypeID: weightTy, Imm: 0})
+}
+
+func (l *Lowerer) dlEmitWeightDefault(weightTy u32, isOne bool) u16 {
+	wu := l.ts.Under(weightTy)
+	if wu == types.TYBool {
+		return l.emitConstBool(isOne)
+	}
+	if wu == types.TYF32 || wu == types.TYF64 {
+		if isOne {
+			return l.adConstFloat(weightTy, adFloatOneBits)
+		}
+		return l.adConstFloat(weightTy, adFloatZeroBits)
+	}
+	// Semiring method call: `z.Zero()` or `z.One()`
+	zLoc := l.allocTemp(weightTy)
+	sz, _ := l.ts.LayoutOf(weightTy)
+	l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: zLoc, TypeID: weightTy, Imm: sz})
+	var mStr u32 = 0
+	if isOne {
+		mStr = l.ps.InternStr("One")
+	} else {
+		mStr = l.ps.InternStr("Zero")
+	}
+	if mSym, ok := l.ts.FindUserMethodForType(weightTy, mStr); ok {
+		var args [1]u16
+		args[0] = zLoc
+		as, ac := l.fn.PushArgs(args[:])
+		dst := l.allocTemp(weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: dst, A: as, B: ac, TypeID: weightTy, Aux: mSym})
+		return dst
+	}
+	return zLoc
+}
+
+func (l *Lowerer) dlEmitWeightAdd(weightTy u32, a u16, b u16) u16 {
+	wu := l.ts.Under(weightTy)
+	if wu == types.TYF32 || wu == types.TYF64 {
+		dst := l.allocTemp(weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: dst, A: a, B: b, TypeID: weightTy})
+		return dst
+	}
+	mStr := l.ps.InternStr("Add")
+	if mSym, ok := l.ts.FindUserMethodForType(weightTy, mStr); ok {
+		var args [2]u16
+		args[0] = a
+		args[1] = b
+		as, ac := l.fn.PushArgs(args[:])
+		dst := l.allocTemp(weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: dst, A: as, B: ac, TypeID: weightTy, Aux: mSym})
+		return dst
+	}
+	return a
+}
+
+func (l *Lowerer) dlEmitWeightMul(weightTy u32, a u16, b u16) u16 {
+	wu := l.ts.Under(weightTy)
+	if wu == types.TYF32 || wu == types.TYF64 {
+		dst := l.allocTemp(weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: dst, A: a, B: b, TypeID: weightTy})
+		return dst
+	}
+	mStr := l.ps.InternStr("Mul")
+	if mSym, ok := l.ts.FindUserMethodForType(weightTy, mStr); ok {
+		var args [2]u16
+		args[0] = a
+		args[1] = b
+		as, ac := l.fn.PushArgs(args[:])
+		dst := l.allocTemp(weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: dst, A: as, B: ac, TypeID: weightTy, Aux: mSym})
+		return dst
+	}
+	return a
+}
+
+type mirDLConst struct {
+	zeroU  u16
+	oneU   u16
+	capU   u16
+	tBool  u16
+	fBool  u16
+}
+
+// dlEmitInsert deduplicates and inserts `(vals[0..arity-1], wVal)` into `rel`.
+// Sets `changedLoc = true` if a new tuple is inserted (or weight updated).
+func (l *Lowerer) dlEmitInsert(
+	rel mirDLRel,
+	vals []u16,
+	wVal u16,
+	weightTy u32,
+	dc mirDLConst,
+	changedLoc u16,
+) {
+	isBool := l.ts.Under(weightTy) == types.TYBool
+	found := l.allocTemp(types.TYBool)
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: found, A: dc.fBool, TypeID: types.TYBool})
+	idx := l.allocTemp(types.TYUsize)
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+	cond := l.allocTemp(types.TYBool)
+	allEq := l.allocTemp(types.TYBool)
+	eq := l.allocTemp(types.TYBool)
+
+	l.fn.Emit(Inst{Op: Opcode.Loop})
+	l.loopDepth++
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: rel.lenLoc, TypeID: types.TYBool})
+	l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+	l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+	l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: allEq, A: dc.tBool, TypeID: types.TYBool})
+	for c := u32(0); c < rel.arity && usize(c) < len(vals); c++ {
+		rv := l.dlEmitLoadCol(rel, c, idx)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: eq, A: rv, B: vals[c], TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: allEq, A: allEq, B: eq, TypeID: types.TYBool})
+	}
+	l.fn.Emit(Inst{Op: Opcode.If, A: allEq})
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: found, A: dc.tBool, TypeID: types.TYBool})
+	if !isBool {
+		oldW := l.dlEmitLoadW(rel, weightTy, idx)
+		newW := l.dlEmitWeightAdd(weightTy, oldW, wVal)
+		l.dlEmitStoreW(rel, weightTy, idx, newW)
+	}
+	l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+	l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+	l.fn.Emit(Inst{Op: Opcode.LoopCont})
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+	l.loopDepth--
+	l.fn.Emit(Inst{Op: Opcode.EndLoop})
+
+	l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: cond, A: found, TypeID: types.TYBool})
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Lt), Dst: eq, A: rel.lenLoc, B: dc.capU, TypeID: types.TYBool})
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: cond, A: cond, B: eq, TypeID: types.TYBool})
+
+	l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+	for c := u32(0); c < rel.arity && usize(c) < len(vals); c++ {
+		l.dlEmitStoreCol(rel, c, rel.lenLoc, vals[c])
+	}
+	if !isBool {
+		l.dlEmitStoreW(rel, weightTy, rel.lenLoc, wVal)
+	}
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: rel.lenLoc, A: rel.lenLoc, B: dc.oneU, TypeID: types.TYUsize})
+	if changedLoc != 0 {
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: changedLoc, A: dc.tBool, TypeID: types.TYBool})
+	}
+	l.fn.Emit(Inst{Op: Opcode.EndIf})
+}
+
+// dlEmitRuleNested emits nested join loops for positive body atoms `posIdx..nPos-1`,
+// then evaluates all FinCore `pure` guards and negated atoms, then inserts into head!
+func (l *Lowerer) dlEmitRuleNested(
+	cl syntax.Node,
+	rels []mirDLRel,
+	posItems []u32,
+	posIdx usize,
+	boundSyms []u32,
+	nBound usize,
+	accWeight u16,
+	weightTy u32,
+	dc mirDLConst,
+	changedLoc u16,
+) decreases(MaxMirDLPosBody + 2 - posIdx) {
+	if posIdx >= len(posItems) {
+		// Innermost level: evaluate all FinCore pure guards & negated atoms!
+		nIfs := u32(0)
+		for bi := u32(0); bi < cl.C; bi++ {
+			item := l.st.ListPool[cl.B+bi]
+			sel := l.ts.NodeSelIdx[item]
+			if sel == 0 {
+				// Pure FinCore guard expression (`amt > MinAmount`, `isHighRisk(acc)`)
+				gLoc := l.lowerExpr(item)
+				l.fn.Emit(Inst{Op: Opcode.If, A: gLoc})
+				nIfs++
+			} else if (sel & 0x80000000) != 0 {
+				// Stratified negation `!pred(args...)`
+				ridx := usize((sel & 0x7FFFFFFF) - 1)
+				rel := rels[ridx]
+				callN := l.st.Nodes[item].A
+				call := l.st.Nodes[callN]
+				var nArgs [MaxMirDLArity]u16
+				for ai := u32(0); ai < call.C && usize(ai) < MaxMirDLArity; ai++ {
+					nArgs[ai] = l.lowerExprForType(l.st.ListPool[call.B+ai], rel.colTypes[ai])
+				}
+				hit := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: hit, A: dc.fBool, TypeID: types.TYBool})
+				idx := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+				cond := l.allocTemp(types.TYBool)
+				allEq := l.allocTemp(types.TYBool)
+				eq := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Loop})
+				l.loopDepth++
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: rel.lenLoc, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: allEq, A: dc.tBool, TypeID: types.TYBool})
+				for c := u32(0); c < rel.arity && usize(c) < MaxMirDLArity; c++ {
+					rv := l.dlEmitLoadCol(rel, c, idx)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: eq, A: rv, B: nArgs[c], TypeID: types.TYBool})
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: allEq, A: allEq, B: eq, TypeID: types.TYBool})
+				}
+				l.fn.Emit(Inst{Op: Opcode.If, A: allEq})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: hit, A: dc.tBool, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				l.fn.Emit(Inst{Op: Opcode.LoopCont})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+				l.loopDepth--
+				l.fn.Emit(Inst{Op: Opcode.EndLoop})
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: cond, A: hit, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				nIfs++
+			}
+		}
+
+		// Lower head arguments and insert into head relation!
+		hn := l.st.Nodes[cl.A]
+		hIdx := usize(l.ts.NodeSelIdx[cl.A] - 1)
+		hRel := rels[hIdx]
+		var hVals [MaxMirDLArity]u16
+		for ai := u32(0); ai < hn.C && usize(ai) < MaxMirDLArity; ai++ {
+			hVals[ai] = l.lowerExprForType(l.st.ListPool[hn.B+ai], hRel.colTypes[ai])
+		}
+		l.dlEmitInsert(hRel, hVals[:usize(hRel.arity)], accWeight, weightTy, dc, changedLoc)
+
+		for k := u32(0); k < nIfs; k++ {
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		}
+		return
+	}
+
+	item := posItems[posIdx]
+	ridx := usize((l.ts.NodeSelIdx[item] & 0x7FFFFFFF) - 1)
+	rel := rels[ridx]
+	call := l.st.Nodes[item]
+
+	idx := l.allocTemp(types.TYUsize)
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+	cond := l.allocTemp(types.TYBool)
+	l.fn.Emit(Inst{Op: Opcode.Loop})
+	l.loopDepth++
+
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: rel.lenLoc, TypeID: types.TYBool})
+	l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+	l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+	l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+	var nextBound [32]u32
+	for bi := usize(0); bi < nBound && bi < 32; bi++ {
+		nextBound[bi] = boundSyms[bi]
+	}
+	nextN := nBound
+	matchIfs := u32(0)
+
+	for ai := u32(0); ai < call.C && usize(ai) < MaxMirDLArity; ai++ {
+		ae := l.st.ListPool[call.B+ai]
+		rowVal := l.dlEmitLoadCol(rel, ai, idx)
+		if l.st.Nodes[ae].Kind == syntax.NKIdent && l.st.Nodes[ae].A == l.st.KwBlank {
+			continue
+		}
+		if l.st.Nodes[ae].Kind == syntax.NKIdent && l.ts.NodeSym[ae] != 0 {
+			sym := l.ts.NodeSym[ae]
+			already := false
+			for bi := usize(0); bi < nextN; bi++ {
+				if nextBound[bi] == sym {
+					already = true
+					break
+				}
+			}
+			if already {
+				if prevLoc, ok := l.lookupLocal(sym); ok {
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: cond, A: rowVal, B: prevLoc, TypeID: types.TYBool})
+					l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+					matchIfs++
+				}
+			} else {
+				l.bindLocal(sym, rowVal)
+				if nextN < 32 {
+					nextBound[nextN] = sym
+					nextN++
+				}
+			}
+		} else {
+			wantVal := l.lowerExprForType(ae, rel.colTypes[ai])
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: cond, A: rowVal, B: wantVal, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+			matchIfs++
+		}
+	}
+
+	nextW := accWeight
+	if l.ts.Under(weightTy) != types.TYBool {
+		rw := l.dlEmitLoadW(rel, weightTy, idx)
+		if posIdx == 0 {
+			nextW = rw
+		} else {
+			nextW = l.dlEmitWeightMul(weightTy, accWeight, rw)
+		}
+	}
+
+	l.dlEmitRuleNested(cl, rels, posItems, posIdx+1, nextBound[:nextN], nextN, nextW, weightTy, dc, changedLoc)
+
+	for m := u32(0); m < matchIfs; m++ {
+		l.fn.Emit(Inst{Op: Opcode.EndIf})
+	}
+	l.fn.Emit(Inst{Op: Opcode.LoopCont})
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+	l.loopDepth--
+	l.fn.Emit(Inst{Op: Opcode.EndLoop})
+}
+
+// lowerDatalog is the unified MIR entry point for both `NKDatalogStmt` and `NKDatalogExpr`.
+func (l *Lowerer) lowerDatalog(nid u32, isExpr bool) u16 decreases(MaxLowerDepth - l.depth) {
+	n := l.st.Nodes[nid]
+	weightTy := types.TYBool
+	if n.A != 0 && l.ts.NodeType[n.A] != 0 {
+		weightTy = l.subst(l.ts.NodeType[n.A])
+	}
+	packed := l.ts.NodeSelIdx[nid]
+	hops := packed & 0xFFFF
+	capVal := packed >> 16
+	if hops == 0 {
+		hops = 8
+	}
+	if capVal == 0 {
+		capVal = 64
+	}
+
+	var rels [MaxMirDLRels]mirDLRel
+	nRels, maxStratum := l.dlCollectMeta(nid, rels[:])
+
+	// Fast path: Regime A (static-key differentiable weighted Datalog -> flat scalar MIR for `grad`!)
+	if isExpr && l.dlCanUseStaticDiff(nid, weightTy) {
+		return l.lowerDatalogStaticDiff(nid, rels[:nRels], nRels, maxStratum, weightTy, hops)
+	}
+
+	// Regime B: Dynamic Relational Datalog (stack-allocated tables + stratified fixpoint)
+	dc := mirDLConst{
+			zeroU: l.emitConstInt(types.TYUsize, 0),
+			oneU:  l.emitConstInt(types.TYUsize, 1),
+			capU:  l.emitConstInt(types.TYUsize, u64(capVal)),
+			tBool: l.emitConstBool(true),
+			fBool: l.emitConstBool(false),
+	}
+	isBool := l.ts.Under(weightTy) == types.TYBool
+	for ri := usize(0); ri < nRels; ri++ {
+		for c := u32(0); c < rels[ri].arity && usize(c) < MaxMirDLArity; c++ {
+			arrTy := l.ts.MakeArrayType(rels[ri].colTypes[c], u64(capVal))
+			arrLoc := l.allocTemp(arrTy)
+			ptrTy := l.ts.MakePtrType(rels[ri].colTypes[c])
+			basePtr := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: basePtr, A: arrLoc, TypeID: ptrTy, Imm: 0})
+			rels[ri].colArrTy[c] = arrTy
+			rels[ri].colArrLoc[c] = basePtr
+		}
+		if !isBool {
+			wArrTy := l.ts.MakeArrayType(weightTy, u64(capVal))
+			wArrLoc := l.allocTemp(wArrTy)
+			wPtrTy := l.ts.MakePtrType(weightTy)
+			wBasePtr := l.allocTemp(wPtrTy)
+			l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: wBasePtr, A: wArrLoc, TypeID: wPtrTy, Imm: 0})
+			rels[ri].wArrTy = wArrTy
+			rels[ri].wArrLoc = wBasePtr
+		}
+		ll := l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ll, A: dc.zeroU, TypeID: types.TYUsize})
+		rels[ri].lenLoc = ll
+	}
+
+	// 1. Ingest all ground & bulk (`<- for`) facts
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind != syntax.NKDLFact {
+			continue
+		}
+		ridx := usize(l.ts.NodeSelIdx[cn] - 1)
+		rel := rels[ridx]
+		if (cl.Flags & 2) != 0 && cl.E != 0 {
+			// Direct slice/array source: `sanctioned(x) <- sanctioned` or `transfer(f, t, a) <- transfers`
+			sr := cl.E
+			sty := l.typeOf(sr)
+			su := l.ts.Under(sty)
+			sk := l.ts.Types[su].Kind
+			var baseLoc u16 = 0
+			var lenLoc u16 = 0
+			elemTy := l.ts.Types[su].A
+			var idxSubOp u8 = IdxSlice
+			if sk == types.TKindArray {
+				idxSubOp = IdxArray
+				baseLoc, _ = l.lowerLValueAddr(sr)
+				lenLoc = l.emitConstInt(types.TYUsize, l.ts.Types[su].LenVal)
+			} else {
+				baseLoc = l.lowerExpr(sr)
+				lenLoc = l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: lenLoc, A: baseLoc, TypeID: types.TYUsize})
+			}
+			esz, eal := l.ts.LayoutOf(elemTy)
+			stride := types.AlignUp64Safe(esz, eal)
+			ptrTy := l.ts.MakePtrType(elemTy)
+
+			idx := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+			cond := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Loop})
+			l.loopDepth++
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: lenLoc, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+			eAddr := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: idxSubOp | IdxFlagBoundsProven, Dst: eAddr, A: baseLoc, B: idx, TypeID: ptrTy, Imm: stride})
+
+			var vals [MaxMirDLArity]u16
+			if rel.arity == 1 {
+				v := l.allocTemp(elemTy)
+				l.fn.Emit(Inst{Op: Opcode.Load, Dst: v, A: eAddr, TypeID: elemTy, Imm: 0})
+				vals[0] = v
+			} else {
+				eu := l.ts.Under(elemTy)
+				for ai := u32(0); ai < rel.arity && usize(ai) < MaxMirDLArity; ai++ {
+					foff := l.ts.StructFieldOffset(eu, ai)
+					fty := rel.colTypes[ai]
+					fPtrTy := l.ts.MakePtrType(fty)
+					fAddr := l.allocTemp(fPtrTy)
+					l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: fAddr, A: eAddr, TypeID: fPtrTy, Imm: foff})
+					fv := l.allocTemp(fty)
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: fv, A: fAddr, TypeID: fty, Imm: 0})
+					vals[ai] = fv
+				}
+			}
+			var wLoc u16 = 0
+			if !isBool {
+				if cl.D != 0 {
+					wLoc = l.lowerExprForType(cl.D, weightTy)
+				} else {
+					wLoc = l.dlEmitWeightDefault(weightTy, true)
+				}
+			}
+			l.dlEmitInsert(rel, vals[:usize(rel.arity)], wLoc, weightTy, dc, 0)
+
+			l.fn.Emit(Inst{Op: Opcode.LoopCont})
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+			l.loopDepth--
+			l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		} else if (cl.Flags & 1) != 0 && cl.E != 0 {
+			bn := l.st.Nodes[cl.E]
+			sr := bn.C
+			sty := l.typeOf(sr)
+			su := l.ts.Under(sty)
+			sk := l.ts.Types[su].Kind
+			var baseLoc u16 = 0
+			var lenLoc u16 = 0
+			var elemTy u32 = l.ts.Types[su].A
+			var idxSubOp u8 = IdxSlice
+			if sk == types.TKindArray {
+				idxSubOp = IdxArray
+				baseLoc, _ = l.lowerLValueAddr(sr)
+				lenLoc = l.emitConstInt(types.TYUsize, l.ts.Types[su].LenVal)
+			} else {
+				baseLoc = l.lowerExpr(sr)
+				lenLoc = l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: lenLoc, A: baseLoc, TypeID: types.TYUsize})
+			}
+			esz, eal := l.ts.LayoutOf(elemTy)
+			stride := types.AlignUp64Safe(esz, eal)
+			ptrTy := l.ts.MakePtrType(elemTy)
+			vSym := l.ts.NodeSym[bn.A]
+			vLoc := l.allocTemp(elemTy)
+			l.bindLocal(vSym, vLoc)
+
+			idx := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+			cond := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Loop})
+			l.loopDepth++
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: lenLoc, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+			eAddr := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: idxSubOp | IdxFlagBoundsProven, Dst: eAddr, A: baseLoc, B: idx, TypeID: ptrTy, Imm: stride})
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: vLoc, A: eAddr, TypeID: elemTy, Imm: 0})
+
+			var vals [MaxMirDLArity]u16
+			for ai := u32(0); ai < cl.C && usize(ai) < MaxMirDLArity; ai++ {
+				vals[ai] = l.lowerExprForType(l.st.ListPool[cl.B+ai], rel.colTypes[ai])
+			}
+			var wLoc u16 = 0
+			if !isBool {
+				if cl.D != 0 {
+					wLoc = l.lowerExprForType(cl.D, weightTy)
+				} else {
+					wLoc = l.dlEmitWeightDefault(weightTy, true)
+				}
+			}
+			l.dlEmitInsert(rel, vals[:usize(rel.arity)], wLoc, weightTy, dc, 0)
+
+			l.fn.Emit(Inst{Op: Opcode.LoopCont})
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+			l.loopDepth--
+			l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		} else {
+			var vals [MaxMirDLArity]u16
+			for ai := u32(0); ai < cl.C && usize(ai) < MaxMirDLArity; ai++ {
+				vals[ai] = l.lowerExprForType(l.st.ListPool[cl.B+ai], rel.colTypes[ai])
+			}
+			var wLoc u16 = 0
+			if !isBool {
+				if cl.D != 0 {
+					wLoc = l.lowerExprForType(cl.D, weightTy)
+				} else {
+					wLoc = l.dlEmitWeightDefault(weightTy, true)
+				}
+			}
+			l.dlEmitInsert(rel, vals[:usize(rel.arity)], wLoc, weightTy, dc, 0)
+		}
+	}
+
+	// 2. Stratified fixpoint evaluation (`stratum 0 .. maxStratum`)
+	for strat := u32(0); strat <= maxStratum; strat++ {
+		hasRec := false
+		for ri := usize(0); ri < nRels; ri++ {
+			if rels[ri].stratum == strat && rels[ri].isRec {
+				hasRec = true
+			}
+		}
+		var changedLoc u16 = 0
+		var hopIdx u16 = 0
+		var hopCond u16 = 0
+		if hasRec {
+			changedLoc = l.allocTemp(types.TYBool)
+			hopIdx = l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: hopIdx, A: dc.zeroU, TypeID: types.TYUsize})
+			hopMax := l.emitConstInt(types.TYUsize, u64(hops))
+			hopCond = l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Loop})
+			l.loopDepth++
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: hopCond, A: hopIdx, B: hopMax, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: hopCond})
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: changedLoc, A: dc.fBool, TypeID: types.TYBool})
+		}
+
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := l.st.ListPool[n.C+ci]
+			cl := l.st.Nodes[cn]
+			if cl.Kind != syntax.NKDLRule {
+				continue
+			}
+			hIdx := usize(l.ts.NodeSelIdx[cl.A] - 1)
+			if rels[hIdx].stratum != strat {
+				continue
+			}
+			var posItems [MaxMirDLPosBody]u32
+			nPos := usize(0)
+			for bi := u32(0); bi < cl.C && nPos < MaxMirDLPosBody; bi++ {
+				item := l.st.ListPool[cl.B+bi]
+				sel := l.ts.NodeSelIdx[item]
+				if sel != 0 && (sel&0x80000000) == 0 {
+					posItems[nPos] = item
+					nPos++
+				}
+			}
+			if nPos == 0 {
+				continue
+			}
+			var emptyBound [0]u32
+			l.dlEmitRuleNested(cl, rels[:nRels], posItems[:nPos], 0, emptyBound[:], 0, 0, weightTy, dc, changedLoc)
+		}
+
+		if hasRec {
+			if isBool {
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: hopCond, A: changedLoc, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: hopCond})
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+			}
+			l.fn.Emit(Inst{Op: Opcode.LoopCont})
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: hopIdx, A: hopIdx, B: dc.oneU, TypeID: types.TYUsize})
+			l.loopDepth--
+			l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		}
+	}
+
+	// 3. Execute all `emit` clauses (zero-GC sink `-> outSlice | EffectOp` OR custom block!)
+	hasEmitSink := false
+	var emitCountLoc u16 = 0
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind != syntax.NKDLEmit {
+			continue
+		}
+		ridx := usize(l.ts.NodeSelIdx[cn] - 1)
+		rel := rels[ridx]
+
+		if (cl.Flags & 1) != 0 {
+			// Sink mode: `emit rel -> outSlice` OR `emit rel -> EffectOp`
+			if !hasEmitSink {
+				hasEmitSink = true
+				emitCountLoc = l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: emitCountLoc, A: dc.zeroU, TypeID: types.TYUsize})
+			}
+			cid := l.ts.NodeCall[cn]
+			if cid != 0 && cid < l.ts.CallCount && l.ts.Calls[cid].Kind == types.CKEffectOp {
+				// Tier-1 zero-cost MIR effect sink (`emit alert -> OnAlert`)
+				ci := l.ts.Calls[cid]
+				sigTy := l.subst(ci.SigType)
+				sig := l.ts.Types[sigTy]
+				idx := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+				cond := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Loop})
+				l.loopDepth++
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: rel.lenLoc, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+				var vals [MaxMirDLArity]u16
+				for ai := u32(0); ai < rel.arity && usize(ai) < MaxMirDLArity; ai++ {
+					vals[ai] = l.dlEmitLoadCol(rel, ai, idx)
+				}
+				if sigTy != 0 && sig.Kind == types.TKindSig && sig.B == 1 && rel.arity > 1 {
+					pty := l.subst(l.ts.TypeList[sig.A])
+					pu := l.ts.Under(pty)
+					sLoc := l.allocTemp(pty)
+					sPtrTy := l.ts.MakePtrType(pty)
+					sPtr := l.allocTemp(sPtrTy)
+					l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: sPtr, A: sLoc, TypeID: sPtrTy, Imm: 0})
+					for ai := u32(0); ai < rel.arity && usize(ai) < MaxMirDLArity; ai++ {
+						foff := l.ts.StructFieldOffset(pu, ai)
+						fty := rel.colTypes[ai]
+						fPtrTy := l.ts.MakePtrType(fty)
+						fAddr := l.allocTemp(fPtrTy)
+						l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: fAddr, A: sPtr, TypeID: fPtrTy, Imm: foff})
+						l.fn.Emit(Inst{Op: Opcode.Store, A: fAddr, B: vals[ai], TypeID: fty, Imm: 0})
+					}
+					var sArgs [1]u16
+					sArgs[0] = sLoc
+					_ = l.lowerEffectOpInlineArgs(cn, ci, sArgs[:], 0)
+				} else {
+					_ = l.lowerEffectOpInlineArgs(cn, ci, vals[:usize(rel.arity)], 0)
+				}
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: emitCountLoc, A: emitCountLoc, B: dc.oneU, TypeID: types.TYUsize})
+				l.fn.Emit(Inst{Op: Opcode.LoopCont})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+				l.loopDepth--
+				l.fn.Emit(Inst{Op: Opcode.EndLoop})
+				continue
+			}
+
+			// Writable slice sink: `emit rel -> out` (1-column `[]T` or multi-column `[]StructT`)
+			outLoc := l.lowerExpr(cl.D)
+			outLen := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: outLen, A: outLoc, TypeID: types.TYUsize})
+			outTy := l.typeOf(cl.D)
+			elemTy := l.ts.Types[l.ts.Under(outTy)].A
+			esz, eal := l.ts.LayoutOf(elemTy)
+			stride := types.AlignUp64Safe(esz, eal)
+			elemPtrTy := l.ts.MakePtrType(elemTy)
+
+			limLoc := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: limLoc, A: rel.lenLoc, TypeID: types.TYUsize})
+			gtCond := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Gt), Dst: gtCond, A: limLoc, B: outLen, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: gtCond})
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: limLoc, A: outLen, TypeID: types.TYUsize})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+			idx := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+			cond := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Loop})
+			l.loopDepth++
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: limLoc, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+			dstAddr := l.allocTemp(elemPtrTy)
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: dstAddr, A: outLoc, B: idx, TypeID: elemPtrTy, Imm: stride})
+			if rel.arity == 1 {
+				v := l.dlEmitLoadCol(rel, 0, idx)
+				l.fn.Emit(Inst{Op: Opcode.Store, A: dstAddr, B: v, TypeID: elemTy, Imm: 0})
+			} else {
+				eu := l.ts.Under(elemTy)
+				for ai := u32(0); ai < rel.arity && usize(ai) < MaxMirDLArity; ai++ {
+					v := l.dlEmitLoadCol(rel, ai, idx)
+					foff := l.ts.StructFieldOffset(eu, ai)
+					fty := rel.colTypes[ai]
+					fPtrTy := l.ts.MakePtrType(fty)
+					fAddr := l.allocTemp(fPtrTy)
+					l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: fAddr, A: dstAddr, TypeID: fPtrTy, Imm: foff})
+					l.fn.Emit(Inst{Op: Opcode.Store, A: fAddr, B: v, TypeID: fty, Imm: 0})
+				}
+			}
+			l.fn.Emit(Inst{Op: Opcode.LoopCont})
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+			l.loopDepth--
+			l.fn.Emit(Inst{Op: Opcode.EndLoop})
+
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: emitCountLoc, A: emitCountLoc, B: limLoc, TypeID: types.TYUsize})
+			continue
+		}
+
+		idx := l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+		cond := l.allocTemp(types.TYBool)
+
+		l.fn.Emit(Inst{Op: Opcode.Loop})
+		l.loopDepth++
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: rel.lenLoc, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+		l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+		l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+		for ai := u32(0); ai < cl.C && usize(ai) < MaxMirDLArity; ai++ {
+			vn := l.st.ListPool[cl.B+ai]
+			vsym := l.ts.NodeSym[vn]
+			val := l.dlEmitLoadCol(rel, ai, idx)
+			l.bindLocal(vsym, val)
+		}
+		if cl.E != 0 {
+			wsym := l.ts.NodeSym[cl.E]
+			var wv u16 = 0
+			if isBool {
+				wv = dc.tBool
+			} else {
+				wv = l.dlEmitLoadW(rel, weightTy, idx)
+			}
+			l.bindLocal(wsym, wv)
+		}
+		l.lowerStmt(cl.D)
+
+		l.fn.Emit(Inst{Op: Opcode.LoopCont})
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+		l.loopDepth--
+		l.fn.Emit(Inst{Op: Opcode.EndLoop})
+	}
+
+	// 4. Evaluate `query pred(k0, ...)` or return `emit ... -> sink` count if expression mode
+	if isExpr {
+		hasQuery := false
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := l.st.ListPool[n.C+ci]
+			if l.st.Nodes[cn].Kind == syntax.NKDLQuery {
+				hasQuery = true
+				break
+			}
+		}
+		if !hasQuery && hasEmitSink {
+			return emitCountLoc
+		}
+		resLoc := l.dlEmitWeightDefault(weightTy, false)
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := l.st.ListPool[n.C+ci]
+			cl := l.st.Nodes[cn]
+			if cl.Kind != syntax.NKDLQuery {
+				continue
+			}
+			ridx := usize(l.ts.NodeSelIdx[cn] - 1)
+			rel := rels[ridx]
+			var qArgs [MaxMirDLArity]u16
+			for ai := u32(0); ai < cl.C && usize(ai) < MaxMirDLArity; ai++ {
+				qArgs[ai] = l.lowerExprForType(l.st.ListPool[cl.B+ai], rel.colTypes[ai])
+			}
+			idx := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+			cond := l.allocTemp(types.TYBool)
+			allEq := l.allocTemp(types.TYBool)
+			eq := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Loop})
+			l.loopDepth++
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: rel.lenLoc, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: allEq, A: dc.tBool, TypeID: types.TYBool})
+			for c := u32(0); c < rel.arity && usize(c) < MaxMirDLArity; c++ {
+				rv := l.dlEmitLoadCol(rel, c, idx)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: eq, A: rv, B: qArgs[c], TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: allEq, A: allEq, B: eq, TypeID: types.TYBool})
+			}
+			l.fn.Emit(Inst{Op: Opcode.If, A: allEq})
+			if isBool {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: resLoc, A: dc.tBool, TypeID: types.TYBool})
+			} else {
+				wv := l.dlEmitLoadW(rel, weightTy, idx)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: resLoc, A: wv, TypeID: weightTy})
+			}
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+			l.fn.Emit(Inst{Op: Opcode.LoopCont})
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+			l.loopDepth--
+			l.fn.Emit(Inst{Op: Opcode.EndLoop})
+			break
+		}
+		return resLoc
+	}
+	return 0
+}

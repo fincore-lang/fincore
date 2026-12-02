@@ -379,7 +379,32 @@
 
 ---
 
-## Резюме на матрицата (43 предложения)
+## Категория L — Първокласен Унифициран `datalog` Блок (Flix-стил + Reverse-Mode Диференцируем Datalog) & Екосистемна Миграция
+
+### L1. Първокласен `datalog` блок в езика (AST, Sema, Стратификация, Unified MIR & `grad` през Datalog)
+- **Статус:** `[x] завършено` (`compiler/syntax/{ast,lexer,parser}.fc`, `compiler/sema/{datalog,check}.fc`, `compiler/analysis/graph.fc`, `compiler/mir/{datalog,lower,hash,mir_test}.fc`, `std/datalog/compile_test.fc`) | **Сложност:** `L`
+- **Реализация:**
+  - **Синтаксис (контекстуална ключова дума `datalog`, 0 счупвания):**
+    - `datalog { ... }` (булев по подразбиране), `datalog[256]` (капацитет shorthand с `bool` тегло), `datalog[W]`, `datalog[W, hops]`, `datalog[W, hops, cap]` с поддръжка за `bool`, `f32`, `f64` и произволен `algebra.Semiring` тип.
+    - Факти (`pred(a, b) [= w].`), поточно захранване от FinCore слайсове/масиви (`sanctioned(x) <- sanctioned`, `transfer(f, t, a) <- transfers`, `transfer(f, t, a) <- for e in transfers { (e.From, e.To, e.Amt) }`), Horn правила с реални FinCore `const` стойности, `pure` функции-гардове и стратифицирана негация (`alert(acc) :- tainted(acc), !whitelisted(acc), isHighRisk(acc).`), `query pred(k)`, zero-GC sink **`emit alert -> out`** (1-колонни `[]T` и многоколонни `[]StructT`, връща `usize` брой записани елементи), zero-cost Tier-1 ефектен sink **`emit alert -> OnAlert`**, както и блоковата форма `emit pred(v0, ...) [= w] { body }`.
+  - **Sema, Стратификация и Tooling:**
+    - `compiler/sema/datalog.fc`: пълно извеждане и проверка на арности и типове на колони, range-restriction, `pure`-only гардове (`E5001`), защита срещу запис в `const []T` (`E2014`), и **Bellman-Ford стратификация на негацията** (self и mutual цикли) с точна диагностика `^~~~` директно върху проблемния `!neg(...)` атом.
+    - `compiler/analysis/graph.fc` + `compiler/mir/hash.fc`: `finc query callers/callees/affected-tests` и content-addressed MIR SHA-256 хеширането виждат всички FinCore функции и константи, викани вътре в `datalog` правилата!
+  - **Двурежимен `package mir pure` lowering (`compiler/mir/datalog.fc`):**
+    - **Режим A (Static-Key Диференцируем / Semiring Datalog):** полу-наивно разгъване на фиксирания Herbrand фронт в плосък скаларен `f64`/`f32` MIR (0 цикли, 0 heap), така че **reverse-mode `grad(fn, w0, w1)` диференцира директно през `datalog[f64, 4]` логически правила в един обратен пас!** (`TestFirstClassDatalogPureGuardsAndNeuroSymbolicTraining`: невро-символично обучение с `ad.NewAdam2` до `< 1e-8`).
+    - **Режим B (Dynamic Relational Datalog):** стеково алокирани фиксирани таблици (`AddrLocal` + `IndexAddr`), споделени константни локали (`WCSE < 32 KiB`), `<- slice` / `<- for` ингестия, стратифицирани fixpoint цикли, equi-join, произволни `pure` FinCore гардове, `!neg`, `query`, `emit -> out` (bounds-checked `usize`), `emit -> EffectOp` (Tier-1 MIR effect inlining) и `emit { ... }` — **0 промени по бекендите**, верифицирано крос-таргетно на x86-64, Wasm32 (Node.js), RP2040 Thumb-16 и `mir.EvalVM` (`TestL1FirstClassDatalogCrossTargetMIR`).
+  - Допълнителни подобрения: `SymConst` lowering в `compiler/mir/lower.fc` за типизирани пакетни константи + AVR MIR code-size оптимизации в `compiler/codegen/avr_mir.fc` (спестени 162 B Flash, `tetris/avr_bot` 28642/28672 B).
+
+### L2. Екосистемна миграция (`streams`, `tetris`, `protobuf`)
+- **Статус:** `[x] завършено` (`streams/topology/{fraud,fraud_test}.fc`, `tetris/shaders.fc`, `protobuf/schema.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - **`streams`:** `EvaluateHighValueAlerts` използва първокласния `datalog` блок с реална `pure` FinCore функция `isSuspiciousAccount`, `const HighValueMinAmount`, `!whitelisted(acc)` и zero-GC `emit`; `FraudRiskScore` + `CalibrateFraudWeights` обучават теглата на multi-hop fraud риск модел чрез `grad` през `datalog[f64, 4]` + `ad.NewAdam2` за `189 µs`.
+  - **`tetris`:** `tetris/shaders.fc` (Mode 1 3D фасетирани плочки) замества ръчното осветление с гладък rounded-box SDF (`tileBevelSDF`) + **точни аналитични GPU повърхностни нормали чрез reverse-mode MIR `grad`** (`tileBevelNormalX`/`tileBevelNormalY`), компилиращ се към WGSL, SPIR-V, Web и Win64 (докато `tetris/game` запазва компактния цикъл заради 28 KiB Flash бюджета на `avr_bot`).
+  - **`protobuf`:** `schema.fc` (`Message` и `Extension`) вече извиква `compileError(...)` при липсващо съобщение или extension в `.proto` схемата вместо тихо да връща празна структура.
+
+---
+
+## Резюме на матрицата (50 предложения)
 
 | Кат. | Брой | Фокус | Ключови "game changers" |
 | :--- | :---: | :--- | :--- |
@@ -391,9 +416,10 @@
 | **F** | 4 | AI агенти & IDE | **F1**: `finc doc --json`, **F3**: LSP quick-fixes, **F4**: `finc explain` |
 | **G** | 4 | Паралелен компилатор | **G1+G2**: паралелен MIR + премахване на `Globals` в `sema`/`codegen` |
 | **H** | 4 | Единен MIR | **H1+H2**: 100% покритие + copy-prop/inline + bounds-check elision навсякъде |
-| **I** | 4 | Стандартна библиотека | **I1**: 44/44 тестове, **I2**: `RingBuf`/`BitSet`/`StrBuf`, **I3**: `const []byte` одит |
+| **I** | 4 | Стандартна библиотека | **I1**: 46/46 тестове, **I2**: `RingBuf`/`BitSet`/`StrBuf`, **I3**: `const []byte` одит |
 | **J** | 3 | Content-Addressed & Effects | **J1**: MIR SHA-256 + `test --cached`, **J2**: `finc query`/`diff`, **J3**: Zero-Cost MIR Effects навсякъде |
 | **K** | 5 | Algebraic Traits, MIR AD & Comptime Datalog | **K1**: `comptime for`/`compileError`, **K2**: Zero-Cost `trait`, **K3**: MIR `jvp`/`grad` (CPU+Wasm+GPU), **K4**: Comptime & Differentiable Datalog, **K5**: `std/ad` |
+| **L** | 2 | First-Class Unified `datalog` & Ecosystem Migration | **L1**: Първокласен `datalog` блок (`pure` гардове, `<- for`, `!neg`, `emit`, `grad` през `datalog[f64, 4]`, `finc query`), **L2**: Миграция на `streams`, `tetris` (GPU AD нормали), `protobuf` (`compileError`) |
 
 ---
 
