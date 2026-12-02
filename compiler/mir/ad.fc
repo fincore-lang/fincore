@@ -1,0 +1,1292 @@
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// First-Class MIR-Level Automatic Differentiation (`compiler/mir/ad.fc`).
+//
+// 100% pure, Layer-2 Total, zero-GC, zero heap tape, WCSE-bounded!
+// Transforms any lowered `pure` scalar-float (`f32`/`f64`) MIR function into:
+//   1. Forward-mode JVP (`jvp(f, x..., dx...) -> (val, dval)`)
+//      - Propagates tangent locals alongside primal locals through arithmetic,
+//        math intrinsics (`Sqrt`, `Abs`, `Min`, `Max`), `if`/`else`, early
+//        `return`, inlined pure helpers, and bounded loops with O(1) memory.
+//   2. Reverse-mode Gradient (`grad(f, x...) -> df/dx` or `(df/dx0, ...)`)
+//      - Single-pass reverse sweep via SSA-renamed primal locals and stack
+//        boolean branch flags (zero heap tape!), computing ALL partial
+//        derivatives in one backward pass. Works seamlessly with `comptime for`
+//        unrolled loops, branches, early returns, and inlined pure helpers.
+//
+// Because output is standard Unified Typed MIR, `jvp` and `grad` automatically
+// compile to x86-64, Wasm32, RP2040 Thumb-16, WGSL WebGPU shaders, SPIR-V
+// Vulkan shaders, and `mir.EvalVM`!
+
+const (
+	MaxADInsts = 1024
+	MaxADTape  = 1024
+	MaxADIfs   = 32
+
+	adFloatZeroBits u64 = 0x0000000000000000 // IEEE-754 f64 0.0
+	adFloatOneBits  u64 = 0x3FF0000000000000 // IEEE-754 f64 1.0
+	adFloatTwoBits  u64 = 0x4000000000000000 // IEEE-754 f64 2.0
+)
+
+// Recognized pure scalar math intrinsics with exact analytic derivatives.
+const (
+	ADIntrNone u8 = 0
+	ADIntrSqrt u8 = 1
+	ADIntrAbs  u8 = 2
+	ADIntrMin  u8 = 3
+	ADIntrMax  u8 = 4
+)
+
+func adMatchMathIntrinsic(ps *pool.State, ts *types.State, sym u32) u8 {
+	if sym == 0 || sym >= ts.SymCount {
+		return ADIntrNone
+	}
+	nm := ps.StrSlice(ts.Syms[sym].NameStr)
+	if pool.SliceEq(nm, adStrBytes("Sqrt")) {
+		return ADIntrSqrt
+	}
+	if pool.SliceEq(nm, adStrBytes("Abs")) {
+		return ADIntrAbs
+	}
+	if pool.SliceEq(nm, adStrBytes("Min")) {
+		return ADIntrMin
+	}
+	if pool.SliceEq(nm, adStrBytes("Max")) {
+		return ADIntrMax
+	}
+	return ADIntrNone
+}
+
+func adStrBytes(s string) []byte {
+	return strBytes(s)
+}
+
+func (l *Lowerer) adConstFloat(floatTy u32, bits u64) u16 {
+	dst := l.allocTemp(floatTy)
+	l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: floatTy, Imm: bits})
+	return dst
+}
+
+func (l *Lowerer) adBin(op BinOp, a u16, b u16, ty u32) u16 {
+	dst := l.allocTemp(ty)
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(op), Dst: dst, A: a, B: b, TypeID: ty})
+	return dst
+}
+
+func (l *Lowerer) adNeg(a u16, ty u32) u16 {
+	dst := l.allocTemp(ty)
+	l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: dst, A: a, TypeID: ty})
+	return dst
+}
+
+// adStmtHasNestedReturn returns true if stmt `sn` contains a `return` inside
+// any `if`, `for`, or `match` (requiring a synthetic `Loop` + `Break` wrapper).
+func adStmtHasNestedReturn(st *syntax.State, sn u32, inBranch bool, depth u32) bool decreases(64 - depth) {
+	if sn == 0 || depth >= 64 {
+		return false
+	}
+	s := st.Nodes[sn]
+	if s.Kind == syntax.NKReturn {
+		return inBranch
+	}
+	if s.Kind == syntax.NKBlock {
+		for i := u32(0); i < s.B; i++ {
+			if adStmtHasNestedReturn(st, st.ListPool[s.A+i], inBranch, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	if s.Kind == syntax.NKIf {
+		return adStmtHasNestedReturn(st, s.C, true, depth+1) || adStmtHasNestedReturn(st, s.D, true, depth+1)
+	}
+	if s.Kind == syntax.NKFor || s.Kind == syntax.NKForRange {
+		return adStmtHasNestedReturn(st, s.D, true, depth+1)
+	}
+	return false
+}
+
+// lowerPureCallInline lowers a pure non-generic callee's body directly into `l.fn`,
+// binding its parameter symbols to `argLocs` and routing all `return` statements
+// into `retLoc`. When the body has no early returns inside branches/loops, it
+// lowers 100% flat without a synthetic `Loop`/`Break` wrapper!
+func (l *Lowerer) lowerPureBodyForAD(calleeSym u32, argLocs []u16, retTy u32) (u16, bool) decreases(MaxLowerDepth - l.depth) {
+	if l.nInline >= 8 || calleeSym == 0 || calleeSym >= l.ts.SymCount {
+		return 0, false
+	}
+	dn := l.ts.Syms[calleeSym].DeclNode
+	if dn == 0 || l.st.Nodes[dn].Kind != syntax.NKFuncDecl || l.st.Nodes[dn].D == 0 {
+		return 0, false
+	}
+	sigNode := l.st.Nodes[l.st.Nodes[dn].C]
+	if usize(sigNode.D) != len(argLocs) {
+		return 0, false
+	}
+
+	// Snapshot symbol map and inline return state so nested inlines never clobber caller locals
+	savedSymCnt := l.nSymMap
+	var savedSymLocs [MaxSymMap]u16
+	for si := u32(0); si < savedSymCnt; si++ {
+		savedSymLocs[si] = l.symLocs[si]
+	}
+	savedScope := l.curScope
+	savedDefer := l.nDefers
+	savedInAD := l.inADPrimal
+	l.scopeSeq++
+	l.curScope = l.scopeSeq
+	l.inADPrimal = true
+
+	// Bind callee parameters directly to caller primal argument locals
+	for pi := u32(0); pi < sigNode.D; pi++ {
+		pn := l.st.ListPool[sigNode.C+pi]
+		psym := l.ts.NodeSym[pn]
+		if psym != 0 {
+			l.bindLocal(psym, argLocs[pi])
+		}
+	}
+
+	bodyNode := l.st.Nodes[dn].D
+	needLoop := adStmtHasNestedReturn(l.st, bodyNode, false, 0)
+
+	retLoc := l.allocTemp(retTy)
+	idx := l.nInline
+	l.inliningSyms[idx] = calleeSym
+	l.inlineRetLoc[idx] = retLoc
+	l.inlineRetTy[idx] = retTy
+	l.inlineLoopDepth[idx] = l.loopDepth + 1
+	l.inlineDeferBase[idx] = l.nDefers
+	l.inlineNoLoop[idx] = !needLoop
+	l.nInline++
+
+	if needLoop {
+		l.fn.Emit(Inst{Op: Opcode.Loop})
+		l.loopDepth++
+		l.lowerStmt(bodyNode)
+		l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+		l.loopDepth--
+		l.fn.Emit(Inst{Op: Opcode.EndLoop})
+	} else {
+		l.lowerStmt(bodyNode)
+	}
+
+	l.nInline--
+	l.inlineNoLoop[idx] = false
+	l.nDefers = savedDefer
+	l.curScope = savedScope
+	l.inADPrimal = savedInAD
+	l.nSymMap = savedSymCnt
+	for si := u32(0); si < savedSymCnt; si++ {
+		l.symLocs[si] = savedSymLocs[si]
+	}
+	return retLoc, l.fn.LowerOK
+}
+
+// ---------------------------------------------------------------------------
+// 1. Forward-Mode Automatic Differentiation (JVP)
+//
+// Given primal MIR instructions `src[0..nSrc-1]` with input locals `xLocs` and
+// output local `retLoc`, emits primal + tangent instructions into `l.fn`
+// returning `(valLoc, dvalLoc)`.
+
+func (l *Lowerer) emitJVPFromInsts(
+	src []Inst,
+	srcArgs []u16,
+	floatTy u32,
+	xLocs []u16,
+	dxLocs []u16,
+	retLoc u16,
+) (u16, u16, bool) {
+	var tanOf [MaxLocals]u16
+	zeroF := l.adConstFloat(floatTy, adFloatZeroBits)
+
+	// Initialize input tangents
+	for i := usize(0); i < len(xLocs) && i < len(dxLocs); i++ {
+		if xLocs[i] < MaxLocals {
+			tanOf[xLocs[i]] = dxLocs[i]
+		}
+	}
+	// Pre-allocate tangent local for every float local written in `src`
+	for i := usize(0); i < len(src); i++ {
+		d := src[i].Dst
+		if d != 0 && d < MaxLocals && tanOf[d] == 0 {
+			if l.ts.Under(l.fn.Locals[d].TypeID) == floatTy {
+				tl := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tl, A: zeroF, TypeID: floatTy})
+				tanOf[d] = tl
+			}
+		}
+	}
+	if retLoc >= MaxLocals {
+		return 0, 0, false
+	}
+	if tanOf[retLoc] == 0 {
+		tanOf[retLoc] = l.adConstFloat(floatTy, adFloatZeroBits)
+	}
+
+	for i := usize(0); i < len(src); i++ {
+		ins := src[i]
+		op := ins.Op
+		if op == Opcode.Nop {
+			continue
+		}
+		if op == Opcode.If || op == Opcode.Else || op == Opcode.EndIf ||
+			op == Opcode.Loop || op == Opcode.LoopCont || op == Opcode.EndLoop ||
+			op == Opcode.Break || op == Opcode.Continue {
+			l.fn.Emit(ins)
+			continue
+		}
+		if op == Opcode.ConstInt || op == Opcode.ZeroInit {
+			l.fn.Emit(ins)
+			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: zeroF, TypeID: floatTy})
+			}
+			continue
+		}
+		if op == Opcode.ConstFloat {
+			l.fn.Emit(ins)
+			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: zeroF, TypeID: floatTy})
+			}
+			continue
+		}
+		if op == Opcode.Copy {
+			l.fn.Emit(ins)
+			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
+				da := zeroF
+				if ins.A < MaxLocals && tanOf[ins.A] != 0 {
+					da = tanOf[ins.A]
+				}
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: da, TypeID: floatTy})
+			}
+			continue
+		}
+		if op == Opcode.Cast {
+			l.fn.Emit(ins)
+			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
+				if ins.A < MaxLocals && tanOf[ins.A] != 0 {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: tanOf[ins.A], TypeID: floatTy})
+				} else {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: zeroF, TypeID: floatTy})
+				}
+			}
+			continue
+		}
+		if op == Opcode.Unary {
+			l.fn.Emit(ins)
+			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
+				da := zeroF
+				if ins.A < MaxLocals && tanOf[ins.A] != 0 {
+					da = tanOf[ins.A]
+				}
+				if UnaryOp(ins.SubOp) == UnaryOp.Neg {
+					l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: tanOf[ins.Dst], A: da, TypeID: floatTy})
+				} else {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: zeroF, TypeID: floatTy})
+				}
+			}
+			continue
+		}
+		if op == Opcode.Binary {
+			l.fn.Emit(ins)
+			bop := BinOp(ins.SubOp)
+			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
+				da := zeroF
+				db := zeroF
+				if ins.A < MaxLocals && tanOf[ins.A] != 0 {
+					da = tanOf[ins.A]
+				}
+				if ins.B < MaxLocals && tanOf[ins.B] != 0 {
+					db = tanOf[ins.B]
+				}
+				dt := tanOf[ins.Dst]
+				if bop == BinOp.Add {
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: dt, A: da, B: db, TypeID: floatTy})
+				} else if bop == BinOp.Sub {
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: dt, A: da, B: db, TypeID: floatTy})
+				} else if bop == BinOp.Mul {
+					// d(a * b) = da*b + a*db
+					t1 := l.adBin(BinOp.Mul, da, ins.B, floatTy)
+					t2 := l.adBin(BinOp.Mul, ins.A, db, floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: dt, A: t1, B: t2, TypeID: floatTy})
+				} else if bop == BinOp.Div {
+					// d(a / b) = (da*b - a*db) / (b * b)
+					t1 := l.adBin(BinOp.Mul, da, ins.B, floatTy)
+					t2 := l.adBin(BinOp.Mul, ins.A, db, floatTy)
+					num := l.adBin(BinOp.Sub, t1, t2, floatTy)
+					den := l.adBin(BinOp.Mul, ins.B, ins.B, floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: dt, A: num, B: den, TypeID: floatTy})
+				} else {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: dt, A: zeroF, TypeID: floatTy})
+				}
+			}
+			continue
+		}
+		if op == Opcode.Call && ins.SubOp == CallDirect {
+			ik := adMatchMathIntrinsic(l.ps, l.ts, ins.Aux)
+			if ik == ADIntrNone {
+				return 0, 0, false
+			}
+			if ik == ADIntrSqrt && ins.B == 1 {
+				aLoc := srcArgs[usize(ins.A)]
+				da := zeroF
+				if aLoc < MaxLocals && tanOf[aLoc] != 0 {
+					da = tanOf[aLoc]
+				}
+				var ca [1]u16
+				ca[0] = aLoc
+				as, ac := l.fn.PushArgs(ca[:])
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: ins.Dst, A: as, B: ac, TypeID: floatTy, Aux: ins.Aux})
+				// d(sqrt(a)) = da / (2.0 * sqrt(a))
+				two := l.adConstFloat(floatTy, adFloatTwoBits)
+				den := l.adBin(BinOp.Mul, two, ins.Dst, floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: tanOf[ins.Dst], A: da, B: den, TypeID: floatTy})
+				continue
+			}
+			if ik == ADIntrAbs && ins.B == 1 {
+				aLoc := srcArgs[usize(ins.A)]
+				da := zeroF
+				if aLoc < MaxLocals && tanOf[aLoc] != 0 {
+					da = tanOf[aLoc]
+				}
+				cond := l.adBin(BinOp.Ge, aLoc, zeroF, types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ins.Dst, A: aLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: da, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Else})
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: ins.Dst, A: aLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: tanOf[ins.Dst], A: da, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				continue
+			}
+			if (ik == ADIntrMin || ik == ADIntrMax) && ins.B == 2 {
+				aLoc := srcArgs[usize(ins.A)]
+				bLoc := srcArgs[usize(ins.A)+1]
+				da := zeroF
+				db := zeroF
+				if aLoc < MaxLocals && tanOf[aLoc] != 0 {
+					da = tanOf[aLoc]
+				}
+				if bLoc < MaxLocals && tanOf[bLoc] != 0 {
+					db = tanOf[bLoc]
+				}
+				cmp := BinOp.Le
+				if ik == ADIntrMax {
+					cmp = BinOp.Ge
+				}
+				cond := l.adBin(cmp, aLoc, bLoc, types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ins.Dst, A: aLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: da, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Else})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ins.Dst, A: bLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: db, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				continue
+			}
+			return 0, 0, false
+		}
+		// Unsupported instruction in differentiable target
+		return 0, 0, false
+	}
+
+	return retLoc, tanOf[retLoc], true
+}
+
+// ---------------------------------------------------------------------------
+// 2. Reverse-Mode Automatic Differentiation (Grad)
+//
+// Zero-heap-tape reverse-mode AD!
+// Forward pass SSA-renames every float write into a fresh immutable local so
+// primal intermediates are never clobbered, and records `condFlag` boolean
+// locals for `If`/`Else` blocks. Reverse pass walks the recorded tape backward,
+// emitting adjoint accumulation instructions into `l.fn`.
+
+const (
+	TapeCopy     u8 = 1  // dst = a
+	TapeNeg      u8 = 2  // dst = -a
+	TapeAdd      u8 = 3  // dst = a + b
+	TapeSub      u8 = 4  // dst = a - b
+	TapeMul      u8 = 5  // dst = a * b
+	TapeDiv      u8 = 6  // dst = a / b
+	TapeSqrt     u8 = 7  // dst = sqrt(a)
+	TapeAbs      u8 = 8  // dst = |a|
+	TapeMin      u8 = 9  // dst = min(a, b)
+	TapeMax      u8 = 10 // dst = max(a, b)
+	TapePhi      u8 = 11 // dst = cond ? a : b  (Aux = condFlag local)
+	TapeIfBegin  u8 = 12 // start of conditional block (A = condFlag local)
+	TapeIfElse   u8 = 13 // switch from then-branch to else-branch
+	TapeIfEnd    u8 = 14 // end of conditional block
+)
+
+type ADTapeStep struct {
+	Kind u8
+	Dst  u16
+	A    u16
+	B    u16
+	Cond u16
+}
+
+type ADIfFrame struct {
+	condLoc   u16
+	inElse    bool
+	snapCount u16
+	snapIdx   [64]u16
+	snapBefore [64]u16
+	snapThen  [64]u16
+}
+
+func (l *Lowerer) adAddToAdj(adjOf []u16, target u16, delta u16, floatTy u32) {
+	if target == 0 || usize(target) >= len(adjOf) || adjOf[target] == 0 {
+		return
+	}
+	cur := adjOf[target]
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: cur, A: cur, B: delta, TypeID: floatTy})
+}
+
+func (l *Lowerer) adSubFromAdj(adjOf []u16, target u16, delta u16, floatTy u32) {
+	if target == 0 || usize(target) >= len(adjOf) || adjOf[target] == 0 {
+		return
+	}
+	cur := adjOf[target]
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: cur, A: cur, B: delta, TypeID: floatTy})
+}
+
+func (l *Lowerer) emitGradFromInsts(
+	src []Inst,
+	srcArgs []u16,
+	origTypes []u32,
+	floatTy u32,
+	xLocs []u16,
+	retLoc u16,
+	outGradLocs []u16,
+) bool {
+	// Strip outer synthetic `Loop { ... Break } EndLoop` wrapper emitted by `lowerPureBodyForAD`
+	startIdx := usize(0)
+	endIdx := len(src)
+	if endIdx >= 2 && src[0].Op == Opcode.Loop && src[endIdx-1].Op == Opcode.EndLoop {
+		startIdx = 1
+		endIdx = endIdx - 1
+	}
+
+	// Reject dynamic `Loop` inside reverse-mode AD (use `comptime for` to unroll statically!)
+	for i := startIdx; i < endIdx; i++ {
+		if src[i].Op == Opcode.Loop {
+			return false
+		}
+	}
+
+	var curVal [MaxLocals]u16
+	var isFloatLoc [MaxLocals]bool
+	for i := usize(1); i < len(origTypes) && i < MaxLocals; i++ {
+		curVal[i] = u16(i)
+		if origTypes[i] != 0 && l.ts.Under(origTypes[i]) == floatTy {
+			isFloatLoc[i] = true
+		}
+	}
+
+	// Track active early-return guard (`retSet`) if the function returns inside an `If`
+	hasInnerBreak := false
+	ifDepth := u32(0)
+	for i := startIdx; i < endIdx; i++ {
+		if src[i].Op == Opcode.If {
+			ifDepth++
+		} else if src[i].Op == Opcode.EndIf && ifDepth > 0 {
+			ifDepth--
+		} else if src[i].Op == Opcode.Break && ifDepth > 0 {
+			hasInnerBreak = true
+		}
+	}
+
+	var retSetLoc u16 = 0
+	if hasInnerBreak {
+		retSetLoc = l.emitConstBool(false)
+	}
+
+	var tape [MaxADTape]ADTapeStep
+	nTape := usize(0)
+	var ifStack [MaxADIfs]ADIfFrame
+	nIf := usize(0)
+
+	// Record which primal SSA locals depend on active inputs `xLocs` (activity analysis!)
+	// Constants & inactive temps get ZERO adjoint locals and ZERO wasted reverse muls!
+	var isActive [MaxLocals]bool
+	var needsAdj [MaxLocals]bool
+	for i := usize(0); i < len(xLocs); i++ {
+		if xLocs[i] < MaxLocals {
+			isActive[xLocs[i]] = true
+			needsAdj[xLocs[i]] = true
+		}
+	}
+
+	// --- FORWARD SWEEP ---
+	zeroF := l.adConstFloat(floatTy, adFloatZeroBits)
+	// Keep track of which locals are modified inside `If` blocks
+	for i := startIdx; i < endIdx; i++ {
+		ins := src[i]
+		op := ins.Op
+		if op == Opcode.Nop {
+			continue
+		}
+		if op == Opcode.Break {
+			if nIf == 0 {
+				// Final return at top level: stop forward sweep
+				break
+			}
+			// Early return inside `If`: mark retSet = true
+			if retSetLoc != 0 {
+				tBool := l.emitConstBool(true)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: retSetLoc, A: tBool, TypeID: types.TYBool})
+			}
+			continue
+		}
+		if op == Opcode.If {
+			if nIf >= MaxADIfs || nTape >= MaxADTape {
+				return false
+			}
+			condA := ins.A
+			if condA < MaxLocals {
+				condA = curVal[condA]
+			}
+			condFlag := l.allocTemp(types.TYBool)
+			if retSetLoc != 0 {
+				notRet := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notRet, A: retSetLoc, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: condFlag, A: condA, B: notRet, TypeID: types.TYBool})
+			} else {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: condFlag, A: condA, TypeID: types.TYBool})
+			}
+			l.fn.Emit(Inst{Op: Opcode.If, A: condFlag})
+			// Snapshot float locals modified anywhere in this function
+			var fr ADIfFrame
+			fr.condLoc = condFlag
+			fr.inElse = false
+			fr.snapCount = 0
+			for k := startIdx; k < endIdx && fr.snapCount < 64; k++ {
+				d := src[k].Dst
+				if d != 0 && d < MaxLocals && isFloatLoc[d] {
+					seen := false
+					for si := u16(0); si < fr.snapCount; si++ {
+						if fr.snapIdx[si] == d {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						fr.snapIdx[fr.snapCount] = d
+						fr.snapBefore[fr.snapCount] = curVal[d]
+						fr.snapThen[fr.snapCount] = curVal[d]
+						fr.snapCount++
+					}
+				}
+			}
+			ifStack[nIf] = fr
+			nIf++
+			tape[nTape] = ADTapeStep{Kind: TapeIfBegin, A: condFlag}
+			nTape++
+			continue
+		}
+		if op == Opcode.Else {
+			if nIf == 0 || nTape >= MaxADTape {
+				return false
+			}
+			fr := &ifStack[nIf-1]
+			fr.inElse = true
+			for si := u16(0); si < fr.snapCount; si++ {
+				d := fr.snapIdx[si]
+				fr.snapThen[si] = curVal[d]
+				curVal[d] = fr.snapBefore[si]
+			}
+			l.fn.Emit(Inst{Op: Opcode.Else})
+			tape[nTape] = ADTapeStep{Kind: TapeIfElse}
+			nTape++
+			continue
+		}
+		if op == Opcode.EndIf {
+			if nIf == 0 || nTape >= MaxADTape {
+				return false
+			}
+			fr := ifStack[nIf-1]
+			nIf--
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+			tape[nTape] = ADTapeStep{Kind: TapeIfEnd}
+			nTape++
+			// Emit SSA phi merges for any float local written in either branch!
+			for si := u16(0); si < fr.snapCount; si++ {
+				d := fr.snapIdx[si]
+				thenV := fr.snapThen[si]
+				elseV := fr.snapBefore[si]
+				if fr.inElse {
+					elseV = curVal[d]
+				} else {
+					thenV = curVal[d]
+				}
+				if thenV != elseV {
+					if nTape >= MaxADTape {
+						return false
+					}
+					merged := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.If, A: fr.condLoc})
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: thenV, TypeID: floatTy})
+					l.fn.Emit(Inst{Op: Opcode.Else})
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: elseV, TypeID: floatTy})
+					l.fn.Emit(Inst{Op: Opcode.EndIf})
+					curVal[d] = merged
+					if (thenV < MaxLocals && isActive[thenV]) || (elseV < MaxLocals && isActive[elseV]) {
+						if merged < MaxLocals {
+							isActive[merged] = true
+							needsAdj[merged] = true
+						}
+						if thenV < MaxLocals && isActive[thenV] {
+							needsAdj[thenV] = true
+						}
+						if elseV < MaxLocals && isActive[elseV] {
+							needsAdj[elseV] = true
+						}
+						tape[nTape] = ADTapeStep{Kind: TapePhi, Dst: merged, A: thenV, B: elseV, Cond: fr.condLoc}
+						nTape++
+					}
+				}
+			}
+			continue
+		}
+
+		// If we had an early return in an earlier `If`, guard subsequent top-level retLoc writes
+		guardedByNotRet := hasInnerBreak && nIf == 0 && retSetLoc != 0 && ins.Dst == retLoc
+
+		// Resolve current SSA operand values
+		aVal := ins.A
+		if aVal < MaxLocals && op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.Call {
+			aVal = curVal[aVal]
+		}
+		bVal := ins.B
+		if bVal < MaxLocals && op == Opcode.Binary {
+			bVal = curVal[bVal]
+		}
+
+		dstIsFloat := ins.Dst != 0 && ins.Dst < MaxLocals && isFloatLoc[ins.Dst]
+
+		if op == Opcode.ConstInt || op == Opcode.ZeroInit {
+			if dstIsFloat {
+				nv := l.adConstFloat(floatTy, adFloatZeroBits)
+				if guardedByNotRet {
+					prevV := curVal[ins.Dst]
+					merged := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.If, A: retSetLoc})
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: prevV, TypeID: floatTy})
+					l.fn.Emit(Inst{Op: Opcode.Else})
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: nv, TypeID: floatTy})
+					l.fn.Emit(Inst{Op: Opcode.EndIf})
+					curVal[ins.Dst] = merged
+					if nTape < MaxADTape {
+						if merged < MaxLocals {
+							needsAdj[merged] = true
+						}
+						if prevV < MaxLocals {
+							needsAdj[prevV] = true
+						}
+						tape[nTape] = ADTapeStep{Kind: TapePhi, Dst: merged, A: prevV, B: nv, Cond: retSetLoc}
+						nTape++
+					}
+				} else {
+					curVal[ins.Dst] = nv
+				}
+			} else {
+				// Skip dead integer/usize constants (e.g. unused comptime for loop counters) unless needed;
+				// allocate fresh local for non-float dst so reclaimed slots stay valid!
+				if ins.Dst != 0 && usize(ins.Dst) < len(origTypes) && origTypes[ins.Dst] != 0 {
+					nd := l.allocTemp(origTypes[ins.Dst])
+					outIns := ins
+					outIns.Dst = nd
+					l.fn.Emit(outIns)
+					curVal[ins.Dst] = nd
+				}
+			}
+			continue
+		}
+		if op == Opcode.ConstFloat {
+			nv := l.adConstFloat(floatTy, ins.Imm)
+			if guardedByNotRet {
+				prevV := curVal[ins.Dst]
+				merged := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.If, A: retSetLoc})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: prevV, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Else})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: nv, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				curVal[ins.Dst] = merged
+				if nTape < MaxADTape {
+					if merged < MaxLocals {
+						needsAdj[merged] = true
+					}
+					if prevV < MaxLocals {
+						needsAdj[prevV] = true
+					}
+					tape[nTape] = ADTapeStep{Kind: TapePhi, Dst: merged, A: prevV, B: nv, Cond: retSetLoc}
+					nTape++
+				}
+			} else {
+				curVal[ins.Dst] = nv
+			}
+			continue
+		}
+		if op == Opcode.Copy || op == Opcode.Cast {
+			if !dstIsFloat {
+				if ins.Dst != 0 && usize(ins.Dst) < len(origTypes) && origTypes[ins.Dst] != 0 {
+					nd := l.allocTemp(origTypes[ins.Dst])
+					outIns := ins
+					outIns.Dst = nd
+					outIns.A = aVal
+					l.fn.Emit(outIns)
+					curVal[ins.Dst] = nd
+				}
+				continue
+			}
+			// Zero-copy SSA aliasing for plain float Copy! Eliminates 50% of locals & tape!
+			if op == Opcode.Copy && !guardedByNotRet {
+				curVal[ins.Dst] = aVal
+				continue
+			}
+			if nTape >= MaxADTape {
+				return false
+			}
+			nv := l.allocTemp(floatTy)
+			if op == Opcode.Cast {
+				l.fn.Emit(Inst{Op: Opcode.Cast, Dst: nv, A: aVal, TypeID: floatTy})
+			} else {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nv, A: aVal, TypeID: floatTy})
+			}
+			aAct := aVal < MaxLocals && isActive[aVal]
+			if guardedByNotRet {
+				prevV := curVal[ins.Dst]
+				merged := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.If, A: retSetLoc})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: prevV, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Else})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: merged, A: nv, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				curVal[ins.Dst] = merged
+				if aAct {
+					if nv < MaxLocals {
+						isActive[nv] = true
+						needsAdj[nv] = true
+					}
+					needsAdj[aVal] = true
+					tape[nTape] = ADTapeStep{Kind: TapeCopy, Dst: nv, A: aVal}
+					nTape++
+				}
+				if (prevV < MaxLocals && isActive[prevV]) || aAct {
+					if nTape < MaxADTape {
+						if merged < MaxLocals {
+							isActive[merged] = true
+							needsAdj[merged] = true
+						}
+						if prevV < MaxLocals && isActive[prevV] {
+							needsAdj[prevV] = true
+						}
+						tape[nTape] = ADTapeStep{Kind: TapePhi, Dst: merged, A: prevV, B: nv, Cond: retSetLoc}
+						nTape++
+					}
+				}
+			} else {
+				curVal[ins.Dst] = nv
+				if aAct {
+					if nv < MaxLocals {
+						isActive[nv] = true
+						needsAdj[nv] = true
+					}
+					needsAdj[aVal] = true
+					tape[nTape] = ADTapeStep{Kind: TapeCopy, Dst: nv, A: aVal}
+					nTape++
+				}
+			}
+			continue
+		}
+		if op == Opcode.Unary {
+			if !dstIsFloat {
+				if ins.Dst != 0 && usize(ins.Dst) < len(origTypes) && origTypes[ins.Dst] != 0 {
+					nd := l.allocTemp(origTypes[ins.Dst])
+					outIns := ins
+					outIns.Dst = nd
+					outIns.A = aVal
+					l.fn.Emit(outIns)
+					curVal[ins.Dst] = nd
+				}
+				continue
+			}
+			if nTape >= MaxADTape {
+				return false
+			}
+			nv := l.adNeg(aVal, floatTy)
+			curVal[ins.Dst] = nv
+			if aVal < MaxLocals && isActive[aVal] {
+				if nv < MaxLocals {
+					isActive[nv] = true
+					needsAdj[nv] = true
+				}
+				needsAdj[aVal] = true
+				tape[nTape] = ADTapeStep{Kind: TapeNeg, Dst: nv, A: aVal}
+				nTape++
+			}
+			continue
+		}
+		if op == Opcode.Binary {
+			if !dstIsFloat {
+				if ins.Dst != 0 && usize(ins.Dst) < len(origTypes) && origTypes[ins.Dst] != 0 {
+					nd := l.allocTemp(origTypes[ins.Dst])
+					outIns := ins
+					outIns.Dst = nd
+					outIns.A = aVal
+					outIns.B = bVal
+					l.fn.Emit(outIns)
+					curVal[ins.Dst] = nd
+				}
+				continue
+			}
+			if nTape >= MaxADTape {
+				return false
+			}
+			bop := BinOp(ins.SubOp)
+			nv := l.adBin(bop, aVal, bVal, floatTy)
+			curVal[ins.Dst] = nv
+			aAct := aVal < MaxLocals && isActive[aVal]
+			bAct := bVal < MaxLocals && isActive[bVal]
+			if !aAct && !bAct {
+				continue
+			}
+			if nv < MaxLocals {
+				isActive[nv] = true
+				needsAdj[nv] = true
+			}
+			if aAct {
+				needsAdj[aVal] = true
+			}
+			if bAct {
+				needsAdj[bVal] = true
+			}
+			var tk u8 = 0
+			if bop == BinOp.Add {
+				tk = TapeAdd
+			} else if bop == BinOp.Sub {
+				tk = TapeSub
+			} else if bop == BinOp.Mul {
+				tk = TapeMul
+			} else if bop == BinOp.Div {
+				tk = TapeDiv
+			} else {
+				return false
+			}
+			tape[nTape] = ADTapeStep{Kind: tk, Dst: nv, A: aVal, B: bVal}
+			nTape++
+			continue
+		}
+		if op == Opcode.Call && ins.SubOp == CallDirect {
+			ik := adMatchMathIntrinsic(l.ps, l.ts, ins.Aux)
+			if ik == ADIntrNone || nTape >= MaxADTape {
+				return false
+			}
+			if ik == ADIntrSqrt && ins.B == 1 {
+				aLoc := srcArgs[usize(ins.A)]
+				if aLoc < MaxLocals {
+					aLoc = curVal[aLoc]
+				}
+				nv := l.allocTemp(floatTy)
+				var ca [1]u16
+				ca[0] = aLoc
+				as, ac := l.fn.PushArgs(ca[:])
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: nv, A: as, B: ac, TypeID: floatTy, Aux: ins.Aux})
+				curVal[ins.Dst] = nv
+				if aLoc < MaxLocals && isActive[aLoc] {
+					if nv < MaxLocals {
+						isActive[nv] = true
+						needsAdj[nv] = true
+					}
+					needsAdj[aLoc] = true
+					tape[nTape] = ADTapeStep{Kind: TapeSqrt, Dst: nv, A: aLoc}
+					nTape++
+				}
+				continue
+			}
+			if ik == ADIntrAbs && ins.B == 1 {
+				aLoc := srcArgs[usize(ins.A)]
+				if aLoc < MaxLocals {
+					aLoc = curVal[aLoc]
+				}
+				nv := l.allocTemp(floatTy)
+				cond := l.adBin(BinOp.Ge, aLoc, zeroF, types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nv, A: aLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Else})
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: nv, A: aLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				curVal[ins.Dst] = nv
+				if aLoc < MaxLocals && isActive[aLoc] {
+					if nv < MaxLocals {
+						isActive[nv] = true
+						needsAdj[nv] = true
+					}
+					needsAdj[aLoc] = true
+					tape[nTape] = ADTapeStep{Kind: TapeAbs, Dst: nv, A: aLoc, Cond: cond}
+					nTape++
+				}
+				continue
+			}
+			if (ik == ADIntrMin || ik == ADIntrMax) && ins.B == 2 {
+				aLoc := srcArgs[usize(ins.A)]
+				bLoc := srcArgs[usize(ins.A)+1]
+				if aLoc < MaxLocals {
+					aLoc = curVal[aLoc]
+				}
+				if bLoc < MaxLocals {
+					bLoc = curVal[bLoc]
+				}
+				nv := l.allocTemp(floatTy)
+				cmp := BinOp.Le
+				tk := TapeMin
+				if ik == ADIntrMax {
+					cmp = BinOp.Ge
+					tk = TapeMax
+				}
+				cond := l.adBin(cmp, aLoc, bLoc, types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nv, A: aLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.Else})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nv, A: bLoc, TypeID: floatTy})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				curVal[ins.Dst] = nv
+				aAct := aLoc < MaxLocals && isActive[aLoc]
+				bAct := bLoc < MaxLocals && isActive[bLoc]
+				if aAct || bAct {
+					if nv < MaxLocals {
+						isActive[nv] = true
+						needsAdj[nv] = true
+					}
+					if aAct {
+						needsAdj[aLoc] = true
+					}
+					if bAct {
+						needsAdj[bLoc] = true
+					}
+					tape[nTape] = ADTapeStep{Kind: tk, Dst: nv, A: aLoc, B: bLoc, Cond: cond}
+					nTape++
+				}
+				continue
+			}
+			return false
+		}
+		return false
+	}
+
+	// --- ALLOCATE & INITIALIZE ADJOINT ACCUMULATORS ---
+	finalRet := retLoc
+	if finalRet < MaxLocals {
+		finalRet = curVal[finalRet]
+		needsAdj[finalRet] = true
+	}
+	var adjOf [MaxLocals]u16
+	for v := u16(1); v < l.fn.NumLocals && v < MaxLocals; v++ {
+		if needsAdj[v] {
+			al := l.allocTemp(floatTy)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: al, A: zeroF, TypeID: floatTy})
+			adjOf[v] = al
+		}
+	}
+	// Seed output adjoint: d(out)/d(out) = 1.0
+	if finalRet < MaxLocals && adjOf[finalRet] != 0 {
+		oneF := l.adConstFloat(floatTy, adFloatOneBits)
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: adjOf[finalRet], A: oneF, TypeID: floatTy})
+	}
+
+	// --- REVERSE SWEEP (handles structured If/Else blocks cleanly!) ---
+	if !l.emitGradReverseRange(tape[:nTape], adjOf[:], floatTy) {
+		return false
+	}
+
+	for i := usize(0); i < len(xLocs) && i < len(outGradLocs); i++ {
+		if xLocs[i] < MaxLocals && adjOf[xLocs[i]] != 0 {
+			outGradLocs[i] = adjOf[xLocs[i]]
+		} else {
+			outGradLocs[i] = l.adConstFloat(floatTy, adFloatZeroBits)
+		}
+	}
+	return true
+}
+
+// emitGradReverseRange sweeps a balanced tape slice `[0..len(seg)-1]` in reverse,
+// properly reversing `TapeIfBegin .. TapeIfElse .. TapeIfEnd` blocks!
+func (l *Lowerer) emitGradReverseRange(seg []ADTapeStep, adjOf []u16, floatTy u32) bool decreases(len(seg) + 1) {
+	if len(seg) == 0 {
+		return true
+	}
+	idx := len(seg)
+	for step := usize(0); step < len(seg); step++ {
+		if idx == 0 {
+			break
+		}
+		idx--
+		st := seg[idx]
+		if st.Kind == TapeIfEnd {
+			// Find matching TapeIfBegin (and optional TapeIfElse at depth 0)
+			depth := u32(0)
+			beginIdx := idx
+			elseIdx := usize(0)
+			hasElse := false
+			found := false
+			j := idx
+			for back := usize(0); back < idx; back++ {
+				j--
+				if seg[j].Kind == TapeIfEnd {
+					depth++
+				} else if seg[j].Kind == TapeIfBegin {
+					if depth == 0 {
+						beginIdx = j
+						found = true
+						break
+					}
+					depth--
+				} else if seg[j].Kind == TapeIfElse && depth == 0 {
+					elseIdx = j
+					hasElse = true
+				}
+			}
+			if !found {
+				return false
+			}
+			condLoc := seg[beginIdx].A
+			l.fn.Emit(Inst{Op: Opcode.If, A: condLoc})
+			if hasElse {
+				if !l.emitGradReverseRange(seg[beginIdx+1:elseIdx], adjOf, floatTy) {
+					return false
+				}
+				l.fn.Emit(Inst{Op: Opcode.Else})
+				if !l.emitGradReverseRange(seg[elseIdx+1:idx], adjOf, floatTy) {
+					return false
+				}
+			} else {
+				if !l.emitGradReverseRange(seg[beginIdx+1:idx], adjOf, floatTy) {
+					return false
+				}
+			}
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+			idx = beginIdx
+			continue
+		}
+		if st.Kind == TapeIfBegin || st.Kind == TapeIfElse {
+			return false
+		}
+		if st.Dst == 0 || usize(st.Dst) >= len(adjOf) || adjOf[st.Dst] == 0 {
+			continue
+		}
+		ad := adjOf[st.Dst]
+		if st.Kind == TapeCopy {
+			l.adAddToAdj(adjOf, st.A, ad, floatTy)
+		} else if st.Kind == TapeNeg {
+			l.adSubFromAdj(adjOf, st.A, ad, floatTy)
+		} else if st.Kind == TapeAdd {
+			l.adAddToAdj(adjOf, st.A, ad, floatTy)
+			l.adAddToAdj(adjOf, st.B, ad, floatTy)
+		} else if st.Kind == TapeSub {
+			l.adAddToAdj(adjOf, st.A, ad, floatTy)
+			l.adSubFromAdj(adjOf, st.B, ad, floatTy)
+		} else if st.Kind == TapeMul {
+			if st.A != 0 && usize(st.A) < len(adjOf) && adjOf[st.A] != 0 {
+				da := l.adBin(BinOp.Mul, ad, st.B, floatTy)
+				l.adAddToAdj(adjOf, st.A, da, floatTy)
+			}
+			if st.B != 0 && usize(st.B) < len(adjOf) && adjOf[st.B] != 0 {
+				db := l.adBin(BinOp.Mul, ad, st.A, floatTy)
+				l.adAddToAdj(adjOf, st.B, db, floatTy)
+			}
+		} else if st.Kind == TapeDiv {
+			// adj[a] += ad / b; adj[b] -= ad * a / (b * b)
+			if st.A != 0 && usize(st.A) < len(adjOf) && adjOf[st.A] != 0 {
+				da := l.adBin(BinOp.Div, ad, st.B, floatTy)
+				l.adAddToAdj(adjOf, st.A, da, floatTy)
+			}
+			if st.B != 0 && usize(st.B) < len(adjOf) && adjOf[st.B] != 0 {
+				num := l.adBin(BinOp.Mul, ad, st.A, floatTy)
+				bb := l.adBin(BinOp.Mul, st.B, st.B, floatTy)
+				db := l.adBin(BinOp.Div, num, bb, floatTy)
+				l.adSubFromAdj(adjOf, st.B, db, floatTy)
+			}
+		} else if st.Kind == TapeSqrt {
+			// adj[a] += ad / (2.0 * dst)
+			two := l.adConstFloat(floatTy, adFloatTwoBits)
+			den := l.adBin(BinOp.Mul, two, st.Dst, floatTy)
+			da := l.adBin(BinOp.Div, ad, den, floatTy)
+			l.adAddToAdj(adjOf, st.A, da, floatTy)
+		} else if st.Kind == TapeAbs {
+			l.fn.Emit(Inst{Op: Opcode.If, A: st.Cond})
+			l.adAddToAdj(adjOf, st.A, ad, floatTy)
+			l.fn.Emit(Inst{Op: Opcode.Else})
+			l.adSubFromAdj(adjOf, st.A, ad, floatTy)
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		} else if st.Kind == TapeMin || st.Kind == TapeMax || st.Kind == TapePhi {
+			l.fn.Emit(Inst{Op: Opcode.If, A: st.Cond})
+			l.adAddToAdj(adjOf, st.A, ad, floatTy)
+			l.fn.Emit(Inst{Op: Opcode.Else})
+			l.adAddToAdj(adjOf, st.B, ad, floatTy)
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unified Entry Points (used by `mir/lower.fc` AND standalone builders!)
+
+// lowerAutoDiffInline lowers `jvp(...)` or `grad(...)` inline into `l.fn`.
+// Returns the first result local ID and populates `l.lastInlineMultiLocs[0..cnt-1]`
+// when the call returns multiple values.
+func (l *Lowerer) lowerAutoDiffInline(
+	calleeSym u32,
+	isGrad bool,
+	floatTy u32,
+	xLocs []u16,
+	dxLocs []u16,
+) (u16, bool) decreases(MaxLowerDepth - l.depth) {
+	startInst := l.fn.NumInsts
+	startArgs := l.fn.NumArgs
+	startLocals := l.fn.NumLocals
+	retLoc, ok := l.lowerPureBodyForAD(calleeSym, xLocs, floatTy)
+	if !ok {
+		return 0, false
+	}
+	endInst := l.fn.NumInsts
+	nInst := endInst - startInst
+	if nInst == 0 || usize(nInst) > MaxADInsts {
+		return 0, false
+	}
+	nArg := l.fn.NumArgs - startArgs
+	if usize(nArg) > 256 {
+		return 0, false
+	}
+	origNumLocals := l.fn.NumLocals
+	var origTypes [MaxLocals]u32
+	for li := u16(1); li < origNumLocals && li < MaxLocals; li++ {
+		origTypes[li] = l.fn.Locals[li].TypeID
+	}
+	var srcInsts [MaxADInsts]Inst
+	for i := u32(0); i < nInst; i++ {
+		ins := l.fn.Insts[startInst+i]
+		if ins.Op == Opcode.Call {
+			ins.A = u16(u32(ins.A) - startArgs)
+		}
+		srcInsts[i] = ins
+	}
+	var srcArgs [256]u16
+	for i := u32(0); i < nArg; i++ {
+		srcArgs[i] = l.fn.Args[startArgs+i]
+	}
+	// Rewind instruction stream and emit differentiated MIR in its place!
+	l.fn.NumInsts = startInst
+	l.fn.NumArgs = startArgs
+
+	if !isGrad {
+		vLoc, dLoc, jok := l.emitJVPFromInsts(srcInsts[:usize(nInst)], srcArgs[:usize(nArg)], floatTy, xLocs, dxLocs, retLoc)
+		if !jok {
+			return 0, false
+		}
+		l.lastInlineMultiLocs[0] = vLoc
+		l.lastInlineMultiLocs[1] = dLoc
+		l.lastInlineMultiCount = 2
+		return vLoc, true
+	}
+
+	// Reclaim all dead primal temp locals before reverse-mode SSA emission!
+	l.fn.NumLocals = startLocals
+	k := len(xLocs)
+	var gLocs [8]u16
+	if !l.emitGradFromInsts(srcInsts[:usize(nInst)], srcArgs[:usize(nArg)], origTypes[:usize(origNumLocals)], floatTy, xLocs, retLoc, gLocs[:k]) {
+		return 0, false
+	}
+	if k == 1 {
+		l.lastInlineMultiCount = 0
+		return gLocs[0], true
+	}
+	for i := usize(0); i < k && i < 8; i++ {
+		l.lastInlineMultiLocs[i] = gLocs[i]
+	}
+	l.lastInlineMultiCount = u32(k)
+	return gLocs[0], true
+}
+
+// BuildAutoDiffFunc synthesizes a standalone optimized & verified `mir.Func`
+// computing `jvp(calleeSym, x..., dx...)` (`isGrad == false`) or
+// `grad(calleeSym, x...)` (`isGrad == true`).
+func BuildAutoDiffFunc(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	calleeSym u32,
+	isGrad bool,
+	floatTy u32,
+	k u32,
+	cfg TargetConfig,
+	out *Func,
+) bool {
+	if k < 1 || k > 8 {
+		return false
+	}
+	out.Reset(calleeSym, 0, floatTy)
+	out.LowerOK = true
+
+	l := Lowerer{
+			ps:       ps,
+			st:       st,
+			ts:       ts,
+			fn:       out,
+			cfg:      cfg,
+			curScope: 1,
+			scopeSeq: 1,
+	}
+
+	var xLocs [8]u16
+	var dxLocs [8]u16
+	for i := u32(0); i < k; i++ {
+		xLocs[i] = out.AllocLocal(ts, 0, floatTy, 1, LocParam)
+	}
+	if !isGrad {
+		for i := u32(0); i < k; i++ {
+			dxLocs[i] = out.AllocLocal(ts, 0, floatTy, 1, LocParam)
+		}
+		out.NumParams = u16(2 * k)
+	} else {
+		out.NumParams = u16(k)
+	}
+
+	firstLoc, ok := l.lowerAutoDiffInline(calleeSym, isGrad, floatTy, xLocs[:usize(k)], dxLocs[:usize(k)])
+	if !ok {
+		out.LowerOK = false
+		return false
+	}
+
+	if !isGrad {
+		out.NumRets = 2
+		out.RetType = floatTy
+		var rl [2]u16
+		rl[0] = l.lastInlineMultiLocs[0]
+		rl[1] = l.lastInlineMultiLocs[1]
+		as, ac := out.PushArgs(rl[:])
+		out.Emit(Inst{Op: Opcode.Return, A: as, B: ac})
+	} else if k == 1 {
+		out.NumRets = 1
+		out.RetType = floatTy
+		out.Emit(Inst{Op: Opcode.Return, A: firstLoc, B: 1})
+	} else {
+		out.NumRets = u16(k)
+		out.RetType = floatTy
+		as, ac := out.PushArgs(l.lastInlineMultiLocs[:usize(k)])
+		out.Emit(Inst{Op: Opcode.Return, A: as, B: ac})
+	}
+
+	OptimizeFunc(ts, out, cfg)
+	vok, _ := VerifyFunc(out)
+	out.LowerOK = vok
+	return vok
+}

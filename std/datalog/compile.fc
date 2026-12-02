@@ -1,0 +1,518 @@
+// Comptime Datalog Compiler & Layer-1 Schema Synthesizer (`std/datalog/compile.fc`).
+//
+// Analogous to `protobuf/schema.fc` (zero external codegen, zero `.gen.fc` files):
+//   const dlSrc = embed("fraud.dl")
+//   const plan  = datalog.Compile(dlSrc)
+//   type TransferRow = El(datalog.Relation(dlSrc, "transfer"))
+//
+// At compile time, `Compile(src)`:
+//   1. Parses `input`, `output`, and Horn rules (`head(x) :- a(x), !b(x).`).
+//   2. Verifies arity consistency across every predicate occurrence (`compileError`).
+//   3. Verifies stratified negation via Bellman-Ford stratum relaxation (`compileError`
+//      on any unstratified negation cycle like `p(x) :- !p(x).`).
+//   4. Emits a compact, zero-overhead stratified `Plan` ready for `comptime for` unrolling!
+package datalog with Emit
+
+const (
+	MaxPlanRels  usize = 16
+	MaxPlanOps   usize = 16
+	MaxPlanRules usize = 16
+
+	OpNone     u8 = 0
+	OpCopy     u8 = 1 // head(x) :- srcA(x)
+	OpReach    u8 = 2 // head(y) :- head(x), srcB(x, y)   (seeded by srcA)
+	OpAntiJoin u8 = 3 // head(x) :- srcA(x), !srcB(x)
+	OpJoin     u8 = 4 // head(x, z) :- srcA(x, y), srcB(y, z)
+)
+
+// Plan is the compile-time verified, stratified execution plan of a `.dl` program.
+// Packed into 4-bit nibbles inside u64 fields (up to 16 stratified ops) so the
+// entire plan is a tiny 64-byte compile-time constant!
+type Plan struct {
+	RelCount   u32
+	RuleCount  u32
+	OpCount    u32
+	MaxStratum u32
+	WindowMs   u64
+	OpKinds    u64 // nibble i = OpKind[i]   (0..15)
+	OpHeads    u64 // nibble i = OpHead[i]   (0..15)
+	OpSrcAs    u64 // nibble i = OpSrcA[i]   (0..15)
+	OpSrcBs    u64 // nibble i = OpSrcB[i]   (0..15)
+	OpStratums u64 // nibble i = OpStratum[i](0..15)
+}
+
+func (p Plan) OpKindAt(i u32) u8    { return u8((p.OpKinds >> (u64(i) * 4)) & 15) }
+func (p Plan) OpHeadAt(i u32) u8    { return u8((p.OpHeads >> (u64(i) * 4)) & 15) }
+func (p Plan) OpSrcAAt(i u32) u8    { return u8((p.OpSrcAs >> (u64(i) * 4)) & 15) }
+func (p Plan) OpSrcBAt(i u32) u8    { return u8((p.OpSrcBs >> (u64(i) * 4)) & 15) }
+func (p Plan) OpStratumAt(i u32) u8 { return u8((p.OpStratums >> (u64(i) * 4)) & 15) }
+
+type dlTok struct {
+	Lo   usize
+	Hi   usize
+	Next usize
+}
+
+func dlIsSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func dlIsIdent(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func dlSkipWS(s string, pos usize) usize {
+	n := len(s)
+	p := pos
+	for _step := usize(0); _step < n; _step++ {
+		if p >= n {
+			break
+		}
+		if dlIsSpace(s[p]) {
+			p++
+			continue
+		}
+		if (s[p] == '/' && p+1 < n && s[p+1] == '/') || s[p] == '%' || s[p] == '#' {
+			for _c := usize(0); _c < n; _c++ {
+				if p >= n || s[p] == '\n' {
+					break
+				}
+				p++
+			}
+			continue
+		}
+		break
+	}
+	return p
+}
+
+func dlNextTok(s string, pos usize) dlTok {
+	p := dlSkipWS(s, pos)
+	n := len(s)
+	if p >= n {
+		return dlTok{Lo: p, Hi: p, Next: p}
+	}
+	if s[p] == ':' && p+1 < n && s[p+1] == '-' {
+		return dlTok{Lo: p, Hi: p + 2, Next: p + 2}
+	}
+	if dlIsIdent(s[p]) {
+		st := p
+		for _k := usize(0); _k < n; _k++ {
+			if p >= n || !dlIsIdent(s[p]) {
+				break
+			}
+			p++
+		}
+		return dlTok{Lo: st, Hi: p, Next: p}
+	}
+	return dlTok{Lo: p, Hi: p + 1, Next: p + 1}
+}
+
+func dlTokEq(s string, t dlTok, lit string) bool {
+	if t.Hi-t.Lo != len(lit) {
+		return false
+	}
+	for i := usize(0); i < len(lit); i++ {
+		if s[t.Lo+i] != lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func dlSpanEq(s string, aLo usize, aHi usize, bLo usize, bHi usize) bool {
+	if aHi-aLo != bHi-bLo {
+		return false
+	}
+	for i := usize(0); i < aHi-aLo; i++ {
+		if s[aLo+i] != s[bLo+i] {
+			return false
+		}
+	}
+	return true
+}
+
+func dlParseU64(s string, lo usize, hi usize) u64 {
+	var v u64 = 0
+	for i := lo; i < hi; i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			v = v*10 + u64(c-'0')
+		}
+	}
+	return v
+}
+
+// Compile parses, type/arity-checks, stratifies, and compiles a `.dl` Datalog
+// program at compile time. Fails compilation via `compileError(...)` on arity
+// mismatches or unstratified negation cycles (e.g. `p(x) :- !p(x).`).
+comptime func Compile(src string) Plan {
+	var pl Plan
+	var rLo [MaxPlanRels]usize
+	var rHi [MaxPlanRels]usize
+	var relArity [MaxPlanRels]u8
+	var relStratum [MaxPlanRels]u8
+
+	var edgeHead [64]u8
+	var edgeBody [64]u8
+	var edgeNeg [64]bool
+	edgeCnt := u32(0)
+
+	var ruleHead [MaxPlanRules]u8
+	var ruleBody0 [MaxPlanRules]u8
+	var ruleBody1 [MaxPlanRules]u8
+	var ruleNeg0 [MaxPlanRules]bool
+	var ruleNeg1 [MaxPlanRules]bool
+	var ruleBodyCnt [MaxPlanRules]u8
+
+	pos := usize(0)
+	n := len(src)
+	for step := usize(0); step < 4096; step++ {
+		if pos >= n {
+			break
+		}
+		t := dlNextTok(src, pos)
+		if t.Lo == t.Hi {
+			break
+		}
+		if dlTokEq(src, t, "input") || dlTokEq(src, t, "output") {
+			nt := dlNextTok(src, t.Next)
+			rid := pl.RelCount
+			foundR := false
+			for i := u32(0); i < pl.RelCount; i++ {
+				if dlSpanEq(src, rLo[i], rHi[i], nt.Lo, nt.Hi) {
+					rid = i
+					foundR = true
+					break
+				}
+			}
+			if !foundR && usize(pl.RelCount) < MaxPlanRels {
+				rLo[rid] = nt.Lo
+				rHi[rid] = nt.Hi
+				pl.RelCount++
+			}
+			pos = nt.Next
+			lp := dlNextTok(src, pos)
+			arity := u8(0)
+			if dlTokEq(src, lp, "(") {
+				pos = lp.Next
+				for cstep := usize(0); cstep < 32; cstep++ {
+					ct := dlNextTok(src, pos)
+					if ct.Lo == ct.Hi || dlTokEq(src, ct, ")") {
+						pos = ct.Next
+						break
+					}
+					if dlTokEq(src, ct, ",") {
+						pos = ct.Next
+						continue
+					}
+					arity++
+					pos = ct.Next
+					nt2 := dlNextTok(src, pos)
+					if dlTokEq(src, nt2, ":") {
+						tyTok := dlNextTok(src, nt2.Next)
+						pos = tyTok.Next
+					}
+				}
+			}
+			if relArity[rid] != 0 && relArity[rid] != arity {
+				compileError("datalog: predicate arity mismatch in declaration")
+			}
+			relArity[rid] = arity
+			peek := dlNextTok(src, pos)
+			if dlTokEq(src, peek, "window") {
+				lp2 := dlNextTok(src, peek.Next)
+				numT := dlNextTok(src, lp2.Next)
+				rp2 := dlNextTok(src, numT.Next)
+				pl.WindowMs = dlParseU64(src, numT.Lo, numT.Hi)
+				pos = rp2.Next
+			}
+			continue
+		}
+
+		// Parse Horn rule: `head(x, ...) :- body1(...), !body2(...).`
+		headTok := t
+		headID := pl.RelCount
+		foundH := false
+		for i := u32(0); i < pl.RelCount; i++ {
+			if dlSpanEq(src, rLo[i], rHi[i], headTok.Lo, headTok.Hi) {
+				headID = i
+				foundH = true
+				break
+			}
+		}
+		if !foundH && usize(pl.RelCount) < MaxPlanRels {
+			rLo[headID] = headTok.Lo
+			rHi[headID] = headTok.Hi
+			pl.RelCount++
+		}
+		pos = headTok.Next
+		lp := dlNextTok(src, pos)
+		hArity := u8(0)
+		if dlTokEq(src, lp, "(") {
+			pos = lp.Next
+			for astep := usize(0); astep < 32; astep++ {
+				at := dlNextTok(src, pos)
+				if at.Lo == at.Hi || dlTokEq(src, at, ")") {
+					pos = at.Next
+					break
+				}
+				if dlTokEq(src, at, ",") {
+					pos = at.Next
+					continue
+				}
+				hArity++
+				pos = at.Next
+			}
+		}
+		if relArity[headID] != 0 && relArity[headID] != hArity {
+			compileError("datalog: predicate arity mismatch in rule head")
+		}
+		relArity[headID] = hArity
+
+		neck := dlNextTok(src, pos)
+		if !dlTokEq(src, neck, ":-") {
+			pos = neck.Next
+			continue
+		}
+		pos = neck.Next
+
+		ri := pl.RuleCount
+		if usize(ri) < MaxPlanRules {
+			ruleHead[ri] = u8(headID)
+			ruleBodyCnt[ri] = 0
+		}
+
+		for bstep := usize(0); bstep < 32; bstep++ {
+			bt := dlNextTok(src, pos)
+			if bt.Lo == bt.Hi || dlTokEq(src, bt, ".") {
+				pos = bt.Next
+				break
+			}
+			if dlTokEq(src, bt, ",") {
+				pos = bt.Next
+				continue
+			}
+			isNeg := false
+			if dlTokEq(src, bt, "!") {
+				isNeg = true
+				bt = dlNextTok(src, bt.Next)
+			}
+			bid := pl.RelCount
+			foundB := false
+			for i := u32(0); i < pl.RelCount; i++ {
+				if dlSpanEq(src, rLo[i], rHi[i], bt.Lo, bt.Hi) {
+					bid = i
+					foundB = true
+					break
+				}
+			}
+			if !foundB && usize(pl.RelCount) < MaxPlanRels {
+				rLo[bid] = bt.Lo
+				rHi[bid] = bt.Hi
+				pl.RelCount++
+			}
+			pos = bt.Next
+			blp := dlNextTok(src, pos)
+			bArity := u8(0)
+			if dlTokEq(src, blp, "(") {
+				pos = blp.Next
+				for astep := usize(0); astep < 32; astep++ {
+					at := dlNextTok(src, pos)
+					if at.Lo == at.Hi || dlTokEq(src, at, ")") {
+						pos = at.Next
+						break
+					}
+					if dlTokEq(src, at, ",") {
+						pos = at.Next
+						continue
+					}
+					bArity++
+					pos = at.Next
+				}
+			}
+			if relArity[bid] != 0 && relArity[bid] != bArity {
+				compileError("datalog: predicate arity mismatch in rule body")
+			}
+			relArity[bid] = bArity
+			if edgeCnt < 64 {
+				edgeHead[edgeCnt] = u8(headID)
+				edgeBody[edgeCnt] = u8(bid)
+				edgeNeg[edgeCnt] = isNeg
+				edgeCnt++
+			}
+			if usize(ri) < MaxPlanRules {
+				if ruleBodyCnt[ri] == 0 {
+					ruleBody0[ri] = u8(bid)
+					ruleNeg0[ri] = isNeg
+					ruleBodyCnt[ri] = 1
+				} else if ruleBodyCnt[ri] == 1 {
+					ruleBody1[ri] = u8(bid)
+					ruleNeg1[ri] = isNeg
+					ruleBodyCnt[ri] = 2
+				}
+			}
+		}
+		if usize(pl.RuleCount) < MaxPlanRules {
+			pl.RuleCount++
+		}
+	}
+
+	// Bellman-Ford Stratification Check:
+	//   positive edge (head <- body):  stratum[head] >= stratum[body]
+	//   negative edge (head <- !body): stratum[head] >= stratum[body] + 1
+	maxRounds := pl.RelCount + 2
+	for round := u32(0); round < maxRounds; round++ {
+		changed := false
+		for ei := u32(0); ei < edgeCnt; ei++ {
+			h := edgeHead[ei]
+			b := edgeBody[ei]
+			need := relStratum[b]
+			if edgeNeg[ei] {
+				need = need + 1
+			}
+			if relStratum[h] < need {
+				relStratum[h] = need
+				changed = true
+				if u32(need) > pl.RelCount {
+					compileError("datalog: non-stratified negation cycle detected")
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	for r := u32(0); r < pl.RelCount; r++ {
+		if u32(relStratum[r]) > pl.MaxStratum {
+			pl.MaxStratum = u32(relStratum[r])
+		}
+	}
+
+	// Synthesize stratified DBSP operator schedule (grouped by stratum 0..MaxStratum)
+	for strat := u32(0); strat <= pl.MaxStratum; strat++ {
+		for ri := u32(0); ri < pl.RuleCount; ri++ {
+			h := ruleHead[ri]
+			if u32(relStratum[h]) != strat {
+				continue
+			}
+			bc := ruleBodyCnt[ri]
+			if bc == 1 && !ruleNeg0[ri] {
+				mergedReach := false
+				for rj := u32(0); rj < pl.RuleCount; rj++ {
+					if ruleHead[rj] == h && ruleBodyCnt[rj] == 2 && !ruleNeg0[rj] && !ruleNeg1[rj] {
+						if ruleBody0[rj] == h {
+							if usize(pl.OpCount) < MaxPlanOps {
+								sh := u64(pl.OpCount) * 4
+								pl.OpKinds |= u64(OpReach) << sh
+								pl.OpHeads |= u64(h&15) << sh
+								pl.OpSrcAs |= u64(ruleBody0[ri]&15) << sh
+								pl.OpSrcBs |= u64(ruleBody1[rj]&15) << sh
+								pl.OpStratums |= u64(strat&15) << sh
+								pl.OpCount++
+							}
+							mergedReach = true
+							break
+						}
+					}
+				}
+				if !mergedReach && usize(pl.OpCount) < MaxPlanOps {
+					sh := u64(pl.OpCount) * 4
+					pl.OpKinds |= u64(OpCopy) << sh
+					pl.OpHeads |= u64(h&15) << sh
+					pl.OpSrcAs |= u64(ruleBody0[ri]&15) << sh
+					pl.OpStratums |= u64(strat&15) << sh
+					pl.OpCount++
+				}
+			} else if bc == 2 && !ruleNeg0[ri] && ruleNeg1[ri] {
+				if usize(pl.OpCount) < MaxPlanOps {
+					sh := u64(pl.OpCount) * 4
+					pl.OpKinds |= u64(OpAntiJoin) << sh
+					pl.OpHeads |= u64(h&15) << sh
+					pl.OpSrcAs |= u64(ruleBody0[ri]&15) << sh
+					pl.OpSrcBs |= u64(ruleBody1[ri]&15) << sh
+					pl.OpStratums |= u64(strat&15) << sh
+					pl.OpCount++
+				}
+			} else if bc == 2 && !ruleNeg0[ri] && !ruleNeg1[ri] && ruleBody0[ri] != h {
+				if usize(pl.OpCount) < MaxPlanOps {
+					sh := u64(pl.OpCount) * 4
+					pl.OpKinds |= u64(OpJoin) << sh
+					pl.OpHeads |= u64(h&15) << sh
+					pl.OpSrcAs |= u64(ruleBody0[ri]&15) << sh
+					pl.OpSrcBs |= u64(ruleBody1[ri]&15) << sh
+					pl.OpStratums |= u64(strat&15) << sh
+					pl.OpCount++
+				}
+			}
+		}
+	}
+	return pl
+}
+
+// Relation synthesizes a concrete FinCore struct type (`Code 0`) directly from
+// an `input` or `output` declaration in a `.dl` file, 1:1 with `protobuf.Message`:
+//
+//   type Transfer = El(datalog.Relation(dlSrc, "transfer"))
+comptime func Relation(src string, relName string) Code 0 {
+	st := CodeStruct()
+	pos := usize(0)
+	n := len(src)
+	for step := usize(0); step < 4096; step++ {
+		if pos >= n {
+			break
+		}
+		t := dlNextTok(src, pos)
+		if t.Lo == t.Hi {
+			break
+		}
+		if dlTokEq(src, t, "input") || dlTokEq(src, t, "output") {
+			nt := dlNextTok(src, t.Next)
+			pos = nt.Next
+			if dlTokEq(src, nt, relName) {
+				lp := dlNextTok(src, pos)
+				if dlTokEq(src, lp, "(") {
+					pos = lp.Next
+					for cstep := usize(0); cstep < 32; cstep++ {
+						ct := dlNextTok(src, pos)
+						if ct.Lo == ct.Hi || dlTokEq(src, ct, ")") {
+							return st
+						}
+						if dlTokEq(src, ct, ",") {
+							pos = ct.Next
+							continue
+						}
+						colName := src[ct.Lo:ct.Hi]
+						pos = ct.Next
+						colTy := CodeU64()
+						colon := dlNextTok(src, pos)
+						if dlTokEq(src, colon, ":") {
+							tyT := dlNextTok(src, colon.Next)
+							pos = tyT.Next
+							if dlTokEq(src, tyT, "u32") {
+								colTy = CodeU32()
+							} else if dlTokEq(src, tyT, "i64") {
+								colTy = CodeI64()
+							} else if dlTokEq(src, tyT, "f64") {
+								colTy = CodeF64()
+							} else if dlTokEq(src, tyT, "f32") {
+								colTy = CodeF32()
+							} else if dlTokEq(src, tyT, "bool") {
+								colTy = CodeBool()
+							} else if dlTokEq(src, tyT, "string") {
+								colTy = CodeString()
+							}
+						}
+						st = CodeStructAdd(st, CodeField(colName, colTy))
+					}
+				}
+				return st
+			}
+			continue
+		}
+		pos = t.Next
+	}
+	compileError("datalog: relation not found in schema")
+	return st
+}

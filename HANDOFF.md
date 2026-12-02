@@ -343,7 +343,43 @@
 
 ---
 
-## Резюме на матрицата (38 предложения)
+## Категория K — `comptime for`, Алгебрични `trait`-ове, MIR Автоматично диференциране (`jvp`/`grad`), Comptime & Диференцируем Datalog и `std/ad`
+
+### K1. `comptime for` (compile-time unrolling) + `compileError(msg)`
+- **Статус:** `[x] завършено` (`compiler/types/types.fc`, `compiler/syntax/parser.fc`, `compiler/sema/{resolve,check,comptime}.fc`, `compiler/mir/{lower,mir_test}.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - `comptime for i := range N` и `comptime for i, v := range arr` разгъват константни цикли (`<= 256`) директно в плосък прав MIR код (**0 `Opcode.Loop` инструкции**), позволявайки compile-time елиминация на клони, zero-overhead DBSP оператори и статично разгъване на физични симулации за reverse-mode AD.
+  - `compileError(msg string)` прекъсва `comptime` оценяването с детерминирана диагностика `E2002` (напр. при нестратифицирана Datalog негация или невалидна схема).
+
+### K2. Нулево-разходни мономорфизирани алгебрични `trait`-ове + `std/algebra`
+- **Статус:** `[x] завършено` (`compiler/syntax/{ast,parser}.fc`, `compiler/types/types.fc`, `compiler/sema/{state,resolve,check}.fc`, `compiler/codegen/{codegen_call,codegen_thumb}.fc`, `compiler/mir/lower.fc`, `std/algebra/{algebra,algebra_test}.fc`) | **Сложност:** `L`
+- **Реализация:**
+  - `type Semiring trait { Zero() Self; One() Self; Add(b Self) Self; Mul(b Self) Self; IsZero() bool }` — контекстуални `trait` и `Self` без нови ключови думи, 100% статична верификация (`E2011`), нула vtable, нула алокации, поддръжка за `T.Zero()` асоциирани и `x.Add(y)` инстанционни извиквания.
+  - `std/algebra` (`package algebra pure`): `AbelianGroup`, `Semiring`, `BoolSemi`, `IntGroup` (DBSP Z-Set), `MinPlus` (тропичен semiring за най-къси пътища), `ProbSemi`, `Dual32`/`Dual64` (дуални числа), плюс генерични `Sum`, `Dot`, `MatMul2x2`.
+
+### K3. Първокласно MIR Автоматично диференциране (`jvp` и `grad`)
+- **Статус:** `[x] завършено` (`compiler/mir/{ad,lower,mir_test}.fc`, `compiler/types/types.fc`, `compiler/sema/{resolve,check}.fc`, `compiler/codegen/codegen_call.fc`) | **Сложност:** `L`
+- **Реализация:**
+  - `compiler/mir/ad.fc` (`package mir pure`, zero-GC, zero heap tape, WCSE < 32 KiB):
+    - **Forward-mode `jvp(f, x..., dx...) -> (val, dval)`** с O(1) памет (аритметика, `if`/`else`, ранни `return`, вградени помощни функции, цикли, `Sqrt`/`Abs`/`Min`/`Max`).
+    - **Reverse-mode `grad(f, x...) -> df/dx` / `(df/dx0, ...)`** в един обратен пас чрез SSA-преименуване, forward activity analysis, нулево-копиен `Copy` aliasing, стек булеви branch флагове и пълно освобождаване на мъртвите primal локали.
+  - Статична проверка за чистота (`E5001` отхвърля нечисти `Div`/`Unsafe`/ефектни функции). Автоматично работи на **x86-64**, **Wasm32 (Node.js)**, **RP2040 Thumb-16** и **WebGPU WGSL шейдъри** (`@fragment` с точни аналитични SDF нормали без finite-difference epsilon!).
+
+### K4. Comptime Datalog (`std/datalog/compile.fc`) + Semiring / Диференцируем Datalog (`std/datalog/semiring.fc`) + `streams/topology/fraud.dl`
+- **Статус:** `[x] завършено` (`std/datalog/{compile,semiring,compile_test}.fc`, `streams/topology/{fraud.dl,fraud.fc}`) | **Сложност:** `M`
+- **Реализация:**
+  - 1:1 аналог на `protobuf/schema.fc`: `embed("fraud.dl")` + `const plan = datalog.Compile(src)` парсва, проверява арности и **стратификация на негацията (Bellman-Ford)** по време на компилация (`compileError` при цикъл като `p(x) :- !p(x)`!), `El(datalog.Relation(src, "transfer"))` синтезира типизиран FinCore struct, а `comptime for` разгъва DBSP операторите с нулев runtime overhead.
+  - `SemiringPropagate[N, E, K, W algebra.Semiring]`: един и същ алгоритъм смята класическа достижимост (`BoolSemi`), най-къси пътища (`MinPlus`) и **Диференцируем Datalog (`Dual64`)** с точни градиенти през логически правила.
+  - `streams/topology/fraud.fc` е захранен директно от реален `streams/topology/fraud.dl`.
+
+### K5. `std/ad` — Диференцируема физика, Zero-GC оптимизатори и SDF шейдър примитиви
+- **Статус:** `[x] завършено` (`std/ad/{ad,ad_test}.fc`, `Makefile`, `.github/workflows/ci.yml`) | **Сложност:** `M`
+- **Реализация:**
+  - `std/ad` (`package ad pure`, Layer-2 Total, zero-GC): `SGD2`, `Adam2`, `AdamN[N]`, `Sqrt64`, диференцируема 16-стъпкова балистична симулация с гравитация и съпротивление (`BallisticMissSq` — 200 Adam стъпки сходящи до `< 1e-6` за `222 µs`!), консервативни Duffing пружинни сили `F = -∇U`, и 2D/3D/smooth-min SDF примитиви с точни аналитични нормали и Lambert осветление.
+
+---
+
+## Резюме на матрицата (43 предложения)
 
 | Кат. | Брой | Фокус | Ключови "game changers" |
 | :--- | :---: | :--- | :--- |
@@ -357,6 +393,7 @@
 | **H** | 4 | Единен MIR | **H1+H2**: 100% покритие + copy-prop/inline + bounds-check elision навсякъде |
 | **I** | 4 | Стандартна библиотека | **I1**: 44/44 тестове, **I2**: `RingBuf`/`BitSet`/`StrBuf`, **I3**: `const []byte` одит |
 | **J** | 3 | Content-Addressed & Effects | **J1**: MIR SHA-256 + `test --cached`, **J2**: `finc query`/`diff`, **J3**: Zero-Cost MIR Effects навсякъде |
+| **K** | 5 | Algebraic Traits, MIR AD & Comptime Datalog | **K1**: `comptime for`/`compileError`, **K2**: Zero-Cost `trait`, **K3**: MIR `jvp`/`grad` (CPU+Wasm+GPU), **K4**: Comptime & Differentiable Datalog, **K5**: `std/ad` |
 
 ---
 

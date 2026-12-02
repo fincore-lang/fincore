@@ -242,6 +242,9 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniBuiltin("wgslSource", types.BFWgslSource)
 	sCtx.addUniBuiltin("cFuncPtr", types.BFCFuncPtr)
 	sCtx.addUniBuiltin("panic", types.BFPanic)
+	sCtx.addUniBuiltin("compileError", types.BFCompileError)
+	sCtx.addUniBuiltin("jvp", types.BFJvp)
+	sCtx.addUniBuiltin("grad", types.BFGrad)
 	sCtx.addUniBuiltin("formatTo", types.BFFormatTo)
 	sCtx.addUniBuiltin("CodeBool", types.BFCodeBool)
 	sCtx.addUniBuiltin("CodeU8", types.BFCodeU8)
@@ -790,22 +793,81 @@ func (sCtx *Ctx) RegisterPkgDecls(pkgID u32) {
 
 // Active type-parameter scope during signature/body checking.
 
+func (sCtx *Ctx) isTraitType(ty u32) bool {
+	if ty == 0 || ty >= sCtx.T.TypeCount {
+		return false
+	}
+	u := sCtx.T.Under(ty)
+	if u != 0 && u < sCtx.T.TypeCount && sCtx.T.Types[u].Kind == types.TKindTrait {
+		return true
+	}
+	if sCtx.T.Types[ty].Kind == types.TKindNamed {
+		sym := sCtx.T.TypeOriginSym(ty)
+		if sym != 0 && sCtx.T.Syms[sym].DeclNode != 0 {
+			dn := sCtx.T.Syms[sym].DeclNode
+			d := sCtx.S.Nodes[dn]
+			if d.Kind == syntax.NKTypeDecl && d.D != 0 && sCtx.S.Nodes[d.D].Kind == syntax.NKTypeTrait {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (sCtx *Ctx) checkOrQueueTraitConstraint(argNode u32, concreteTy u32, traitTy u32) {
+	if concreteTy == 0 || traitTy == 0 || concreteTy == types.TYInvalid {
+		return
+	}
+	if !sCtx.isTraitType(traitTy) {
+		return
+	}
+	if sCtx.Sem.Traits.SigsResolved {
+		if ok, _ := sCtx.T.SatisfiesTrait(concreteTy, traitTy); !ok {
+			sCtx.P.AddDiagStr(pool.E2011, sCtx.S.Nodes[argNode].FileID, sCtx.S.Nodes[argNode].Off, "type argument does not satisfy trait constraint")
+		}
+		return
+	}
+	if sCtx.Sem.Traits.PendingCount < 256 {
+		sCtx.Sem.Traits.Pending[sCtx.Sem.Traits.PendingCount] = PendingTraitCheck{
+				ArgNode:    argNode,
+				ConcreteTy: concreteTy,
+				TraitTy:    traitTy,
+		}
+		sCtx.Sem.Traits.PendingCount++
+	}
+}
+
+func (sCtx *Ctx) flushPendingTraitChecks() {
+	for i := u32(0); i < sCtx.Sem.Traits.PendingCount; i++ {
+		pc := sCtx.Sem.Traits.Pending[i]
+		if ok, _ := sCtx.T.SatisfiesTrait(pc.ConcreteTy, pc.TraitTy); !ok {
+			sCtx.P.AddDiagStr(pool.E2011, sCtx.S.Nodes[pc.ArgNode].FileID, sCtx.S.Nodes[pc.ArgNode].Off, "type argument does not satisfy trait constraint")
+		}
+	}
+	sCtx.Sem.Traits.PendingCount = 0
+}
+
 func (sCtx *Ctx) pushTypeParam(tpNode u32, pkgID u32) u32 decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
 	tn := sCtx.S.Nodes[tpNode]
 	var cty u32 = types.TYAny
+	tpFlags := tn.Flags
 	if (tn.Flags&1) != 0 && tn.B != 0 {
 		cty = sCtx.resolveTypeNode(pkgID, tn.B)
+		if sCtx.isTraitType(cty) {
+			// Trait constraint (e.g. `T Semiring`), NOT a const generic parameter!
+			tpFlags = tpFlags & ^u16(1)
+		}
 	}
 	s := sCtx.addSym(types.Sym{
 			Kind:     types.SymTypeParam,
-			Flags:    u8(tn.Flags),
+			Flags:    u8(tpFlags),
 			NameStr:  tn.A,
 			PkgID:    pkgID,
 			FileID:   tn.FileID,
 			Off:      tn.Off,
 			DeclNode: tpNode,
 	})
-	ty := sCtx.T.NewType(types.Type{Kind: types.TKindTypeParam, Flags: tn.Flags, A: s, B: cty})
+	ty := sCtx.T.NewType(types.Type{Kind: types.TKindTypeParam, Flags: tpFlags, A: s, B: cty})
 	sCtx.T.Syms[s].TypeID = ty
 	sCtx.T.NodeSym[tpNode] = s
 	sCtx.T.NodeType[tpNode] = ty
@@ -834,6 +896,7 @@ func (sCtx *Ctx) lookupActiveTP(nameStr u32) u32 {
 }
 
 func (sCtx *Ctx) ResolvePkgSignatures(pkgID u32) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
+	sCtx.Sem.Traits.SigsResolved = false
 	p := sCtx.T.Pkgs[pkgID]
 	// 1. Register type parameters on generic type & effect declarations first
 	for i := u32(0); i < p.SymCount; i++ {
@@ -922,6 +985,9 @@ func (sCtx *Ctx) ResolvePkgSignatures(pkgID u32) decreases(MaxResolveDepth - sCt
 			sCtx.evalConstSym(s)
 		}
 	}
+	// 7. Verify all queued trait-constrained generic instantiations now that methods are registered
+	sCtx.Sem.Traits.SigsResolved = true
+	sCtx.flushPendingTraitChecks()
 }
 
 func (sCtx *Ctx) evalConstSym(sym u32) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
@@ -1496,6 +1562,27 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 				}
 			}
 		}
+	} else if n.Kind == syntax.NKTypeTrait {
+		mc := n.B
+		if mc > 64 {
+			mc = 64
+		}
+		sCtx.Sem.Traits.InTraitDecl++
+		var mbuf [64]types.Field
+		for i := u32(0); i < mc; i++ {
+			fn := sCtx.S.Nodes[sCtx.S.ListPool[n.A+i]]
+			sigTy := sCtx.resolveTypeNode(pkgID, fn.B)
+			mbuf[i] = types.Field{NameStr: fn.A, TypeID: sigTy, TagStr: 0}
+		}
+		sCtx.Sem.Traits.InTraitDecl--
+		fs := sCtx.T.FieldCount
+		for i := u32(0); i < mc; i++ {
+			if sCtx.T.FieldCount < types.MaxFields {
+				sCtx.T.Fields[sCtx.T.FieldCount] = mbuf[i]
+				sCtx.T.FieldCount++
+			}
+		}
+		res = sCtx.T.NewType(types.Type{Kind: types.TKindTrait, A: fs, B: mc})
 	} else if n.Kind == syntax.NKTypeCode {
 		res = sCtx.T.NewType(types.Type{Kind: types.TKindCode, A: n.A})
 	} else if n.Kind == syntax.NKTypeEl {
@@ -1507,6 +1594,11 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 			res = sCtx.decodeCodeType(v)
 		}
 	} else if n.Kind == syntax.NKTypeName {
+		if sCtx.Sem.Traits.InTraitDecl > 0 && n.A == 0 && pool.SliceEq(sCtx.P.StrSlice(n.B), strBytes("Self")) {
+			res = sCtx.T.NewType(types.Type{Kind: types.TKindTypeParam, A: types.SelfSymID})
+			sCtx.T.NodeType[tn] = res
+			return res
+		}
 		var sym u32 = 0
 		if n.A != 0 {
 			// Package-qualified type `pkg.T`
@@ -1575,6 +1667,10 @@ func (sCtx *Ctx) resolveGenericArg(pkgID u32, argNode u32, targetSym u32, argIdx
 			if needC != 0 && !sCtx.T.SatisfiesConstraint(rty, needC) {
 				sCtx.P.AddDiagStr(pool.E2011, sCtx.S.Nodes[argNode].FileID, sCtx.S.Nodes[argNode].Off, "type argument does not satisfy generic constraint")
 			}
+			tpTy := sCtx.T.Syms[tpSym].TypeID
+			if tpTy != 0 && sCtx.T.Types[tpTy].Kind == types.TKindTypeParam && sCtx.T.Types[tpTy].B != 0 {
+				sCtx.checkOrQueueTraitConstraint(argNode, rty, sCtx.T.Types[tpTy].B)
+			}
 		}
 		return rty
 	}
@@ -1601,6 +1697,10 @@ func (sCtx *Ctx) resolveGenericArg(pkgID u32, argNode u32, targetSym u32, argIdx
 		needC := u16(sCtx.T.Syms[tpSym].Flags >> 1)
 		if needC != 0 && !sCtx.T.SatisfiesConstraint(rty, needC) {
 			sCtx.P.AddDiagStr(pool.E2011, sCtx.S.Nodes[argNode].FileID, sCtx.S.Nodes[argNode].Off, "type argument does not satisfy generic constraint")
+		}
+		tpTy := sCtx.T.Syms[tpSym].TypeID
+		if tpTy != 0 && sCtx.T.Types[tpTy].Kind == types.TKindTypeParam && sCtx.T.Types[tpTy].B != 0 {
+			sCtx.checkOrQueueTraitConstraint(argNode, rty, sCtx.T.Types[tpTy].B)
 		}
 	}
 	return rty

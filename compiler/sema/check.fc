@@ -1349,6 +1349,26 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 		if isIntRange && s.B != 0 {
 			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[s.B].FileID, c.x.S.Nodes[s.B].Off, "integer range takes at most one loop variable")
 		}
+		if (s.Flags & 2) != 0 {
+			var unrollN u64 = 0
+			hasConstBound := false
+			if isIntRange {
+				if v, ok := c.x.evalConstExpr(c.PkgID, s.C, 0); ok && c.x.Sem.Vals[v].Kind == VKInt {
+					unrollN = c.x.Sem.Vals[v].U64Val
+					hasConstBound = true
+				}
+			} else if arrTy != 0 {
+				unrollN = c.x.T.Types[arrTy].LenVal
+				hasConstBound = true
+			}
+			if !hasConstBound {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[s.C].FileID, c.x.S.Nodes[s.C].Off, "comptime for requires a compile-time constant integer or fixed-size array bound")
+			} else if unrollN > 256 {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[s.C].FileID, c.x.S.Nodes[s.C].Off, "comptime for bound exceeds maximum unroll limit (256)")
+			} else {
+				c.x.T.NodeSelIdx[sn] = u32(unrollN)
+			}
+		}
 		var keySym u32 = 0
 		if s.A != 0 {
 			kn := c.x.S.Nodes[s.A]
@@ -3416,6 +3436,34 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 						return c.checkUserFuncCall(en, sym, 0, 0)
 					}
 				}
+				// 3a2. Static associated trait method call `T.Zero()`, `T.One()`
+				if tpSym := c.x.lookupActiveTP(c.x.S.Nodes[fn.A].A); tpSym != 0 {
+					tpTy := c.x.T.Syms[tpSym].TypeID
+					if tpTy != 0 && c.x.T.Types[tpTy].Kind == types.TKindTypeParam && (c.x.T.Types[tpTy].Flags&1) == 0 {
+						traitTy := c.x.T.Types[tpTy].B
+						if traitTy != 0 && c.x.T.Types[c.x.T.Under(traitTy)].Kind == types.TKindTrait {
+							if rawSig, ok := c.x.T.LookupTraitMethod(traitTy, fn.B); ok {
+								sigTy := c.x.T.SubstSelf(rawSig, tpTy)
+								sig := c.x.T.Types[sigTy]
+								if sig.Op == syntax.EffDriver && c.fnEff != syntax.EffDriver {
+									c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Div trait method from total function")
+								}
+								c.checkCallArgs(en, sig)
+								c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+										Kind:      types.CKTraitMethod,
+										CalleeSym: fn.B,
+										RecvExpr:  0,
+										RecvType:  tpTy,
+										VarType:   tpTy,
+										SigType:   sigTy,
+								})
+								return c.x.sigResultType(sig)
+							}
+							c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "method not declared in trait constraint")
+							return types.TYInvalid
+						}
+					}
+				}
 			}
 		}
 		// 3b. Enum variant constructor `Shape.Circle(2)` / `Option[u32].Some(40)`
@@ -3494,6 +3542,31 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 					return types.TYInvalid
 				}
 				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "method not valid for current typestate/protocol state")
+				return types.TYInvalid
+			}
+		}
+		// 3c2. Trait-constrained type parameter method call `x.Add(y)`
+		if baseTy != 0 && c.x.T.Types[baseTy].Kind == types.TKindTypeParam && (c.x.T.Types[baseTy].Flags&1) == 0 {
+			traitTy := c.x.T.Types[baseTy].B
+			if traitTy != 0 && c.x.T.Types[c.x.T.Under(traitTy)].Kind == types.TKindTrait {
+				if rawSig, ok := c.x.T.LookupTraitMethod(traitTy, fn.B); ok {
+					sigTy := c.x.T.SubstSelf(rawSig, baseTy)
+					sig := c.x.T.Types[sigTy]
+					if sig.Op == syntax.EffDriver && c.fnEff != syntax.EffDriver {
+						c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Div trait method from total function")
+					}
+					c.checkCallArgs(en, sig)
+					c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+							Kind:      types.CKTraitMethod,
+							CalleeSym: fn.B,
+							RecvExpr:  fn.A,
+							RecvType:  rty,
+							VarType:   baseTy,
+							SigType:   sigTy,
+					})
+					return c.x.sigResultType(sig)
+				}
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "method not declared in trait constraint")
 				return types.TYInvalid
 			}
 		}
@@ -4340,6 +4413,15 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxC
 			_ = c.checkExpr(c.x.S.ListPool[n.B], types.TYString)
 		}
 		retTy = types.TYInvalid
+	} else if bid == types.BFCompileError {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "compileError requires 1 string argument")
+		} else {
+			_ = c.checkExpr(c.x.S.ListPool[n.B], types.TYString)
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFJvp || bid == types.BFGrad {
+		return c.checkAutoDiffCall(en, bid)
 	} else if bid == types.BFFormatTo {
 		return c.checkFormatToCall(en)
 	} else if (bid >= types.BFCodeBool && bid <= types.BFCodeUniv) || (bid >= types.BFCodeF32 && bid <= types.BFCodeStructAdd) {
@@ -4559,6 +4641,104 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxC
 }
 
 // checkFormatToCall parses & validates formatTo(dst, fmtStr, args...) at compile time!
+func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	if n.C < 2 {
+		c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "jvp/grad requires a target function and at least one float input")
+		return types.TYInvalid
+	}
+	fnArg := c.x.S.ListPool[n.B]
+	fnNode := c.x.S.Nodes[fnArg]
+	var fnSym u32 = 0
+	if fnNode.Kind == syntax.NKIdent {
+		fnSym = c.x.lookupPkgOrUniverse(c.PkgID, fnNode.A)
+	} else if fnNode.Kind == syntax.NKSelector && c.x.S.Nodes[fnNode.A].Kind == syntax.NKIdent {
+		if targetPkg, ok := c.x.lookupFileImport(fnNode.FileID, c.x.S.Nodes[fnNode.A].A); ok {
+			fnSym = c.x.LookupPkgSym(targetPkg, fnNode.B)
+			if fnSym != 0 && targetPkg != c.PkgID && !types.IsExportedName(c.x.P, fnNode.B) {
+				c.x.P.AddDiagStr(pool.E2017, fnNode.FileID, fnNode.Off, "cannot differentiate unexported function from another package")
+				return types.TYInvalid
+			}
+		}
+	}
+	if fnSym == 0 || c.x.T.Syms[fnSym].Kind != types.SymFunc {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "first argument to jvp/grad must be a named pure function")
+		return types.TYInvalid
+	}
+	c.x.T.NodeSym[fnArg] = fnSym
+	if fnSym < types.MaxSyms {
+		c.x.Sem.symFnRef[fnSym] = true
+	}
+	sigTy := c.x.T.Syms[fnSym].TypeID
+	sig := c.x.T.Types[sigTy]
+	if sig.Kind != types.TKindSig {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "target of jvp/grad must be a function")
+		return types.TYInvalid
+	}
+	// Static purity verification via FinCore's algebraic effect system!
+	if sig.Op != syntax.EffTotal || (c.x.T.Syms[fnSym].Flags&32) != 0 || c.x.T.SigTypeEffCount[sigTy] > 0 {
+		c.x.P.AddDiagStr(pool.E5001, fnNode.FileID, fnNode.Off, "jvp/grad requires a pure function (no Div, Unsafe, or capability effects)")
+		return types.TYInvalid
+	}
+	dn := c.x.T.Syms[fnSym].DeclNode
+	if dn == 0 || c.x.T.NodeInstCount[dn] > 0 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must be a concrete non-generic function")
+		return types.TYInvalid
+	}
+	k := sig.B
+	if k < 1 || k > 8 || sig.D != 1 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must take 1..8 float parameters and return 1 float")
+		return types.TYInvalid
+	}
+	floatTy := c.x.T.Under(c.x.T.TypeList[sig.C])
+	if floatTy != types.TYF32 && floatTy != types.TYF64 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must return f32 or f64")
+		return types.TYInvalid
+	}
+	for i := u32(0); i < k; i++ {
+		if c.x.T.Under(c.x.T.TypeList[sig.A+i]) != floatTy {
+			c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "all parameters of jvp/grad target must match its float return type")
+			return types.TYInvalid
+		}
+	}
+	wantArgs := u32(1) + k
+	if bid == types.BFJvp {
+		wantArgs = u32(1) + 2*k
+	}
+	if n.C != wantArgs {
+		c.x.emitArityMismatch(n.FileID, n.Off, "wrong number of arguments to jvp/grad", n.C, wantArgs)
+		return types.TYInvalid
+	}
+	for i := u32(1); i < n.C; i++ {
+		arg := c.x.S.ListPool[n.B+i]
+		got := c.checkExpr(arg, floatTy)
+		if !c.checkAssignable(arg, got, floatTy) {
+			c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "jvp/grad argument type mismatch", got, floatTy)
+		}
+	}
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+			Kind:      types.CKBuiltin,
+			BuiltinID: bid,
+			CalleeSym: fnSym,
+			VarType:   floatTy,
+			VarIdx:    k,
+	})
+	if bid == types.BFJvp {
+		var rt [2]u32
+		rt[0] = floatTy
+		rt[1] = floatTy
+		return c.x.T.MakeTupleType(rt[:])
+	}
+	if k == 1 {
+		return floatTy
+	}
+	var rt [8]u32
+	for i := u32(0); i < k; i++ {
+		rt[i] = floatTy
+	}
+	return c.x.T.MakeTupleType(rt[:usize(k)])
+}
+
 func (c *Checker) checkFormatToCall(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
 	n := c.x.S.Nodes[en]
 	if n.C < 2 {

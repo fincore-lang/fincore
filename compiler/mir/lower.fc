@@ -80,6 +80,12 @@ scoped type Lowerer struct {
 	inlineDeferBase [8]u32
 	inliningSyms    [8]u32
 	nInline         u32
+
+	// MIR Automatic Differentiation (`jvp` / `grad`) inline multi-return handoff
+	inADPrimal           bool
+	inlineNoLoop         [8]bool
+	lastInlineMultiLocs  [16]u16
+	lastInlineMultiCount u32
 }
 
 func (l *Lowerer) subst(ty u32) u32 {
@@ -1635,6 +1641,30 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 			l.depth--
 			return dst
 		}
+		// MIR Automatic Differentiation builtins `jvp(f, x..., dx...)` and `grad(f, x...)`
+		if ci.Kind == types.CKBuiltin && (ci.BuiltinID == types.BFJvp || ci.BuiltinID == types.BFGrad) {
+			k := ci.VarIdx
+			floatTy := ci.VarType
+			isGrad := ci.BuiltinID == types.BFGrad
+			var xLocs [8]u16
+			var dxLocs [8]u16
+			for i := u32(0); i < k && i < 8; i++ {
+				xLocs[i] = l.lowerExprForType(l.st.ListPool[n.B+1+i], floatTy)
+			}
+			if !isGrad {
+				for i := u32(0); i < k && i < 8; i++ {
+					dxLocs[i] = l.lowerExprForType(l.st.ListPool[n.B+1+k+i], floatTy)
+				}
+			}
+			firstLoc, adOk := l.lowerAutoDiffInline(ci.CalleeSym, isGrad, floatTy, xLocs[:usize(k)], dxLocs[:usize(k)])
+			if !adOk {
+				l.fail(en)
+				l.depth--
+				return 0
+			}
+			l.depth--
+			return firstLoc
+		}
 		// Builtin `len(x)`
 		if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFLen && n.C == 1 {
 			ae := l.st.ListPool[n.B]
@@ -1651,8 +1681,28 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 			l.depth--
 			return dst
 		}
-		// Direct function or method call
-		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
+		// Direct function, method, or monomorphized trait method call
+		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKTraitMethod {
+			isTraitStatic := false
+			if ci.Kind == types.CKTraitMethod {
+				baseTy := l.subst(ci.VarType)
+				mSym, ok := l.ts.FindUserMethodForType(baseTy, ci.CalleeSym)
+				if !ok {
+					l.fail(en)
+					l.depth--
+					return 0
+				}
+				ci.Kind = types.CKMethod
+				ci.CalleeSym = mSym
+				if ci.RecvExpr == 0 {
+					isTraitStatic = true
+				}
+				if baseTy != 0 && l.ts.Types[baseTy].Kind == types.TKindNamed && l.ts.Types[baseTy].D > 0 {
+					l.fail(en)
+					l.depth--
+					return 0
+				}
+			}
 			if ci.TargCount > 0 || l.ts.NodeInstCount[en] > 0 {
 				l.fail(en)
 				l.depth--
@@ -1662,7 +1712,20 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 			csig := l.ts.Types[csigTy]
 			var args [32]u16
 			nA := usize(0)
-			if ci.Kind == types.CKMethod && ci.RecvExpr != 0 {
+			if ci.Kind == types.CKMethod && isTraitStatic {
+				baseTy := l.subst(ci.VarType)
+				wantPtr := (l.ts.Syms[ci.CalleeSym].Flags & 8) != 0
+				zLoc := l.allocTemp(baseTy)
+				if wantPtr {
+					ptrTy := l.ts.MakePtrType(baseTy)
+					pLoc := l.allocTemp(ptrTy)
+					l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: pLoc, A: zLoc, TypeID: ptrTy})
+					args[nA] = pLoc
+				} else {
+					args[nA] = zLoc
+				}
+				nA++
+			} else if ci.Kind == types.CKMethod && ci.RecvExpr != 0 {
 				rty := l.typeOf(ci.RecvExpr)
 				ru := l.ts.Under(rty)
 				wantPtr := ci.AutoAddr != 0 || (l.ts.Syms[ci.CalleeSym].Flags&8) != 0
@@ -1687,6 +1750,13 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				}
 				args[nA] = l.lowerExprForType(l.st.ListPool[n.B+i], pty)
 				nA++
+			}
+			// Inside AD primal lowering, inline pure helper functions so AD differentiates compositions!
+			if l.inADPrimal && ci.Kind == types.CKFunc && adMatchMathIntrinsic(l.ps, l.ts, ci.CalleeSym) == ADIntrNone {
+				if inLoc, inOk := l.lowerPureBodyForAD(ci.CalleeSym, args[:nA], ety); inOk {
+					l.depth--
+					return inLoc
+				}
 			}
 			// Effectful callee (`with E`): specialize & inline directly under active Tier-1 handlers!
 			if l.ts.CallEvCount[cid] > 0 {
@@ -1877,18 +1947,26 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			// Multi-value RHS (e.g. a, b := foo()): extract all Opcode.MultiRetGet
 			// immediately after Opcode.Call so outgoing call frames stay contiguous!
 			rhsNode := l.st.ListPool[s.C]
+			l.lastInlineMultiCount = 0
 			firstLoc := l.lowerExpr(rhsNode)
 			var mLocs [16]u16
 			mLocs[0] = firstLoc
-			for i := u32(1); i < s.B && i < 16; i++ {
-				ln := l.st.ListPool[s.A+i]
-				vty := l.typeOf(ln)
-				if vty == 0 {
-					continue
+			if l.lastInlineMultiCount > 1 {
+				for i := u32(1); i < s.B && i < 16 && i < l.lastInlineMultiCount; i++ {
+					mLocs[i] = l.lastInlineMultiLocs[i]
 				}
-				ml := l.allocTemp(vty)
-				l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: ml, TypeID: vty, Imm: u64(i)})
-				mLocs[i] = ml
+				l.lastInlineMultiCount = 0
+			} else {
+				for i := u32(1); i < s.B && i < 16; i++ {
+					ln := l.st.ListPool[s.A+i]
+					vty := l.typeOf(ln)
+					if vty == 0 {
+						continue
+					}
+					ml := l.allocTemp(vty)
+					l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: ml, TypeID: vty, Imm: u64(i)})
+					mLocs[i] = ml
+				}
 			}
 			for i := u32(0); i < s.B && i < 16; i++ {
 				ln := l.st.ListPool[s.A+i]
@@ -1962,13 +2040,21 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		// Evaluate all RHS first for parallel assignment safety (`a, b = b, a`)
 		var rhsLocs [16]u16
 		if s.D == 1 && s.B > 1 {
+			l.lastInlineMultiCount = 0
 			firstLoc := l.lowerExpr(l.st.ListPool[s.C])
 			rhsLocs[0] = firstLoc
-			for i := u32(1); i < s.B && i < 16; i++ {
-				lty := l.typeOf(l.st.ListPool[s.A+i])
-				rl := l.allocTemp(lty)
-				l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: rl, TypeID: lty, Imm: u64(i)})
-				rhsLocs[i] = rl
+			if l.lastInlineMultiCount > 1 {
+				for i := u32(1); i < s.B && i < 16 && i < l.lastInlineMultiCount; i++ {
+					rhsLocs[i] = l.lastInlineMultiLocs[i]
+				}
+				l.lastInlineMultiCount = 0
+			} else {
+				for i := u32(1); i < s.B && i < 16; i++ {
+					lty := l.typeOf(l.st.ListPool[s.A+i])
+					rl := l.allocTemp(lty)
+					l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: rl, TypeID: lty, Imm: u64(i)})
+					rhsLocs[i] = rl
+				}
 			}
 		} else {
 			for i := u32(0); i < s.D && i < 16; i++ {
@@ -2146,6 +2232,40 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			return
 		}
 
+		// K1: `comptime for` — unroll constant-bound loop directly into straight-line MIR!
+		if (s.Flags & 2) != 0 && (isIntRange || idxKind == IdxArray || idxKind == IdxPtr) {
+			unrollN := u64(l.ts.NodeSelIdx[sn])
+			savedSymCnt := l.nSymMap
+			var savedSymLocs [MaxSymMap]u16
+			for si := u32(0); si < savedSymCnt; si++ {
+				savedSymLocs[si] = l.symLocs[si]
+			}
+			for iter := u64(0); iter < unrollN; iter++ {
+				l.scopeSeq++
+				l.curScope = l.scopeSeq
+				kConst := l.emitConstInt(keyTy, iter)
+				if s.A != 0 && l.ts.NodeSym[s.A] != 0 {
+					l.bindLocal(l.ts.NodeSym[s.A], kConst)
+				}
+				if s.B != 0 && l.ts.NodeSym[s.B] != 0 && elemTy != 0 {
+					eAddr := l.allocTemp(types.TYUsize)
+					l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: idxKind | IdxFlagBoundsProven, Dst: eAddr, A: basePtrLoc, B: kConst, TypeID: types.TYUsize, Imm: elemStride})
+					vLoc := l.fn.AllocLocal(l.ts, l.ts.NodeSym[s.B], elemTy, l.curScope, 0)
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: vLoc, A: eAddr, TypeID: elemTy, Imm: 0})
+					l.bindLocal(l.ts.NodeSym[s.B], vLoc)
+				}
+				l.lowerStmt(s.D)
+			}
+			l.nSymMap = savedSymCnt
+			for si := u32(0); si < savedSymCnt; si++ {
+				l.symLocs[si] = savedSymLocs[si]
+			}
+			l.lowerNodeDrops(sn)
+			l.curScope = oldScope
+			l.depth--
+			return
+		}
+
 		// Allocate hidden counter `idxLoc` = 0
 		idxLoc := l.allocTemp(keyTy)
 		zeroLoc := l.emitConstInt(keyTy, 0)
@@ -2301,11 +2421,13 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			if valCopy != 0 && rLoc != 0 {
 				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: rLoc, A: valCopy, TypeID: rTy})
 			}
-			var brDepth u32 = 0
-			if l.loopDepth >= l.inlineLoopDepth[top] {
-				brDepth = l.loopDepth - l.inlineLoopDepth[top]
+			if !l.inlineNoLoop[top] {
+				var brDepth u32 = 0
+				if l.loopDepth >= l.inlineLoopDepth[top] {
+					brDepth = l.loopDepth - l.inlineLoopDepth[top]
+				}
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: brDepth})
 			}
-			l.fn.Emit(Inst{Op: Opcode.Break, Aux: brDepth})
 			l.depth--
 			return
 		}
@@ -2315,12 +2437,20 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		if s.B == 1 && l.nRets > 1 {
 			// Multi-value pass-through: `return foo()` where foo returns (T0, T1, ...)
 			re := l.st.ListPool[s.A]
+			l.lastInlineMultiCount = 0
 			firstLoc := l.lowerExpr(re)
 			retLocs[0] = firstLoc
-			for ri := u16(1); ri < l.nRets && ri < 16; ri++ {
-				ml := l.allocTemp(l.retTypes[ri])
-				l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: ml, TypeID: l.retTypes[ri], Imm: u64(ri)})
-				retLocs[ri] = ml
+			if l.lastInlineMultiCount > 1 {
+				for ri := u16(1); ri < l.nRets && ri < 16 && u32(ri) < l.lastInlineMultiCount; ri++ {
+					retLocs[ri] = l.lastInlineMultiLocs[ri]
+				}
+				l.lastInlineMultiCount = 0
+			} else {
+				for ri := u16(1); ri < l.nRets && ri < 16; ri++ {
+					ml := l.allocTemp(l.retTypes[ri])
+					l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: ml, TypeID: l.retTypes[ri], Imm: u64(ri)})
+					retLocs[ri] = ml
+				}
 			}
 			nRet = l.nRets
 		} else {

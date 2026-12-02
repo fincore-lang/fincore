@@ -93,7 +93,10 @@ const (
 	TKindTuple     u8 = 13 // a=typeListStart, b=count
 	TKindEffect    u8 = 14 // a=effSym, c=targStart, d=targCount, origin=originEffType
 	TKindResume    u8 = 15 // a=opRetType(0=void), b=handleResType(0=void)
+	TKindTrait     u8 = 16 // a=fieldStart, b=fieldCount (each Field: NameStr=methName, TypeID=TKindSig using SelfSymID)
 )
+
+const SelfSymID u32 = 0xFFFFFFFE
 
 // Resource classes.
 const (
@@ -202,6 +205,9 @@ const (
 	BFFieldWriteElemBytes u16 = 79
 	BFFieldGetElemF64     u16 = 80
 	BFFieldSetElemF64     u16 = 81
+	BFCompileError        u16 = 82
+	BFJvp                 u16 = 83
+	BFGrad                u16 = 84
 )
 
 // Compilation target architectures.
@@ -384,6 +390,7 @@ const (
 	CKValue       u8 = 7
 	CKEffectOp    u8 = 8
 	CKResume      u8 = 9
+	CKTraitMethod u8 = 10
 )
 
 // Node flags (stored in nodeFlags[nodeID]).
@@ -1223,6 +1230,117 @@ func (tState *State) SatisfiesConstraint(ty u32, constr u16) bool decreases(MaxT
 	return false
 }
 
+// SubstSelf substitutes the trait Self placeholder (`SelfSymID`) with `selfTy`.
+func (tState *State) SubstSelf(ty u32, selfTy u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if ty == 0 || selfTy == 0 {
+		return ty
+	}
+	var tp [1]u32
+	var ta [1]u32
+	tp[0] = SelfSymID
+	ta[0] = selfTy
+	return tState.SubstType(ty, tp[:], ta[:])
+}
+
+// LookupTraitMethod finds a method by NameStr in a TKindTrait type (returning its TKindSig with SelfSymID).
+func (tState *State) LookupTraitMethod(traitTy u32, nameStr u32) (u32, bool) {
+	if traitTy == 0 || traitTy >= tState.TypeCount {
+		return 0, false
+	}
+	u := tState.Under(traitTy)
+	t := tState.Types[u]
+	if t.Kind != TKindTrait {
+		return 0, false
+	}
+	for i := u32(0); i < t.B; i++ {
+		if tState.Fields[t.A+i].NameStr == nameStr {
+			return tState.Fields[t.A+i].TypeID, true
+		}
+	}
+	return 0, false
+}
+
+// SatisfiesTrait verifies statically that concreteTy implements every method required by traitTy.
+func (tState *State) SatisfiesTrait(concreteTy u32, traitTy u32) (bool, u32) decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if concreteTy == 0 || traitTy == 0 || concreteTy >= tState.TypeCount || traitTy >= tState.TypeCount {
+		return false, 0
+	}
+	if concreteTy == TYInvalid || traitTy == TYInvalid {
+		return true, 0
+	}
+	ut := tState.Under(traitTy)
+	tr := tState.Types[ut]
+	if tr.Kind != TKindTrait {
+		return true, 0
+	}
+	// Type parameter constrained by a trait satisfies the same trait (or superset)
+	if tState.Types[concreteTy].Kind == TKindTypeParam && (tState.Types[concreteTy].Flags&1) == 0 {
+		cb := tState.Types[concreteTy].B
+		if cb != 0 && cb < tState.TypeCount && tState.Types[tState.Under(cb)].Kind == TKindTrait {
+			for i := u32(0); i < tr.B; i++ {
+				req := tState.Fields[tr.A+i]
+				gotSig, ok := tState.LookupTraitMethod(cb, req.NameStr)
+				if !ok || !tState.TypeEqual(gotSig, req.TypeID) {
+					return false, req.NameStr
+				}
+			}
+			return true, 0
+		}
+		return false, 0
+	}
+	for i := u32(0); i < tr.B; i++ {
+		req := tState.Fields[tr.A+i]
+		mSym, ok := tState.FindUserMethodForType(concreteTy, req.NameStr)
+		if !ok {
+			return false, req.NameStr
+		}
+		mSigTy := tState.Syms[mSym].TypeID
+		if mSigTy == 0 || mSigTy >= tState.TypeCount {
+			return false, req.NameStr
+		}
+		// Substitute generic receiver type arguments if concreteTy is instantiated
+		if tState.Types[concreteTy].Kind == TKindNamed && tState.Types[concreteTy].D > 0 {
+			dn := tState.Syms[mSym].DeclNode
+			if tState.NodeInstCount[dn] == tState.Types[concreteTy].D {
+				var tpsyms [16]u32
+				var targs [16]u32
+				ntp := usize(tState.NodeInstCount[dn])
+				if ntp > 16 {
+					ntp = 16
+				}
+				for k := usize(0); k < ntp; k++ {
+					tpsyms[k] = tState.TypeList[usize(tState.NodeInstStart[dn])+k]
+					targs[k] = tState.TypeList[usize(tState.Types[concreteTy].C)+k]
+				}
+				mSigTy = tState.SubstType(mSigTy, tpsyms[:ntp], targs[:ntp])
+			}
+		}
+		wantSigTy := tState.SubstSelf(req.TypeID, concreteTy)
+		ms := tState.Types[mSigTy]
+		ws := tState.Types[wantSigTy]
+		if ms.Kind != TKindSig || ws.Kind != TKindSig {
+			return false, req.NameStr
+		}
+		if ws.Op == syntax.EffTotal && ms.Op == syntax.EffDriver {
+			return false, req.NameStr
+		}
+		if ms.B != ws.B || ms.D != ws.D {
+			return false, req.NameStr
+		}
+		for k := u32(0); k < ws.B; k++ {
+			if !tState.TypeEqual(tState.TypeList[ms.A+k], tState.TypeList[ws.A+k]) {
+				return false, req.NameStr
+			}
+		}
+		for k := u32(0); k < ws.D; k++ {
+			if !tState.TypeEqual(tState.TypeList[ms.C+k], tState.TypeList[ws.C+k]) {
+				return false, req.NameStr
+			}
+		}
+	}
+	return true, 0
+}
+
 func IsUntyped(ty u32) bool {
 	return (ty >= TYUntypedInt && ty <= TYUntypedNil) || ty == TYUntypedFloat
 }
@@ -1665,7 +1783,7 @@ func (tState *State) SubstType(ty u32, tpSyms []u32, targs []u32) u32 decreases(
 	}
 	t := tState.Types[ty]
 	if t.Kind == TKindTypeParam {
-		for i := usize(0); i < len(tpSyms); i++ {
+		for i := usize(0); i < len(tpSyms) && i < len(targs); i++ {
 			if t.A == tpSyms[i] {
 				return targs[i]
 			}
@@ -2850,10 +2968,16 @@ func (tState *State) formatTypeRec(ps *pool.State, ty u32, dst []byte, pos usize
 		return pos
 	}
 	if t.Kind == TKindTypeParam {
+		if t.A == SelfSymID {
+			return pool.BufAppendStr(dst, pos, "Self")
+		}
 		if t.A != 0 && t.A < tState.SymCount {
 			return pool.BufAppend(dst, pos, ps.StrSlice(tState.Syms[t.A].NameStr))
 		}
 		return pool.BufAppendStr(dst, pos, "T")
+	}
+	if t.Kind == TKindTrait {
+		return pool.BufAppendStr(dst, pos, "trait{...}")
 	}
 	if t.Kind == TKindConstArg {
 		var nb [24]byte

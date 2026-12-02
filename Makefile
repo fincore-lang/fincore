@@ -109,7 +109,7 @@ test-std: finc ## run all native FinCore stdlib unit tests (std/*)
 	  count=$$((count + 1)); \
 	done; \
 	echo "test-std: $$count packages passed"; \
-	test "$$count" -ge 44
+	test "$$count" -ge 46
 
 ci: lint test build test-corpus test-compiler test-std test-examples integration bootstrap ## full CI + self-hosting fixed-point pipeline
 
