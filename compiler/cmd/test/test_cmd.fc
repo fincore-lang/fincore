@@ -16,6 +16,7 @@ import (
 // Subcommand: `finc test`
 
 extern "_fc_rt_fs_list_entries" func rtFsListEntries(pathPtr u64, pathLen usize, dstPtr u64, dstCap usize) usize
+extern "_fc_rt_str_arena_reset" func rtTestStrArenaReset()
 
 // ---------------------------------------------------------------------------
 // `finc test [-v] <dir>` — corpus test runner with `// SINCE: vX.Y` import-closure skip
@@ -219,7 +220,164 @@ type SimTestOpts struct {
 	hasLat    bool
 }
 
-func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose bool, filter []byte, simOpts SimTestOpts) error with Div {
+type TestKind enum u8 {
+	Unit  = 0
+	Prop  = 1
+	Bench = 2
+}
+
+type UnitTestOpts struct {
+	verbose     bool
+	jsonMode    bool
+	bench       bool
+	benchMs     u64
+	pureOnly    bool
+	propSeed    u64
+	propRuns    u64
+	hasPropRuns bool
+	sim         SimTestOpts
+}
+
+const MaxRecPkgDirs = 128
+
+var recPkgDirBuf [32768]byte
+var recPkgDirOff [MaxRecPkgDirs]usize
+var recPkgDirLen [MaxRecPkgDirs]usize
+var recPkgDirCount usize
+var recScanEntries [8][8192]byte
+
+func isRecursivePattern(p []byte) ([]byte, bool) {
+	if pool.SliceEq(p, strBytes("...")) || pool.SliceEq(p, strBytes("./...")) {
+		return strBytes("."), true
+	}
+	if len(p) > 4 && p[len(p)-4] == '/' && p[len(p)-3] == '.' && p[len(p)-2] == '.' && p[len(p)-1] == '.' {
+		return p[:len(p)-4], true
+	}
+	return p, false
+}
+
+func isIgnoredWalkDir(name []byte) bool {
+	if len(name) == 0 || name[0] == '.' {
+		return true
+	}
+	return pool.SliceEq(name, strBytes("bin")) ||
+		pool.SliceEq(name, strBytes("dist")) ||
+		pool.SliceEq(name, strBytes("node_modules")) ||
+		pool.SliceEq(name, strBytes("testdata")) ||
+		pool.SliceEq(name, strBytes("bootstrap")) ||
+		pool.SliceEq(name, strBytes("target"))
+}
+
+func dirHasTestFiles(fs FS, dir []byte) bool {
+	var names [64]string
+	n, err := fs.ListSourceFiles(bytesToStr(dir), names[:])
+	if err != nil {
+		return false
+	}
+	for i := usize(0); i < n; i++ {
+		b := strBytes(names[i])
+		if len(b) > 8 && pool.BytesEndsWith(b, "_test.fc") {
+			return true
+		}
+	}
+	return false
+}
+
+func collectTestPkgDirs(fs FS, dir []byte, bufPos *usize, depth u32) with Div {
+	if depth >= 8 || recPkgDirCount >= MaxRecPkgDirs {
+		return
+	}
+	if !fs.IsDir(bytesToStr(dir)) {
+		return
+	}
+	if dirHasTestFiles(fs, dir) {
+		bp := *bufPos
+		if bp+len(dir) <= len(recPkgDirBuf) && recPkgDirCount < MaxRecPkgDirs {
+			recPkgDirOff[recPkgDirCount] = bp
+			recPkgDirLen[recPkgDirCount] = copy(recPkgDirBuf[bp:], dir)
+			*bufPos = bp + recPkgDirLen[recPkgDirCount]
+			recPkgDirCount++
+		}
+	}
+	en := listDirEntries(dir, recScanEntries[usize(depth)][:])
+	if en == 0 {
+		return
+	}
+	pos := usize(0)
+	var child [512]byte
+	for step := usize(0); step < en+1; step++ {
+		if pos >= en {
+			break
+		}
+		le := en
+		for j := pos; j < en; j++ {
+			if recScanEntries[usize(depth)][j] == '\n' {
+				le = j
+				break
+			}
+		}
+		entry := recScanEntries[usize(depth)][pos:le]
+		pos = le + 1
+		if isIgnoredWalkDir(entry) {
+			continue
+		}
+		var cl usize = 0
+		if len(dir) == 1 && dir[0] == '.' {
+			cl = pool.BufAppendStr(child[:], 0, "./")
+			cl = pool.BufAppend(child[:], cl, entry)
+		} else {
+			cl = build.PathJoin2(child[:], dir, bytesToStr(entry))
+		}
+		if fs.IsDir(bytesToStr(child[:cl])) {
+			collectTestPkgDirs(fs, child[:cl], bufPos, depth+1)
+		}
+	}
+}
+
+func sortRecPkgDirs() {
+	for i := usize(1); i < recPkgDirCount; i++ {
+		keyOff := recPkgDirOff[i]
+		keyLen := recPkgDirLen[i]
+		key := recPkgDirBuf[keyOff : keyOff+keyLen]
+		j := i
+		for step := usize(0); step < i; step++ {
+			if j == 0 {
+				break
+			}
+			prev := recPkgDirBuf[recPkgDirOff[j-1] : recPkgDirOff[j-1]+recPkgDirLen[j-1]]
+			less := false
+			ml := len(key)
+			if len(prev) < ml {
+				ml = len(prev)
+			}
+			diff := false
+			for k := usize(0); k < ml; k++ {
+				if key[k] != prev[k] {
+					less = key[k] < prev[k]
+					diff = true
+					break
+				}
+			}
+			if !diff {
+				less = len(key) < len(prev)
+			}
+			if !less {
+				break
+			}
+			recPkgDirOff[j] = recPkgDirOff[j-1]
+			recPkgDirLen[j] = recPkgDirLen[j-1]
+			j--
+		}
+		recPkgDirOff[j] = keyOff
+		recPkgDirLen[j] = keyLen
+	}
+}
+
+func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, filter []byte, uopts UnitTestOpts) error with Div {
+	simOpts := uopts.sim
+	verbose := uopts.verbose
+	jsonMode := uopts.jsonMode
+
 	store.P.PoolInit()
 	store.S.LexerInit(&store.P)
 	store.S.AstInit()
@@ -242,21 +400,30 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 		return ErrIO
 	}
 
-	// Copy package name & discover Test* functions before buildNativeBinary resets pool
+	// Copy package name & discover Test* / Prop* / Bench* functions before BuildNativeBinary resets pool
 	var pkgNameBuf [128]byte
 	pkgNameLen := copy(pkgNameBuf[:], store.P.StrSlice(store.T.Pkgs[store.T.RootPkgID].NameStr))
 
 	var testNameBuf [16384]byte
 	var testNameOff [256]usize
 	var testNameLen [256]usize
+	var testKind [256]TestKind
+	var testIsPure [256]bool
 	var testParamCnt [256]u8
-	var testParams [256][8]u8 // 0=&t, 1=io, 2=env, 3=fs, 4=clock, 5=net, 6=ex
+	var testParams [256][8]u8 // 0=&t, 1=io, 2=env, 3=fs, 4=clock, 5=net, 6=ex, 7=sys, 8=&gen, 9=&b
 	var testNamePos usize = 0
 	var nTests usize = 0
+	var nUnit usize = 0
+	var nProp usize = 0
+	var nBench usize = 0
 
 	rp := store.T.Pkgs[store.T.RootPkgID]
 	for fi := u32(0); fi < rp.FileCount; fi++ {
 		fid := store.T.PkgFiles[rp.FileStart+fi]
+		fpath := store.P.StrSlice(store.P.Files[fid].PathID)
+		if !pool.BytesEndsWith(fpath, "_test.fc") {
+			continue
+		}
 		fn := store.S.Nodes[store.P.Files[fid].AstNode]
 		for di := u32(0); di < fn.E; di++ {
 			dn := store.S.ListPool[fn.D+di]
@@ -265,7 +432,14 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 				continue
 			}
 			nm := store.P.StrSlice(d.A)
-			if len(nm) < 4 || nm[0] != 'T' || nm[1] != 'e' || nm[2] != 's' || nm[3] != 't' {
+			var tk TestKind = TestKind.Unit
+			if len(nm) >= 4 && nm[0] == 'T' && nm[1] == 'e' && nm[2] == 's' && nm[3] == 't' {
+				tk = TestKind.Unit
+			} else if len(nm) >= 4 && nm[0] == 'P' && nm[1] == 'r' && nm[2] == 'o' && nm[3] == 'p' {
+				tk = TestKind.Prop
+			} else if uopts.bench && len(nm) >= 5 && nm[0] == 'B' && nm[1] == 'e' && nm[2] == 'n' && nm[3] == 'c' && nm[4] == 'h' {
+				tk = TestKind.Bench
+			} else {
 				continue
 			}
 			if len(filter) > 0 && !pool.BytesContains(nm, filter) {
@@ -274,47 +448,95 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 			if nTests >= 256 || testNamePos+len(nm) > len(testNameBuf) {
 				break
 			}
-			testNameOff[nTests] = testNamePos
-			testNameLen[nTests] = len(nm)
-			testNamePos += copy(testNameBuf[testNamePos:], nm)
 
 			sn := store.S.Nodes[d.C]
 			var pc u8 = 0
+			isPure := true
+			validSig := true
 			for pi := u32(0); pi < sn.D && pi < 8; pi++ {
 				pn := store.S.ListPool[sn.C+pi]
 				ptn := store.S.Nodes[store.S.Nodes[pn].B]
-				var kind u8 = 0
+				var kind u8 = 255
 				if ptn.Kind == syntax.NKTypePtr {
-					kind = 0
+					inner := store.S.Nodes[ptn.A]
+					tn := store.P.StrSlice(inner.B)
+					if pool.SliceEq(tn, strBytes("Gen")) {
+						kind = 8
+					} else if pool.SliceEq(tn, strBytes("B")) {
+						kind = 9
+					} else if pool.SliceEq(tn, strBytes("T")) {
+						kind = 0
+					}
 				} else if ptn.Kind == syntax.NKTypeName {
 					tn := store.P.StrSlice(ptn.B)
 					if pool.SliceEq(tn, strBytes("Stdio")) {
 						kind = 1
+						isPure = false
 					} else if pool.SliceEq(tn, strBytes("Env")) {
 						kind = 2
+						isPure = false
 					} else if pool.SliceEq(tn, strBytes("FS")) {
 						kind = 3
+						isPure = false
 					} else if pool.SliceEq(tn, strBytes("Clock")) {
 						kind = 4
+						isPure = false
 					} else if pool.SliceEq(tn, strBytes("Net")) {
 						kind = 5
+						isPure = false
 					} else if pool.SliceEq(tn, strBytes("Exec")) {
 						kind = 6
+						isPure = false
 					} else if pool.SliceEq(tn, strBytes("Syscall")) {
 						kind = 7
+						isPure = false
 					}
+				}
+				if kind == 255 {
+					validSig = false
+					break
 				}
 				testParams[nTests][usize(pc)] = kind
 				pc++
 			}
+			if !validSig {
+				continue
+			}
+			if tk == TestKind.Unit && (pc < 1 || testParams[nTests][0] != 0) {
+				continue
+			}
+			if tk == TestKind.Prop && (pc < 2 || testParams[nTests][0] != 0 || testParams[nTests][1] != 8) {
+				continue
+			}
+			if tk == TestKind.Bench && (pc < 1 || testParams[nTests][0] != 9) {
+				continue
+			}
+			if uopts.pureOnly && !isPure {
+				continue
+			}
+
+			testNameOff[nTests] = testNamePos
+			testNameLen[nTests] = len(nm)
+			testNamePos += copy(testNameBuf[testNamePos:], nm)
+			testKind[nTests] = tk
+			testIsPure[nTests] = isPure
 			testParamCnt[nTests] = pc
+			if tk == TestKind.Unit {
+				nUnit++
+			} else if tk == TestKind.Prop {
+				nProp++
+			} else {
+				nBench++
+			}
 			nTests++
 		}
 	}
 
 	if nTests == 0 {
 		sema.TestMode = false
-		_ = io.WriteStdout(strBytes("finc test: no Test* functions found\n"))
+		if !jsonMode {
+			_ = io.WriteStdout(strBytes("finc test: no matching Test*/Prop*/Bench* functions found\n"))
+		}
 		return nil
 	}
 
@@ -322,7 +544,14 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 	pos := usize(0)
 	pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "package ")
 	pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, pkgNameBuf[:pkgNameLen])
-	pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\n\nimport __finc_t \"std/testing\"\n")
+	isTestingPkg := pool.SliceEq(pkgNameBuf[:pkgNameLen], strBytes("testing"))
+	tPfx := "__finc_t."
+	if isTestingPkg {
+		tPfx = ""
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\n\n")
+	} else {
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\n\nimport __finc_t \"std/testing\"\n")
+	}
 	isSimPkg := pool.SliceEq(pkgNameBuf[:pkgNameLen], strBytes("sim"))
 	simPfx := "__finc_sim."
 	if isSimPkg {
@@ -330,6 +559,37 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 	}
 	if simOpts.enabled && !isSimPkg {
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "import __finc_sim \"std/sim\"\n")
+	}
+	if jsonMode {
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, `
+func __finc_json_esc(dst []byte, s const []byte) usize {
+	p := usize(0)
+	for i := usize(0); i < len(s) && p+2 < len(dst); i++ {
+		c := s[i]
+		if c == '"' || c == '\\' {
+			dst[p] = '\\'
+			dst[p+1] = c
+			p += 2
+		} else if c == '\n' {
+			dst[p] = '\\'
+			dst[p+1] = 'n'
+			p += 2
+		} else if c == '\r' {
+			dst[p] = '\\'
+			dst[p+1] = 'r'
+			p += 2
+		} else if c == '\t' {
+			dst[p] = '\\'
+			dst[p+1] = 't'
+			p += 2
+		} else {
+			dst[p] = c
+			p++
+		}
+	}
+	return p
+}
+`)
 	}
 	isNetPkg := pool.SliceEq(pkgNameBuf[:pkgNameLen], strBytes("net"))
 	if isSimPkg {
@@ -342,9 +602,12 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\nfunc __finc_test_main(io Stdio, env Env, fs FS, clock Clock, net Net, ex Exec, sys Syscall) error with Div, Unsafe {\n")
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t_ = env\n\t_ = fs\n\t_ = net\n\t_ = ex\n\t_ = sys\n")
 	}
-	pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\tvar passed u32 = 0\n\tvar failed u32 = 0\n\tvar out [512]byte\n")
+	pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\tvar passed u32 = 0\n\tvar failed u32 = 0\n\tvar skipped u32 = 0\n\tvar out [1024]byte\n")
+	if jsonMode {
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\tvar jesc [512]byte\n\t_ = jesc\n")
+	}
 
-	if simOpts.enabled {
+	if simOpts.enabled && nUnit > 0 {
 		var numBuf [256]byte
 		chaosPermille := u64(simOpts.chaosPct) * 10
 		if chaosPermille > 1000 {
@@ -363,15 +626,25 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "EnterChaos(curSeed, simChaosPermille, simLatencyNs)\n")
 	}
 
+	// Emit Unit tests (`Test*`)
 	for ti := usize(0); ti < nTests; ti++ {
+		if testKind[ti] != TestKind.Unit {
+			continue
+		}
 		tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
+		pureStr := "false"
+		if testIsPure[ti] {
+			pureStr = "true"
+		}
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t{\n")
-		if verbose && !simOpts.enabled {
+		if verbose && !simOpts.enabled && !jsonMode {
 			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tn := formatTo(out[:], \"=== RUN   ")
 			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
 			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\n\")\n\t\t_ = io.WriteStdout(out[:n])\n")
 		}
-		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tt0 := clock.Now()\n\t\tvar t __finc_t.T\n\t\t")
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tt0 := clock.Now()\n\t\tvar t ")
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, tPfx)
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "T\n\t\t")
 		pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
 		pos = pool.BufAppendByte(sema.TestHarnessBuf[:], pos, '(')
 		pc := usize(testParamCnt[ti])
@@ -415,20 +688,50 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (seed=%d, sim=%dms, faults=%d/%d)\\n\", curSeed, simMs, flts, ops)\n\t\t\t\t_ = io.WriteStdout(out[:n])\n\t\t\t}\n\t\t\tn2 := formatTo(out[:], \"REPRODUCE: ")
 			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, repBuf[:rn])
 			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\n\", curSeed)\n\t\t\t_ = io.WriteStdout(out[:n2])\n\t\t\treturn ErrIO\n\t\t} else {\n\t\t\tpassed++\n")
-			if verbose {
+			if verbose && !jsonMode {
 				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t\tn := formatTo(out[:], \"--- PASS: ")
 				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
 				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (seed=%d, sim=%dus)\\n\", curSeed, dt)\n\t\t\t_ = io.WriteStdout(out[:n])\n")
 			}
 			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t}\n\t}\n")
+		} else if jsonMode {
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tif t.Skipped {\n\t\t\tskipped++\n\t\t\ten := __finc_json_esc(jesc[:], t.SkipMsg[:t.SkipLen])\n\t\t\tn := formatTo(out[:], \"{\\\"event\\\":\\\"skip\\\",\\\"pkg\\\":\\\"")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"name\\\":\\\"")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"pure\\\":")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, pureStr)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ",\\\"us\\\":%d,\\\"msg\\\":\\\"%s\\\"}\\n\", dt, jesc[:en])\n\t\t\t_ = io.WriteStdout(out[:n])\n")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t} else if t.Failed {\n\t\t\tfailed++\n\t\t\ten := __finc_json_esc(jesc[:], t.FailMsg[:t.FailLen])\n\t\t\tn := formatTo(out[:], \"{\\\"event\\\":\\\"fail\\\",\\\"pkg\\\":\\\"")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"name\\\":\\\"")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"pure\\\":")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, pureStr)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ",\\\"checks\\\":%d,\\\"us\\\":%d,\\\"msg\\\":\\\"%s\\\"}\\n\", t.Checks, dt, jesc[:en])\n\t\t\t_ = io.WriteStdout(out[:n])\n")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t} else {\n\t\t\tpassed++\n\t\t\tn := formatTo(out[:], \"{\\\"event\\\":\\\"pass\\\",\\\"pkg\\\":\\\"")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"name\\\":\\\"")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"pure\\\":")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, pureStr)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ",\\\"checks\\\":%d,\\\"us\\\":%d}\\n\", t.Checks, dt)\n\t\t\t_ = io.WriteStdout(out[:n])\n\t\t}\n\t}\n")
 		} else {
-			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tif t.Failed {\n\t\t\tfailed++\n\t\t\tif t.FailLen > 0 {\n\t\t\t\tn := formatTo(out[:], \"--- FAIL: ")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tif t.Skipped {\n\t\t\tskipped++\n")
+			if verbose {
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t\tif t.SkipLen > 0 {\n\t\t\t\tn := formatTo(out[:], \"--- SKIP: ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (%dus): %s\\n\", dt, t.SkipMsg[:t.SkipLen])\n\t\t\t\t_ = io.WriteStdout(out[:n])\n\t\t\t} else {\n\t\t\t\tn := formatTo(out[:], \"--- SKIP: ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (%dus)\\n\", dt)\n\t\t\t\t_ = io.WriteStdout(out[:n])\n\t\t\t}\n")
+			}
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t} else if t.Failed {\n\t\t\tfailed++\n\t\t\tif t.LogLen > 0 {\n\t\t\t\t_ = io.WriteStdout(t.LogBuf[:t.LogLen])\n\t\t\t}\n\t\t\tif t.FailLen > 0 {\n\t\t\t\tn := formatTo(out[:], \"--- FAIL: ")
 			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
 			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (%dus): %s\\n\", dt, t.FailMsg[:t.FailLen])\n\t\t\t\t_ = io.WriteStdout(out[:n])\n\t\t\t} else {\n\t\t\t\tn := formatTo(out[:], \"--- FAIL: ")
 			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
 			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (%dus)\\n\", dt)\n\t\t\t\t_ = io.WriteStdout(out[:n])\n\t\t\t}\n\t\t} else {\n\t\t\tpassed++\n")
 			if verbose {
-				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t\tn := formatTo(out[:], \"--- PASS: ")
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t\tif t.LogLen > 0 {\n\t\t\t\t_ = io.WriteStdout(t.LogBuf[:t.LogLen])\n\t\t\t}\n\t\t\tn := formatTo(out[:], \"--- PASS: ")
 				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
 				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (%dus)\\n\", dt)\n\t\t\t_ = io.WriteStdout(out[:n])\n")
 			}
@@ -436,7 +739,7 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 		}
 	}
 
-	if simOpts.enabled {
+	if simOpts.enabled && nUnit > 0 {
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tops, flts := ")
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, simPfx)
 		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "ChaosStats()\n\t\ttotalOps += ops\n\t\ttotalFaults += flts\n\t\ttotalSimNs += clock.Now() - ")
@@ -448,10 +751,147 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, verbose boo
 		var sumFmt [384]byte
 		sfn := formatTo(sumFmt[:], "\tn := formatTo(out[:], \"SIM PASS: %%d seeds (%%d..%%d), chaos=%d%%%%, %%d passed, %%d/%%d faults, %%dms virtual time in %%dus wall time\\n\", simRuns, simBaseSeed, simBaseSeed+simRuns-1, passed, totalFaults, totalOps, simMs, wallUs)\n", simOpts.chaosPct)
 		pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, sumFmt[:sfn])
-		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t_ = io.WriteStdout(out[:n])\n\t_ = failed\n\treturn nil\n}\n")
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t_ = io.WriteStdout(out[:n])\n")
+	}
+
+	// Emit deterministic Property / Fuzz tests (`Prop*(t *testing.T, g *testing.Gen)`)
+	if nProp > 0 {
+		pRuns := u64(256)
+		if uopts.hasPropRuns && uopts.propRuns > 0 {
+			pRuns = uopts.propRuns
+		}
+		var pHdr [160]byte
+		phn := formatTo(pHdr[:], "\tconst propBaseSeed u64 = %d\n\tconst propRuns u64 = %d\n", uopts.propSeed, pRuns)
+		pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, pHdr[:phn])
+		for ti := usize(0); ti < nTests; ti++ {
+			if testKind[ti] != TestKind.Prop {
+				continue
+			}
+			tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
+			pureStr := "false"
+			if testIsPure[ti] {
+				pureStr = "true"
+			}
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t{\n\t\tt0 := clock.Now()\n\t\tvar propFailed bool = false\n\t\tvar propChecks u64 = 0\n\t\tvar failSeed u64 = 0\n\t\tvar failIter u64 = 0\n\t\tvar failT ")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, tPfx)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "T\n\t\tfor pIter := u64(0); pIter < propRuns; pIter++ {\n\t\t\tcurSeed := propBaseSeed + pIter\n\t\t\tvar t ")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, tPfx)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "T\n\t\t\tvar gen ")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, tPfx)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "Gen\n\t\t\tgen.Init(curSeed)\n\t\t\t")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+			pos = pool.BufAppendByte(sema.TestHarnessBuf[:], pos, '(')
+			pc := usize(testParamCnt[ti])
+			for pi := usize(0); pi < pc; pi++ {
+				if pi > 0 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ", ")
+				}
+				k := testParams[ti][pi]
+				if k == 0 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "&t")
+				} else if k == 8 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "&gen")
+				} else if k == 1 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "io")
+				} else if k == 2 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "env")
+				} else if k == 3 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "fs")
+				} else if k == 4 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "clock")
+				} else if k == 5 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "net")
+				} else if k == 6 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "ex")
+				} else if k == 7 {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "sys")
+				}
+			}
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ")\n\t\t\tpropChecks += u64(t.Checks)\n\t\t\tif t.Failed {\n\t\t\t\tpropFailed = true\n\t\t\t\tfailSeed = curSeed\n\t\t\t\tfailIter = pIter + 1\n\t\t\t\tfailT = t\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tdt := (clock.Now() - t0) / 1000\n")
+			if jsonMode {
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tif propFailed {\n\t\t\tfailed++\n\t\t\ten := __finc_json_esc(jesc[:], failT.FailMsg[:failT.FailLen])\n\t\t\tn := formatTo(out[:], \"{\\\"event\\\":\\\"prop_fail\\\",\\\"pkg\\\":\\\"")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"name\\\":\\\"")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"pure\\\":")
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, pureStr)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ",\\\"iter\\\":%d,\\\"runs\\\":%d,\\\"seed\\\":%d,\\\"us\\\":%d,\\\"msg\\\":\\\"%s\\\",\\\"reproduce\\\":\\\"finc test --run ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " --seed=%d --runs=1 ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\"}\\n\", failIter, propRuns, failSeed, dt, jesc[:en], failSeed)\n\t\t\t_ = io.WriteStdout(out[:n])\n")
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t} else {\n\t\t\tpassed++\n\t\t\tn := formatTo(out[:], \"{\\\"event\\\":\\\"prop_pass\\\",\\\"pkg\\\":\\\"")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"name\\\":\\\"")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"pure\\\":")
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, pureStr)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ",\\\"runs\\\":%d,\\\"checks\\\":%d,\\\"us\\\":%d}\\n\", propRuns, propChecks, dt)\n\t\t\t_ = io.WriteStdout(out[:n])\n\t\t}\n\t}\n")
+			} else {
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tif propFailed {\n\t\t\tfailed++\n\t\t\tn := formatTo(out[:], \"--- FAIL: ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (iter=%d/%d, seed=%d, %dus): %s\\nREPRODUCE: finc test --run ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " --seed=%d --runs=1 ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\n\", failIter, propRuns, failSeed, dt, failT.FailMsg[:failT.FailLen], failSeed)\n\t\t\t_ = io.WriteStdout(out[:n])\n\t\t} else {\n\t\t\tpassed++\n")
+				if verbose {
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t\tn := formatTo(out[:], \"--- PASS: ")
+					pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+					pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, " (%d runs, %d checks, %dus)\\n\", propRuns, propChecks, dt)\n\t\t\t_ = io.WriteStdout(out[:n])\n")
+				}
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\t}\n\t}\n")
+			}
+		}
+	}
+
+	// Emit Benchmarks (`Bench*(b *testing.B)`) when `--bench` is enabled
+	if nBench > 0 {
+		bMs := uopts.benchMs
+		if bMs == 0 {
+			bMs = 100
+		}
+		var bHdr [128]byte
+		bhn := formatTo(bHdr[:], "\tconst benchTargetNs u64 = %d\n", bMs*1_000_000)
+		pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, bHdr[:bhn])
+		for ti := usize(0); ti < nTests; ti++ {
+			if testKind[ti] != TestKind.Bench {
+				continue
+			}
+			tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
+			pureStr := "false"
+			if testIsPure[ti] {
+				pureStr = "true"
+			}
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t{\n\t\tvar bN u64 = 1\n\t\tvar elapsed u64 = 0\n\t\tfor step := u32(0); step < 30; step++ {\n\t\t\tvar b ")
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, tPfx)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "B\n\t\t\tb.Init(bN)\n\t\t\tbt0 := clock.Now()\n\t\t\t")
+			pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+			pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "(&b)\n\t\t\telapsed = clock.Now() - bt0\n\t\t\tif elapsed >= benchTargetNs || bN >= 1_000_000_000 {\n\t\t\t\tbreak\n\t\t\t}\n\t\t\tbN = bN * 2\n\t\t}\n\t\tnsOp := elapsed / bN\n\t\ttotalUs := elapsed / 1000\n\t\tpassed++\n")
+			if jsonMode {
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tn := formatTo(out[:], \"{\\\"event\\\":\\\"bench\\\",\\\"pkg\\\":\\\"")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"name\\\":\\\"")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"pure\\\":")
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, pureStr)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, ",\\\"ops\\\":%d,\\\"ns_op\\\":%d,\\\"total_us\\\":%d,\\\"allocs\\\":0}\\n\", bN, nsOp, totalUs)\n\t\t_ = io.WriteStdout(out[:n])\n\t}\n")
+			} else {
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t\tn := formatTo(out[:], \"BENCH ")
+				pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, tname)
+				pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "  %d ops  %d ns/op  0 allocs (%dus)\\n\", bN, nsOp, totalUs)\n\t\t_ = io.WriteStdout(out[:n])\n\t}\n")
+			}
+		}
+	}
+
+	if jsonMode {
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\tn := formatTo(out[:], \"{\\\"event\\\":\\\"summary\\\",\\\"pkg\\\":\\\"")
+		pos = pool.BufAppend(sema.TestHarnessBuf[:], pos, rootDir)
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\\\",\\\"passed\\\":%d,\\\"failed\\\":%d,\\\"skipped\\\":%d}\\n\", passed, failed, skipped)\n\t_ = io.WriteStdout(out[:n])\n\tif failed > 0 {\n\t\treturn ErrIO\n\t}\n\treturn nil\n}\n")
+	} else if simOpts.enabled && nUnit > 0 && nProp == 0 && nBench == 0 {
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\t_ = failed\n\t_ = skipped\n\treturn nil\n}\n")
 	} else {
-		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\tif failed > 0 {\n\t\tn := formatTo(out[:], \"FAIL (%d passed, %d failed)\\n\", passed, failed)\n\t\t_ = io.WriteStdout(out[:n])\n\t\treturn ErrIO\n\t}\n")
-		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\tn := formatTo(out[:], \"PASS (%d passed, 0 failed)\\n\", passed)\n\t_ = io.WriteStdout(out[:n])\n\treturn nil\n}\n")
+		pos = pool.BufAppendStr(sema.TestHarnessBuf[:], pos, "\tif failed > 0 {\n\t\tif skipped > 0 {\n\t\t\tn := formatTo(out[:], \"FAIL (%d passed, %d failed, %d skipped)\\n\", passed, failed, skipped)\n\t\t\t_ = io.WriteStdout(out[:n])\n\t\t} else {\n\t\t\tn := formatTo(out[:], \"FAIL (%d passed, %d failed)\\n\", passed, failed)\n\t\t\t_ = io.WriteStdout(out[:n])\n\t\t}\n\t\treturn ErrIO\n\t}\n\tif skipped > 0 {\n\t\tn := formatTo(out[:], \"PASS (%d passed, 0 failed, %d skipped)\\n\", passed, skipped)\n\t\t_ = io.WriteStdout(out[:n])\n\t} else {\n\t\tn := formatTo(out[:], \"PASS (%d passed, 0 failed)\\n\", passed)\n\t\t_ = io.WriteStdout(out[:n])\n\t}\n\treturn nil\n}\n")
 	}
 	sema.TestHarnessLen = pos
 
@@ -492,24 +932,28 @@ type testCliOpts struct {
 	Verbose   bool          `flag:"verbose,v" usage:"verbose test output"`
 	Run       [128]byte     `flag:"run" usage:"run only tests matching substring"`
 	Sim       bool          `flag:"sim" usage:"enable deterministic chaos simulation"`
-	Seed      u64           `flag:"seed" usage:"simulation RNG seed"`
-	Runs      u64           `flag:"runs" usage:"number of simulation runs"`
+	Seed      u64           `flag:"seed" usage:"deterministic RNG seed (Prop* and --sim)"`
+	Runs      u64           `flag:"runs" usage:"iterations for Prop* (default 256) or --sim"`
 	Chaos     u64           `flag:"chaos" usage:"packet drop/reorder chaos percentage (0-100)"`
 	LatencyMs u64           `flag:"latency-ms" usage:"simulated max network latency in ms"`
 	Defines   [64][256]byte `flag:"define,D" usage:"override compile-time const (KEY=VAL)"`
 	Overrides [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
+	JSON      bool          `flag:"json" usage:"emit structured NDJSON test events"`
+	Bench     bool          `flag:"bench" usage:"run Bench*(b *testing.B) benchmarks"`
+	BenchMs   u64           `flag:"bench-ms" usage:"target calibration time per benchmark in ms"`
+	PureOnly  bool          `flag:"pure-only" usage:"run only pure tests (zero OS capabilities)"`
 }
 
 func CmdTest(io Stdio, env Env, fs FS, ex Exec) error with Div {
-	opts := testCliOpts{Seed: 1}
+	opts := testCliOpts{Seed: 1, BenchMs: 100}
 	var res flag.ParseResult
 
 	if perr := flag.ParseEnv[testCliOpts](env, 2, &opts, &res); perr != nil {
-		flag.WriteStructUsage[testCliOpts](io, "finc test [flags] [dir]", &opts)
+		flag.WriteStructUsage[testCliOpts](io, "finc test [flags] [dir | ./...]", &opts)
 		return ErrIO
 	}
 	if res.HelpWanted {
-		flag.WriteStructUsage[testCliOpts](io, "finc test [flags] [dir]", &opts)
+		flag.WriteStructUsage[testCliOpts](io, "finc test [flags] [dir | ./...]", &opts)
 		return nil
 	}
 
@@ -548,7 +992,7 @@ func CmdTest(io Stdio, env Env, fs FS, ex Exec) error with Div {
 	simOpts.hasSeed = opts.Seed != 1
 	simOpts.hasRuns = opts.Runs > 0
 	simOpts.hasLat = opts.LatencyMs > 0
-	simOpts.enabled = opts.Sim || simOpts.hasSeed || simOpts.hasRuns || chaos > 0 || simOpts.hasLat
+	simOpts.enabled = opts.Sim || chaos > 0 || simOpts.hasLat
 	if simOpts.enabled {
 		if !simOpts.hasRuns {
 			if simOpts.hasSeed {
@@ -561,6 +1005,19 @@ func CmdTest(io Stdio, env Env, fs FS, ex Exec) error with Div {
 			simOpts.latencyMs = 25
 		}
 	}
+
+	uopts := UnitTestOpts{
+		verbose:     verbose,
+		jsonMode:    opts.JSON,
+		bench:       opts.Bench,
+		benchMs:     opts.BenchMs,
+		pureOnly:    opts.PureOnly,
+		propSeed:    opts.Seed,
+		propRuns:    opts.Runs,
+		hasPropRuns: opts.Runs > 0,
+		sim:         simOpts,
+	}
+
 	var dirBuf [512]byte
 	var dirLen usize = 0
 	if res.NumPos > 0 {
@@ -575,13 +1032,54 @@ func CmdTest(io Stdio, env Env, fs FS, ex Exec) error with Div {
 	}
 	rootDir := dirBuf[:dirLen]
 
+	// Recursive package test discovery (`./...`, `./std/...`, `...`)
+	if baseDir, isRec := isRecursivePattern(rootDir); isRec {
+		recPkgDirCount = 0
+		var bpos usize = 0
+		collectTestPkgDirs(fs, baseDir, &bpos, 0)
+		sortRecPkgDirs()
+		if recPkgDirCount == 0 {
+			if !opts.JSON {
+				_ = io.WriteStdout(strBytes("finc test: no test packages found\n"))
+			}
+			return nil
+		}
+		var pkgPassed u32 = 0
+		var pkgFailed u32 = 0
+		for pi := usize(0); pi < recPkgDirCount; pi++ {
+			unsafe {
+				rtTestStrArenaReset()
+			}
+			pdir := recPkgDirBuf[recPkgDirOff[pi] : recPkgDirOff[pi]+recPkgDirLen[pi]]
+			if !opts.JSON {
+				var hdr [512]byte
+				hn := formatTo(hdr[:], "=== PKG   %s\n", pdir)
+				_ = io.WriteStdout(hdr[:hn])
+			}
+			if perr := runUnitTests(io, env, fs, ex, pdir, filterBuf[:filterLen], uopts); perr != nil {
+				pkgFailed++
+			} else {
+				pkgPassed++
+			}
+		}
+		if !opts.JSON {
+			var sb [256]byte
+			sn := formatTo(sb[:], "finc test ./...: %d packages passed, %d failed\n", pkgPassed, pkgFailed)
+			_ = io.WriteStdout(sb[:sn])
+		}
+		if pkgFailed > 0 {
+			return ErrIO
+		}
+		return nil
+	}
+
 	// Auto-detect corpus mode (`pass/` or `fail/` subdirs) vs package unit-test mode (`*_test.fc`)
 	var probePass [512]byte
 	ppLen := build.PathJoin2(probePass[:], rootDir, "pass")
 	var probeFail [512]byte
 	pfLen := build.PathJoin2(probeFail[:], rootDir, "fail")
 	if !fs.IsDir(bytesToStr(probePass[:ppLen])) && !fs.IsDir(bytesToStr(probeFail[:pfLen])) {
-		return runUnitTests(io, env, fs, ex, rootDir, verbose, filterBuf[:filterLen], simOpts)
+		return runUnitTests(io, env, fs, ex, rootDir, filterBuf[:filterLen], uopts)
 	}
 
 	var total u32 = 0

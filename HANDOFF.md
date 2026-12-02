@@ -155,30 +155,30 @@
 
 ---
 
-## Категория E — Тестване, Fuzzing, Benchmarking и Симулация
+## Категория E — Тестване, Детерминирани Property/Fuzz тестове и Бенчмаркове
 
-### E1. `finc test ./...` и `finc test -run <substr>` и `finc test -json`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:**
-  - Не можеш да пуснеш всички тестове в репо с една команда (`finc test ./...`).
-  - Не можеш да пуснеш само 1 бавен или падащ тест (`finc test -run TestMIRCrossTarget ./compiler/codegen`).
-  - AI агентите и IDE-тата парсват текстов stdout вместо структуриран JSON.
-- **Предложение:** Добавяне на `./...` пакетно разгръщане (за `test`, `check`, `fmt`), `-run` филтър (генериран в тест runner-а), и `-json` (NDJSON events per test: start/pass/fail/duration/message).
+### E1. `finc test ./...`, `finc check ./...`, `--run`, `--pure-only` и `--json` (NDJSON)
+- **Статус:** `[x] завършено` | **Сложност:** `S`
+- **Реализация:**
+  - Рекурсивно `./...` разгръщане на пакети (сортирани детерминирано) в `finc test` (`compiler/cmd/test/test_cmd.fc`) и `finc check` (`compiler/cmd/check/check_cmd.fc`, `compiler/main.fc`).
+  - `--json` излъчва валиден NDJSON (с JSON escaping) за всяко събитие (`pass`, `fail`, `skip`, `prop_pass`, `prop_fail`, `bench`, `summary`), включително статично известния `pure` флаг и `checks`.
+  - `--pure-only` филтрира само чистите тестове без OS capabilities.
 
-### E2. По-богат `std/testing` (форматирани assert-и, subtests, `Skip`, `Log`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** `std/testing` има само 6 метода (`Assert`, `AssertEqInt`, `AssertEqUint`, `AssertEqStr`, `AssertNil`, `Error`). Липсват `AssertNotNil`, `AssertEqBool`, `AssertEqBytes`, `AssertContains`, `Errorf(fmt, ...)`, `Skip(msg)`, `Log(msg)`.
-- **Предложение:** Разширяване на `std/testing/testing.fc` (остава 100% `pure` / Layer-2 Total, zero-GC) + показване на hex diff при `AssertEqBytes`.
+### E2. По-богат `pure` `std/testing` (hex-diff асърти, `Skip`, `Log`, `Gen`, `B`)
+- **Статус:** `[x] завършено` | **Сложност:** `S`
+- **Реализация:**
+  - `std/testing/testing.fc` остава 100% `package testing pure` (Layer-2 Total, 0 `Div`, 0 GC): добавени `AssertEqBool`, `AssertEqString`, `AssertEqBytes` (с hex-diff на първия различен байт), `AssertContains`, `AssertErr`, `Skip`, `Log`, детерминиран `Gen` (SplitMix64 + Lemire multiply-shift без деление) и `B`.
 
-### E3. Вграден `finc bench` (`func Bench*(b *testing.B)`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** Няма стандартен начин за измерване на ns/op и следене на регресии в производителността на компилатора (`lexer`, `mir`, `x64`) или на `std/crypto`, `std/json`, `std/ecs`.
-- **Предложение:** `finc test -bench` или `finc bench ./...` с автоматично калибриране на итерациите, `ns/op`, `bytes/op` (0 GC allocs!) и JSON сравнение между версии.
+### E3. Вградени Zero-GC бенчмаркове (`Bench*(b *testing.B)` + `finc test --bench`)
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - `func Bench*(b *testing.B)` с Layer-2 Total `for range b.N { ... }` (или `for b.Loop()`) — `finc test --bench [--bench-ms=N]` автоматично калибрира итерациите и отчита `ops`, `ns/op` и `0 allocs` (вкл. в `--json` режим).
 
-### E4. Детерминиран Property-Based / Fuzz Runner (`finc test --fuzz`)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** FinCore вече има `std/sim` и детерминиран `std/rand` + Layer-2 totality (гарантира, че fuzz target-ът **никога не забива в безкраен цикъл**!).
-- **Предложение:** `func Fuzz*(f *testing.F)` — компилаторът може да пусне 10,000 детерминирани входа със seed, да минимизира (shrink) падащия вход и да го възпроизведе 1-към-1. Идеално за тестване на MIR, парсера, `std/json`, `std/crypto/tls`, `protobuf`, `pg`.
+### E4. Детерминиран Property / Fuzz двигател (`Prop*(t *testing.T, g *testing.Gen)`)
+- **Статус:** `[x] завършено` | **Сложност:** `M`
+- **Реализация:**
+  - Обединен с `--seed`/`--runs` двигателя на `finc test`: всяка `Prop*` функция се пуска детерминирано за 256 (или `--runs=N`) seed-а, с Layer-2 totality гаранция, че никога не зависва в безкраен цикъл, и печата точна 1-редова `REPRODUCE: finc test --run <Name> --seed=<S> --runs=1 <pkg>` команда при провал.
+  - Покрито с тестове, property тестове и бенчмаркове в `std/testing/testing_test.fc` и `std/encoding/hex/hex_test.fc`.
 
 ---
 

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"std/core"
+	"std/flag"
 	"finc/pool"
 	"finc/sema"
 	"finc/store"
@@ -25,6 +27,7 @@ import (
 // with zero libc and zero GC.
 
 extern "_fc_rt_fs_list_entries" func rtMainListEntries(pathPtr u64, pathLen usize, dstPtr u64, dstCap usize) usize
+extern "_fc_rt_str_arena_reset" func rtMainStrArenaReset()
 
 func mainListDirEntries(dir []byte, outBuf []byte) usize with Div {
 	if len(dir) == 0 || len(outBuf) == 0 {
@@ -165,6 +168,140 @@ func preloadLocalDiscover(fs FS) with Div {
 	}
 }
 
+var chkRecBuf [32768]byte
+var chkRecOff [128]usize
+var chkRecLen [128]usize
+var chkRecCnt usize
+var chkScanEntries [8][8192]byte
+
+func chkDirHasSource(fs FS, dir []byte) bool {
+	var names [64]string
+	n, err := fs.ListSourceFiles(bytesToStr(dir), names[:])
+	if err != nil {
+		return false
+	}
+	for i := usize(0); i < n; i++ {
+		b := strBytes(names[i])
+		if len(b) > 8 && pool.BytesEndsWith(b, "_test.fc") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func chkCollectDirs(fs FS, dir []byte, bpos *usize, depth u32) with Div {
+	if depth >= 8 || chkRecCnt >= 128 || !fs.IsDir(bytesToStr(dir)) {
+		return
+	}
+	if chkDirHasSource(fs, dir) {
+		bp := *bpos
+		if bp+len(dir) <= len(chkRecBuf) {
+			chkRecOff[chkRecCnt] = bp
+			chkRecLen[chkRecCnt] = copy(chkRecBuf[bp:], dir)
+			*bpos = bp + chkRecLen[chkRecCnt]
+			chkRecCnt++
+		}
+	}
+	en := mainListDirEntries(dir, chkScanEntries[usize(depth)][:])
+	if en == 0 {
+		return
+	}
+	pos := usize(0)
+	var child [512]byte
+	for step := usize(0); step < en+1; step++ {
+		if pos >= en {
+			break
+		}
+		le := en
+		for j := pos; j < en; j++ {
+			if chkScanEntries[usize(depth)][j] == '\n' {
+				le = j
+				break
+			}
+		}
+		entry := chkScanEntries[usize(depth)][pos:le]
+		pos = le + 1
+		if len(entry) == 0 || entry[0] == '.' ||
+			pool.SliceEq(entry, strBytes("bin")) ||
+			pool.SliceEq(entry, strBytes("dist")) ||
+			pool.SliceEq(entry, strBytes("node_modules")) ||
+			pool.SliceEq(entry, strBytes("testdata")) ||
+			pool.SliceEq(entry, strBytes("bootstrap")) ||
+			pool.SliceEq(entry, strBytes("target")) {
+			continue
+		}
+		var cl usize = 0
+		if len(dir) == 1 && dir[0] == '.' {
+			cl = pool.BufAppendStr(child[:], 0, "./")
+			cl = pool.BufAppend(child[:], cl, entry)
+		} else {
+			cl = mainJoin2(child[:], dir, entry)
+		}
+		if fs.IsDir(bytesToStr(child[:cl])) {
+			chkCollectDirs(fs, child[:cl], bpos, depth+1)
+		}
+	}
+}
+
+func runCheckCmd(io Stdio, env Env, fs FS) error with Div {
+	var opts check.CheckCliOpts
+	var res flag.ParseResult
+	help, err := check.ParseCheckOpts(io, env, &opts, &res)
+	if err != nil {
+		return err
+	}
+	if help {
+		return nil
+	}
+	var targetBuf [512]byte
+	pos0 := res.PosBytes(0)
+	tlen := usize(0)
+	for k := usize(0); k < len(pos0) && k < len(targetBuf); k++ {
+		targetBuf[k] = pos0[k]
+		tlen++
+	}
+	tSlice := targetBuf[:tlen]
+	isRec := false
+	var base []byte = tSlice
+	if pool.SliceEq(tSlice, strBytes("...")) || pool.SliceEq(tSlice, strBytes("./...")) {
+		base = strBytes(".")
+		isRec = true
+	} else if len(tSlice) > 4 && tSlice[len(tSlice)-4] == '/' && tSlice[len(tSlice)-3] == '.' && tSlice[len(tSlice)-2] == '.' && tSlice[len(tSlice)-1] == '.' {
+		base = tSlice[:len(tSlice)-4]
+		isRec = true
+	}
+	arch := core.ByteArrayTrimNul(opts.Target[:])
+	if !isRec {
+		return check.CheckTarget(io, env, fs, tSlice, opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, arch)
+	}
+	chkRecCnt = 0
+	var bpos usize = 0
+	chkCollectDirs(fs, base, &bpos, 0)
+	var okCnt u32 = 0
+	var failCnt u32 = 0
+	for i := usize(0); i < chkRecCnt; i++ {
+		unsafe {
+			rtMainStrArenaReset()
+		}
+		pdir := chkRecBuf[chkRecOff[i] : chkRecOff[i]+chkRecLen[i]]
+		if cerr := check.CheckTarget(io, env, fs, pdir, opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, arch); cerr != nil {
+			failCnt++
+		} else {
+			okCnt++
+		}
+	}
+	if !opts.JSON {
+		var sb [256]byte
+		sn := formatTo(sb[:], "finc check ./...: %d packages ok, %d failed\n", okCnt, failCnt)
+		_ = io.WriteStdout(sb[:sn])
+	}
+	if failCnt > 0 {
+		return ErrIO
+	}
+	return nil
+}
+
 func main(io Stdio, env Env, fs FS, ex Exec, clock Clock, net Net, sig Signals) error with Div {
 	_ = ex
 	preloadLocalDiscover(fs)
@@ -195,7 +332,7 @@ func main(io Stdio, env Env, fs FS, ex Exec, clock Clock, net Net, sig Signals) 
 		return parse.CmdParse(&store.P, &store.S, io, env, fs)
 	}
 	if pool.SliceEq(cmd, strBytes("check")) {
-		return check.CmdCheck(io, env, fs)
+		return runCheckCmd(io, env, fs)
 	}
 	if pool.SliceEq(cmd, strBytes("graph")) {
 		return graph.CmdGraph(io, env, fs)
