@@ -1,0 +1,712 @@
+// Pure zero-GC SoA simulation for FINCORE SWARM (up to 4,096 enemies + 2,048 bullets
+// + 1,024 XP gems + 1,024 explosion particles + deterministic Time-Travel Rewind).
+package main
+
+import (
+	"std/audio"
+	"std/ecs"
+	"std/gpu"
+)
+
+const (
+	MaxEnemies   usize = 4096
+	MaxBullets   usize = 2048
+	MaxGems      usize = 1024
+	MaxParticles usize = 1024
+	MaxHistory   usize = 90 // ~3 seconds of rewind at 30 snapshots/sec
+
+	SfxNone      u8 = 0
+	SfxBitLaser  u8 = 1
+	SfxBitHit    u8 = 2
+	SfxBitBoom   u8 = 4
+	SfxBitPickup u8 = 8
+	SfxBitLvlUp  u8 = 16
+	SfxBitRewind u8 = 32
+)
+
+type EnemySoA struct {
+	X    [MaxEnemies]f32
+	Y    [MaxEnemies]f32
+	VX   [MaxEnemies]f32
+	VY   [MaxEnemies]f32
+	HP   [MaxEnemies]f32
+	Kind [MaxEnemies]u8 // 0=swarmer, 1=charger, 2=boss
+	HitT [MaxEnemies]f32
+	Len  usize
+}
+
+type BulletSoA struct {
+	X      [MaxBullets]f32
+	Y      [MaxBullets]f32
+	VX     [MaxBullets]f32
+	VY     [MaxBullets]f32
+	Life   [MaxBullets]f32
+	Pierce [MaxBullets]u8
+	Len    usize
+}
+
+type GemSoA struct {
+	X   [MaxGems]f32
+	Y   [MaxGems]f32
+	Val [MaxGems]u16
+	Len usize
+}
+
+type ParticleSoA struct {
+	X    [MaxParticles]f32
+	Y    [MaxParticles]f32
+	VX   [MaxParticles]f32
+	VY   [MaxParticles]f32
+	R    [MaxParticles]f32
+	G    [MaxParticles]f32
+	B    [MaxParticles]f32
+	Life [MaxParticles]f32
+	Len  usize
+}
+
+// Compact snapshot for instant zero-GC time-travel rewind.
+type SwarmSnapshot struct {
+	PlayerX    f32
+	PlayerY    f32
+	HP         f32
+	XP         u32
+	Level      u32
+	Kills      u32
+	Wave       u32
+	Score      u64
+	Elapsed    f32
+	NovaCD     f32
+	GameOver   bool
+	Rng        u32
+	Enemies    EnemySoA
+	Bullets    BulletSoA
+	Gems       GemSoA
+}
+
+type SwarmState struct {
+	PlayerX     f32
+	PlayerY     f32
+	HP          f32
+	MaxHP       f32
+	XP          u32
+	XPNext      u32
+	Level       u32
+	Kills       u32
+	Wave        u32
+	Score       u64
+	Elapsed     f32
+	FireTimer   f32
+	SpawnTimer  f32
+	OrbitAngle  f32
+	NovaCD      f32
+	NovaWaveR   f32
+	Shake       f32
+	InvulnT     f32
+	SpawnMult   u32 // Live-tunable multiplier (1..8)
+	Rewinding   bool
+	GameOver    bool
+	Ticks       u64
+	Rng         u32
+	SnapAccum   u32
+	PendingSfx  u8
+
+	Enemies   EnemySoA
+	Bullets   BulletSoA
+	Gems      GemSoA
+	Particles ParticleSoA
+}
+
+var (
+	world   SwarmState
+	history ecs.History[SwarmSnapshot, MaxHistory]
+)
+
+func swarmRand(rng *u32) u32 {
+	x := *rng
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	*rng = x
+	return x
+}
+
+func swarmRandF(rng *u32) f32 {
+	return f32(swarmRand(rng)&0xFFFF) / f32(65535.0)
+}
+
+func SwarmReset(w *SwarmState) {
+	w.PlayerX = f32(0.5)
+	w.PlayerY = f32(0.5)
+	w.HP = f32(100.0)
+	w.MaxHP = f32(100.0)
+	w.XP = 0
+	w.XPNext = 12
+	w.Level = 1
+	w.Kills = 0
+	w.Wave = 1
+	w.Score = 0
+	w.Elapsed = f32(0.0)
+	w.FireTimer = f32(0.0)
+	w.SpawnTimer = f32(0.0)
+	w.OrbitAngle = f32(0.0)
+	w.NovaCD = f32(0.0)
+	w.NovaWaveR = f32(0.0)
+	w.Shake = f32(0.0)
+	w.InvulnT = f32(0.0)
+	if w.SpawnMult == 0 {
+		w.SpawnMult = 2
+	}
+	w.Rewinding = false
+	w.GameOver = false
+	w.Ticks = 0
+	w.Rng = 0xF1C05EED
+	w.SnapAccum = 0
+	w.PendingSfx = 0
+	w.Enemies.Len = 0
+	w.Bullets.Len = 0
+	w.Gems.Len = 0
+	w.Particles.Len = 0
+	history.Clear()
+
+	// Seed an initial ring of 48 swarmers so frame 1 is immediately exciting!
+	for i := u32(0); i < 48; i++ {
+		ang := (f32(i) / f32(48.0)) * gpu.TwoPi
+		spawnEnemy(w, f32(0.5)+gpu.Cos(ang)*f32(0.46), f32(0.5)+gpu.Sin(ang)*f32(0.46), 0)
+	}
+}
+
+func spawnEnemy(w *SwarmState, x f32, y f32, kind u8) {
+	if w.Enemies.Len >= MaxEnemies {
+		return
+	}
+	i := w.Enemies.Len
+	w.Enemies.X[i] = x
+	w.Enemies.Y[i] = y
+	w.Enemies.VX[i] = f32(0.0)
+	w.Enemies.VY[i] = f32(0.0)
+	w.Enemies.Kind[i] = kind
+	w.Enemies.HitT[i] = f32(0.0)
+	if kind == 2 {
+		w.Enemies.HP[i] = f32(18.0) + f32(w.Wave)*f32(5.0)
+	} else if kind == 1 {
+		w.Enemies.HP[i] = f32(4.0) + f32(w.Wave)*f32(0.8)
+	} else {
+		w.Enemies.HP[i] = f32(1.5) + f32(w.Wave)*f32(0.25)
+	}
+	w.Enemies.Len++
+}
+
+func removeEnemy(w *SwarmState, i usize) {
+	last := w.Enemies.Len - 1
+	if i != last {
+		w.Enemies.X[i] = w.Enemies.X[last]
+		w.Enemies.Y[i] = w.Enemies.Y[last]
+		w.Enemies.VX[i] = w.Enemies.VX[last]
+		w.Enemies.VY[i] = w.Enemies.VY[last]
+		w.Enemies.HP[i] = w.Enemies.HP[last]
+		w.Enemies.Kind[i] = w.Enemies.Kind[last]
+		w.Enemies.HitT[i] = w.Enemies.HitT[last]
+	}
+	w.Enemies.Len--
+}
+
+func spawnBullet(w *SwarmState, x f32, y f32, vx f32, vy f32, pierce u8) {
+	if w.Bullets.Len >= MaxBullets {
+		return
+	}
+	i := w.Bullets.Len
+	w.Bullets.X[i] = x
+	w.Bullets.Y[i] = y
+	w.Bullets.VX[i] = vx
+	w.Bullets.VY[i] = vy
+	w.Bullets.Life[i] = f32(1.4)
+	w.Bullets.Pierce[i] = pierce
+	w.Bullets.Len++
+}
+
+func removeBullet(w *SwarmState, i usize) {
+	last := w.Bullets.Len - 1
+	if i != last {
+		w.Bullets.X[i] = w.Bullets.X[last]
+		w.Bullets.Y[i] = w.Bullets.Y[last]
+		w.Bullets.VX[i] = w.Bullets.VX[last]
+		w.Bullets.VY[i] = w.Bullets.VY[last]
+		w.Bullets.Life[i] = w.Bullets.Life[last]
+		w.Bullets.Pierce[i] = w.Bullets.Pierce[last]
+	}
+	w.Bullets.Len--
+}
+
+func spawnGem(w *SwarmState, x f32, y f32, val u16) {
+	if w.Gems.Len >= MaxGems {
+		return
+	}
+	i := w.Gems.Len
+	w.Gems.X[i] = x
+	w.Gems.Y[i] = y
+	w.Gems.Val[i] = val
+	w.Gems.Len++
+}
+
+func removeGem(w *SwarmState, i usize) {
+	last := w.Gems.Len - 1
+	if i != last {
+		w.Gems.X[i] = w.Gems.X[last]
+		w.Gems.Y[i] = w.Gems.Y[last]
+		w.Gems.Val[i] = w.Gems.Val[last]
+	}
+	w.Gems.Len--
+}
+
+func spawnBurst(w *SwarmState, x f32, y f32, r f32, g f32, b f32, cnt u32) {
+	for k := u32(0); k < cnt; k++ {
+		if w.Particles.Len >= MaxParticles {
+			return
+		}
+		i := w.Particles.Len
+		ang := swarmRandF(&w.Rng) * gpu.TwoPi
+		spd := f32(0.08) + swarmRandF(&w.Rng)*f32(0.28)
+		w.Particles.X[i] = x
+		w.Particles.Y[i] = y
+		w.Particles.VX[i] = gpu.Cos(ang) * spd
+		w.Particles.VY[i] = gpu.Sin(ang) * spd
+		w.Particles.R[i] = r
+		w.Particles.G[i] = g
+		w.Particles.B[i] = b
+		w.Particles.Life[i] = f32(0.22) + swarmRandF(&w.Rng)*f32(0.26)
+		w.Particles.Len++
+	}
+}
+
+func triggerNova(w *SwarmState) {
+	if w.NovaCD > f32(0.0) || w.GameOver {
+		return
+	}
+	w.NovaCD = f32(3.5)
+	w.NovaWaveR = f32(0.03)
+	w.Shake = f32(0.018)
+	w.PendingSfx |= SfxBitBoom
+	rad2 := f32(0.28) * f32(0.28)
+	var i usize = 0
+	for step := usize(0); step < MaxEnemies; step++ {
+		if i >= w.Enemies.Len {
+			break
+		}
+		dx := w.Enemies.X[i] - w.PlayerX
+		dy := w.Enemies.Y[i] - w.PlayerY
+		if dx*dx+dy*dy < rad2 {
+			w.Enemies.HP[i] -= f32(12.0) + f32(w.Level)*f32(3.0)
+			w.Enemies.HitT[i] = f32(0.12)
+			if w.Enemies.HP[i] <= f32(0.0) {
+				ex := w.Enemies.X[i]
+				ey := w.Enemies.Y[i]
+				ek := w.Enemies.Kind[i]
+				removeEnemy(w, i)
+				w.Kills++
+				w.Score += u64(25 + u32(ek)*50)
+				spawnGem(w, ex, ey, u16(1+u16(ek)*3))
+				spawnBurst(w, ex, ey, f32(0.2), f32(0.95), f32(1.0), 4)
+				continue
+			}
+		}
+		i++
+	}
+}
+
+func saveSnapshot(w *SwarmState) {
+	history.Push(SwarmSnapshot{
+		PlayerX:  w.PlayerX,
+		PlayerY:  w.PlayerY,
+		HP:       w.HP,
+		XP:       w.XP,
+		Level:    w.Level,
+		Kills:    w.Kills,
+		Wave:     w.Wave,
+		Score:    w.Score,
+		Elapsed:  w.Elapsed,
+		NovaCD:   w.NovaCD,
+		GameOver: w.GameOver,
+		Rng:      w.Rng,
+		Enemies:  w.Enemies,
+		Bullets:  w.Bullets,
+		Gems:     w.Gems,
+	})
+}
+
+func stepRewind(w *SwarmState) {
+	snap, ok := history.PopRewind()
+	if !ok {
+		return
+	}
+	w.PlayerX = snap.PlayerX
+	w.PlayerY = snap.PlayerY
+	w.HP = snap.HP
+	w.XP = snap.XP
+	w.Level = snap.Level
+	w.Kills = snap.Kills
+	w.Wave = snap.Wave
+	w.Score = snap.Score
+	w.Elapsed = snap.Elapsed
+	w.NovaCD = snap.NovaCD
+	w.GameOver = snap.GameOver
+	w.Rng = snap.Rng
+	w.Enemies = snap.Enemies
+	w.Bullets = snap.Bullets
+	w.Gems = snap.Gems
+	w.PendingSfx |= SfxBitRewind
+}
+
+func SwarmStep(w *SwarmState, dt f32, moveX f32, moveY f32, wantNova bool, wantRewind bool) {
+	w.PendingSfx = 0
+	w.Rewinding = wantRewind
+	if wantRewind {
+		stepRewind(w)
+		return
+	}
+	if w.GameOver {
+		return
+	}
+
+	// Record time-travel snapshot every 2 ticks (~30 Hz)
+	w.SnapAccum++
+	if w.SnapAccum >= 2 {
+		w.SnapAccum = 0
+		saveSnapshot(w)
+	}
+
+	w.Ticks++
+	w.Elapsed += dt
+	w.Wave = 1 + u32(w.Elapsed/f32(12.0))
+	if w.NovaCD > f32(0.0) {
+		w.NovaCD -= dt
+		if w.NovaCD < f32(0.0) {
+			w.NovaCD = f32(0.0)
+		}
+	}
+	if w.NovaWaveR > f32(0.0) {
+		w.NovaWaveR += dt * f32(1.1)
+		if w.NovaWaveR > f32(0.32) {
+			w.NovaWaveR = f32(0.0)
+		}
+	}
+	if w.Shake > f32(0.0) {
+		w.Shake -= dt * f32(0.06)
+		if w.Shake < f32(0.0) {
+			w.Shake = f32(0.0)
+		}
+	}
+	if w.InvulnT > f32(0.0) {
+		w.InvulnT -= dt
+	}
+
+	// Player movement
+	ml := gpu.Sqrt(moveX*moveX + moveY*moveY)
+	if ml > f32(0.01) {
+		spd := f32(0.34) + f32(w.Level)*f32(0.008)
+		w.PlayerX = gpu.Clamp(w.PlayerX+(moveX/ml)*spd*dt, f32(0.04), f32(0.96))
+		w.PlayerY = gpu.Clamp(w.PlayerY+(moveY/ml)*spd*dt, f32(0.04), f32(0.96))
+	}
+	if wantNova {
+		triggerNova(w)
+	}
+
+	// Spawn waves around arena edges
+	w.SpawnTimer -= dt
+	if w.SpawnTimer <= f32(0.0) {
+		w.SpawnTimer = f32(0.18)
+		batch := (2 + w.Wave/2) * w.SpawnMult
+		if batch > 40 {
+			batch = 40
+		}
+		for s := u32(0); s < batch; s++ {
+			edge := swarmRand(&w.Rng) & 3
+			var sx f32 = f32(0.0)
+			var sy f32 = f32(0.0)
+			t := swarmRandF(&w.Rng)
+			if edge == 0 {
+				sx = t
+				sy = f32(-0.02)
+			} else if edge == 1 {
+				sx = t
+				sy = f32(1.02)
+			} else if edge == 2 {
+				sx = f32(-0.02)
+				sy = t
+			} else {
+				sx = f32(1.02)
+				sy = t
+			}
+			var k u8 = 0
+			r := swarmRand(&w.Rng) % 100
+			if r < 4 && w.Wave >= 2 {
+				k = 2
+			} else if r < 22 {
+				k = 1
+			}
+			spawnEnemy(w, sx, sy, k)
+		}
+	}
+
+	// Auto-fire plasma fan toward nearest enemy
+	w.FireTimer -= dt
+	if w.FireTimer <= f32(0.0) && w.Enemies.Len > 0 {
+		rate := f32(0.16) - f32(w.Level)*f32(0.008)
+		if rate < f32(0.055) {
+			rate = f32(0.055)
+		}
+		w.FireTimer = rate
+		var bestIdx usize = 0
+		var bestD2 f32 = f32(99.0)
+		scanLim := w.Enemies.Len
+		if scanLim > 256 {
+			scanLim = 256
+		}
+		for i := usize(0); i < scanLim; i++ {
+			dx := w.Enemies.X[i] - w.PlayerX
+			dy := w.Enemies.Y[i] - w.PlayerY
+			d2 := dx*dx + dy*dy
+			if d2 < bestD2 {
+				bestD2 = d2
+				bestIdx = i
+			}
+		}
+		baseAng := gpu.Atan2(w.Enemies.Y[bestIdx]-w.PlayerY, w.Enemies.X[bestIdx]-w.PlayerX)
+		shots := 1 + w.Level/2
+		if shots > 7 {
+			shots = 7
+		}
+		var pierce u8 = 1
+		if w.Level >= 3 {
+			pierce = 2
+		}
+		if w.Level >= 6 {
+			pierce = 3
+		}
+		for s := u32(0); s < shots; s++ {
+			spread := (f32(s) - f32(shots-1)*f32(0.5)) * f32(0.12)
+			a := baseAng + spread
+			spawnBullet(w, w.PlayerX, w.PlayerY, gpu.Cos(a)*f32(0.85), gpu.Sin(a)*f32(0.85), pierce)
+		}
+		w.PendingSfx |= SfxBitLaser
+	}
+
+	// Orbiting plasma shields
+	w.OrbitAngle += dt * (f32(3.2) + f32(w.Level)*f32(0.25))
+	nOrbs := 2 + w.Level/2
+	if nOrbs > 6 {
+		nOrbs = 6
+	}
+	var orbX [6]f32
+	var orbY [6]f32
+	for o := u32(0); o < nOrbs; o++ {
+		ang := w.OrbitAngle + (f32(o)/f32(nOrbs))*gpu.TwoPi
+		orbX[o] = w.PlayerX + gpu.Cos(ang)*f32(0.095)
+		orbY[o] = w.PlayerY + gpu.Sin(ang)*f32(0.095)
+	}
+
+	// Step bullets
+	var bi usize = 0
+	for step := usize(0); step < MaxBullets; step++ {
+		if bi >= w.Bullets.Len {
+			break
+		}
+		w.Bullets.X[bi] += w.Bullets.VX[bi] * dt
+		w.Bullets.Y[bi] += w.Bullets.VY[bi] * dt
+		w.Bullets.Life[bi] -= dt
+		if w.Bullets.Life[bi] <= f32(0.0) || w.Bullets.X[bi] < f32(-0.05) || w.Bullets.X[bi] > f32(1.05) || w.Bullets.Y[bi] < f32(-0.05) || w.Bullets.Y[bi] > f32(1.05) {
+			removeBullet(w, bi)
+			continue
+		}
+		bi++
+	}
+
+	// Step enemies + collisions with bullets, orbiters, and player
+	var ei usize = 0
+	for step := usize(0); step < MaxEnemies; step++ {
+		if ei >= w.Enemies.Len {
+			break
+		}
+		dx := w.PlayerX - w.Enemies.X[ei]
+		dy := w.PlayerY - w.Enemies.Y[ei]
+		d2 := dx*dx + dy*dy
+		d := gpu.Sqrt(d2)
+		var spd f32 = f32(0.11) + f32(w.Wave)*f32(0.006)
+		if w.Enemies.Kind[ei] == 1 {
+			spd *= f32(1.42)
+		} else if w.Enemies.Kind[ei] == 2 {
+			spd *= f32(0.68)
+		}
+		if d > f32(0.001) {
+			w.Enemies.X[ei] += (dx / d) * spd * dt
+			w.Enemies.Y[ei] += (dy / d) * spd * dt
+		}
+		if w.Enemies.HitT[ei] > f32(0.0) {
+			w.Enemies.HitT[ei] -= dt
+		}
+
+		// Player contact damage
+		if d2 < f32(0.022)*f32(0.022) && w.InvulnT <= f32(0.0) {
+			dmg := f32(12.0) + f32(w.Enemies.Kind[ei])*f32(6.0)
+			w.HP -= dmg
+			w.InvulnT = f32(0.32)
+			w.Shake = f32(0.015)
+			w.PendingSfx |= SfxBitHit
+			if w.HP <= f32(0.0) {
+				w.HP = f32(0.0)
+				w.GameOver = true
+				w.PendingSfx |= SfxBitBoom
+				spawnBurst(w, w.PlayerX, w.PlayerY, f32(1.0), f32(0.25), f32(0.3), 24)
+			}
+		}
+
+		// Orbital shield hits
+		killed := false
+		for o := u32(0); o < nOrbs; o++ {
+			odx := w.Enemies.X[ei] - orbX[o]
+			ody := w.Enemies.Y[ei] - orbY[o]
+			if odx*odx+ody*ody < f32(0.026)*f32(0.026) {
+				w.Enemies.HP[ei] -= f32(3.5) * dt * f32(60.0)
+				w.Enemies.HitT[ei] = f32(0.08)
+				if w.Enemies.HP[ei] <= f32(0.0) {
+					killed = true
+					break
+				}
+			}
+		}
+
+		// Bullet hits (bounded scan for crisp 60fps even with thousands of entities)
+		if !killed {
+			hitR2 := f32(0.020) * f32(0.020)
+			if w.Enemies.Kind[ei] == 2 {
+				hitR2 = f32(0.034) * f32(0.034)
+			}
+			var bScan usize = 0
+			for bstep := usize(0); bstep < 96; bstep++ {
+				if bScan >= w.Bullets.Len {
+					break
+				}
+				bdx := w.Enemies.X[ei] - w.Bullets.X[bScan]
+				bdy := w.Enemies.Y[ei] - w.Bullets.Y[bScan]
+				if bdx*bdx+bdy*bdy < hitR2 {
+					w.Enemies.HP[ei] -= f32(1.8) + f32(w.Level)*f32(0.3)
+					w.Enemies.HitT[ei] = f32(0.08)
+					if w.Bullets.Pierce[bScan] <= 1 {
+						removeBullet(w, bScan)
+					} else {
+						w.Bullets.Pierce[bScan]--
+						bScan++
+					}
+					if w.Enemies.HP[ei] <= f32(0.0) {
+						killed = true
+						break
+					}
+					continue
+				}
+				bScan++
+			}
+		}
+
+		if killed {
+			ex := w.Enemies.X[ei]
+			ey := w.Enemies.Y[ei]
+			ek := w.Enemies.Kind[ei]
+			removeEnemy(w, ei)
+			w.Kills++
+			w.Score += u64(15 + u32(ek)*45)
+			spawnGem(w, ex, ey, u16(1+u16(ek)*3))
+			if ek == 2 {
+				w.Shake = f32(0.012)
+				w.PendingSfx |= SfxBitBoom
+				spawnBurst(w, ex, ey, f32(1.0), f32(0.5), f32(0.15), 14)
+			} else {
+				w.PendingSfx |= SfxBitHit
+				spawnBurst(w, ex, ey, f32(0.98), f32(0.28), f32(0.45), 3)
+			}
+			continue
+		}
+		ei++
+	}
+
+	// Magnetize & collect XP gems
+	var gi usize = 0
+	for step := usize(0); step < MaxGems; step++ {
+		if gi >= w.Gems.Len {
+			break
+		}
+		dx := w.PlayerX - w.Gems.X[gi]
+		dy := w.PlayerY - w.Gems.Y[gi]
+		d2 := dx*dx + dy*dy
+		if d2 < f32(0.16)*f32(0.16) {
+			d := gpu.Sqrt(d2)
+			if d > f32(0.001) {
+				w.Gems.X[gi] += (dx / d) * f32(0.65) * dt
+				w.Gems.Y[gi] += (dy / d) * f32(0.65) * dt
+			}
+		}
+		if d2 < f32(0.025)*f32(0.025) {
+			w.XP += u32(w.Gems.Val[gi])
+			w.Score += u64(w.Gems.Val[gi]) * 5
+			removeGem(w, gi)
+			w.PendingSfx |= SfxBitPickup
+			if w.XP >= w.XPNext {
+				w.XP -= w.XPNext
+				w.Level++
+				w.XPNext = 12 + w.Level*9
+				w.HP = gpu.Min(w.MaxHP, w.HP+f32(20.0))
+				w.PendingSfx |= SfxBitLvlUp
+				spawnBurst(w, w.PlayerX, w.PlayerY, f32(0.25), f32(1.0), f32(0.6), 16)
+			}
+			continue
+		}
+		gi++
+	}
+
+	// Step explosion particles
+	var pi usize = 0
+	for step := usize(0); step < MaxParticles; step++ {
+		if pi >= w.Particles.Len {
+			break
+		}
+		w.Particles.X[pi] += w.Particles.VX[pi] * dt
+		w.Particles.Y[pi] += w.Particles.VY[pi] * dt
+		w.Particles.VX[pi] *= f32(0.94)
+		w.Particles.VY[pi] *= f32(0.94)
+		w.Particles.Life[pi] -= dt
+		if w.Particles.Life[pi] <= f32(0.0) {
+			last := w.Particles.Len - 1
+			if pi != last {
+				w.Particles.X[pi] = w.Particles.X[last]
+				w.Particles.Y[pi] = w.Particles.Y[last]
+				w.Particles.VX[pi] = w.Particles.VX[last]
+				w.Particles.VY[pi] = w.Particles.VY[last]
+				w.Particles.R[pi] = w.Particles.R[last]
+				w.Particles.G[pi] = w.Particles.G[last]
+				w.Particles.B[pi] = w.Particles.B[last]
+				w.Particles.Life[pi] = w.Particles.Life[last]
+			}
+			w.Particles.Len--
+			continue
+		}
+		pi++
+	}
+}
+
+// Helper for audio presets mapping
+func SwarmAudioSpec(bit u8) audio.SynthSpec {
+	if bit == SfxBitBoom {
+		return audio.SfxExplosion()
+	}
+	if bit == SfxBitLvlUp {
+		return audio.SfxLevelUp()
+	}
+	if bit == SfxBitPickup {
+		return audio.SfxPickup()
+	}
+	if bit == SfxBitRewind {
+		return audio.SfxRewind()
+	}
+	if bit == SfxBitHit {
+		return audio.SfxHit()
+	}
+	return audio.SfxLaser()
+}

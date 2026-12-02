@@ -1,0 +1,660 @@
+// Pure zero-GC cellular Falling Sand + Chemistry + 2D RGB Dynamic Lightmap + Time-Travel.
+package main
+
+import (
+	"std/ecs"
+	"std/gpu"
+)
+
+const (
+	GridW usize = 200
+	GridH usize = 125
+	GridN usize = GridW * GridH // 25,000 live cells!
+
+	LightW usize = 50
+	LightH usize = 32
+	LightN usize = LightW * LightH
+
+	SandHistoryLen usize = 45
+
+	MatEmpty     u8 = 0
+	MatSand      u8 = 1
+	MatWater     u8 = 2
+	MatFire      u8 = 3
+	MatLava      u8 = 4
+	MatGunpowder u8 = 5
+	MatAcid      u8 = 6
+	MatWood      u8 = 7
+	MatStone     u8 = 8
+	MatOil       u8 = 9
+	MatPlant     u8 = 10
+	MatCrystal   u8 = 11
+	MatSteam     u8 = 12
+	MatSmoke     u8 = 13
+
+	SandSfxBoom u8 = 1
+	SandSfxFizz u8 = 2
+	SandSfxFire u8 = 4
+)
+
+type SandSnapshot struct {
+	Cells [GridN]u8
+	Life  [GridN]u8
+	Tick  u64
+}
+
+type SandWorld struct {
+	Cells      [GridN]u8
+	Life       [GridN]u8
+	Shade      [GridN]u8
+	Stamp      [GridN]u8
+	RGBA       [GridN * 4]byte
+	LightR     [LightN]f32
+	LightG     [LightN]f32
+	LightB     [LightN]f32
+	LightTmpR  [LightN]f32
+	LightTmpG  [LightN]f32
+	LightTmpB  [LightN]f32
+	Tick       u64
+	CurStamp   u8
+	Rng        u32
+	SelMat     u8
+	BrushSize  i32
+	Explosions u32
+	Reactions  u32
+	PendingSfx u8
+	Rewinding  bool
+	SnapAccum  u32
+}
+
+var (
+	sandWorld   SandWorld
+	sandHistory ecs.History[SandSnapshot, SandHistoryLen]
+)
+
+func sandRand(w *SandWorld) u32 {
+	x := w.Rng
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	w.Rng = x
+	return x
+}
+
+func sandIdx(x i32, y i32) usize {
+	return usize(y)*GridW + usize(x)
+}
+
+func inBounds(x i32, y i32) bool {
+	return x >= 0 && x < i32(GridW) && y >= 0 && y < i32(GridH)
+}
+
+func setCell(w *SandWorld, x i32, y i32, mat u8) {
+	if !inBounds(x, y) {
+		return
+	}
+	idx := sandIdx(x, y)
+	w.Cells[idx] = mat
+	w.Shade[idx] = u8(sandRand(w) & 31)
+	if mat == MatFire {
+		w.Life[idx] = u8(25 + (sandRand(w) % 45))
+	} else if mat == MatSteam || mat == MatSmoke {
+		w.Life[idx] = u8(35 + (sandRand(w) % 55))
+	} else {
+		w.Life[idx] = 0
+	}
+	w.Stamp[idx] = w.CurStamp
+}
+
+func swapCells(w *SandWorld, a usize, b usize) {
+	tc := w.Cells[a]
+	tl := w.Life[a]
+	ts := w.Shade[a]
+	w.Cells[a] = w.Cells[b]
+	w.Life[a] = w.Life[b]
+	w.Shade[a] = w.Shade[b]
+	w.Cells[b] = tc
+	w.Life[b] = tl
+	w.Shade[b] = ts
+	w.Stamp[a] = w.CurStamp
+	w.Stamp[b] = w.CurStamp
+}
+
+func explodeAt(w *SandWorld, cx i32, cy i32, rad i32) {
+	w.Explosions++
+	w.Reactions++
+	w.PendingSfx |= SandSfxBoom
+	r2 := rad * rad
+	for dy := -rad; dy <= rad; dy++ {
+		for dx := -rad; dx <= rad; dx++ {
+			if dx*dx+dy*dy > r2 {
+				continue
+			}
+			nx := cx + dx
+			ny := cy + dy
+			if !inBounds(nx, ny) {
+				continue
+			}
+			idx := sandIdx(nx, ny)
+			if w.Cells[idx] == MatStone && dx*dx+dy*dy > (r2/2) {
+				continue
+			}
+			if (sandRand(w) & 3) == 0 {
+				setCell(w, nx, ny, MatSmoke)
+			} else {
+				setCell(w, nx, ny, MatFire)
+			}
+		}
+	}
+}
+
+func SandPaint(w *SandWorld, cx i32, cy i32, mat u8, rad i32) {
+	r2 := rad * rad
+	for dy := -rad; dy <= rad; dy++ {
+		for dx := -rad; dx <= rad; dx++ {
+			if dx*dx+dy*dy > r2 {
+				continue
+			}
+			nx := cx + dx
+			ny := cy + dy
+			if !inBounds(nx, ny) {
+				continue
+			}
+			if mat != MatEmpty && mat != MatStone && mat != MatWood && mat != MatCrystal {
+				if (sandRand(w) & 1) == 0 && rad > 2 {
+					continue
+				}
+			}
+			setCell(w, nx, ny, mat)
+		}
+	}
+}
+
+// SandReset builds an atmospheric Noita-style alchemist cavern on frame 0!
+func SandReset(w *SandWorld) {
+	w.Tick = 0
+	w.CurStamp = 1
+	w.Rng = 0xA1C8E315
+	w.SelMat = MatSand
+	w.BrushSize = 5
+	w.Explosions = 0
+	w.Reactions = 0
+	w.PendingSfx = 0
+	w.Rewinding = false
+	w.SnapAccum = 0
+	sandHistory.Clear()
+
+	for i := usize(0); i < GridN; i++ {
+		w.Cells[i] = MatEmpty
+		w.Life[i] = 0
+		w.Shade[i] = 0
+		w.Stamp[i] = 0
+	}
+
+	// Cavern floor & stone shelves
+	for x := i32(0); x < i32(GridW); x++ {
+		for y := i32(GridH) - 6; y < i32(GridH); y++ {
+			setCell(w, x, y, MatStone)
+		}
+	}
+	// Left stone basin holding water + living plants
+	for x := i32(14); x < i32(74); x++ {
+		setCell(w, x, 92, MatStone)
+		setCell(w, x, 93, MatStone)
+	}
+	for y := i32(76); y < i32(94); y++ {
+		setCell(w, 14, y, MatStone)
+		setCell(w, 15, y, MatStone)
+		setCell(w, 72, y, MatStone)
+		setCell(w, 73, y, MatStone)
+	}
+	for y := i32(80); y < i32(92); y++ {
+		for x := i32(17); x < i32(71); x++ {
+			setCell(w, x, y, MatWater)
+		}
+	}
+	for x := i32(22); x < i32(66); x += 8 {
+		for y := i32(75); y < i32(82); y++ {
+			setCell(w, x, y, MatPlant)
+		}
+	}
+
+	// Center wooden bridge over a gunpowder stash!
+	for x := i32(76); x < i32(132); x++ {
+		setCell(w, x, 64, MatWood)
+		setCell(w, x, 65, MatWood)
+		setCell(w, x, 66, MatWood)
+	}
+	for y := i32(52); y < i32(64); y++ {
+		for x := i32(94); x < i32(114); x++ {
+			setCell(w, x, y, MatGunpowder)
+		}
+	}
+
+	// Right lava cauldron + glowing magic crystals
+	for x := i32(142); x < i32(188); x++ {
+		setCell(w, x, 86, MatStone)
+		setCell(w, x, 87, MatStone)
+	}
+	for y := i32(68); y < i32(88); y++ {
+		setCell(w, 142, y, MatStone)
+		setCell(w, 143, y, MatStone)
+		setCell(w, 186, y, MatStone)
+		setCell(w, 187, y, MatStone)
+	}
+	for y := i32(74); y < i32(86); y++ {
+		for x := i32(145); x < i32(185); x++ {
+			setCell(w, x, y, MatLava)
+		}
+	}
+	// Glowing cyan crystals hanging from cavern ceiling
+	SandPaint(w, 42, 22, MatCrystal, 4)
+	SandPaint(w, 104, 18, MatCrystal, 5)
+	SandPaint(w, 165, 24, MatCrystal, 4)
+	// Golden sand dune ready to cascade
+	SandPaint(w, 55, 36, MatSand, 10)
+}
+
+func isLiquid(m u8) bool {
+	return m == MatWater || m == MatOil || m == MatAcid || m == MatLava
+}
+
+func isFlammable(m u8) bool {
+	return m == MatWood || m == MatOil || m == MatPlant
+}
+
+func SandStep(w *SandWorld, wantRewind bool) {
+	w.PendingSfx = 0
+	w.Rewinding = wantRewind
+	if wantRewind {
+		snap, ok := sandHistory.PopRewind()
+		if ok {
+			w.Cells = snap.Cells
+			w.Life = snap.Life
+			w.Tick = snap.Tick
+		}
+		return
+	}
+
+	w.SnapAccum++
+	if w.SnapAccum >= 2 {
+		w.SnapAccum = 0
+		sandHistory.Push(SandSnapshot{Cells: w.Cells, Life: w.Life, Tick: w.Tick})
+	}
+
+	w.Tick++
+	w.CurStamp++
+	if w.CurStamp == 0 {
+		w.CurStamp = 1
+		for i := usize(0); i < GridN; i++ {
+			w.Stamp[i] = 0
+		}
+	}
+
+	// Bottom-to-top scan, alternating horizontal scan direction per tick for unbiased flow
+	leftToRight := (w.Tick & 1) == 0
+	for yi := i32(GridH) - 1; yi >= 0; yi-- {
+		for xi := i32(0); xi < i32(GridW); xi++ {
+			x := xi
+			if !leftToRight {
+				x = i32(GridW) - 1 - xi
+			}
+			idx := sandIdx(x, yi)
+			if w.Stamp[idx] == w.CurStamp {
+				continue
+			}
+			m := w.Cells[idx]
+			if m == MatEmpty || m == MatStone || m == MatWood || m == MatCrystal {
+				continue
+			}
+
+			// Rising gases: Fire, Steam, Smoke
+			if m == MatFire || m == MatSteam || m == MatSmoke {
+				if w.Life[idx] <= 1 {
+					if m == MatFire && (sandRand(w)&3) == 0 {
+						setCell(w, x, yi, MatSmoke)
+					} else {
+						w.Cells[idx] = MatEmpty
+					}
+					continue
+				}
+				w.Life[idx]--
+				// Fire ignites neighbors & explodes gunpowder!
+				if m == MatFire {
+					dx := i32(sandRand(w)%3) - 1
+					dy := i32(sandRand(w)%3) - 1
+					nx := x + dx
+					ny := yi + dy
+					if inBounds(nx, ny) {
+						nIdx := sandIdx(nx, ny)
+						nm := w.Cells[nIdx]
+						if nm == MatGunpowder {
+							explodeAt(w, nx, ny, 14)
+							continue
+						} else if isFlammable(nm) {
+							setCell(w, nx, ny, MatFire)
+							w.Reactions++
+							w.PendingSfx |= SandSfxFire
+						} else if nm == MatWater {
+							setCell(w, x, yi, MatSteam)
+							w.Cells[nIdx] = MatEmpty
+							w.Reactions++
+							w.PendingSfx |= SandSfxFizz
+							continue
+						}
+					}
+				}
+				// Rise upward with slight horizontal drift
+				dir := i32(sandRand(w)%3) - 1
+				ny := yi - 1
+				if inBounds(x+dir, ny) && w.Cells[sandIdx(x+dir, ny)] == MatEmpty {
+					swapCells(w, idx, sandIdx(x+dir, ny))
+				} else if inBounds(x, ny) && w.Cells[sandIdx(x, ny)] == MatEmpty {
+					swapCells(w, idx, sandIdx(x, ny))
+				}
+				continue
+			}
+
+			// Living plant grows into adjacent water!
+			if m == MatPlant {
+				if (sandRand(w) & 15) == 0 {
+					dx := i32(sandRand(w)%3) - 1
+					dy := i32(sandRand(w)%3) - 1
+					nx := x + dx
+					ny := yi + dy
+					if inBounds(nx, ny) && w.Cells[sandIdx(nx, ny)] == MatWater {
+						setCell(w, nx, ny, MatPlant)
+						w.Reactions++
+					}
+				}
+				continue
+			}
+
+			// Powders: Sand & Gunpowder (fall straight, then diagonal, sink through liquids)
+			if m == MatSand || m == MatGunpowder {
+				if inBounds(x, yi+1) {
+					bIdx := sandIdx(x, yi+1)
+					bm := w.Cells[bIdx]
+					if bm == MatEmpty || isLiquid(bm) {
+						swapCells(w, idx, bIdx)
+						continue
+					}
+				}
+				d1 := i32(-1)
+				if (sandRand(w) & 1) == 0 {
+					d1 = 1
+				}
+				if inBounds(x+d1, yi+1) {
+					bIdx := sandIdx(x+d1, yi+1)
+					if w.Cells[bIdx] == MatEmpty || isLiquid(w.Cells[bIdx]) {
+						swapCells(w, idx, bIdx)
+						continue
+					}
+				}
+				if inBounds(x-d1, yi+1) {
+					bIdx := sandIdx(x-d1, yi+1)
+					if w.Cells[bIdx] == MatEmpty || isLiquid(w.Cells[bIdx]) {
+						swapCells(w, idx, bIdx)
+						continue
+					}
+				}
+				continue
+			}
+
+			// Liquids: Water, Oil, Acid, Lava
+			if isLiquid(m) {
+				// Chemistry on neighbor contact
+				if m == MatLava || m == MatAcid {
+					dx := i32(sandRand(w)%3) - 1
+					dy := i32(sandRand(w)%3) - 1
+					nx := x + dx
+					ny := yi + dy
+					if inBounds(nx, ny) {
+						nIdx := sandIdx(nx, ny)
+						nm := w.Cells[nIdx]
+						if m == MatLava {
+							if nm == MatWater {
+								setCell(w, x, yi, MatStone)
+								setCell(w, nx, ny, MatSteam)
+								w.Reactions++
+								w.PendingSfx |= SandSfxFizz
+								continue
+							} else if nm == MatGunpowder {
+								explodeAt(w, nx, ny, 16)
+								continue
+							} else if isFlammable(nm) {
+								setCell(w, nx, ny, MatFire)
+								w.Reactions++
+							}
+						} else if m == MatAcid {
+							if nm == MatStone || nm == MatWood || nm == MatSand || nm == MatPlant {
+								if (sandRand(w) & 3) == 0 {
+									setCell(w, nx, ny, MatSmoke)
+									w.Cells[idx] = MatEmpty
+									w.Reactions++
+									w.PendingSfx |= SandSfxFizz
+									continue
+								}
+							}
+						}
+					}
+				}
+				// Oil floats on Water (water sinks below oil)
+				if inBounds(x, yi+1) {
+					bIdx := sandIdx(x, yi+1)
+					bm := w.Cells[bIdx]
+					if bm == MatEmpty || (m == MatWater && bm == MatOil) || (m == MatLava && (bm == MatWater || bm == MatOil)) {
+						swapCells(w, idx, bIdx)
+						continue
+					}
+				}
+				d1 := i32(-1)
+				if (sandRand(w) & 1) == 0 {
+					d1 = 1
+				}
+				if inBounds(x+d1, yi+1) && w.Cells[sandIdx(x+d1, yi+1)] == MatEmpty {
+					swapCells(w, idx, sandIdx(x+d1, yi+1))
+					continue
+				}
+				if inBounds(x-d1, yi+1) && w.Cells[sandIdx(x-d1, yi+1)] == MatEmpty {
+					swapCells(w, idx, sandIdx(x-d1, yi+1))
+					continue
+				}
+				// Horizontal dispersion (lava flows slower)
+				if m != MatLava || (w.Tick&1) == 0 {
+					if inBounds(x+d1, yi) && w.Cells[sandIdx(x+d1, yi)] == MatEmpty {
+						swapCells(w, idx, sandIdx(x+d1, yi))
+						continue
+					}
+					if inBounds(x-d1, yi) && w.Cells[sandIdx(x-d1, yi)] == MatEmpty {
+						swapCells(w, idx, sandIdx(x-d1, yi))
+						continue
+					}
+				}
+			}
+		}
+	}
+}
+
+// SandRenderRGBA computes 2D colored dynamic lightmap + renders all 25,000 cells to RGBA.
+func SandRenderRGBA(w *SandWorld) {
+	// 1. Clear quarter-res RGB lightmap & inject emissive materials
+	for i := usize(0); i < LightN; i++ {
+		w.LightR[i] = f32(0.0)
+		w.LightG[i] = f32(0.0)
+		w.LightB[i] = f32(0.0)
+	}
+	for y := usize(0); y < GridH; y += 2 {
+		ly := y / 4
+		if ly >= LightH {
+			ly = LightH - 1
+		}
+		for x := usize(0); x < GridW; x += 2 {
+			m := w.Cells[y*GridW+x]
+			if m != MatFire && m != MatLava && m != MatAcid && m != MatCrystal {
+				continue
+			}
+			li := ly*LightW + (x / 4)
+			if m == MatFire {
+				w.LightR[li] += f32(0.95)
+				w.LightG[li] += f32(0.45)
+				w.LightB[li] += f32(0.10)
+			} else if m == MatLava {
+				w.LightR[li] += f32(0.85)
+				w.LightG[li] += f32(0.22)
+				w.LightB[li] += f32(0.04)
+			} else if m == MatAcid {
+				w.LightR[li] += f32(0.15)
+				w.LightG[li] += f32(0.85)
+				w.LightB[li] += f32(0.20)
+			} else if m == MatCrystal {
+				w.LightR[li] += f32(0.18)
+				w.LightG[li] += f32(0.75)
+				w.LightB[li] += f32(1.0)
+			}
+		}
+	}
+
+	// 2. 3-pass 2D light propagation (smooth colored glow & bloom!)
+	for pass := u32(0); pass < 3; pass++ {
+		for y := usize(0); y < LightH; y++ {
+			for x := usize(0); x < LightW; x++ {
+				i := y*LightW + x
+				sr := w.LightR[i] * f32(0.40)
+				sg := w.LightG[i] * f32(0.40)
+				sb := w.LightB[i] * f32(0.40)
+				if x > 0 {
+					sr += w.LightR[i-1] * f32(0.15)
+					sg += w.LightG[i-1] * f32(0.15)
+					sb += w.LightB[i-1] * f32(0.15)
+				}
+				if x+1 < LightW {
+					sr += w.LightR[i+1] * f32(0.15)
+					sg += w.LightG[i+1] * f32(0.15)
+					sb += w.LightB[i+1] * f32(0.15)
+				}
+				if y > 0 {
+					sr += w.LightR[i-LightW] * f32(0.15)
+					sg += w.LightG[i-LightW] * f32(0.15)
+					sb += w.LightB[i-LightW] * f32(0.15)
+				}
+				if y+1 < LightH {
+					sr += w.LightR[i+LightW] * f32(0.15)
+					sg += w.LightG[i+LightW] * f32(0.15)
+					sb += w.LightB[i+LightW] * f32(0.15)
+				}
+				w.LightTmpR[i] = gpu.Min(sr, f32(2.2))
+				w.LightTmpG[i] = gpu.Min(sg, f32(2.2))
+				w.LightTmpB[i] = gpu.Min(sb, f32(2.2))
+			}
+		}
+		for i := usize(0); i < LightN; i++ {
+			w.LightR[i] = w.LightTmpR[i]
+			w.LightG[i] = w.LightTmpG[i]
+			w.LightB[i] = w.LightTmpB[i]
+		}
+	}
+
+	// 3. Shade every pixel with base material palette + dynamic 2D colored lighting!
+	for y := usize(0); y < GridH; y++ {
+		ly := y / 4
+		if ly >= LightH {
+			ly = LightH - 1
+		}
+		for x := usize(0); x < GridW; x++ {
+			idx := y*GridW + x
+			li := ly*LightW + (x / 4)
+			lr := w.LightR[li]
+			lg := w.LightG[li]
+			lb := w.LightB[li]
+			m := w.Cells[idx]
+			sh := f32(w.Shade[idx]) * f32(0.008)
+
+			var r f32 = f32(0.04)
+			var g f32 = f32(0.05)
+			var b f32 = f32(0.09)
+			emissive := false
+
+			if m == MatEmpty {
+				r = f32(0.035) + lr*f32(0.24)
+				g = f32(0.042) + lg*f32(0.24)
+				b = f32(0.075) + lb*f32(0.28)
+				emissive = true
+			} else if m == MatSand {
+				r = f32(0.92) - sh
+				g = f32(0.76) - sh
+				b = f32(0.32) - sh*f32(0.5)
+			} else if m == MatWater {
+				r = f32(0.14)
+				g = f32(0.48) + sh
+				b = f32(0.94)
+			} else if m == MatFire {
+				r = f32(1.0)
+				g = f32(0.55) + sh*f32(1.6)
+				b = f32(0.12)
+				emissive = true
+			} else if m == MatLava {
+				r = f32(1.0)
+				g = f32(0.26) + sh
+				b = f32(0.05)
+				emissive = true
+			} else if m == MatGunpowder {
+				r = f32(0.26) + sh*f32(0.4)
+				g = f32(0.25) + sh*f32(0.4)
+				b = f32(0.29) + sh*f32(0.4)
+			} else if m == MatAcid {
+				r = f32(0.32)
+				g = f32(0.98)
+				b = f32(0.22) + sh
+				emissive = true
+			} else if m == MatWood {
+				r = f32(0.48) - sh*f32(0.6)
+				g = f32(0.30) - sh*f32(0.4)
+				b = f32(0.16)
+			} else if m == MatStone {
+				r = f32(0.34) + sh*f32(0.5)
+				g = f32(0.37) + sh*f32(0.5)
+				b = f32(0.43) + sh*f32(0.5)
+			} else if m == MatOil {
+				r = f32(0.16) + sh*f32(0.3)
+				g = f32(0.12)
+				b = f32(0.22) + sh*f32(0.5)
+			} else if m == MatPlant {
+				r = f32(0.14)
+				g = f32(0.66) + sh
+				b = f32(0.24)
+			} else if m == MatCrystal {
+				r = f32(0.32) + sh
+				g = f32(0.90)
+				b = f32(1.0)
+				emissive = true
+			} else if m == MatSteam {
+				r = f32(0.75) + lr*f32(0.25)
+				g = f32(0.82) + lg*f32(0.25)
+				b = f32(0.90) + lb*f32(0.25)
+				emissive = true
+			} else if m == MatSmoke {
+				r = f32(0.28) + lr*f32(0.35)
+				g = f32(0.29) + lg*f32(0.35)
+				b = f32(0.33) + lb*f32(0.35)
+				emissive = true
+			}
+
+			if !emissive {
+				r = r*(f32(0.52)+lr*f32(0.85)) + lr*f32(0.10)
+				g = g*(f32(0.52)+lg*f32(0.85)) + lg*f32(0.10)
+				b = b*(f32(0.52)+lb*f32(0.85)) + lb*f32(0.10)
+			}
+			if w.Rewinding {
+				r = gpu.Mix(r, f32(0.65), f32(0.22))
+				b = gpu.Mix(b, f32(1.0), f32(0.25))
+			}
+
+			o := idx * 4
+			w.RGBA[o] = byte(gpu.Clamp(r, f32(0.0), f32(1.0)) * f32(255.0))
+			w.RGBA[o+1] = byte(gpu.Clamp(g, f32(0.0), f32(1.0)) * f32(255.0))
+			w.RGBA[o+2] = byte(gpu.Clamp(b, f32(0.0), f32(1.0)) * f32(255.0))
+			w.RGBA[o+3] = 255
+		}
+	}
+}

@@ -1,0 +1,202 @@
+// Package ecs provides a zero-GC, cache-friendly Entity-Component-System toolkit
+// with generational handles, dense swap-remove SoA storage, and a deterministic
+// Time-Travel ring buffer (History[S, N]) for live rewind & replay debugging.
+package ecs pure
+
+// Entity is a lightweight generational handle (8 bytes, zero pointers).
+type Entity struct {
+	Index u32
+	Gen   u32
+}
+
+func EntityNil() Entity {
+	return Entity{Index: 0xFFFFFFFF, Gen: 0}
+}
+
+func (e Entity) IsNil() bool {
+	return e.Index == 0xFFFFFFFF
+}
+
+// Pool manages up to N live entities with O(1) spawn, despawn, and liveness checks.
+type Pool[N usize] struct {
+	Gen      [N]u32
+	Alive    [N]bool
+	FreeList [N]u32
+	FreeTop  usize
+	NextNew  usize
+	Count    usize
+}
+
+func (p *Pool[N]) Reset() {
+	p.FreeTop = 0
+	p.NextNew = 0
+	p.Count = 0
+	for i := usize(0); i < N; i++ {
+		p.Alive[i] = false
+		p.Gen[i] = 1
+	}
+}
+
+func (p *Pool[N]) Spawn() (Entity, bool) {
+	var idx usize = 0
+	if p.FreeTop > 0 {
+		p.FreeTop--
+		idx = usize(p.FreeList[p.FreeTop])
+	} else if p.NextNew < N {
+		idx = p.NextNew
+		p.NextNew++
+		if p.Gen[idx] == 0 {
+			p.Gen[idx] = 1
+		}
+	} else {
+		return EntityNil(), false
+	}
+	p.Alive[idx] = true
+	p.Count++
+	return Entity{Index: u32(idx), Gen: p.Gen[idx]}, true
+}
+
+func (p *Pool[N]) IsAlive(e Entity) bool {
+	if usize(e.Index) >= N {
+		return false
+	}
+	return p.Alive[e.Index] && p.Gen[e.Index] == e.Gen
+}
+
+func (p *Pool[N]) Despawn(e Entity) bool {
+	if !p.IsAlive(e) {
+		return false
+	}
+	p.Alive[e.Index] = false
+	p.Gen[e.Index]++
+	if p.Gen[e.Index] == 0 {
+		p.Gen[e.Index] = 1
+	}
+	if p.FreeTop < N {
+		p.FreeList[p.FreeTop] = e.Index
+		p.FreeTop++
+	}
+	if p.Count > 0 {
+		p.Count--
+	}
+	return true
+}
+
+// SparseSet stores dense contiguous components of type T with O(1) lookup,
+// insert, and swap-remove — ideal for cache-line-packed simulation loops.
+type SparseSet[T any, N usize] struct {
+	Dense    [N]T
+	Entities [N]u32 // entity index per dense slot
+	Sparse   [N]u32 // dense slot + 1 (0 = absent)
+	Len      usize
+}
+
+func (s *SparseSet[T, N]) Clear() {
+	for i := usize(0); i < s.Len; i++ {
+		s.Sparse[s.Entities[i]] = 0
+	}
+	s.Len = 0
+}
+
+func (s *SparseSet[T, N]) Has(e Entity) bool {
+	if usize(e.Index) >= N {
+		return false
+	}
+	return s.Sparse[e.Index] != 0
+}
+
+func (s *SparseSet[T, N]) Set(e Entity, val T) bool {
+	if usize(e.Index) >= N {
+		return false
+	}
+	slot1 := s.Sparse[e.Index]
+	if slot1 != 0 {
+		s.Dense[slot1-1] = val
+		return true
+	}
+	if s.Len >= N {
+		return false
+	}
+	slot := s.Len
+	s.Dense[slot] = val
+	s.Entities[slot] = e.Index
+	s.Sparse[e.Index] = u32(slot + 1)
+	s.Len++
+	return true
+}
+
+func (s *SparseSet[T, N]) Get(e Entity) (*T, bool) {
+	if usize(e.Index) >= N {
+		return nil, false
+	}
+	slot1 := s.Sparse[e.Index]
+	if slot1 == 0 {
+		return nil, false
+	}
+	return &s.Dense[slot1-1], true
+}
+
+func (s *SparseSet[T, N]) Remove(e Entity) bool {
+	if usize(e.Index) >= N {
+		return false
+	}
+	slot1 := s.Sparse[e.Index]
+	if slot1 == 0 {
+		return false
+	}
+	slot := usize(slot1 - 1)
+	last := s.Len - 1
+	if slot != last {
+		lastEnt := s.Entities[last]
+		s.Dense[slot] = s.Dense[last]
+		s.Entities[slot] = lastEnt
+		s.Sparse[lastEnt] = u32(slot + 1)
+	}
+	s.Sparse[e.Index] = 0
+	s.Len--
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Time-Travel Ring Buffer (zero-GC rewind & step-back!)
+
+type History[S any, N usize] struct {
+	Frames [N]S
+	Head   usize // next write index
+	Count  usize // valid frames stored (<= N)
+}
+
+func (h *History[S, N]) Clear() {
+	h.Head = 0
+	h.Count = 0
+}
+
+// Push records a deterministic state snapshot in O(1) with zero allocation.
+func (h *History[S, N]) Push(state S) {
+	if N == 0 {
+		return
+	}
+	h.Frames[h.Head] = state
+	h.Head++
+	if h.Head >= N {
+		h.Head = 0
+	}
+	if h.Count < N {
+		h.Count++
+	}
+}
+
+// PopRewind pops and returns the most recent snapshot for instant time-travel rewind.
+func (h *History[S, N]) PopRewind() (S, bool) {
+	var zero S
+	if h.Count == 0 || N == 0 {
+		return zero, false
+	}
+	if h.Head == 0 {
+		h.Head = N - 1
+	} else {
+		h.Head--
+	}
+	h.Count--
+	return h.Frames[h.Head], true
+}

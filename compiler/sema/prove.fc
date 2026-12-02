@@ -21,7 +21,24 @@ const (
 	AtomLen   u8 = 3 // sym = SymLocal / SymParam (len(s))
 	AtomDim   u8 = 4 // sym = DimExpr ID
 	AtomField u8 = 5 // sym = base var SymLocal/SymParam, val = fieldNameStr
+	AtomFloat u8 = 6 // val = IEEE-754 f64 bit pattern
 )
+
+func f64BitsIsNaN(bits u64) bool {
+	exp := (bits >> 52) & 0x7FF
+	frac := bits & 0x000FFFFFFFFFFFFF
+	return exp == 0x7FF && frac != 0
+}
+
+func f64BitsOrderKey(bits u64) u64 {
+	if (bits & 0x7FFFFFFFFFFFFFFF) == 0 {
+		return 0x8000000000000000
+	}
+	if (bits & 0x8000000000000000) != 0 {
+		return ^bits
+	}
+	return bits ^ 0x8000000000000000
+}
 
 type FactAtom struct {
 	Kind u8
@@ -52,6 +69,9 @@ func atomEq(a FactAtom, b FactAtom) bool decreases(MaxProveDepth - proveDepth) {
 	}
 	if a.Kind == AtomConst {
 		return a.Val == b.Val
+	}
+	if a.Kind == AtomFloat {
+		return !f64BitsIsNaN(a.Val) && !f64BitsIsNaN(b.Val) && f64BitsOrderKey(a.Val) == f64BitsOrderKey(b.Val)
 	}
 	if a.Kind == AtomDim {
 		return types.DimCmp(a.sym, b.sym) == 0
@@ -177,9 +197,24 @@ func (c *Checker) atomFromExpr(en u32) FactAtom decreases(MaxProveDepth - proveD
 	if types.NodeVal[en] != 0 && Vals[types.NodeVal[en]].Kind == VKInt && Vals[types.NodeVal[en]].Flags == 0 {
 		return FactAtom{Kind: AtomConst, Val: Vals[types.NodeVal[en]].U64Val}
 	}
+	if types.NodeVal[en] != 0 && Vals[types.NodeVal[en]].Kind == VKFloat {
+		return FactAtom{Kind: AtomFloat, Val: Vals[types.NodeVal[en]].U64Val}
+	}
 	n := syntax.Nodes[en]
 	if n.Kind == syntax.NKIntLit {
 		return FactAtom{Kind: AtomConst, Val: syntax.U64Pool[n.B]}
+	}
+	if n.Kind == syntax.NKFloatLit {
+		return FactAtom{Kind: AtomFloat, Val: syntax.U64Pool[n.B]}
+	}
+	if n.Kind == syntax.NKUnary && (n.Op == syntax.TKSub || n.Op == syntax.TKAdd) {
+		inner := c.atomFromExpr(n.A)
+		if inner.Kind == AtomFloat {
+			if n.Op == syntax.TKSub {
+				return FactAtom{Kind: AtomFloat, Val: inner.Val ^ 0x8000000000000000}
+			}
+			return inner
+		}
 	}
 	if n.Kind == syntax.NKIdent {
 		sym := types.NodeSym[en]
@@ -196,6 +231,9 @@ func (c *Checker) atomFromExpr(en u32) FactAtom decreases(MaxProveDepth - proveD
 			}
 			if types.Syms[sym].Kind == types.SymConst && types.Syms[sym].ValID != 0 && Vals[types.Syms[sym].ValID].Kind == VKInt && Vals[types.Syms[sym].ValID].Flags == 0 {
 				return FactAtom{Kind: AtomConst, Val: Vals[types.Syms[sym].ValID].U64Val}
+			}
+			if types.Syms[sym].Kind == types.SymConst && types.Syms[sym].ValID != 0 && Vals[types.Syms[sym].ValID].Kind == VKFloat {
+				return FactAtom{Kind: AtomFloat, Val: Vals[types.Syms[sym].ValID].U64Val}
 			}
 			if types.Syms[sym].Kind == types.SymLocal || types.Syms[sym].Kind == types.SymParam {
 				return FactAtom{Kind: AtomVar, sym: sym}
@@ -297,6 +335,25 @@ func (c *Checker) proveDirect(lhs FactAtom, op u8, rhs FactAtom) bool decreases(
 		}
 		if op == syntax.TKNeq {
 			return lhs.Val != rhs.Val
+		}
+	}
+	if lhs.Kind == AtomFloat && rhs.Kind == AtomFloat {
+		if f64BitsIsNaN(lhs.Val) || f64BitsIsNaN(rhs.Val) {
+			return op == syntax.TKNeq
+		}
+		lk := f64BitsOrderKey(lhs.Val)
+		rk := f64BitsOrderKey(rhs.Val)
+		if op == syntax.TKLss {
+			return lk < rk
+		}
+		if op == syntax.TKLeq {
+			return lk <= rk
+		}
+		if op == syntax.TKEql {
+			return lk == rk
+		}
+		if op == syntax.TKNeq {
+			return lk != rk
 		}
 	}
 	// Reflexivity
@@ -513,6 +570,18 @@ func (c *Checker) substWhereAtom(en u32, callNode u32, fnDecl u32, tpSyms []u32,
 	if n.Kind == syntax.NKIntLit {
 		return FactAtom{Kind: AtomConst, Val: syntax.U64Pool[n.B]}
 	}
+	if n.Kind == syntax.NKFloatLit {
+		return FactAtom{Kind: AtomFloat, Val: syntax.U64Pool[n.B]}
+	}
+	if n.Kind == syntax.NKUnary && (n.Op == syntax.TKSub || n.Op == syntax.TKAdd) {
+		inner := c.substWhereAtom(n.A, callNode, fnDecl, tpSyms, targs)
+		if inner.Kind == AtomFloat {
+			if n.Op == syntax.TKSub {
+				return FactAtom{Kind: AtomFloat, Val: inner.Val ^ 0x8000000000000000}
+			}
+			return inner
+		}
+	}
 	if n.Kind == syntax.NKIdent {
 		// 1. Check callee's const type parameters
 		nTP := len(tpSyms)
@@ -550,6 +619,9 @@ func (c *Checker) substWhereAtom(en u32, callNode u32, fnDecl u32, tpSyms []u32,
 		sym := lookupPkgOrUniverse(types.Syms[types.NodeSym[fnDecl]].PkgID, n.A)
 		if sym != 0 && types.Syms[sym].Kind == types.SymConst && types.Syms[sym].ValID != 0 && Vals[types.Syms[sym].ValID].Kind == VKInt {
 			return FactAtom{Kind: AtomConst, Val: Vals[types.Syms[sym].ValID].U64Val}
+		}
+		if sym != 0 && types.Syms[sym].Kind == types.SymConst && types.Syms[sym].ValID != 0 && Vals[types.Syms[sym].ValID].Kind == VKFloat {
+			return FactAtom{Kind: AtomFloat, Val: Vals[types.Syms[sym].ValID].U64Val}
 		}
 		return FactAtom{}
 	}

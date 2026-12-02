@@ -161,14 +161,19 @@ const (
 )
 
 // Static Wasm emission buffers (zero heap allocation).
-var WasmOutBuf [262144]byte
+var WasmOutBuf [4 * 1024 * 1024]byte
 var WasmOutLen usize
-var wasmDataBuf [131072]byte
+var wasmDataBuf [2 * 1024 * 1024]byte
 var wasmDataLen usize
-var wasmBodyPool [131072]byte
+var wasmBodyPool [262144]byte
 var wasmBodyPoolLen usize
+var wasmEmbedAddr [sema.MaxEmbedFiles]u32
+var wasmEmbedInit [sema.MaxEmbedFiles]bool
+var wasmConstValAddr [sema.MaxVals]u32
 
 const WasmDataBase u32 = 0x0100
+const WasmBssBase u32 = 0x220000 // zero-initialized globals live above 2 MiB .rodata (0 bytes in .wasm!)
+var wasmBssEnd u32
 const WasmStackTop u32 = 0xF0000
 
 // Deduplicated Wasm function signatures (Type section)
@@ -675,14 +680,208 @@ func wasmAllocGlobal(sym u32, size u64) u32 {
 			return wasmGlobAddr[i]
 		}
 	}
+	wasmBssEnd = (wasmBssEnd + 7) & ^u32(7)
+	addr := wasmBssEnd
+	sz := u32(size)
+	if sz == 0 {
+		sz = 4
+	}
+	wasmBssEnd += sz
+	if wasmGlobCount < len(wasmGlobSym) {
+		wasmGlobSym[wasmGlobCount] = sym
+		wasmGlobAddr[wasmGlobCount] = addr
+		wasmGlobCount++
+	}
+	return addr
+}
+
+func wasmInternEmbed(eid u32) (u32, u32) {
+	if eid == 0 || eid > sema.EmbedCount {
+		return 0, 0
+	}
+	idx := usize(eid - 1)
+	em := sema.EmbedEntries[idx]
+	if wasmEmbedInit[idx] {
+		return wasmEmbedAddr[idx], em.Length
+	}
+	off := usize(em.Off)
+	n := usize(em.Length)
+	addr, _ := wasmInternBytes(sema.EmbedData[off : off+n])
+	wasmEmbedAddr[idx] = addr
+	wasmEmbedInit[idx] = true
+	return addr, em.Length
+}
+
+func wasmWriteU32LEAt(off usize, v u32) {
+	if off+4 <= len(wasmDataBuf) {
+		wasmDataBuf[off] = byte(v)
+		wasmDataBuf[off+1] = byte(v >> 8)
+		wasmDataBuf[off+2] = byte(v >> 16)
+		wasmDataBuf[off+3] = byte(v >> 24)
+	}
+}
+
+func wasmWriteU64LEAt(off usize, v u64) {
+	if off+8 <= len(wasmDataBuf) {
+		for i := usize(0); i < 8; i++ {
+			wasmDataBuf[off+i] = byte(v >> u64(i*8))
+		}
+	}
+}
+
+func wasmWriteConstValToData(vid u32, ty u32, baseOff usize) decreases(MaxCodegenDepth - codegenRecDepth) {
+	if vid == 0 || usize(vid) >= sema.MaxVals {
+		return
+	}
+	codegenRecDepth++
+	defer func() { codegenRecDepth-- }()
+	v := sema.Vals[vid]
+	et := ty
+	if et == 0 || types.IsUntyped(et) {
+		et = v.TypeID
+	}
+	u := types.Under(et)
+	sz, _ := types.LayoutOf(et)
+	if v.Kind == sema.VKInt {
+		if sz == 1 {
+			if baseOff < len(wasmDataBuf) {
+				wasmDataBuf[baseOff] = byte(v.U64Val)
+			}
+		} else if sz == 2 {
+			if baseOff+2 <= len(wasmDataBuf) {
+				wasmDataBuf[baseOff] = byte(v.U64Val)
+				wasmDataBuf[baseOff+1] = byte(v.U64Val >> 8)
+			}
+		} else if sz == 4 {
+			wasmWriteU32LEAt(baseOff, u32(v.U64Val))
+		} else if sz == 8 {
+			wasmWriteU64LEAt(baseOff, v.U64Val)
+		}
+		return
+	}
+	if v.Kind == sema.VKBool {
+		if baseOff < len(wasmDataBuf) {
+			if v.A != 0 {
+				wasmDataBuf[baseOff] = 1
+			} else {
+				wasmDataBuf[baseOff] = 0
+			}
+		}
+		return
+	}
+	if v.Kind == sema.VKErr {
+		wasmWriteU32LEAt(baseOff, v.A)
+		return
+	}
+	if v.Kind == sema.VKFloat {
+		if u == types.TYF32 || sz == 4 {
+			wasmWriteU32LEAt(baseOff, pool.F64BitsToF32Bits(v.U64Val))
+		} else {
+			wasmWriteU64LEAt(baseOff, v.U64Val)
+		}
+		return
+	}
+	if v.Kind == sema.VKStr {
+		sAddr, sLen := wasmInternString(v.A)
+		wasmWriteU32LEAt(baseOff, sAddr)
+		wasmWriteU32LEAt(baseOff+4, sLen)
+		return
+	}
+	if v.Kind == sema.VKEmbed {
+		eAddr, eLen := wasmInternEmbed(v.A)
+		wasmWriteU32LEAt(baseOff, eAddr)
+		wasmWriteU32LEAt(baseOff+4, eLen)
+		if types.Types[u].Kind == types.TKindSlice {
+			wasmWriteU32LEAt(baseOff+8, eLen)
+		}
+		return
+	}
+	if v.Kind == sema.VKArray && types.Types[u].Kind == types.TKindArray {
+		elemTy := types.Types[u].A
+		esz, _ := types.LayoutOf(elemTy)
+		for i := u32(0); i < v.B; i++ {
+			ev := sema.ValList[v.A+i]
+			wasmWriteConstValToData(ev, elemTy, baseOff+usize(u64(i)*esz))
+		}
+		return
+	}
+	if v.Kind == sema.VKStruct && types.Types[u].Kind == types.TKindStruct {
+		nf := types.Types[u].B
+		fstart := types.Types[u].A
+		lim := v.B
+		if nf < lim {
+			lim = nf
+		}
+		for i := u32(0); i < lim; i++ {
+			ev := sema.ValList[v.A+i]
+			ft := types.Fields[fstart+i].TypeID
+			foff := types.StructFieldOffset(u, i)
+			wasmWriteConstValToData(ev, ft, baseOff+usize(foff))
+		}
+		return
+	}
+	if v.Kind == sema.VKEnum && types.Types[u].Kind == types.TKindEnum {
+		_, _, tagSz := types.EnumLayout(u)
+		if tagSz == 1 {
+			if baseOff < len(wasmDataBuf) {
+				wasmDataBuf[baseOff] = byte(v.A)
+			}
+		} else if tagSz == 2 {
+			if baseOff+2 <= len(wasmDataBuf) {
+				wasmDataBuf[baseOff] = byte(v.A)
+				wasmDataBuf[baseOff+1] = byte(v.A >> 8)
+			}
+		} else {
+			wasmWriteU32LEAt(baseOff, v.A)
+		}
+		vr := types.Variants[types.Types[u].A+v.A]
+		lim := v.C
+		if vr.PayCount < lim {
+			lim = vr.PayCount
+		}
+		for i := u32(0); i < lim; i++ {
+			ev := sema.ValList[v.B+i]
+			pt := types.TypeList[vr.PayStart+i]
+			po := types.EnumPayloadOffset(u, v.A, i)
+			wasmWriteConstValToData(ev, pt, baseOff+usize(po))
+		}
+		return
+	}
+	if v.Kind == sema.VKSlice && types.Types[u].Kind == types.TKindSlice {
+		if v.A != 0 && v.C > v.B {
+			baseAddr := wasmInternConstVal(v.A, sema.Vals[v.A].TypeID)
+			elemTy := types.Types[u].A
+			esz, _ := types.LayoutOf(elemTy)
+			slLen := v.C - v.B
+			wasmWriteU32LEAt(baseOff, baseAddr+u32(u64(v.B)*esz))
+			wasmWriteU32LEAt(baseOff+4, slLen)
+			wasmWriteU32LEAt(baseOff+8, slLen)
+		}
+		return
+	}
+}
+
+func wasmInternConstVal(vid u32, ty u32) u32 decreases(MaxCodegenDepth - codegenRecDepth) {
+	if vid == 0 || usize(vid) >= sema.MaxVals {
+		return 0
+	}
+	if wasmConstValAddr[vid] != 0 {
+		return wasmConstValAddr[vid]
+	}
+	et := ty
+	if et == 0 || types.IsUntyped(et) {
+		et = sema.Vals[vid].TypeID
+	}
+	sz, _ := types.LayoutOf(et)
 	for step := u32(0); step < 8; step++ {
 		if (wasmDataLen & 7) == 0 {
 			break
 		}
 		wPushB(wasmDataBuf[:], &wasmDataLen, 0)
 	}
-	addr := WasmDataBase + u32(wasmDataLen)
-	n := usize(size)
+	baseOff := wasmDataLen
+	addr := WasmDataBase + u32(baseOff)
+	n := usize(sz)
 	if n == 0 {
 		n = 4
 	}
@@ -693,11 +892,8 @@ func wasmAllocGlobal(sym u32, size u64) u32 {
 		wasmDataBuf[wasmDataLen] = 0
 		wasmDataLen++
 	}
-	if wasmGlobCount < len(wasmGlobSym) {
-		wasmGlobSym[wasmGlobCount] = sym
-		wasmGlobAddr[wasmGlobCount] = addr
-		wasmGlobCount++
-	}
+	wasmConstValAddr[vid] = addr
+	wasmWriteConstValToData(vid, et, baseOff)
 	return addr
 }
 
@@ -1235,6 +1431,21 @@ func wasmEmitAddr(en u32) bool decreases(MaxCodegenDepth - codegenRecDepth) {
 			wEmitB(WOpI32Const)
 			wEmitSleb(i64(addr))
 			return true
+		}
+		if sym != 0 && types.Syms[sym].Kind == types.SymConst {
+			vid := types.NodeVal[en]
+			if vid == 0 {
+				vid = types.Syms[sym].ValID
+			}
+			if vid != 0 {
+				vk := sema.Vals[vid].Kind
+				if vk == sema.VKArray || vk == sema.VKStruct || vk == sema.VKEnum || vk == sema.VKStr || vk == sema.VKEmbed || vk == sema.VKSlice {
+					addr := wasmInternConstVal(vid, types.NodeType[en])
+					wEmitB(WOpI32Const)
+					wEmitSleb(i64(addr))
+					return true
+				}
+			}
 		}
 		return false
 	}
@@ -1951,6 +2162,54 @@ func wasmEmitExprToMem(en u32, dstOff u32, targetTy u32) decreases(MaxCodegenDep
 		wEmitMemArg(2, dstOff+4)
 		return
 	}
+	if types.NodeVal[en] != 0 {
+		vid := types.NodeVal[en]
+		vk := sema.Vals[vid].Kind
+		if vk == sema.VKEmbed {
+			eid := sema.Vals[vid].A
+			addr, elen := wasmInternEmbed(eid)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(addr))
+			wEmitB(WOpI32Store)
+			wEmitMemArg(2, dstOff)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(elen))
+			wEmitB(WOpI32Store)
+			wEmitMemArg(2, dstOff+4)
+			if types.Types[u].Kind == types.TKindSlice {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(elen))
+				wEmitB(WOpI32Store)
+				wEmitMemArg(2, dstOff+8)
+			}
+			return
+		}
+		if vk == sema.VKArray || vk == sema.VKStruct || vk == sema.VKEnum || vk == sema.VKStr || vk == sema.VKSlice {
+			srcAddr := wasmInternConstVal(vid, et)
+			sz, _ := types.LayoutOf(et)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			if dstOff > 0 {
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(dstOff))
+				wEmitB(WOpI32Add)
+			}
+			wEmitB(WOpLocalSet)
+			wEmitUleb(u64(wasmTmpI32A))
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(srcAddr))
+			wEmitB(WOpLocalSet)
+			wEmitUleb(u64(wasmTmpI32B))
+			wasmEmitMemCopyConst(sz)
+			return
+		}
+	}
 	if n.Kind == syntax.NKStructLit {
 		sz, _ := types.LayoutOf(et)
 		wasmEmitMemZero(dstOff, sz)
@@ -2155,6 +2414,188 @@ func wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool) decreases(M
 
 	if ci.Kind == types.CKBuiltin {
 		bid := ci.BuiltinID
+		if bid == types.BFEmbed || bid == types.BFEmbedBytes {
+			eid := sema.NodeEmbedID[en]
+			addr, elen := wasmInternEmbed(eid)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(addr))
+			wEmitB(WOpI32Store)
+			wEmitMemArg(2, dstOff)
+			wEmitB(WOpLocalGet)
+			wEmitUleb(u64(wasmFpLocal))
+			wEmitB(WOpI32Const)
+			wEmitSleb(i64(elen))
+			wEmitB(WOpI32Store)
+			wEmitMemArg(2, dstOff+4)
+			if bid == types.BFEmbedBytes {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(elen))
+				wEmitB(WOpI32Store)
+				wEmitMemArg(2, dstOff+8)
+			}
+			return
+		}
+		if (bid >= types.BFFieldCount && bid <= types.BFFieldElemKind) || bid == types.BFFieldElemLen {
+			pt := types.Under(types.NodeType[syntax.ListPool[n.B]])
+			var st u32 = types.TYInvalid
+			if types.Types[pt].Kind == types.TKindPtr {
+				st = types.Under(types.Types[pt].A)
+			}
+			var nf u32 = 0
+			var fstart u32 = 0
+			if st != types.TYInvalid && types.Types[st].Kind == types.TKindStruct {
+				fstart = types.Types[st].A
+				nf = types.Types[st].B
+			}
+			if bid == types.BFFieldCount {
+				if wantScalar {
+					wEmitB(WOpI32Const)
+					wEmitSleb(i64(nf))
+					if targetTy != 0 && !types.IsUntyped(targetTy) {
+						wasmEmitConv(types.TYUsize, targetTy)
+					}
+				} else {
+					wEmitB(WOpLocalGet)
+					wEmitUleb(u64(wasmFpLocal))
+					wEmitB(WOpI32Const)
+					wEmitSleb(i64(nf))
+					wEmitB(WOpI32Store)
+					wEmitMemArg(2, dstOff)
+				}
+				return
+			}
+			wasmEmitScalar(syntax.ListPool[n.B+1], types.TYUsize)
+			wEmitB(WOpLocalSet)
+			wEmitUleb(u64(wasmTmpI32A))
+
+			isStr := bid == types.BFFieldName || bid == types.BFFieldTag
+			isU8 := bid == types.BFFieldKind || bid == types.BFFieldElemKind
+			if isStr {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(0)
+				wEmitB(WOpI32Store)
+				wEmitMemArg(2, dstOff)
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpI32Const)
+				wEmitSleb(0)
+				wEmitB(WOpI32Store)
+				wEmitMemArg(2, dstOff+4)
+				for i := u32(0); i < nf; i++ {
+					fld := types.Fields[fstart+i]
+					var sid u32 = fld.NameStr
+					if bid == types.BFFieldTag {
+						sid = fld.TagStr
+					}
+					sb := pool.StrSlice(sid)
+					if len(sb) == 0 {
+						continue
+					}
+					sAddr, sLen := wasmInternString(sid)
+					wEmitB(WOpLocalGet)
+					wEmitUleb(u64(wasmTmpI32A))
+					wEmitB(WOpI32Const)
+					wEmitSleb(i64(i))
+					wEmitB(WOpI32Eq)
+					wEmitB(WOpIf)
+					wEmitB(0x40)
+					wEmitB(WOpLocalGet)
+					wEmitUleb(u64(wasmFpLocal))
+					wEmitB(WOpI32Const)
+					wEmitSleb(i64(sAddr))
+					wEmitB(WOpI32Store)
+					wEmitMemArg(2, dstOff)
+					wEmitB(WOpLocalGet)
+					wEmitUleb(u64(wasmFpLocal))
+					wEmitB(WOpI32Const)
+					wEmitSleb(i64(sLen))
+					wEmitB(WOpI32Store)
+					wEmitMemArg(2, dstOff+4)
+					wEmitB(WOpEnd)
+				}
+				return
+			}
+			wEmitB(WOpI32Const)
+			wEmitSleb(0)
+			wEmitB(WOpLocalSet)
+			wEmitUleb(u64(wasmTmpI32B))
+			for i := u32(0); i < nf; i++ {
+				fld := types.Fields[fstart+i]
+				var val u64 = 0
+				if bid == types.BFFieldOffset {
+					val = types.StructFieldOffset(st, i)
+				} else if bid == types.BFFieldKind {
+					val = u64(types.StructFieldKindCode(fld.TypeID))
+				} else if bid == types.BFFieldElemKind {
+					fu := types.Under(fld.TypeID)
+					fk := types.Types[fu].Kind
+					if fk == types.TKindArray || fk == types.TKindSlice {
+						val = u64(types.StructFieldKindCode(types.Types[fu].A))
+					}
+				} else if bid == types.BFFieldLen {
+					fu := types.Under(fld.TypeID)
+					if types.Types[fu].Kind == types.TKindArray {
+						val = types.Types[fu].LenVal
+					} else {
+						sz, _ := types.LayoutOf(fld.TypeID)
+						val = sz
+					}
+				} else if bid == types.BFFieldElemLen {
+					fu := types.Under(fld.TypeID)
+					if types.Types[fu].Kind == types.TKindArray || types.Types[fu].Kind == types.TKindSlice {
+						eu := types.Under(types.Types[fu].A)
+						if types.Types[eu].Kind == types.TKindArray {
+							val = types.Types[eu].LenVal
+						} else {
+							sz, _ := types.LayoutOf(types.Types[fu].A)
+							val = sz
+						}
+					}
+				}
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32A))
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(i))
+				wEmitB(WOpI32Eq)
+				wEmitB(WOpIf)
+				wEmitB(0x40)
+				wEmitB(WOpI32Const)
+				wEmitSleb(i64(val))
+				wEmitB(WOpLocalSet)
+				wEmitUleb(u64(wasmTmpI32B))
+				wEmitB(WOpEnd)
+			}
+			if wantScalar {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32B))
+				if targetTy != 0 && !types.IsUntyped(targetTy) {
+					if isU8 {
+						wasmEmitConv(types.TYU8, targetTy)
+					} else {
+						wasmEmitConv(types.TYUsize, targetTy)
+					}
+				}
+			} else {
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmTmpI32B))
+				if isU8 {
+					wEmitB(WOpI32Store8)
+					wEmitMemArg(0, dstOff)
+				} else {
+					wEmitB(WOpI32Store)
+					wEmitMemArg(2, dstOff)
+				}
+			}
+			return
+		}
 		if bid == types.BFLen || bid == types.BFCap {
 			arg := syntax.ListPool[n.B]
 			at := types.NodeType[arg]
@@ -2169,6 +2610,18 @@ func wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool) decreases(M
 				} else {
 					wEmitB(WOpI32Load)
 					wEmitMemArg(2, 4)
+				}
+			} else if types.Types[au].Kind == types.TKindSlice || au == types.TYString {
+				tmpOff := wasmAllocFrame(12, 4)
+				wasmEmitExprToMem(arg, tmpOff, at)
+				wEmitB(WOpLocalGet)
+				wEmitUleb(u64(wasmFpLocal))
+				if bid == types.BFCap && types.Types[au].Kind == types.TKindSlice {
+					wEmitB(WOpI32Load)
+					wEmitMemArg(2, tmpOff+8)
+				} else {
+					wEmitB(WOpI32Load)
+					wEmitMemArg(2, tmpOff+4)
 				}
 			} else {
 				wEmitB(WOpI32Const)
@@ -4312,6 +4765,14 @@ func GenerateWasm32() bool decreases(MaxCodegenDepth - codegenRecDepth) {
 	wasmFuncCount = 0
 	wasmGlobCount = 0
 	wasmStrCount = 0
+	wasmBssEnd = WasmBssBase
+	for ei := usize(0); ei < sema.MaxEmbedFiles; ei++ {
+		wasmEmbedInit[ei] = false
+		wasmEmbedAddr[ei] = 0
+	}
+	for vi := usize(0); vi < sema.MaxVals; vi++ {
+		wasmConstValAddr[vi] = 0
+	}
 
 	// Signature 0: WASI fd_write(fd i32, iovs i32, iovs_len i32, nwritten i32) -> i32
 	var wasiSig WasmSig
@@ -4579,20 +5040,32 @@ func GenerateWasm32() bool decreases(MaxCodegenDepth - codegenRecDepth) {
 	}
 	wasmWriteSection(WasmSecFunc, secBuf[:secLen])
 
-	// 5. Memory Section: 1 memory, min 16 pages (1 MiB)
+	// 5. Memory Section: dynamic sizing (min 16 pages = 1 MiB, expands automatically for rodata + zero-cost BSS)
+	dataEnd := WasmDataBase + u32(wasmDataLen)
+	if wasmGlobCount > 0 && wasmBssEnd > dataEnd {
+		dataEnd = wasmBssEnd
+	}
+	stackTop := WasmStackTop
+	if dataEnd+262144 > stackTop {
+		stackTop = ((dataEnd + 262144 + 65535) & ^u32(65535)) - 4096
+	}
+	memPages := (stackTop + 65535) / 65536
+	if memPages < 16 {
+		memPages = 16
+	}
 	secLen = 0
 	wPushUleb(secBuf[:], &secLen, 1)
 	wPushB(secBuf[:], &secLen, 0x00) // limits: min only
-	wPushUleb(secBuf[:], &secLen, 16)
+	wPushUleb(secBuf[:], &secLen, u64(memPages))
 	wasmWriteSection(WasmSecMemory, secBuf[:secLen])
 
-	// 6. Global Section: global 0 = mutable i32 $sp = WasmStackTop
+	// 6. Global Section: global 0 = mutable i32 $sp = stackTop
 	secLen = 0
 	wPushUleb(secBuf[:], &secLen, 1)
 	wPushB(secBuf[:], &secLen, WasmValI32)
 	wPushB(secBuf[:], &secLen, 0x01) // mutable
 	wPushB(secBuf[:], &secLen, WOpI32Const)
-	wPushSleb(secBuf[:], &secLen, i64(WasmStackTop))
+	wPushSleb(secBuf[:], &secLen, i64(stackTop))
 	wPushB(secBuf[:], &secLen, WOpEnd)
 	wasmWriteSection(WasmSecGlobal, secBuf[:secLen])
 

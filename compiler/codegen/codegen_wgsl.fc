@@ -13,6 +13,14 @@ import (
 // tools — enabling the exact same FinCore GPU shaders to target both Vulkan 1.3
 // (via SPIR-V) and WebGPU browsers (via WGSL).
 
+const (
+	WgslBindDrawRead    u8 = 0
+	WgslBindStorageRead u8 = 1
+	WgslBindStorageRW   u8 = 2
+	WgslBindTexture2D   u8 = 3
+	WgslBindSampler     u8 = 4
+)
+
 var (
 	wgslOutBuf [131072]byte
 	wgslOutLen usize
@@ -24,7 +32,9 @@ var (
 	wgslHelperSyms  [128]u32
 	wgslHelperCount usize
 
-	wgslBindTypes [8]u32
+	wgslBindTypes [32]u32
+	wgslBindKinds [32]u8
+	wgslBindSyms  [32]u32 // owning param SymID (0 for shared draw buffer)
 	wgslBindCount usize
 
 	wgslCacheSym   [64]u32
@@ -50,25 +60,72 @@ func wgslIsIntType(ty u32) bool {
 
 func wgslRegisterBindType(ty u32) usize {
 	for i := usize(0); i < wgslBindCount; i++ {
-		if wgslBindTypes[i] == ty {
+		if wgslBindKinds[i] == WgslBindDrawRead && wgslBindTypes[i] == ty {
 			return i
 		}
 	}
 	if wgslBindCount < len(wgslBindTypes) {
 		idx := wgslBindCount
 		wgslBindTypes[idx] = ty
+		wgslBindKinds[idx] = WgslBindDrawRead
+		wgslBindSyms[idx] = 0
 		wgslBindCount++
 		return idx
 	}
 	return 0
 }
 
-func wgslEmitBindVarName(idx usize) {
-	wgslPutStr("_fc_draws")
-	if idx > 0 {
-		wgslPutB('_')
-		wgslPutU64(u64(idx))
+func wgslRegisterParamBind(sym u32, elemTy u32, kind u8) usize {
+	for i := usize(0); i < wgslBindCount; i++ {
+		if sym != 0 && wgslBindSyms[i] == sym {
+			return i
+		}
 	}
+	if wgslBindCount < len(wgslBindTypes) {
+		idx := wgslBindCount
+		wgslBindTypes[idx] = elemTy
+		wgslBindKinds[idx] = kind
+		wgslBindSyms[idx] = sym
+		wgslBindCount++
+		return idx
+	}
+	return 0
+}
+
+func wgslFindParamBind(sym u32) (usize, bool) {
+	if sym == 0 {
+		return 0, false
+	}
+	for i := usize(0); i < wgslBindCount; i++ {
+		if wgslBindSyms[i] == sym {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func wgslEmitBindVarName(idx usize) {
+	k := wgslBindKinds[idx]
+	if k == WgslBindDrawRead {
+		wgslPutStr("_fc_draws")
+		if idx > 0 {
+			wgslPutB('_')
+			wgslPutU64(u64(idx))
+		}
+		return
+	}
+	if k == WgslBindTexture2D {
+		wgslPutStr("_fc_tex_")
+		wgslPutU64(u64(idx))
+		return
+	}
+	if k == WgslBindSampler {
+		wgslPutStr("_fc_samp_")
+		wgslPutU64(u64(idx))
+		return
+	}
+	wgslPutStr("_fc_sb_")
+	wgslPutU64(u64(idx))
 }
 
 func WgslResetCache() {
@@ -145,12 +202,15 @@ func wgslRegisterStruct(ty u32, isIface bool) decreases(MaxCodegenDepth - codege
 	if ty == 0 {
 		return
 	}
+	if gpuIsTexture2D(ty) || gpuIsSampler(ty) {
+		return
+	}
 	u := types.Under(ty)
 	isVec, _, _ := spvVectorKind(u)
 	if isVec {
 		return
 	}
-	if types.Types[u].Kind == types.TKindArray {
+	if types.Types[u].Kind == types.TKindArray || types.Types[u].Kind == types.TKindSlice {
 		wgslRegisterStruct(types.Types[u].A, false)
 		return
 	}
@@ -332,6 +392,9 @@ func wgslCollectAST(nid u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 		cid := types.NodeCall[nid]
 		if cid != 0 && types.Calls[cid].Kind == types.CKFunc {
 			csym := types.Calls[cid].CalleeSym
+			if gpuIntrinsicKind(csym) != GpuIntrNone {
+				return
+			}
 			if csym != 0 && types.Syms[csym].DeclNode != 0 {
 				if _, exists := wgslFindHelper(csym); !exists && wgslHelperCount < len(wgslHelperSyms) {
 					cdn := types.Syms[csym].DeclNode
@@ -355,6 +418,10 @@ func wgslCollectAST(nid u32) decreases(MaxCodegenDepth - codegenRecDepth) {
 }
 
 func wgslEmitVarName(sym u32, nameStr u32) {
+	if bIdx, ok := wgslFindParamBind(sym); ok {
+		wgslEmitBindVarName(bIdx)
+		return
+	}
 	wgslPutStr("_v_")
 	if sym != 0 {
 		wgslPutBytes(pool.StrSlice(types.Syms[sym].NameStr))
@@ -664,7 +731,8 @@ func wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - codegenRecDept
 		cid := types.NodeCall[en]
 		if cid != 0 && types.Calls[cid].Kind == types.CKBuiltin {
 			if types.Calls[cid].BuiltinID == types.BFLen && n.C > 0 {
-				argTy := types.NodeType[syntax.ListPool[n.B]]
+				argNode := syntax.ListPool[n.B]
+				argTy := types.NodeType[argNode]
 				au := types.Under(argTy)
 				if types.Types[au].Kind == types.TKindArray {
 					wgslPutU64(types.Types[au].LenVal)
@@ -673,6 +741,12 @@ func wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - codegenRecDept
 					} else {
 						wgslPutB('u')
 					}
+					return
+				}
+				if types.Types[au].Kind == types.TKindSlice {
+					wgslPutStr("arrayLength(&")
+					wgslEmitExpr(argNode, 0)
+					wgslPutB(')')
 					return
 				}
 			}
@@ -689,6 +763,49 @@ func wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - codegenRecDept
 		}
 		if cid != 0 && types.Calls[cid].Kind == types.CKFunc {
 			csym := types.Calls[cid].CalleeSym
+			ik := gpuIntrinsicKind(csym)
+			if ik != GpuIntrNone {
+				if ik == GpuIntrSin {
+					wgslPutStr("sin")
+				} else if ik == GpuIntrCos {
+					wgslPutStr("cos")
+				} else if ik == GpuIntrTan {
+					wgslPutStr("tan")
+				} else if ik == GpuIntrSqrt {
+					wgslPutStr("sqrt")
+				} else if ik == GpuIntrAbs {
+					wgslPutStr("abs")
+				} else if ik == GpuIntrFloor {
+					wgslPutStr("floor")
+				} else if ik == GpuIntrFract {
+					wgslPutStr("fract")
+				} else if ik == GpuIntrMin {
+					wgslPutStr("min")
+				} else if ik == GpuIntrMax {
+					wgslPutStr("max")
+				} else if ik == GpuIntrPow {
+					wgslPutStr("pow")
+				} else if ik == GpuIntrSmoothstep {
+					wgslPutStr("smoothstep")
+				} else if ik == GpuIntrAtan2 {
+					wgslPutStr("atan2")
+				} else if ik == GpuIntrSample2D {
+					wgslPutStr("textureSample")
+				}
+				wgslPutB('(')
+				for i := u32(0); i < n.C; i++ {
+					if i > 0 {
+						wgslPutStr(", ")
+					}
+					if ik == GpuIntrSample2D {
+						wgslEmitExpr(syntax.ListPool[n.B+i], 0)
+					} else {
+						wgslEmitExpr(syntax.ListPool[n.B+i], types.TYF32)
+					}
+				}
+				wgslPutB(')')
+				return
+			}
 			csig := types.Types[types.Syms[csym].TypeID]
 			wgslPutStr("_fc_h_")
 			wgslPutU64(u64(csym))
@@ -1050,10 +1167,23 @@ func wgslCollectShaderMeta(fnSym u32) decreases(MaxCodegenDepth - codegenRecDept
 	// Inspect parameters
 	for i := u32(0); i < sn.D; i++ {
 		pn := syntax.ListPool[sn.C+i]
+		psym := types.NodeSym[pn]
 		pty := types.NodeType[pn]
 		pu := types.Under(pty)
 		isVec, _, _ := spvVectorKind(pu)
-		if stage == syntax.ShaderVertex && types.Types[pu].Kind == types.TKindStruct && !isVec {
+		if types.Types[pu].Kind == types.TKindSlice {
+			elemTy := types.Types[pu].A
+			wgslRegisterStruct(elemTy, false)
+			bk := WgslBindStorageRW
+			if (types.Types[pu].Flags & 1) != 0 {
+				bk = WgslBindStorageRead
+			}
+			_ = wgslRegisterParamBind(psym, elemTy, bk)
+		} else if gpuIsTexture2D(pty) {
+			_ = wgslRegisterParamBind(psym, pty, WgslBindTexture2D)
+		} else if gpuIsSampler(pty) {
+			_ = wgslRegisterParamBind(psym, pty, WgslBindSampler)
+		} else if stage == syntax.ShaderVertex && types.Types[pu].Kind == types.TKindStruct && !isVec {
 			wgslRegisterStruct(pty, false)
 			_ = wgslRegisterBindType(pty)
 		} else if stage == syntax.ShaderFragment && types.Types[pu].Kind == types.TKindStruct && !isVec {
@@ -1110,8 +1240,12 @@ func wgslEmitEntryFunc(fnSym u32, useMainName bool) decreases(MaxCodegenDepth - 
 
 	for i := u32(0); i < sn.D; i++ {
 		pn := syntax.ListPool[sn.C+i]
+		psym := types.NodeSym[pn]
 		pty := types.NodeType[pn]
 		pu := types.Under(pty)
+		if _, isBound := wgslFindParamBind(psym); isBound {
+			continue
+		}
 		isVec, _, _ := spvVectorKind(pu)
 		if stage == syntax.ShaderVertex && (pu == types.TYI32 || pu == types.TYInt || pu == types.TYU32) {
 			if paramEmitted > 0 {
@@ -1189,6 +1323,9 @@ func wgslEmitEntryFunc(fnSym u32, useMainName bool) decreases(MaxCodegenDepth - 
 	for i := u32(0); i < sn.D; i++ {
 		pn := syntax.ListPool[sn.C+i]
 		psym := types.NodeSym[pn]
+		if _, isBound := wgslFindParamBind(psym); isBound {
+			continue
+		}
 		pty := types.NodeType[pn]
 		wgslPutIndent()
 		wgslPutStr("var ")
@@ -1246,11 +1383,28 @@ func wgslCompileModule(shaderSyms []u32, useMainName bool) ([]byte, bool) decrea
 	for i := usize(0); i < wgslBindCount; i++ {
 		wgslPutStr("@group(0) @binding(")
 		wgslPutU64(u64(i))
-		wgslPutStr(") var<storage, read> ")
-		wgslEmitBindVarName(i)
-		wgslPutStr(": array<")
-		wgslEmitType(wgslBindTypes[i])
-		wgslPutStr(">;\n")
+		bk := wgslBindKinds[i]
+		if bk == WgslBindTexture2D {
+			wgslPutStr(") var ")
+			wgslEmitBindVarName(i)
+			wgslPutStr(": texture_2d<f32>;\n")
+		} else if bk == WgslBindSampler {
+			wgslPutStr(") var ")
+			wgslEmitBindVarName(i)
+			wgslPutStr(": sampler;\n")
+		} else if bk == WgslBindStorageRW {
+			wgslPutStr(") var<storage, read_write> ")
+			wgslEmitBindVarName(i)
+			wgslPutStr(": array<")
+			wgslEmitType(wgslBindTypes[i])
+			wgslPutStr(">;\n")
+		} else {
+			wgslPutStr(") var<storage, read> ")
+			wgslEmitBindVarName(i)
+			wgslPutStr(": array<")
+			wgslEmitType(wgslBindTypes[i])
+			wgslPutStr(">;\n")
+		}
 	}
 	if wgslBindCount > 0 {
 		wgslPutB('\n')

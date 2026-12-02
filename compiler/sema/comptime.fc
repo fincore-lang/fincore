@@ -30,6 +30,7 @@ const (
 	VKField  u8 = 10 // a=nameStrID, b=codeValID (FieldCode)
 	VKFloat  u8 = 11 // u64Val = IEEE-754 f64 bit pattern
 	VKEmbed  u8 = 12 // a=embedID (1-based into embedEntries)
+	VKPtr    u8 = 13 // a=pointeeValID, typeID=ptrType
 )
 
 // Code kinds (for VKCode).
@@ -345,6 +346,9 @@ func ctZeroVal(ty u32) u32 decreases(MaxCTDepth - ctRecDepth) {
 	if ty == 0 {
 		return 0
 	}
+	if types.Types[ty].Kind == types.TKindNamed && types.Types[ty].B == 0 && types.Types[ty].A != 0 {
+		resolveTypeDeclSym(types.Types[ty].A)
+	}
 	u := types.Under(ty)
 	t := types.Types[u]
 	if t.Kind == types.TKindBasic {
@@ -357,7 +361,16 @@ func ctZeroVal(ty u32) u32 decreases(MaxCTDepth - ctRecDepth) {
 		if u == types.TYError {
 			return makeErrVal(0)
 		}
+		if u == types.TYF32 || u == types.TYF64 {
+			return makeFloatVal(0, ty)
+		}
 		return makeIntVal(0, types.IsSignedInt(u), ty)
+	}
+	if t.Kind == types.TKindSlice {
+		return newVal(Val{Kind: VKSlice, TypeID: ty, A: 0, B: 0, C: 0})
+	}
+	if t.Kind == types.TKindPtr {
+		return newVal(Val{Kind: VKPtr, TypeID: ty, A: 0})
 	}
 	if t.Kind == types.TKindArray {
 		if t.LenVal > 4096 {
@@ -493,6 +506,16 @@ func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
 		}
 		if nd.Op == syntax.TKNot && v.Kind == VKBool {
 			return makeBoolVal(v.A == 0)
+		}
+		if nd.Op == syntax.TKAnd {
+			et := v.TypeID
+			if et == 0 {
+				et = types.NodeType[nd.A]
+			}
+			if et != 0 && types.Types[et].Kind == types.TKindNamed && types.Types[et].B == 0 && types.Types[et].A != 0 {
+				resolveTypeDeclSym(types.Types[et].A)
+			}
+			return newVal(Val{Kind: VKPtr, TypeID: types.MakePtrType(et), A: xv})
 		}
 		ct.failed = true
 		return 0
@@ -1087,6 +1110,98 @@ func ctExtractBytes(v u32, dst []byte) usize {
 }
 
 func (ct *CTFrame) evalBuiltin(bid u16, argStart u32, argCount u32, fileID u32, off u32) u32 decreases(ct.fuel) {
+	if (bid >= types.BFFieldCount && bid <= types.BFFieldElemKind) || bid == types.BFFieldElemLen {
+		if argCount < 1 {
+			ct.failed = true
+			return 0
+		}
+		arg0 := syntax.ListPool[argStart]
+		pt := types.NodeType[arg0]
+		if pt == 0 {
+			pv := ct.evalExpr(arg0)
+			if pv != 0 {
+				pt = Vals[pv].TypeID
+			}
+		}
+		pt = types.Under(pt)
+		var st u32 = types.TYInvalid
+		if pt != 0 && types.Types[pt].Kind == types.TKindPtr {
+			et := types.Types[pt].A
+			if et != 0 && types.Types[et].Kind == types.TKindNamed && types.Types[et].B == 0 && types.Types[et].A != 0 {
+				resolveTypeDeclSym(types.Types[et].A)
+			}
+			st = types.Under(et)
+		}
+		var nf u32 = 0
+		var fstart u32 = 0
+		if st != types.TYInvalid && types.Types[st].Kind == types.TKindStruct {
+			fstart = types.Types[st].A
+			nf = types.Types[st].B
+		}
+		if bid == types.BFFieldCount {
+			return makeIntVal(u64(nf), false, types.TYUsize)
+		}
+		if argCount != 2 {
+			ct.failed = true
+			return 0
+		}
+		iv := ct.evalExpr(syntax.ListPool[argStart+1])
+		if iv == 0 || Vals[iv].Kind != VKInt {
+			ct.failed = true
+			return 0
+		}
+		idx := Vals[iv].U64Val
+		if idx >= u64(nf) {
+			if bid == types.BFFieldName || bid == types.BFFieldTag {
+				return makeStrVal(0)
+			}
+			if bid == types.BFFieldKind || bid == types.BFFieldElemKind {
+				return makeIntVal(0, false, types.TYU8)
+			}
+			return makeIntVal(0, false, types.TYUsize)
+		}
+		fld := types.Fields[fstart+u32(idx)]
+		if bid == types.BFFieldName {
+			return makeStrVal(fld.NameStr)
+		}
+		if bid == types.BFFieldTag {
+			return makeStrVal(fld.TagStr)
+		}
+		if bid == types.BFFieldOffset {
+			return makeIntVal(types.StructFieldOffset(st, u32(idx)), false, types.TYUsize)
+		}
+		if bid == types.BFFieldKind {
+			return makeIntVal(u64(types.StructFieldKindCode(fld.TypeID)), false, types.TYU8)
+		}
+		if bid == types.BFFieldElemKind {
+			fu := types.Under(fld.TypeID)
+			fk := types.Types[fu].Kind
+			if fk == types.TKindArray || fk == types.TKindSlice {
+				return makeIntVal(u64(types.StructFieldKindCode(types.Types[fu].A)), false, types.TYU8)
+			}
+			return makeIntVal(0, false, types.TYU8)
+		}
+		if bid == types.BFFieldLen {
+			fu := types.Under(fld.TypeID)
+			if types.Types[fu].Kind == types.TKindArray {
+				return makeIntVal(types.Types[fu].LenVal, false, types.TYUsize)
+			}
+			sz, _ := types.LayoutOf(fld.TypeID)
+			return makeIntVal(sz, false, types.TYUsize)
+		}
+		if bid == types.BFFieldElemLen {
+			fu := types.Under(fld.TypeID)
+			if types.Types[fu].Kind == types.TKindArray || types.Types[fu].Kind == types.TKindSlice {
+				eu := types.Under(types.Types[fu].A)
+				if types.Types[eu].Kind == types.TKindArray {
+					return makeIntVal(types.Types[eu].LenVal, false, types.TYUsize)
+				}
+				sz, _ := types.LayoutOf(types.Types[fu].A)
+				return makeIntVal(sz, false, types.TYUsize)
+			}
+			return makeIntVal(0, false, types.TYUsize)
+		}
+	}
 	if bid == types.BFLen && argCount == 1 {
 		v := ct.evalExpr(syntax.ListPool[argStart])
 		if v == 0 {

@@ -1,0 +1,526 @@
+// Pure zero-GC 3D simulation + Mat4Perspective/LookAt projection pipeline for HYPERDRIFT 3D.
+package main
+
+import (
+	"std/ecs"
+	"std/gpu"
+)
+
+const (
+	MaxRivals   usize = 24
+	MaxShots3D  usize = 32
+	MaxTris3D   usize = 1024
+	RacerHistN  usize = 90
+
+	RacerSfxLaser u8 = 1
+	RacerSfxBoost u8 = 2
+	RacerSfxBoom  u8 = 4
+	RacerSfxHit   u8 = 8
+)
+
+type RivalShip struct {
+	Z     f32
+	Lane  f32 // -1.0 .. +1.0 across road width
+	Speed f32
+	HP    f32
+	Alive bool
+	Kind  u8 // 0=interceptor, 1=heavy
+}
+
+type Shot3D struct {
+	Z     f32
+	Lane  f32
+	Alive bool
+}
+
+// Projected 2D screen-space triangle ready for depth-sorted drawing
+type ScreenTri struct {
+	X0 f32
+	Y0 f32
+	X1 f32
+	Y1 f32
+	X2 f32
+	Y2 f32
+	Z  f32 // average depth for back-to-front painter's sort
+	R  f32
+	G  f32
+	B  f32
+	A  f32
+}
+
+type RacerSnapshot struct {
+	PosZ     f32
+	Lane     f32
+	Speed    f32
+	Roll     f32
+	Shield   f32
+	Boost    f32
+	Score    u64
+	Kills    u32
+	GameOver bool
+	Rng      u32
+	Rivals   [MaxRivals]RivalShip
+	Shots    [MaxShots3D]Shot3D
+}
+
+type RacerState struct {
+	PosZ       f32
+	Lane       f32 // -1.0 .. +1.0
+	Speed      f32
+	Roll       f32
+	Shield     f32
+	InvulnT    f32
+	Boost      f32
+	FireCD     f32
+	Score      u64
+	Kills      u32
+	Ticks      u64
+	GameOver   bool
+	Rewinding  bool
+	Rng        u32
+	SnapAccum  u32
+	PendingSfx u8
+
+	Rivals  [MaxRivals]RivalShip
+	Shots   [MaxShots3D]Shot3D
+	Tris    [MaxTris3D]ScreenTri
+	TriLen  usize
+}
+
+var (
+	racer     RacerState
+	racerHist ecs.History[RacerSnapshot, RacerHistN]
+)
+
+func racerRand(r *RacerState) u32 {
+	x := r.Rng
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	r.Rng = x
+	return x
+}
+
+func racerRandF(r *RacerState) f32 {
+	return f32(racerRand(r)&0xFFFF) / f32(65535.0)
+}
+
+// Procedural 3D track centerline: sweeping S-curves + rolling hills!
+func TrackX(z f32) f32 {
+	return gpu.Sin(z*f32(0.018))*f32(11.0) + gpu.Cos(z*f32(0.007))*f32(7.0)
+}
+
+func TrackY(z f32) f32 {
+	return gpu.Sin(z*f32(0.025))*f32(2.6) + gpu.Cos(z*f32(0.011))*f32(1.4)
+}
+
+const RoadHalfW f32 = f32(7.5)
+
+func RacerReset(r *RacerState) {
+	r.PosZ = f32(0.0)
+	r.Lane = f32(0.0)
+	r.Speed = f32(42.0)
+	r.Roll = f32(0.0)
+	r.Shield = f32(100.0)
+	r.InvulnT = f32(1.0)
+	r.Boost = f32(100.0)
+	r.FireCD = f32(0.0)
+	r.Score = 0
+	r.Kills = 0
+	r.Ticks = 0
+	r.GameOver = false
+	r.Rewinding = false
+	r.Rng = 0x3D57BEEF
+	r.SnapAccum = 0
+	r.PendingSfx = 0
+	r.TriLen = 0
+	racerHist.Clear()
+
+	for i := usize(0); i < MaxShots3D; i++ {
+		r.Shots[i].Alive = false
+	}
+	for i := usize(0); i < MaxRivals; i++ {
+		r.Rivals[i] = RivalShip{
+			Z:     f32(35.0) + f32(i)*f32(14.0),
+			Lane:  (racerRandF(r) - f32(0.5)) * f32(1.5),
+			Speed: f32(20.0) + racerRandF(r)*f32(16.0),
+			HP:    f32(2.0),
+			Alive: true,
+			Kind:  u8(i & 1),
+		}
+	}
+}
+
+func RacerStep(r *RacerState, dt f32, steer f32, accel f32, wantBoost bool, wantFire bool, wantRewind bool) {
+	r.PendingSfx = 0
+	r.Rewinding = wantRewind
+	if wantRewind {
+		snap, ok := racerHist.PopRewind()
+		if ok {
+			r.PosZ = snap.PosZ
+			r.Lane = snap.Lane
+			r.Speed = snap.Speed
+			r.Roll = snap.Roll
+			r.Shield = snap.Shield
+			r.Boost = snap.Boost
+			r.Score = snap.Score
+			r.Kills = snap.Kills
+			r.GameOver = snap.GameOver
+			r.Rng = snap.Rng
+			r.Rivals = snap.Rivals
+			r.Shots = snap.Shots
+		}
+		return
+	}
+	if r.GameOver {
+		return
+	}
+
+	r.SnapAccum++
+	if r.SnapAccum >= 2 {
+		r.SnapAccum = 0
+		racerHist.Push(RacerSnapshot{
+			PosZ:     r.PosZ,
+			Lane:     r.Lane,
+			Speed:    r.Speed,
+			Roll:     r.Roll,
+			Shield:   r.Shield,
+			Boost:    r.Boost,
+			Score:    r.Score,
+			Kills:    r.Kills,
+			GameOver: r.GameOver,
+			Rng:      r.Rng,
+			Rivals:   r.Rivals,
+			Shots:    r.Shots,
+		})
+	}
+
+	r.Ticks++
+	if r.InvulnT > f32(0.0) {
+		r.InvulnT -= dt
+	}
+	targetSpd := f32(48.0) + accel*f32(24.0)
+	if wantBoost && r.Boost > f32(5.0) {
+		targetSpd = f32(95.0)
+		r.Boost -= dt * f32(38.0)
+		if (r.Ticks & 7) == 0 {
+			r.PendingSfx |= RacerSfxBoost
+		}
+	} else {
+		r.Boost = gpu.Min(f32(100.0), r.Boost+dt*f32(16.0))
+	}
+	r.Speed = gpu.Mix(r.Speed, targetSpd, gpu.Clamp(dt*f32(4.0), f32(0.0), f32(1.0)))
+	r.PosZ += r.Speed * dt
+	r.Score += u64(r.Speed * dt * f32(1.5))
+
+	// Steering & smooth aerodynamic banking roll
+	r.Lane = gpu.Clamp(r.Lane+steer*dt*f32(1.55), f32(-0.88), f32(0.88))
+	r.Roll = gpu.Mix(r.Roll, -steer*f32(0.45), gpu.Clamp(dt*f32(9.0), f32(0.0), f32(1.0)))
+
+	// Check boost pad strip every 60 units
+	seg := i32(r.PosZ / f32(6.0))
+	if (seg%10) == 0 && gpu.Abs(r.Lane) < f32(0.32) {
+		r.Speed = gpu.Max(r.Speed, f32(92.0))
+		r.Boost = gpu.Min(f32(100.0), r.Boost+f32(25.0)*dt*f32(10.0))
+		if (r.Ticks & 7) == 0 {
+			r.PendingSfx |= RacerSfxBoost
+		}
+	}
+
+	// Plasma cannons
+	if r.FireCD > f32(0.0) {
+		r.FireCD -= dt
+	}
+	if wantFire && r.FireCD <= f32(0.0) {
+		r.FireCD = f32(0.13)
+		for i := usize(0); i < MaxShots3D; i++ {
+			if !r.Shots[i].Alive {
+				r.Shots[i] = Shot3D{Z: r.PosZ + f32(3.0), Lane: r.Lane, Alive: true}
+				r.PendingSfx |= RacerSfxLaser
+				break
+			}
+		}
+	}
+
+	// Step shots
+	for i := usize(0); i < MaxShots3D; i++ {
+		if !r.Shots[i].Alive {
+			continue
+		}
+		r.Shots[i].Z += (r.Speed + f32(120.0)) * dt
+		if r.Shots[i].Z > r.PosZ+f32(150.0) {
+			r.Shots[i].Alive = false
+		}
+	}
+
+	// Step rival ships + combat collisions
+	for i := usize(0); i < MaxRivals; i++ {
+		rv := &r.Rivals[i]
+		if !rv.Alive || rv.Z < r.PosZ-f32(10.0) {
+			// Respawn ahead on the track
+			rv.Z = r.PosZ + f32(125.0) + racerRandF(r)*f32(60.0)
+			rv.Lane = (racerRandF(r) - f32(0.5)) * f32(1.55)
+			rv.Speed = f32(22.0) + racerRandF(r)*f32(20.0)
+			rv.HP = f32(2.0)
+			rv.Alive = true
+			continue
+		}
+		rv.Z += rv.Speed * dt
+
+		// Shot hits rival
+		for s := usize(0); s < MaxShots3D; s++ {
+			if !r.Shots[s].Alive {
+				continue
+			}
+			if gpu.Abs(r.Shots[s].Z-rv.Z) < f32(4.5) && gpu.Abs(r.Shots[s].Lane-rv.Lane) < f32(0.24) {
+				r.Shots[s].Alive = false
+				rv.HP -= f32(1.0)
+				if rv.HP <= f32(0.0) {
+					rv.Alive = false
+					r.Kills++
+					r.Score += 500
+					r.Boost = gpu.Min(f32(100.0), r.Boost+f32(20.0))
+					r.Shield = gpu.Min(f32(100.0), r.Shield+f32(10.0))
+					r.PendingSfx |= RacerSfxBoom
+					break
+				} else {
+					r.PendingSfx |= RacerSfxHit
+				}
+			}
+		}
+
+		// Player collision with rival
+		if rv.Alive && r.InvulnT <= f32(0.0) && gpu.Abs(rv.Z-r.PosZ) < f32(3.2) && gpu.Abs(rv.Lane-r.Lane) < f32(0.22) {
+			rv.Alive = false
+			r.Shield -= f32(25.0)
+			r.InvulnT = f32(0.75)
+			r.Speed *= f32(0.75)
+			r.PendingSfx |= RacerSfxBoom
+			if r.Shield <= f32(0.0) {
+				r.Shield = f32(0.0)
+				r.GameOver = true
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Real 3D Mat4Perspective + Mat4LookAt Projection & Flat-Shaded Mesh Builder
+
+func pushTri3D(r *RacerState, vp gpu.Mat4, a gpu.Vec3, b gpu.Vec3, c gpu.Vec3, col gpu.Vec3, alpha f32, lit bool) {
+	if r.TriLen >= MaxTris3D {
+		return
+	}
+	pa := gpu.Mat4MulVec4(vp, gpu.Vec4{X: a.X, Y: a.Y, Z: a.Z, W: f32(1.0)})
+	pb := gpu.Mat4MulVec4(vp, gpu.Vec4{X: b.X, Y: b.Y, Z: b.Z, W: f32(1.0)})
+	pc := gpu.Mat4MulVec4(vp, gpu.Vec4{X: c.X, Y: c.Y, Z: c.Z, W: f32(1.0)})
+	// Near-plane guard
+	if pa.W < f32(0.6) || pb.W < f32(0.6) || pc.W < f32(0.6) {
+		return
+	}
+	xa := f32(0.5) - (pa.X/pa.W)*f32(0.5)
+	ya := f32(0.5) - (pa.Y/pa.W)*f32(0.5)
+	xb := f32(0.5) - (pb.X/pb.W)*f32(0.5)
+	yb := f32(0.5) - (pb.Y/pb.W)*f32(0.5)
+	xc := f32(0.5) - (pc.X/pc.W)*f32(0.5)
+	yc := f32(0.5) - (pc.Y/pc.W)*f32(0.5)
+
+	avgW := (pa.W + pb.W + pc.W) * f32(0.333333)
+	shade := f32(1.0)
+	if lit {
+		n := gpu.Norm3(gpu.Cross3(gpu.Sub3(b, a), gpu.Sub3(c, a)))
+		sun := gpu.Norm3(gpu.Vec3{X: f32(0.35), Y: f32(0.85), Z: f32(-0.40)})
+		nd := gpu.Abs(gpu.Dot3(n, sun))
+		shade = f32(0.35) + f32(0.65)*nd
+	}
+	// Synthwave purple distance fog
+	fog := gpu.Clamp((avgW-f32(25.0))/f32(125.0), f32(0.0), f32(0.92))
+	cr := gpu.Mix(col.X*shade, f32(0.14), fog)
+	cg := gpu.Mix(col.Y*shade, f32(0.05), fog)
+	cb := gpu.Mix(col.Z*shade, f32(0.24), fog)
+
+	r.Tris[r.TriLen] = ScreenTri{
+		X0: xa, Y0: ya, X1: xb, Y1: yb, X2: xc, Y2: yc,
+		Z: avgW,
+		R: gpu.Clamp(cr, f32(0.0), f32(1.0)),
+		G: gpu.Clamp(cg, f32(0.0), f32(1.0)),
+		B: gpu.Clamp(cb, f32(0.0), f32(1.0)),
+		A: alpha,
+	}
+	r.TriLen++
+}
+
+func pushQuad3D(r *RacerState, vp gpu.Mat4, a gpu.Vec3, b gpu.Vec3, c gpu.Vec3, d gpu.Vec3, col gpu.Vec3, alpha f32, lit bool) {
+	pushTri3D(r, vp, a, b, c, col, alpha, lit)
+	pushTri3D(r, vp, a, c, d, col, alpha, lit)
+}
+
+func pushShipMesh(r *RacerState, vp gpu.Mat4, pos gpu.Vec3, roll f32, bodyCol gpu.Vec3, wingCol gpu.Vec3, scale f32) {
+	cr := gpu.Cos(roll)
+	sr := gpu.Sin(roll)
+	// Transform local ship coordinates with roll into world space
+	nose := gpu.Vec3{X: pos.X, Y: pos.Y + f32(0.15)*scale, Z: pos.Z + f32(2.6)*scale}
+	top := gpu.Vec3{X: pos.X - sr*f32(0.75)*scale, Y: pos.Y + cr*f32(0.75)*scale, Z: pos.Z - f32(0.5)*scale}
+	wL := gpu.Vec3{X: pos.X - cr*f32(1.6)*scale, Y: pos.Y - sr*f32(1.6)*scale, Z: pos.Z - f32(1.4)*scale}
+	wR := gpu.Vec3{X: pos.X + cr*f32(1.6)*scale, Y: pos.Y + sr*f32(1.6)*scale, Z: pos.Z - f32(1.4)*scale}
+	tail := gpu.Vec3{X: pos.X, Y: pos.Y + f32(0.1)*scale, Z: pos.Z - f32(1.6)*scale}
+
+	// Delta fighter low-poly hull (4 shaded triangles + glowing engine tail)
+	pushTri3D(r, vp, nose, top, wL, wingCol, f32(1.0), true)
+	pushTri3D(r, vp, nose, wR, top, bodyCol, f32(1.0), true)
+	pushTri3D(r, vp, top, wL, tail, bodyCol, f32(1.0), true)
+	pushTri3D(r, vp, top, tail, wR, wingCol, f32(1.0), true)
+	// Thruster glow
+	engCol := gpu.Vec3{X: f32(0.2), Y: f32(0.95), Z: f32(1.0)}
+	pushTri3D(r, vp, tail, gpu.Mix3(tail, wL, f32(0.35)), gpu.Mix3(tail, top, f32(0.55)), engCol, f32(0.95), false)
+	pushTri3D(r, vp, tail, gpu.Mix3(tail, top, f32(0.55)), gpu.Mix3(tail, wR, f32(0.35)), engCol, f32(0.95), false)
+}
+
+// RacerBuildScene3D builds the entire 3D world using Mat4Perspective + Mat4LookAt and depth-sorts it!
+func RacerBuildScene3D(r *RacerState, aspect f32) {
+	r.TriLen = 0
+	px := TrackX(r.PosZ) + r.Lane*RoadHalfW
+	py := TrackY(r.PosZ) + f32(1.25)
+
+	// Dynamic chase camera looking down the curving 3D track
+	camZ := r.PosZ - f32(9.5)
+	camEye := gpu.Vec3{
+		X: TrackX(camZ) + r.Lane*RoadHalfW*f32(0.65),
+		Y: TrackY(camZ) + f32(4.4),
+		Z: camZ,
+	}
+	lookZ := r.PosZ + f32(28.0)
+	camTarget := gpu.Vec3{
+		X: TrackX(lookZ) + r.Lane*RoadHalfW*f32(0.25),
+		Y: TrackY(lookZ) + f32(1.4),
+		Z: lookZ,
+	}
+	up := gpu.Vec3{X: -gpu.Sin(r.Roll * f32(0.25)), Y: gpu.Cos(r.Roll * f32(0.25)), Z: f32(0.0)}
+
+	proj := gpu.Mat4Perspective(f32(1.08), aspect, f32(0.5), f32(220.0))
+	view := gpu.Mat4LookAt(camEye, camTarget, up)
+	vp := gpu.Mat4Mul(proj, view)
+
+	// 1. 3D Highway Segments (24 segments = 144 units ahead!)
+	segLen := f32(6.0)
+	baseSeg := i32(r.PosZ / segLen)
+	for s := i32(24); s >= -1; s-- {
+		si := baseSeg + s
+		z0 := f32(si) * segLen
+		z1 := z0 + segLen
+		cx0 := TrackX(z0)
+		cy0 := TrackY(z0)
+		cx1 := TrackX(z1)
+		cy1 := TrackY(z1)
+
+		l0 := gpu.Vec3{X: cx0 - RoadHalfW, Y: cy0, Z: z0}
+		r0 := gpu.Vec3{X: cx0 + RoadHalfW, Y: cy0, Z: z0}
+		r1 := gpu.Vec3{X: cx1 + RoadHalfW, Y: cy1, Z: z1}
+		l1 := gpu.Vec3{X: cx1 - RoadHalfW, Y: cy1, Z: z1}
+
+		// Alternating dark synthwave asphalt stripes
+		var roadCol gpu.Vec3
+		if (si & 1) == 0 {
+			roadCol = gpu.Vec3{X: f32(0.11), Y: f32(0.09), Z: f32(0.22)}
+		} else {
+			roadCol = gpu.Vec3{X: f32(0.16), Y: f32(0.12), Z: f32(0.30)}
+		}
+		pushQuad3D(r, vp, l0, r0, r1, l1, roadCol, f32(1.0), false)
+
+		// Neon magenta/cyan guardrails along both sides
+		railH := f32(0.85)
+		var railCol gpu.Vec3
+		if (si & 1) == 0 {
+			railCol = gpu.Vec3{X: f32(0.98), Y: f32(0.15), Z: f32(0.68)}
+		} else {
+			railCol = gpu.Vec3{X: f32(0.08), Y: f32(0.92), Z: f32(1.0)}
+		}
+		pushQuad3D(r, vp, l0, l1, gpu.Vec3{X: l1.X, Y: l1.Y + railH, Z: l1.Z}, gpu.Vec3{X: l0.X, Y: l0.Y + railH, Z: l0.Z}, railCol, f32(0.95), false)
+		pushQuad3D(r, vp, r0, gpu.Vec3{X: r0.X, Y: r0.Y + railH, Z: r0.Z}, gpu.Vec3{X: r1.X, Y: r1.Y + railH, Z: r1.Z}, r1, railCol, f32(0.95), false)
+
+		// Glowing center boost pad every 10 segments
+		if (si % 10) == 0 {
+			bw := f32(2.2)
+			b0 := gpu.Vec3{X: cx0 - bw, Y: cy0 + f32(0.05), Z: z0 + f32(0.8)}
+			b1 := gpu.Vec3{X: cx0 + bw, Y: cy0 + f32(0.05), Z: z0 + f32(0.8)}
+			b2 := gpu.Vec3{X: cx1 + bw, Y: cy1 + f32(0.05), Z: z1 - f32(0.8)}
+			b3 := gpu.Vec3{X: cx1 - bw, Y: cy1 + f32(0.05), Z: z1 - f32(0.8)}
+			pushQuad3D(r, vp, b0, b1, b2, b3, gpu.Vec3{X: f32(0.15), Y: f32(1.0), Z: f32(0.65)}, f32(0.95), false)
+		}
+
+		// Dramatic neon cyber-arches every 6 segments!
+		if (si % 6) == 0 && s >= 0 {
+			archH := f32(9.0)
+			archW := f32(0.55)
+			acol := gpu.Vec3{X: f32(0.55), Y: f32(0.25), Z: f32(1.0)}
+			// Left & right pillars + top beam
+			pushQuad3D(r, vp,
+				gpu.Vec3{X: l0.X - archW, Y: l0.Y, Z: z0},
+				gpu.Vec3{X: l0.X, Y: l0.Y, Z: z0},
+				gpu.Vec3{X: l0.X, Y: l0.Y + archH, Z: z0},
+				gpu.Vec3{X: l0.X - archW, Y: l0.Y + archH, Z: z0}, acol, f32(0.85), false)
+			pushQuad3D(r, vp,
+				gpu.Vec3{X: r0.X, Y: r0.Y, Z: z0},
+				gpu.Vec3{X: r0.X + archW, Y: r0.Y, Z: z0},
+				gpu.Vec3{X: r0.X + archW, Y: r0.Y + archH, Z: z0},
+				gpu.Vec3{X: r0.X, Y: r0.Y + archH, Z: z0}, acol, f32(0.85), false)
+			pushQuad3D(r, vp,
+				gpu.Vec3{X: l0.X - archW, Y: l0.Y + archH, Z: z0},
+				gpu.Vec3{X: r0.X + archW, Y: r0.Y + archH, Z: z0},
+				gpu.Vec3{X: r0.X + archW, Y: r0.Y + archH + f32(0.6), Z: z0},
+				gpu.Vec3{X: l0.X - archW, Y: l0.Y + archH + f32(0.6), Z: z0}, gpu.Vec3{X: f32(0.12), Y: f32(0.95), Z: f32(1.0)}, f32(0.88), false)
+		}
+	}
+
+	// 2. Rival 3D Low-Poly Ships
+	for i := usize(0); i < MaxRivals; i++ {
+		rv := r.Rivals[i]
+		if !rv.Alive || rv.Z < r.PosZ-f32(4.0) || rv.Z > r.PosZ+f32(140.0) {
+			continue
+		}
+		rx := TrackX(rv.Z) + rv.Lane*RoadHalfW
+		ry := TrackY(rv.Z) + f32(1.25)
+		c1 := gpu.Vec3{X: f32(0.98), Y: f32(0.24), Z: f32(0.32)}
+		c2 := gpu.Vec3{X: f32(0.99), Y: f32(0.62), Z: f32(0.14)}
+		if rv.Kind == 1 {
+			c1 = gpu.Vec3{X: f32(0.88), Y: f32(0.18), Z: f32(0.96)}
+			c2 = gpu.Vec3{X: f32(0.45), Y: f32(0.16), Z: f32(0.92)}
+		}
+		pushShipMesh(r, vp, gpu.Vec3{X: rx, Y: ry, Z: rv.Z}, f32(0.0), c1, c2, f32(0.95))
+	}
+
+	// 3. 3D Plasma Bolts
+	for i := usize(0); i < MaxShots3D; i++ {
+		if !r.Shots[i].Alive {
+			continue
+		}
+		sz := r.Shots[i].Z
+		sx := TrackX(sz) + r.Shots[i].Lane*RoadHalfW
+		sy := TrackY(sz) + f32(1.2)
+		bCol := gpu.Vec3{X: f32(0.20), Y: f32(1.0), Z: f32(0.92)}
+		pushQuad3D(r, vp,
+			gpu.Vec3{X: sx - f32(0.22), Y: sy, Z: sz},
+			gpu.Vec3{X: sx + f32(0.22), Y: sy, Z: sz},
+			gpu.Vec3{X: sx + f32(0.22), Y: sy, Z: sz + f32(3.6)},
+			gpu.Vec3{X: sx - f32(0.22), Y: sy, Z: sz + f32(3.6)}, bCol, f32(1.0), false)
+	}
+
+	// 4. Player Delta Fighter Ship
+	pushShipMesh(r, vp, gpu.Vec3{X: px, Y: py, Z: r.PosZ}, r.Roll,
+		gpu.Vec3{X: f32(0.12), Y: f32(0.90), Z: f32(1.0)},
+		gpu.Vec3{X: f32(0.85), Y: f32(0.96), Z: f32(1.0)}, f32(1.0))
+
+	// 5. Fast insertion sort back-to-front by Z (nearly sorted already -> O(N)!)
+	for i := usize(1); i < r.TriLen; i++ {
+		key := r.Tris[i]
+		j := i
+		for step := usize(0); step < MaxTris3D; step++ {
+			if j == 0 || r.Tris[j-1].Z >= key.Z {
+				break
+			}
+			r.Tris[j] = r.Tris[j-1]
+			j--
+		}
+		r.Tris[j] = key
+	}
+}

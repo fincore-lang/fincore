@@ -1,0 +1,385 @@
+// Package audio provides a zero-GC, lock-free deterministic stereo PCM mixer,
+// procedural waveform synthesizer (usable at both comptime and runtime), and
+// WAV PCM decoder. Compiles identically across Linux, Windows, Wasm32, and Web.
+package audio pure
+
+import "std/gpu"
+
+const (
+	SampleRate  u32   = 44100
+	MaxVoices   usize = 16
+	MaxClipLen  usize = 8192
+
+	WaveSine     u8 = 0
+	WaveSquare   u8 = 1
+	WaveSaw      u8 = 2
+	WaveTriangle u8 = 3
+	WaveNoise    u8 = 4
+)
+
+// SynthSpec describes a retro/procedural sound effect with pitch sweep and envelope.
+type SynthSpec struct {
+	Wave       u8
+	FreqStart  f32
+	FreqEnd    f32
+	DurSec     f32
+	Volume     f32
+	AttackSec  f32
+	DecaySec   f32
+	DutyCycle  f32 // for WaveSquare (0.0..1.0, default 0.5)
+}
+
+// Clip is a fixed-capacity mono i16 PCM sound clip that can be pre-baked at comptime
+// or synthesized at startup with zero heap allocations.
+type Clip[N usize] struct {
+	Samples [N]i16
+	Len     usize
+}
+
+// Voice is an active playback channel inside a Mixer.
+type Voice struct {
+	Active    bool
+	Wave      u8
+	Phase     f32
+	FreqStart f32
+	FreqEnd   f32
+	Time      f32
+	Dur       f32
+	Volume    f32
+	Pan       f32 // -1.0 (left) .. 0.0 (center) .. +1.0 (right)
+	Attack    f32
+	Rng       u32
+}
+
+// Mixer mixes up to MaxVoices simultaneous procedural voices into stereo i16/f32 frames.
+type Mixer struct {
+	Voices       [MaxVoices]Voice
+	MasterVolume f32
+	SampleRate   u32
+	RngState     u32
+}
+
+func (m *Mixer) Init(rate u32) {
+	if rate == 0 {
+		rate = SampleRate
+	}
+	m.SampleRate = rate
+	m.MasterVolume = f32(0.45)
+	m.RngState = 0x13579BDF
+	for i := usize(0); i < MaxVoices; i++ {
+		m.Voices[i].Active = false
+	}
+}
+
+func (m *Mixer) Play(spec SynthSpec, pan f32) {
+	slot := MaxVoices
+	var maxProgress f32 = f32(-1.0)
+	var oldestIdx usize = 0
+	for i := usize(0); i < MaxVoices; i++ {
+		if !m.Voices[i].Active {
+			slot = i
+			break
+		}
+		prog := f32(1.0)
+		if m.Voices[i].Dur > f32(0.0001) {
+			prog = m.Voices[i].Time / m.Voices[i].Dur
+		}
+		if prog > maxProgress {
+			maxProgress = prog
+			oldestIdx = i
+		}
+	}
+	if slot == MaxVoices {
+		slot = oldestIdx
+	}
+	m.RngState = m.RngState*1664525 + 1013904223
+	dur := spec.DurSec
+	if dur < f32(0.005) {
+		dur = f32(0.005)
+	}
+	vol := spec.Volume
+	if vol <= f32(0.0) {
+		vol = f32(0.5)
+	}
+	m.Voices[slot] = Voice{
+		Active:    true,
+		Wave:      spec.Wave,
+		Phase:     f32(0.0),
+		FreqStart: spec.FreqStart,
+		FreqEnd:   spec.FreqEnd,
+		Time:      f32(0.0),
+		Dur:       dur,
+		Volume:    vol,
+		Pan:       gpu.Clamp(pan, f32(-1.0), f32(1.0)),
+		Attack:    spec.AttackSec,
+		Rng:       m.RngState | 1,
+	}
+}
+
+func sampleWave(wave u8, phase f32, rng *u32) f32 {
+	p := phase - gpu.Floor(phase)
+	if wave == WaveSine {
+		return gpu.Sin(p * gpu.TwoPi)
+	}
+	if wave == WaveSquare {
+		if p < f32(0.5) {
+			return f32(1.0)
+		}
+		return f32(-1.0)
+	}
+	if wave == WaveSaw {
+		return f32(2.0)*p - f32(1.0)
+	}
+	if wave == WaveTriangle {
+		if p < f32(0.25) {
+			return f32(4.0) * p
+		}
+		if p < f32(0.75) {
+			return f32(2.0) - f32(4.0)*p
+		}
+		return f32(4.0)*p - f32(4.0)
+	}
+	// WaveNoise: deterministic xorshift32
+	x := *rng
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	*rng = x
+	return (f32(x&0xFFFF) / f32(32768.0)) - f32(1.0)
+}
+
+func softClip(x f32) f32 {
+	if x > f32(1.0) {
+		return f32(1.0)
+	}
+	if x < f32(-1.0) {
+		return f32(-1.0)
+	}
+	// Smooth cubic saturation: 1.5x - 0.5x^3
+	return x * (f32(1.5) - f32(0.5)*x*x)
+}
+
+// MixStereoF32 renders interleaved stereo f32 frames (`len(out) >= frames*2`).
+func (m *Mixer) MixStereoF32(out []f32, frames usize) {
+	sr := m.SampleRate
+	if sr == 0 {
+		sr = SampleRate
+	}
+	dt := f32(1.0) / f32(sr)
+	master := m.MasterVolume
+	lim := frames
+	if lim*2 > len(out) {
+		lim = len(out) / 2
+	}
+	for f := usize(0); f < lim; f++ {
+		var mixL f32 = f32(0.0)
+		var mixR f32 = f32(0.0)
+		for vi := usize(0); vi < MaxVoices; vi++ {
+			v := &m.Voices[vi]
+			if !v.Active {
+				continue
+			}
+			if v.Time >= v.Dur {
+				v.Active = false
+				continue
+			}
+			t := v.Time / v.Dur
+			freq := v.FreqStart + (v.FreqEnd-v.FreqStart)*t
+			if freq < f32(20.0) {
+				freq = f32(20.0)
+			}
+			// Envelope: linear attack, exponential-feel quadratic decay
+			var env f32 = f32(1.0)
+			if v.Attack > f32(0.0001) && v.Time < v.Attack {
+				env = v.Time / v.Attack
+			} else {
+				rem := f32(1.0) - t
+				env = rem * rem
+			}
+			s := sampleWave(v.Wave, v.Phase, &v.Rng) * env * v.Volume
+			gainL := f32(0.5) * (f32(1.0) - v.Pan)
+			gainR := f32(0.5) * (f32(1.0) + v.Pan)
+			mixL += s * gainL
+			mixR += s * gainR
+			v.Phase += freq * dt
+			if v.Phase >= f32(1.0) {
+				v.Phase -= gpu.Floor(v.Phase)
+			}
+			v.Time += dt
+		}
+		out[f*2] = softClip(mixL * master)
+		out[f*2+1] = softClip(mixR * master)
+	}
+}
+
+// MixStereoI16 renders interleaved stereo 16-bit signed PCM frames.
+func (m *Mixer) MixStereoI16(out []i16, frames usize) {
+	var tmp [512]f32
+	done := usize(0)
+	lim := frames
+	if lim*2 > len(out) {
+		lim = len(out) / 2
+	}
+	for step := usize(0); step < 4096; step++ {
+		if done >= lim {
+			break
+		}
+		chunk := lim - done
+		if chunk > 256 {
+			chunk = 256
+		}
+		m.MixStereoF32(tmp[:chunk*2], chunk)
+		for i := usize(0); i < chunk*2; i++ {
+			out[done*2+i] = i16(tmp[i] * f32(32767.0))
+		}
+		done += chunk
+	}
+}
+
+// BakeClip synthesizes a mono i16 PCM clip deterministically into dst.
+func BakeClip(spec SynthSpec, dst []i16, rate u32) usize {
+	if rate == 0 {
+		rate = SampleRate
+	}
+	dur := spec.DurSec
+	if dur < f32(0.005) {
+		dur = f32(0.005)
+	}
+	total := usize(dur * f32(rate))
+	if total > len(dst) {
+		total = len(dst)
+	}
+	dt := f32(1.0) / f32(rate)
+	var phase f32 = f32(0.0)
+	var rng u32 = 0x5EED1234
+	vol := spec.Volume
+	if vol <= f32(0.0) {
+		vol = f32(0.6)
+	}
+	for i := usize(0); i < total; i++ {
+		t := f32(i) / f32(total)
+		freq := spec.FreqStart + (spec.FreqEnd-spec.FreqStart)*t
+		if freq < f32(20.0) {
+			freq = f32(20.0)
+		}
+		rem := f32(1.0) - t
+		env := rem * rem
+		s := softClip(sampleWave(spec.Wave, phase, &rng) * env * vol)
+		dst[i] = i16(s * f32(32767.0))
+		phase += freq * dt
+		if phase >= f32(1.0) {
+			phase -= gpu.Floor(phase)
+		}
+	}
+	return total
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Retro & Arcade SFX Presets (zero asset files needed!)
+
+func SfxLaser() SynthSpec {
+	return SynthSpec{Wave: WaveSquare, FreqStart: f32(920.0), FreqEnd: f32(220.0), DurSec: f32(0.09), Volume: f32(0.35), AttackSec: f32(0.003)}
+}
+
+func SfxHit() SynthSpec {
+	return SynthSpec{Wave: WaveNoise, FreqStart: f32(400.0), FreqEnd: f32(90.0), DurSec: f32(0.08), Volume: f32(0.45), AttackSec: f32(0.002)}
+}
+
+func SfxExplosion() SynthSpec {
+	return SynthSpec{Wave: WaveNoise, FreqStart: f32(240.0), FreqEnd: f32(45.0), DurSec: f32(0.32), Volume: f32(0.75), AttackSec: f32(0.005)}
+}
+
+func SfxPickup() SynthSpec {
+	return SynthSpec{Wave: WaveTriangle, FreqStart: f32(520.0), FreqEnd: f32(1040.0), DurSec: f32(0.11), Volume: f32(0.42), AttackSec: f32(0.003)}
+}
+
+func SfxLevelUp() SynthSpec {
+	return SynthSpec{Wave: WaveSaw, FreqStart: f32(330.0), FreqEnd: f32(990.0), DurSec: f32(0.28), Volume: f32(0.45), AttackSec: f32(0.01)}
+}
+
+func SfxMove() SynthSpec {
+	return SynthSpec{Wave: WaveTriangle, FreqStart: f32(340.0), FreqEnd: f32(420.0), DurSec: f32(0.035), Volume: f32(0.25), AttackSec: f32(0.002)}
+}
+
+func SfxRotate() SynthSpec {
+	return SynthSpec{Wave: WaveSine, FreqStart: f32(480.0), FreqEnd: f32(720.0), DurSec: f32(0.055), Volume: f32(0.30), AttackSec: f32(0.002)}
+}
+
+func SfxHardDrop() SynthSpec {
+	return SynthSpec{Wave: WaveSquare, FreqStart: f32(220.0), FreqEnd: f32(75.0), DurSec: f32(0.09), Volume: f32(0.48), AttackSec: f32(0.002)}
+}
+
+func SfxLineClear(lines u32) SynthSpec {
+	base := f32(440.0) + f32(lines)*f32(110.0)
+	return SynthSpec{Wave: WaveSaw, FreqStart: base, FreqEnd: base * f32(1.75), DurSec: f32(0.18) + f32(lines)*f32(0.04), Volume: f32(0.50), AttackSec: f32(0.004)}
+}
+
+func SfxRewind() SynthSpec {
+	return SynthSpec{Wave: WaveSine, FreqStart: f32(780.0), FreqEnd: f32(260.0), DurSec: f32(0.14), Volume: f32(0.38), AttackSec: f32(0.004)}
+}
+
+// ---------------------------------------------------------------------------
+// Minimal RIFF/WAVE PCM16 Header Decoder (works in comptime and runtime)
+
+type WavHeader struct {
+	SampleRate u32
+	Channels   u16
+	Bits       u16
+	DataOffset usize
+	DataBytes  usize
+	Valid      bool
+}
+
+func rdU16LE(b const []byte, off usize) u16 {
+	return u16(b[off]) | (u16(b[off+1]) << 8)
+}
+
+func rdU32LE(b const []byte, off usize) u32 {
+	return u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
+}
+
+func ParseWAV(data const []byte) WavHeader {
+	var h WavHeader
+	if len(data) < 44 {
+		return h
+	}
+	if data[0] != 'R' || data[1] != 'I' || data[2] != 'F' || data[3] != 'F' {
+		return h
+	}
+	if data[8] != 'W' || data[9] != 'A' || data[10] != 'V' || data[11] != 'E' {
+		return h
+	}
+	pos := usize(12)
+	gotFmt := false
+	for step := u32(0); step < 64; step++ {
+		if pos+8 > len(data) {
+			break
+		}
+		c0 := data[pos]
+		c1 := data[pos+1]
+		c2 := data[pos+2]
+		c3 := data[pos+3]
+		csz := usize(rdU32LE(data, pos+4))
+		pos += 8
+		if c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' && pos+16 <= len(data) {
+			h.Channels = rdU16LE(data, pos+2)
+			h.SampleRate = rdU32LE(data, pos+4)
+			h.Bits = rdU16LE(data, pos+14)
+			gotFmt = true
+		} else if c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a' {
+			h.DataOffset = pos
+			avail := len(data) - pos
+			if csz > avail {
+				csz = avail
+			}
+			h.DataBytes = csz
+			h.Valid = gotFmt && h.Channels > 0 && h.SampleRate > 0
+			return h
+		}
+		pos += csz
+		if (csz & 1) != 0 {
+			pos++
+		}
+	}
+	return h
+}

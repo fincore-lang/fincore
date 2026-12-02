@@ -1,6 +1,17 @@
-// Package gpu provides shared CPU/GPU vector types and pure total math helpers
-// that compile identically to native x86_64 CPU code and SPIR-V 1.3 GPU bytecode.
+// Package gpu provides shared CPU/GPU vector, matrix, quaternion, texture, and
+// pure total math helpers that compile identically to native CPU code (x86_64, Wasm32,
+// AVR, RP2040), SPIR-V 1.3 (Vulkan), and WGSL 1.0 (WebGPU).
+//
+// Core math intrinsics (Sin, Cos, Sqrt, Abs, Floor, Fract, Min, Max, Pow,
+// Smoothstep, Atan2, Sample2D) execute as pure deterministic FinCore on CPU and lower
+// directly to hardware GLSL.std.450 / WGSL instructions on GPU.
 package gpu pure
+
+const (
+	Pi    f32 = f32(3.141592653589793)
+	TwoPi f32 = f32(6.283185307179586)
+	HalfPi f32 = f32(1.5707963267948966)
+)
 
 type Vec2 struct {
 	X f32
@@ -26,8 +37,333 @@ type UVec3 struct {
 	Z u32
 }
 
+// Mat4 is a column-major 4x4 float matrix (64 bytes, std140/std430/WGSL identical).
+type Mat4 struct {
+	C0 Vec4
+	C1 Vec4
+	C2 Vec4
+	C3 Vec4
+}
+
+// Quat is a unit quaternion (X, Y, Z imaginary; W scalar).
+type Quat struct {
+	X f32
+	Y f32
+	Z f32
+	W f32
+}
+
+// Texture2D is an opaque 2D sampled texture handle for shader parameters.
+type Texture2D struct {
+	Handle u32
+}
+
+// Sampler is an opaque texture sampler handle for shader parameters.
+type Sampler struct {
+	Handle u32
+}
+
+// ---------------------------------------------------------------------------
+// Scalar GPU Intrinsics (pure CPU fallback + 1:1 SPIR-V / WGSL lowering)
+
+func Abs(x f32) f32 {
+	if x < f32(0.0) {
+		return -x
+	}
+	return x
+}
+
+func Min(a f32, b f32) f32 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func Max(a f32, b f32) f32 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func Clamp(x f32, lo f32, hi f32 where lo <= hi) f32 {
+	if x < lo {
+		return lo
+	}
+	if x > hi {
+		return hi
+	}
+	return x
+}
+
 func Mix(a f32, b f32, t f32) f32 {
 	return a*(f32(1.0)-t) + b*t
+}
+
+// Smoothstep requires e0 < e1 statically (eliminates SPIR-V GLSL.std.450 & WGSL UB at compile time).
+func Smoothstep(e0 f32, e1 f32 where e0 < e1, x f32) f32 {
+	denom := e1 - e0
+	if Abs(denom) < f32(0.0000001) {
+		if x < e0 {
+			return f32(0.0)
+		}
+		return f32(1.0)
+	}
+	t := Clamp((x-e0)/denom, f32(0.0), f32(1.0))
+	return t * t * (f32(3.0) - f32(2.0)*t)
+}
+
+func Floor(x f32) f32 {
+	if x >= f32(8388608.0) || x <= f32(-8388608.0) {
+		return x
+	}
+	i := i32(x)
+	f := f32(i)
+	if f > x {
+		return f - f32(1.0)
+	}
+	return f
+}
+
+func Fract(x f32) f32 {
+	return x - Floor(x)
+}
+
+func Sqrt(x f32) f32 {
+	if x <= f32(0.0) {
+		return f32(0.0)
+	}
+	// Scale into [0.25, 4.0] so Newton-Raphson converges rapidly across all f32 magnitudes.
+	v := x
+	scale := f32(1.0)
+	for step := u32(0); step < 64; step++ {
+		if v >= f32(4.0) {
+			v = v * f32(0.25)
+			scale = scale * f32(2.0)
+		} else if v < f32(0.25) {
+			v = v * f32(4.0)
+			scale = scale * f32(0.5)
+		} else {
+			break
+		}
+	}
+	g := f32(0.5) * (v + f32(1.0))
+	for step := u32(0); step < 8; step++ {
+		g = f32(0.5) * (g + v/g)
+	}
+	return g * scale
+}
+
+func Sin(x f32) f32 {
+	// Range-reduce to [-Pi, Pi]
+	k := Floor((x + Pi) / TwoPi)
+	r := x - k*TwoPi
+	// Fold into [-HalfPi, HalfPi]
+	if r > HalfPi {
+		r = Pi - r
+	} else if r < -HalfPi {
+		r = -Pi - r
+	}
+	r2 := r * r
+	return r * (f32(1.0) + r2*(f32(-0.16666667)+r2*(f32(0.008333333)+r2*(f32(-0.0001984127)+r2*f32(0.000002755732)))))
+}
+
+func Cos(x f32) f32 {
+	return Sin(x + HalfPi)
+}
+
+func Tan(x f32) f32 {
+	c := Cos(x)
+	if Abs(c) < f32(0.000001) {
+		return f32(0.0)
+	}
+	return Sin(x) / c
+}
+
+func atanApprox(z f32) f32 {
+	// Accurate on [-1, 1]
+	z2 := z * z
+	return z * (f32(0.9998660) + z2*(f32(-0.3302995)+z2*(f32(0.1801410)+z2*(f32(-0.0851330)+z2*f32(0.0208351)))))
+}
+
+func Atan2(y f32, x f32) f32 {
+	ax := Abs(x)
+	ay := Abs(y)
+	if ax < f32(0.0000001) && ay < f32(0.0000001) {
+		return f32(0.0)
+	}
+	var a f32 = f32(0.0)
+	if ax >= ay {
+		a = atanApprox(y / x)
+		if x < f32(0.0) {
+			if y >= f32(0.0) {
+				a = a + Pi
+			} else {
+				a = a - Pi
+			}
+		}
+	} else {
+		a = HalfPi - atanApprox(x/y)
+		if y < f32(0.0) {
+			a = a - Pi
+		}
+	}
+	return a
+}
+
+func lnApprox(x f32) f32 {
+	if x <= f32(0.0) {
+		return f32(-88.0)
+	}
+	v := x
+	var e f32 = f32(0.0)
+	for step := u32(0); step < 128; step++ {
+		if v >= f32(2.0) {
+			v = v * f32(0.5)
+			e = e + f32(1.0)
+		} else if v < f32(0.5) {
+			v = v * f32(2.0)
+			e = e - f32(1.0)
+		} else {
+			break
+		}
+	}
+	t := (v - f32(1.0)) / (v + f32(1.0))
+	t2 := t * t
+	poly := f32(2.0) * t * (f32(1.0) + t2*(f32(0.33333334)+t2*(f32(0.2)+t2*(f32(0.14285715)+t2*f32(0.11111111)))))
+	return poly + e*f32(0.6931472)
+}
+
+func expApprox(x f32) f32 {
+	cx := Clamp(x, f32(-80.0), f32(80.0))
+	k := Floor(cx*f32(1.442695) + f32(0.5))
+	r := cx - k*f32(0.6931472)
+	p := f32(1.0) + r*(f32(1.0)+r*(f32(0.5)+r*(f32(0.16666667)+r*(f32(0.041666668)+r*f32(0.008333334)))))
+	ki := i32(k)
+	if ki > 0 {
+		for i := i32(0); i < ki && i < 120; i++ {
+			p = p * f32(2.0)
+		}
+	} else if ki < 0 {
+		n := -ki
+		for i := i32(0); i < n && i < 120; i++ {
+			p = p * f32(0.5)
+		}
+	}
+	return p
+}
+
+func Pow(x f32, y f32) f32 {
+	if y == f32(0.0) {
+		return f32(1.0)
+	}
+	if x <= f32(0.0) {
+		return f32(0.0)
+	}
+	return expApprox(y * lnApprox(x))
+}
+
+// Sample2D samples a 2D texture at normalized UV coordinates on GPU
+// (lowers to textureSample in WGSL and OpImageSampleImplicitLod in SPIR-V).
+func Sample2D(tex Texture2D, samp Sampler, uv Vec2) Vec4 {
+	_ = tex
+	_ = samp
+	_ = uv
+	return Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)}
+}
+
+// ---------------------------------------------------------------------------
+// Vec2 Math
+
+func Add2(a Vec2, b Vec2) Vec2 {
+	return Vec2{X: a.X + b.X, Y: a.Y + b.Y}
+}
+
+func Sub2(a Vec2, b Vec2) Vec2 {
+	return Vec2{X: a.X - b.X, Y: a.Y - b.Y}
+}
+
+func Mul2(a Vec2, b Vec2) Vec2 {
+	return Vec2{X: a.X * b.X, Y: a.Y * b.Y}
+}
+
+func Scale2(v Vec2, s f32) Vec2 {
+	return Vec2{X: v.X * s, Y: v.Y * s}
+}
+
+func Dot2(a Vec2, b Vec2) f32 {
+	return a.X*b.X + a.Y*b.Y
+}
+
+func LenSq2(v Vec2) f32 {
+	return v.X*v.X + v.Y*v.Y
+}
+
+func Len2(v Vec2) f32 {
+	return Sqrt(v.X*v.X + v.Y*v.Y)
+}
+
+func Norm2(v Vec2) Vec2 {
+	l := Len2(v)
+	if l < f32(0.000001) {
+		return Vec2{X: f32(0.0), Y: f32(0.0)}
+	}
+	inv := f32(1.0) / l
+	return Vec2{X: v.X * inv, Y: v.Y * inv}
+}
+
+func Mix2(a Vec2, b Vec2, t f32) Vec2 {
+	inv := f32(1.0) - t
+	return Vec2{X: a.X*inv + b.X*t, Y: a.Y*inv + b.Y*t}
+}
+
+// ---------------------------------------------------------------------------
+// Vec3 Math
+
+func Add3(a Vec3, b Vec3) Vec3 {
+	return Vec3{X: a.X + b.X, Y: a.Y + b.Y, Z: a.Z + b.Z}
+}
+
+func Sub3(a Vec3, b Vec3) Vec3 {
+	return Vec3{X: a.X - b.X, Y: a.Y - b.Y, Z: a.Z - b.Z}
+}
+
+func Mul3(a Vec3, b Vec3) Vec3 {
+	return Vec3{X: a.X * b.X, Y: a.Y * b.Y, Z: a.Z * b.Z}
+}
+
+func Scale3(v Vec3, s f32) Vec3 {
+	return Vec3{X: v.X * s, Y: v.Y * s, Z: v.Z * s}
+}
+
+func Dot3(a Vec3, b Vec3) f32 {
+	return a.X*b.X + a.Y*b.Y + a.Z*b.Z
+}
+
+func Cross3(a Vec3, b Vec3) Vec3 {
+	return Vec3{
+		X: a.Y*b.Z - a.Z*b.Y,
+		Y: a.Z*b.X - a.X*b.Z,
+		Z: a.X*b.Y - a.Y*b.X,
+	}
+}
+
+func LenSq3(v Vec3) f32 {
+	return v.X*v.X + v.Y*v.Y + v.Z*v.Z
+}
+
+func Len3(v Vec3) f32 {
+	return Sqrt(v.X*v.X + v.Y*v.Y + v.Z*v.Z)
+}
+
+func Norm3(v Vec3) Vec3 {
+	l := Len3(v)
+	if l < f32(0.000001) {
+		return Vec3{X: f32(0.0), Y: f32(0.0), Z: f32(0.0)}
+	}
+	inv := f32(1.0) / l
+	return Vec3{X: v.X * inv, Y: v.Y * inv, Z: v.Z * inv}
 }
 
 func Mix3(a Vec3, b Vec3, t f32) Vec3 {
@@ -39,24 +375,207 @@ func Mix3(a Vec3, b Vec3, t f32) Vec3 {
 	}
 }
 
-func Scale3(v Vec3, s f32) Vec3 {
-	return Vec3{X: v.X * s, Y: v.Y * s, Z: v.Z * s}
+// ---------------------------------------------------------------------------
+// Vec4 Math
+
+func Add4(a Vec4, b Vec4) Vec4 {
+	return Vec4{X: a.X + b.X, Y: a.Y + b.Y, Z: a.Z + b.Z, W: a.W + b.W}
 }
 
-func Add2(a Vec2, b Vec2) Vec2 {
-	return Vec2{X: a.X + b.X, Y: a.Y + b.Y}
+func Sub4(a Vec4, b Vec4) Vec4 {
+	return Vec4{X: a.X - b.X, Y: a.Y - b.Y, Z: a.Z - b.Z, W: a.W - b.W}
 }
 
-func Mul2(a Vec2, b Vec2) Vec2 {
-	return Vec2{X: a.X * b.X, Y: a.Y * b.Y}
+func Mul4(a Vec4, b Vec4) Vec4 {
+	return Vec4{X: a.X * b.X, Y: a.Y * b.Y, Z: a.Z * b.Z, W: a.W * b.W}
 }
 
-func Clamp(x f32, lo f32, hi f32) f32 {
-	if x < lo {
-		return lo
+func Scale4(v Vec4, s f32) Vec4 {
+	return Vec4{X: v.X * s, Y: v.Y * s, Z: v.Z * s, W: v.W * s}
+}
+
+func Dot4(a Vec4, b Vec4) f32 {
+	return a.X*b.X + a.Y*b.Y + a.Z*b.Z + a.W*b.W
+}
+
+func Mix4(a Vec4, b Vec4, t f32) Vec4 {
+	inv := f32(1.0) - t
+	return Vec4{
+		X: a.X*inv + b.X*t,
+		Y: a.Y*inv + b.Y*t,
+		Z: a.Z*inv + b.Z*t,
+		W: a.W*inv + b.W*t,
 	}
-	if x > hi {
-		return hi
+}
+
+// ---------------------------------------------------------------------------
+// Mat4 Math (column-major, Vulkan/WebGPU depth [0, 1])
+
+func Mat4Identity() Mat4 {
+	return Mat4{
+		C0: Vec4{X: f32(1.0), Y: f32(0.0), Z: f32(0.0), W: f32(0.0)},
+		C1: Vec4{X: f32(0.0), Y: f32(1.0), Z: f32(0.0), W: f32(0.0)},
+		C2: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(1.0), W: f32(0.0)},
+		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)},
 	}
-	return x
+}
+
+func Mat4Translate(t Vec3) Mat4 {
+	return Mat4{
+		C0: Vec4{X: f32(1.0), Y: f32(0.0), Z: f32(0.0), W: f32(0.0)},
+		C1: Vec4{X: f32(0.0), Y: f32(1.0), Z: f32(0.0), W: f32(0.0)},
+		C2: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(1.0), W: f32(0.0)},
+		C3: Vec4{X: t.X, Y: t.Y, Z: t.Z, W: f32(1.0)},
+	}
+}
+
+func Mat4Scale(s Vec3) Mat4 {
+	return Mat4{
+		C0: Vec4{X: s.X, Y: f32(0.0), Z: f32(0.0), W: f32(0.0)},
+		C1: Vec4{X: f32(0.0), Y: s.Y, Z: f32(0.0), W: f32(0.0)},
+		C2: Vec4{X: f32(0.0), Y: f32(0.0), Z: s.Z, W: f32(0.0)},
+		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)},
+	}
+}
+
+func Mat4RotateX(rad f32) Mat4 {
+	c := Cos(rad)
+	s := Sin(rad)
+	return Mat4{
+		C0: Vec4{X: f32(1.0), Y: f32(0.0), Z: f32(0.0), W: f32(0.0)},
+		C1: Vec4{X: f32(0.0), Y: c, Z: s, W: f32(0.0)},
+		C2: Vec4{X: f32(0.0), Y: -s, Z: c, W: f32(0.0)},
+		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)},
+	}
+}
+
+func Mat4RotateY(rad f32) Mat4 {
+	c := Cos(rad)
+	s := Sin(rad)
+	return Mat4{
+		C0: Vec4{X: c, Y: f32(0.0), Z: -s, W: f32(0.0)},
+		C1: Vec4{X: f32(0.0), Y: f32(1.0), Z: f32(0.0), W: f32(0.0)},
+		C2: Vec4{X: s, Y: f32(0.0), Z: c, W: f32(0.0)},
+		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)},
+	}
+}
+
+func Mat4RotateZ(rad f32) Mat4 {
+	c := Cos(rad)
+	s := Sin(rad)
+	return Mat4{
+		C0: Vec4{X: c, Y: s, Z: f32(0.0), W: f32(0.0)},
+		C1: Vec4{X: -s, Y: c, Z: f32(0.0), W: f32(0.0)},
+		C2: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(1.0), W: f32(0.0)},
+		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)},
+	}
+}
+
+func Mat4MulVec4(m Mat4, v Vec4) Vec4 {
+	return Vec4{
+		X: m.C0.X*v.X + m.C1.X*v.Y + m.C2.X*v.Z + m.C3.X*v.W,
+		Y: m.C0.Y*v.X + m.C1.Y*v.Y + m.C2.Y*v.Z + m.C3.Y*v.W,
+		Z: m.C0.Z*v.X + m.C1.Z*v.Y + m.C2.Z*v.Z + m.C3.Z*v.W,
+		W: m.C0.W*v.X + m.C1.W*v.Y + m.C2.W*v.Z + m.C3.W*v.W,
+	}
+}
+
+func Mat4Mul(a Mat4, b Mat4) Mat4 {
+	return Mat4{
+		C0: Mat4MulVec4(a, b.C0),
+		C1: Mat4MulVec4(a, b.C1),
+		C2: Mat4MulVec4(a, b.C2),
+		C3: Mat4MulVec4(a, b.C3),
+	}
+}
+
+// Mat4Perspective builds a right-handed perspective projection for depth [0, 1].
+func Mat4Perspective(fovYRad f32, aspect f32, nearZ f32, farZ f32) Mat4 {
+	t := Tan(fovYRad * f32(0.5))
+	if Abs(t) < f32(0.00001) || Abs(aspect) < f32(0.00001) || Abs(farZ-nearZ) < f32(0.00001) {
+		return Mat4Identity()
+	}
+	f := f32(1.0) / t
+	invRange := f32(1.0) / (nearZ - farZ)
+	return Mat4{
+		C0: Vec4{X: f / aspect, Y: f32(0.0), Z: f32(0.0), W: f32(0.0)},
+		C1: Vec4{X: f32(0.0), Y: f, Z: f32(0.0), W: f32(0.0)},
+		C2: Vec4{X: f32(0.0), Y: f32(0.0), Z: farZ * invRange, W: f32(-1.0)},
+		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: nearZ * farZ * invRange, W: f32(0.0)},
+	}
+}
+
+// Mat4Ortho builds an orthographic projection for depth [0, 1].
+func Mat4Ortho(left f32, right f32, bottom f32, top f32, nearZ f32, farZ f32) Mat4 {
+	dx := right - left
+	dy := top - bottom
+	dz := farZ - nearZ
+	if Abs(dx) < f32(0.00001) || Abs(dy) < f32(0.00001) || Abs(dz) < f32(0.00001) {
+		return Mat4Identity()
+	}
+	return Mat4{
+		C0: Vec4{X: f32(2.0) / dx, Y: f32(0.0), Z: f32(0.0), W: f32(0.0)},
+		C1: Vec4{X: f32(0.0), Y: f32(2.0) / dy, Z: f32(0.0), W: f32(0.0)},
+		C2: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(-1.0) / dz, W: f32(0.0)},
+		C3: Vec4{X: -(right + left) / dx, Y: -(top + bottom) / dy, Z: -nearZ / dz, W: f32(1.0)},
+	}
+}
+
+func Mat4LookAt(eye Vec3, target Vec3, up Vec3) Mat4 {
+	f := Norm3(Sub3(target, eye))
+	s := Norm3(Cross3(f, up))
+	u := Cross3(s, f)
+	return Mat4{
+		C0: Vec4{X: s.X, Y: u.X, Z: -f.X, W: f32(0.0)},
+		C1: Vec4{X: s.Y, Y: u.Y, Z: -f.Y, W: f32(0.0)},
+		C2: Vec4{X: s.Z, Y: u.Z, Z: -f.Z, W: f32(0.0)},
+		C3: Vec4{X: -Dot3(s, eye), Y: -Dot3(u, eye), Z: Dot3(f, eye), W: f32(1.0)},
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Quaternion Math
+
+func QuatIdentity() Quat {
+	return Quat{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)}
+}
+
+func QuatFromAxisAngle(axis Vec3, rad f32) Quat {
+	n := Norm3(axis)
+	h := rad * f32(0.5)
+	s := Sin(h)
+	return Quat{X: n.X * s, Y: n.Y * s, Z: n.Z * s, W: Cos(h)}
+}
+
+func QuatMul(a Quat, b Quat) Quat {
+	return Quat{
+		X: a.W*b.X + a.X*b.W + a.Y*b.Z - a.Z*b.Y,
+		Y: a.W*b.Y - a.X*b.Z + a.Y*b.W + a.Z*b.X,
+		Z: a.W*b.Z + a.X*b.Y - a.Y*b.X + a.Z*b.W,
+		W: a.W*b.W - a.X*b.X - a.Y*b.Y - a.Z*b.Z,
+	}
+}
+
+func QuatRotateVec3(q Quat, v Vec3) Vec3 {
+	qv := Vec3{X: q.X, Y: q.Y, Z: q.Z}
+	t := Scale3(Cross3(qv, v), f32(2.0))
+	return Add3(Add3(v, Scale3(t, q.W)), Cross3(qv, t))
+}
+
+func QuatToMat4(q Quat) Mat4 {
+	xx := q.X * q.X
+	yy := q.Y * q.Y
+	zz := q.Z * q.Z
+	xy := q.X * q.Y
+	xz := q.X * q.Z
+	yz := q.Y * q.Z
+	wx := q.W * q.X
+	wy := q.W * q.Y
+	wz := q.W * q.Z
+	return Mat4{
+		C0: Vec4{X: f32(1.0) - f32(2.0)*(yy+zz), Y: f32(2.0) * (xy + wz), Z: f32(2.0) * (xz - wy), W: f32(0.0)},
+		C1: Vec4{X: f32(2.0) * (xy - wz), Y: f32(1.0) - f32(2.0)*(xx+zz), Z: f32(2.0) * (yz + wx), W: f32(0.0)},
+		C2: Vec4{X: f32(2.0) * (xz + wy), Y: f32(2.0) * (yz - wx), Z: f32(1.0) - f32(2.0)*(xx+yy), W: f32(0.0)},
+		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)},
+	}
 }
