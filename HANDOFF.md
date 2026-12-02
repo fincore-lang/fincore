@@ -318,7 +318,32 @@
 
 ---
 
-## Резюме на матрицата (35 предложения)
+## Категория J — Content-Addressed MIR, Семантични AI заявки & Zero-Cost Algebraic Effects в Единния MIR
+
+### J1. Content-Addressed MIR/AST SHA-256 хеширане + `finc test --cached`
+- **Статус:** `[x] завършено` (`compiler/mir/hash.fc`, `compiler/mir/mir_test.fc`, `compiler/cmd/test/test_cmd.fc`, `.gitignore`) | **Сложност:** `M`
+- **Реализация:**
+  - `compiler/mir/hash.fc` (`package mir pure`): канонично SHA-256 хеширане на всяка функция (`SigHash`, `EffHash`, `SelfHash` върху нормализиран MIR или каноничен AST, и транзитивен Merkle `TransHash` до фиксирана точка по call-graph) — 100% инвариантно спрямо коментари, форматиране, пренареждане на декларации, път на файла и преименуване на локални променливи.
+  - `finc test --cached [--cache-file=...]`: кешира преминалите `pure` `Test*`/`Prop*` по техния транзитивен SHA-256 + `(seed, runs)` в `.finc_pure_test_cache`; при 100% cache hit прескача компилацията, асемблирането, линкването и изпълнението на тестовия бинари (`--- CACHED:` / NDJSON `"event":"cached"`).
+  - Покрито с `TestMIRContentAddressedSemanticHashAndTransitiveMerkle` в `compiler/mir/mir_test.fc`.
+
+### J2. `finc query` & `finc diff --semantic` (AI-Agent Семантична база данни върху Git)
+- **Статус:** `[x] завършено` (`compiler/cmd/query/{query_cmd,query_test}.fc`, `compiler/cli/diag_io.fc`, `compiler/main.fc`, `Makefile`, `.github/workflows/{ci,release}.yml`) | **Сложност:** `M`
+- **Реализация:**
+  - `compiler/cmd/query` е запечатан като `package query with FS, Env, Stdio` (**0 `Globals`, 0 `import "finc/store"`** — 22/28 компилаторни пакета без `Globals`).
+  - Подкоманди (всички поддържат `--json`): `finc query symbols`, `finc query callers <sym>`, `finc query callees <sym>`, `finc query effects <sym>`, `finc query affected-tests <sym>` (обратен BFS до всички засегнати `Test*`/`Prop*`/`Bench*`), и `finc query diff` / `finc diff --semantic <pathA> <pathB>` (класифицира всяка функция като `unchanged`, `effects-changed`, `sig-changed`, `body-changed`, `dep-changed`, `added`, `removed`).
+  - Добавен като 10-ти компилаторен тестов пакет в `make test-compiler` и GitHub Actions (`TestQueryReverseReachAndSemanticDiffSnapshot`).
+
+### J3. Zero-Cost Tier-1 Алгебрични ефекти (`effect`/`handle`/`resume`) в Единния MIR
+- **Статус:** `[x] завършено` (`compiler/mir/{lower,eval,mir_test}.fc`, `compiler/analysis/thumb_test.fc`, `compiler/codegen/{avr_vm_test,wasm_test}.fc`) | **Сложност:** `L`
+- **Реализация:**
+  - `compiler/mir/lower.fc` спуска Tier-1 tail-resumptive `NKHandleStmt`/`NKHandleExpr`, `CKEffectOp`, `CKResume` и транзитивно вгражда ефектни помощни функции (`CallEvCount > 0`) директно в чист структуриран MIR (**0 runtime `effect.s` / 0 thunks / 0 stack switches**), докато Tier-2/3 (abortive / deep one-shot continuations) остават 100% съвместими през x86-64 `codegen_effect.fc` (`pass_v03_effects` exact match).
+  - Multi-level `Opcode.Break{Aux}` активиран и в `compiler/mir/eval.fc` (наред с x86-64, Wasm32, Thumb-16 и AVR).
+  - Композируеми много-ефектни DI програми (`State[i32]` + `Yield[i32]`) вече работят нативно и бит-за-бит идентично (`20060`) на **x86-64**, **Wasm32 (Node.js)**, **RP2040 Cortex-M0+ Thumb-16 (жив емулатор)**, **ATmega32U4 8-bit AVR (21 B SRAM)** и **MIR `EvalVM`** (`TestMIRZeroCostAlgebraicEffectsDI`, `TestRP2040Thumb16AlgebraicEffectsDI`).
+
+---
+
+## Резюме на матрицата (38 предложения)
 
 | Кат. | Брой | Фокус | Ключови "game changers" |
 | :--- | :---: | :--- | :--- |
@@ -331,6 +356,7 @@
 | **G** | 4 | Паралелен компилатор | **G1+G2**: паралелен MIR + премахване на `Globals` в `sema`/`codegen` |
 | **H** | 4 | Единен MIR | **H1+H2**: 100% покритие + copy-prop/inline + bounds-check elision навсякъде |
 | **I** | 4 | Стандартна библиотека | **I1**: 44/44 тестове, **I2**: `RingBuf`/`BitSet`/`StrBuf`, **I3**: `const []byte` одит |
+| **J** | 3 | Content-Addressed & Effects | **J1**: MIR SHA-256 + `test --cached`, **J2**: `finc query`/`diff`, **J3**: Zero-Cost MIR Effects навсякъде |
 
 ---
 

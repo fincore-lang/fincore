@@ -3,11 +3,13 @@ package test with FS, Env, Stdio, Exec, Div, Globals
 import (
 	"finc/store"
 	"std/core"
+	"std/crypto/sha256"
 	"std/flag"
 	"finc/pool"
 	"finc/syntax"
 	"finc/types"
 	"finc/sema"
+	"finc/mir"
 	"finc/codegen"
 	"finc/cli"
 	"finc/cmd/build"
@@ -227,15 +229,71 @@ type TestKind enum u8 {
 }
 
 type UnitTestOpts struct {
-	verbose     bool
-	jsonMode    bool
-	bench       bool
-	benchMs     u64
-	pureOnly    bool
-	propSeed    u64
-	propRuns    u64
-	hasPropRuns bool
-	sim         SimTestOpts
+	verbose      bool
+	jsonMode     bool
+	bench        bool
+	benchMs      u64
+	pureOnly     bool
+	cached       bool
+	cacheFile    [256]byte
+	cacheFileLen usize
+	propSeed     u64
+	propRuns     u64
+	hasPropRuns  bool
+	sim          SimTestOpts
+}
+
+var testMirFn mir.Func
+var testHashTable mir.HashTable
+var testCacheBuf [65536]byte
+var testCacheHex [256][64]byte
+var testHasCacheKey [256]bool
+var testCachedHit [256]bool
+
+func cacheKeyExists(buf []byte, key []byte) bool {
+	if len(key) != 64 || len(buf) < 64 {
+		return false
+	}
+	pos := usize(0)
+	n := len(buf)
+	for step := usize(0); step < n+1; step++ {
+		if pos >= n {
+			break
+		}
+		le := n
+		for j := pos; j < n; j++ {
+			if buf[j] == '\n' {
+				le = j
+				break
+			}
+		}
+		if le-pos >= 64 && pool.SliceEq(buf[pos:pos+64], key) {
+			return true
+		}
+		pos = le + 1
+	}
+	return false
+}
+
+func makeTestCacheKey(transHash const *[32]byte, kind TestKind, propSeed u64, propRuns u64, outHex []byte) {
+	h := sha256.New()
+	h.Write(strView("FC-PURE-TEST-CACHE-v1:"))
+	var raw [32]byte
+	for i := usize(0); i < 32; i++ {
+		raw[i] = transHash[i]
+	}
+	h.Write(raw[:])
+	var meta [17]byte
+	meta[0] = u8(kind)
+	if kind == TestKind.Prop {
+		for k := usize(0); k < 8; k++ {
+			meta[1+k] = byte(propSeed >> u64(k*8))
+			meta[9+k] = byte(propRuns >> u64(k*8))
+		}
+	}
+	h.Write(meta[:])
+	d := h.Sum()
+	_ = mir.HashToHex(&d, outHex)
 }
 
 const MaxRecPkgDirs = 128
@@ -409,6 +467,7 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, filter []by
 	var testNameBuf [16384]byte
 	var testNameOff [256]usize
 	var testNameLen [256]usize
+	var testDeclNode [256]u32
 	var testKind [256]TestKind
 	var testIsPure [256]bool
 	var testParamCnt [256]u8
@@ -520,9 +579,12 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, filter []by
 			testNameOff[nTests] = testNamePos
 			testNameLen[nTests] = len(nm)
 			testNamePos += copy(testNameBuf[testNamePos:], nm)
+			testDeclNode[nTests] = dn
 			testKind[nTests] = tk
 			testIsPure[nTests] = isPure
 			testParamCnt[nTests] = pc
+			testHasCacheKey[nTests] = false
+			testCachedHit[nTests] = false
 			if tk == TestKind.Unit {
 				nUnit++
 			} else if tk == TestKind.Prop {
@@ -540,6 +602,75 @@ func runUnitTests(io Stdio, env Env, fs FS, ex Exec, rootDir []byte, filter []by
 			_ = io.WriteStdout(strBytes("finc test: no matching Test*/Prop*/Bench* functions found\n"))
 		}
 		return nil
+	}
+
+	// J1: Content-addressed pure test cache (`finc test --cached`)
+	var cachePathBuf [256]byte
+	cachePathLen := usize(0)
+	if uopts.cacheFileLen > 0 {
+		cachePathLen = copy(cachePathBuf[:], uopts.cacheFile[:uopts.cacheFileLen])
+	} else {
+		cachePathLen = copy(cachePathBuf[:], strBytes(".finc_pure_test_cache"))
+	}
+	var cacheDataLen usize = 0
+	var nCached usize = 0
+	useCache := uopts.cached && !simOpts.enabled && !uopts.bench
+	if useCache {
+		sCtx.CheckProgram()
+		if store.P.DiagCount == 0 {
+			mir.ComputeProgramHashes(&store.P, &store.S, &store.T, mir.ConfigForArch(types.TargetX86_64), &testMirFn, &testHashTable)
+			if cn, cerr := fs.ReadFileInto(bytesToStr(cachePathBuf[:cachePathLen]), testCacheBuf[:]); cerr == nil {
+				cacheDataLen = cn
+			}
+			pRuns := u64(256)
+			if uopts.hasPropRuns && uopts.propRuns > 0 {
+				pRuns = uopts.propRuns
+			}
+			for ti := usize(0); ti < nTests; ti++ {
+				if !testIsPure[ti] || (testKind[ti] != TestKind.Unit && testKind[ti] != TestKind.Prop) {
+					continue
+				}
+				// Find SymID for testDeclNode[ti]
+				var tsym u32 = 0
+				for hi := u32(0); hi < testHashTable.Count; hi++ {
+					s := store.T.Syms[testHashTable.Syms[hi]]
+					if s.DeclNode == testDeclNode[ti] {
+						tsym = testHashTable.Syms[hi]
+						makeTestCacheKey(&testHashTable.TransHash[hi], testKind[ti], uopts.propSeed, pRuns, testCacheHex[ti][:])
+						testHasCacheKey[ti] = true
+						break
+					}
+				}
+				if tsym != 0 && testHasCacheKey[ti] && cacheKeyExists(testCacheBuf[:cacheDataLen], testCacheHex[ti][:]) {
+					testCachedHit[ti] = true
+					nCached++
+					tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
+					var cb [512]byte
+					if jsonMode {
+						cn2 := formatTo(cb[:], "{\"event\":\"cached\",\"pkg\":\"%s\",\"name\":\"%s\",\"pure\":true,\"sha256\":\"%s\"}\n",
+							rootDir, tname, testCacheHex[ti][:])
+						_ = io.WriteStdout(cb[:cn2])
+					} else if verbose {
+						cn2 := formatTo(cb[:], "--- CACHED: %s (sha256:%s)\n", tname, testCacheHex[ti][:12])
+						_ = io.WriteStdout(cb[:cn2])
+					}
+				}
+			}
+			if nCached == nTests {
+				store.Sem.TestMode = false
+				var sb [256]byte
+				if jsonMode {
+					sn := formatTo(sb[:], "{\"event\":\"summary\",\"pkg\":\"%s\",\"passed\":0,\"failed\":0,\"skipped\":0,\"cached\":%d}\n", rootDir, u64(nCached))
+					_ = io.WriteStdout(sb[:sn])
+				} else {
+					sn := formatTo(sb[:], "PASS (0 passed, 0 failed, %d cached)\n", u64(nCached))
+					_ = io.WriteStdout(sb[:sn])
+				}
+				return nil
+			}
+		} else {
+			useCache = false
+		}
 	}
 
 	// Synthesize in-memory test runner harness
@@ -635,7 +766,7 @@ func __finc_json_esc(dst []byte, s const []byte) usize {
 
 	// Emit Unit tests (`Test*`)
 	for ti := usize(0); ti < nTests; ti++ {
-		if testKind[ti] != TestKind.Unit {
+		if testKind[ti] != TestKind.Unit || testCachedHit[ti] {
 			continue
 		}
 		tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
@@ -771,7 +902,7 @@ func __finc_json_esc(dst []byte, s const []byte) usize {
 		phn := formatTo(pHdr[:], "\tconst propBaseSeed u64 = %d\n\tconst propRuns u64 = %d\n", uopts.propSeed, pRuns)
 		pos = pool.BufAppend(store.Sem.TestHarnessBuf[:], pos, pHdr[:phn])
 		for ti := usize(0); ti < nTests; ti++ {
-			if testKind[ti] != TestKind.Prop {
+			if testKind[ti] != TestKind.Prop || testCachedHit[ti] {
 				continue
 			}
 			tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
@@ -932,6 +1063,30 @@ func __finc_json_esc(dst []byte, s const []byte) usize {
 	if rerr != nil || code.Code != 0 {
 		return ErrExec
 	}
+	// Persist newly passed pure test content hashes to cache file
+	if useCache {
+		updated := false
+		for ti := usize(0); ti < nTests; ti++ {
+			if !testHasCacheKey[ti] || testCachedHit[ti] {
+				continue
+			}
+			if cacheKeyExists(testCacheBuf[:cacheDataLen], testCacheHex[ti][:]) {
+				continue
+			}
+			tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
+			need := 64 + 1 + len(tname) + 1
+			if cacheDataLen+need <= len(testCacheBuf) {
+				cacheDataLen = pool.BufAppend(testCacheBuf[:], cacheDataLen, testCacheHex[ti][:])
+				cacheDataLen = pool.BufAppendByte(testCacheBuf[:], cacheDataLen, ' ')
+				cacheDataLen = pool.BufAppend(testCacheBuf[:], cacheDataLen, tname)
+				cacheDataLen = pool.BufAppendByte(testCacheBuf[:], cacheDataLen, '\n')
+				updated = true
+			}
+		}
+		if updated {
+			_ = fs.WriteFile(bytesToStr(cachePathBuf[:cachePathLen]), testCacheBuf[:cacheDataLen])
+		}
+	}
 	return nil
 }
 
@@ -949,6 +1104,8 @@ type testCliOpts struct {
 	Bench     bool          `flag:"bench" usage:"run Bench*(b *testing.B) benchmarks"`
 	BenchMs   u64           `flag:"bench-ms" usage:"target calibration time per benchmark in ms"`
 	PureOnly  bool          `flag:"pure-only" usage:"run only pure tests (zero OS capabilities)"`
+	Cached    bool          `flag:"cached" usage:"skip pure tests whose content-addressed MIR hash already passed"`
+	CacheFile [256]byte     `flag:"cache-file" usage:"custom pure-test cache file path"`
 }
 
 func CmdTest(io Stdio, env Env, fs FS, ex Exec) error with Div {
@@ -1020,10 +1177,15 @@ func CmdTest(io Stdio, env Env, fs FS, ex Exec) error with Div {
 		bench:       opts.Bench,
 		benchMs:     opts.BenchMs,
 		pureOnly:    opts.PureOnly,
+		cached:      opts.Cached,
 		propSeed:    opts.Seed,
 		propRuns:    opts.Runs,
 		hasPropRuns: opts.Runs > 0,
 		sim:         simOpts,
+	}
+	cf := core.ByteArrayTrimNul(opts.CacheFile[:])
+	if len(cf) > 0 {
+		uopts.cacheFileLen = copy(uopts.cacheFile[:], cf)
 	}
 
 	var dirBuf [512]byte

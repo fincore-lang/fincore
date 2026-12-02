@@ -1,0 +1,151 @@
+package query
+
+import (
+	"finc/analysis"
+	"finc/mir"
+	"finc/pool"
+	"finc/sema"
+	"finc/syntax"
+	"finc/types"
+	"std/testing"
+)
+
+var qtP pool.State
+var qtS syntax.State
+var qtT types.State
+var qtSem sema.State
+var qtState State
+
+func qtCheckAndHash(env Env, src string) bool {
+	qtP.PoolInit()
+	qtS.LexerInit(&qtP)
+	qtS.AstInit()
+	qtT.TypesInit(&qtP, &qtS)
+	sCtx := sema.NewCtx(&qtP, &qtS, &qtT, &qtSem)
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	qtT.SetTargetArch(types.TargetX86_64)
+
+	sb := strBytes(src)
+	copy(qtP.SrcBuf[:len(sb)], sb)
+	qtP.SrcUsed = u32(len(sb))
+	fid := qtP.AddSourceFile(strBytes("query_unit.fc"), 0, u32(len(sb)))
+	qtS.LexFile(&qtP, fid)
+	_ = qtS.ParseFile(&qtP, fid)
+
+	qtT.PkgCount = 0
+	qtT.PkgFileCount = 0
+	qtT.PkgOrderCount = 0
+	qtT.MainFuncSym = 0
+	qtSem.UniSymCount = 0
+	qtSem.FileImportCount = 0
+	qtSem.TestMode = false
+	sCtx.InitUniverse()
+
+	pid := qtT.PkgCount
+	qtT.PkgCount++
+	qtT.Pkgs[pid] = types.Pkg{
+		ImportPathStr: qtP.InternStr("main"),
+		NameStr:       qtP.InternStr("main"),
+		FileStart:     qtT.PkgFileCount,
+		FileCount:     1,
+	}
+	qtT.PkgFiles[qtT.PkgFileCount] = fid
+	qtT.PkgFileCount++
+	qtT.PkgOrder[0] = pid
+	qtT.PkgOrderCount = 1
+	qtT.RootPkgID = pid
+
+	if qtP.DiagCount != 0 {
+		return false
+	}
+	sCtx.RegisterPkgDecls(pid)
+	sCtx.ResolvePkgSignatures(pid)
+	sCtx.CheckProgram()
+	if qtP.DiagCount != 0 {
+		return false
+	}
+	mir.ComputeProgramHashes(&qtP, &qtS, &qtT, mir.ConfigForArch(types.TargetX86_64), &qtState.MirFn, &qtState.HT)
+	return true
+}
+
+func TestQueryReverseReachAndSemanticDiffSnapshot(t *testing.T, env Env) {
+	srcA := "package main\n" +
+		"func leaf(x i32) i32 { return x + 1 }\n" +
+		"func mid(x i32) i32 { return leaf(x) * 2 }\n" +
+		"func TestMid() { _ = mid(5) }\n" +
+		"func TestOther() { _ = 42 }\n" +
+		"func main() { TestMid(); TestOther() }\n"
+
+	t.Assert(qtCheckAndHash(env, srcA), "check and hash srcA")
+
+	// Reverse reachability from `leaf`: mid at depth 1, TestMid at depth 2, TestOther unreachable!
+	var isSeed [mir.MaxHashFuncs]bool
+	var dist [mir.MaxHashFuncs]u16
+	for i := u32(0); i < qtState.HT.Count; i++ {
+		if matchSymQuery(&qtP, &qtT, qtState.HT.Syms[i], strBytes("leaf")) {
+			isSeed[i] = true
+		}
+	}
+	computeReverseReach(&qtState.HT, isSeed[:], dist[:])
+
+	var midDist u16 = 0xFFFF
+	var testMidDist u16 = 0xFFFF
+	var testOtherDist u16 = 0xFFFF
+	for i := u32(0); i < qtState.HT.Count; i++ {
+		sym := qtState.HT.Syms[i]
+		if matchSymQuery(&qtP, &qtT, sym, strBytes("mid")) {
+			midDist = dist[i]
+		}
+		if matchSymQuery(&qtP, &qtT, sym, strBytes("TestMid")) {
+			testMidDist = dist[i]
+		}
+		if matchSymQuery(&qtP, &qtT, sym, strBytes("TestOther")) {
+			testOtherDist = dist[i]
+		}
+	}
+	t.AssertEqUint(u64(midDist), 1, "mid is direct caller of leaf (depth=1)")
+	t.AssertEqUint(u64(testMidDist), 2, "TestMid is affected test of leaf (depth=2)")
+	t.AssertEqUint(u64(testOtherDist), 0xFFFF, "TestOther is NOT affected by leaf")
+
+	// Capture snapshot A and compare against B (leaf becomes `with Div`, TestOther reformatted)
+	captureSnapshot(&qtP, &qtT, &qtState.HT, &qtState.SnapA)
+
+	srcB := "package main\n" +
+		"func leaf(x i32) i32 with Div {\n" +
+		"  v := x\n" +
+		"  for {\n" +
+		"    v = v + 1\n" +
+		"    break\n" +
+		"  }\n" +
+		"  return v\n" +
+		"}\n" +
+		"func mid(x i32) i32 with Div { return leaf(x) * 2 }\n" +
+		"func TestMid() with Div { _ = mid(5) }\n" +
+		"// comment added to TestOther\n" +
+		"func TestOther() { _ = 42 }\n" +
+		"func main() with Div { TestMid(); TestOther() }\n"
+
+	t.Assert(qtCheckAndHash(env, srcB), "check and hash srcB")
+
+	// Verify leaf EffHash changed while TestOther TransHash stayed identical
+	var leafEffChanged bool = false
+	var testOtherUnchanged bool = false
+	var qbuf [256]byte
+	for bi := u32(0); bi < qtState.HT.Count; bi++ {
+		ql := analysis.GraphQualFnName(&qtP, &qtT, qbuf[:], qtState.HT.Syms[bi])
+		for ai := u32(0); ai < qtState.SnapA.Count; ai++ {
+			nmA := qtState.SnapA.NameBuf[qtState.SnapA.NameOff[ai] : qtState.SnapA.NameOff[ai]+qtState.SnapA.NameLen[ai]]
+			if pool.SliceEq(nmA, qbuf[:ql]) {
+				if pool.SliceEq(qbuf[:ql], strBytes("main.leaf")) {
+					leafEffChanged = !mir.HashEq(&qtState.SnapA.EffHash[ai], &qtState.HT.EffHash[bi])
+				}
+				if pool.SliceEq(qbuf[:ql], strBytes("main.TestOther")) {
+					testOtherUnchanged = mir.HashEq(&qtState.SnapA.TransHash[ai], &qtState.HT.TransHash[bi])
+				}
+			}
+		}
+	}
+	t.Assert(leafEffChanged, "leaf EffHash detects pure -> with Div change")
+	t.Assert(testOtherUnchanged, "TestOther remains semantically unchanged")
+}

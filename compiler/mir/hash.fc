@@ -1,0 +1,782 @@
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"std/crypto/sha256"
+	"std/encoding/hex"
+)
+
+// Content-Addressed Semantic MIR/AST Hashing (`package mir pure`, J1 & J2).
+//
+// Computes formatting-, comment-, and local-rename-invariant SHA-256 hashes for
+// every function in a checked program, plus transitive Merkle hashes over the
+// call graph:
+//   - SigHash:   canonical signature (params + returns + effect layer/set)
+//   - EffHash:   canonical effect layer + declared/inferred effect set
+//   - SelfHash:  normalized MIR (or canonical AST fallback) of the function body
+//   - TransHash: Merkle fixed-point combining SelfHash + all transitive callees
+//
+// Powers both `finc test --cached` (skipping unchanged pure tests) and
+// `finc query` / `finc diff --semantic` (AI-agent semantic code database).
+
+const (
+	MaxHashFuncs     = 1024
+	MaxHashEdges     = 8192
+	MaxHashTypeDepth = 24
+	MaxHashAstDepth  = 128
+	MaxHashRounds    = 16
+)
+
+type HashTable struct {
+	Count      u32
+	Syms       [MaxHashFuncs]u32
+	SigHash    [MaxHashFuncs][32]byte
+	EffHash    [MaxHashFuncs][32]byte
+	SelfHash   [MaxHashFuncs][32]byte
+	TransHash  [MaxHashFuncs][32]byte
+	UsedMir    [MaxHashFuncs]bool
+	EdgeStart  [MaxHashFuncs]u32
+	EdgeCount  [MaxHashFuncs]u16
+	EdgeTotal  u32
+	Edges      [MaxHashEdges]u32 // target index in 0..Count-1
+}
+
+func (ht *HashTable) Reset() {
+	ht.Count = 0
+	ht.EdgeTotal = 0
+}
+
+func (ht const *HashTable) FindSym(sym u32) (u32, bool) {
+	for i := u32(0); i < ht.Count; i++ {
+		if ht.Syms[i] == sym {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func HashEq(a const *[32]byte, b const *[32]byte) bool {
+	for i := usize(0); i < 32; i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func HashToHex(h const *[32]byte, dst []byte) usize {
+	var raw [32]byte
+	for i := usize(0); i < 32; i++ {
+		raw[i] = h[i]
+	}
+	n, err := hex.Encode(dst, raw[:])
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func hashU8(h *sha256.Hasher, v u8) {
+	var b [1]byte
+	b[0] = v
+	h.Write(b[:])
+}
+
+func hashU16(h *sha256.Hasher, v u16) {
+	var b [2]byte
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	h.Write(b[:])
+}
+
+func hashU32(h *sha256.Hasher, v u32) {
+	var b [4]byte
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+	h.Write(b[:])
+}
+
+func hashU64(h *sha256.Hasher, v u64) {
+	var b [8]byte
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+	b[4] = byte(v >> 32)
+	b[5] = byte(v >> 40)
+	b[6] = byte(v >> 48)
+	b[7] = byte(v >> 56)
+	h.Write(b[:])
+}
+
+func hashBytesLen(h *sha256.Hasher, b const []byte) {
+	hashU32(h, u32(len(b)))
+	if len(b) > 0 {
+		h.Write(b)
+	}
+}
+
+func hashStr(h *sha256.Hasher, s string) {
+	hashBytesLen(h, strView(s))
+}
+
+func hashSymQualName(h *sha256.Hasher, ps *pool.State, ts const *types.State, sym u32) {
+	if sym == 0 || sym >= ts.SymCount {
+		hashU8(h, 0)
+		return
+	}
+	s := ts.Syms[sym]
+	hashU8(h, 1)
+	hashU8(h, s.Kind)
+	if s.PkgID < ts.PkgCount {
+		if s.PkgID == ts.RootPkgID {
+			hashBytesLen(h, ps.StrSlice(ts.Pkgs[s.PkgID].NameStr))
+		} else {
+			hashBytesLen(h, ps.StrSlice(ts.Pkgs[s.PkgID].ImportPathStr))
+		}
+	} else {
+		hashU32(h, 0)
+	}
+	if s.Kind == types.SymMethod && s.Extra != 0 && s.Extra < ts.SymCount {
+		hashBytesLen(h, ps.StrSlice(ts.Syms[s.Extra].NameStr))
+	}
+	hashBytesLen(h, ps.StrSlice(s.NameStr))
+}
+
+// hashType hashes the canonical structural shape of `ty` (independent of raw TypeID numbering).
+func hashType(h *sha256.Hasher, ps *pool.State, ts const *types.State, ty u32, depth u32) decreases(MaxHashTypeDepth - depth) {
+	if depth >= MaxHashTypeDepth || ty == 0 || ty >= ts.TypeCount {
+		hashU8(h, 0)
+		return
+	}
+	t := ts.Types[ty]
+	hashU8(h, t.Kind)
+	hashU16(h, t.Flags)
+	if t.Kind == types.TKindBasic || t.Kind == types.TKindBuiltin {
+		hashU32(h, ty)
+		return
+	}
+	if t.Kind == types.TKindNamed {
+		hashSymQualName(h, ps, ts, t.A)
+		if t.B != 0 && t.B != ty {
+			hashType(h, ps, ts, t.B, depth+1)
+		}
+		return
+	}
+	if t.Kind == types.TKindPtr || t.Kind == types.TKindSlice {
+		hashType(h, ps, ts, t.A, depth+1)
+		return
+	}
+	if t.Kind == types.TKindArray {
+		hashU64(h, t.LenVal)
+		hashType(h, ps, ts, t.A, depth+1)
+		return
+	}
+	if t.Kind == types.TKindStruct {
+		hashU32(h, t.B)
+		for i := u32(0); i < t.B && t.A+i < ts.FieldCount; i++ {
+			fld := ts.Fields[t.A+i]
+			hashBytesLen(h, ps.StrSlice(fld.NameStr))
+			hashType(h, ps, ts, fld.TypeID, depth+1)
+		}
+		return
+	}
+	if t.Kind == types.TKindEnum {
+		hashU32(h, t.B)
+		hashType(h, ps, ts, t.C, depth+1)
+		for i := u32(0); i < t.B && t.A+i < ts.VariantCount; i++ {
+			v := ts.Variants[t.A+i]
+			hashBytesLen(h, ps.StrSlice(v.NameStr))
+			hashU64(h, v.TagVal)
+			hashU32(h, v.PayCount)
+			for j := u32(0); j < v.PayCount && v.PayStart+j < ts.TypeListUsed; j++ {
+				hashType(h, ps, ts, ts.TypeList[v.PayStart+j], depth+1)
+			}
+		}
+		return
+	}
+	if t.Kind == types.TKindTuple {
+		hashU32(h, t.B)
+		for i := u32(0); i < t.B && t.A+i < ts.TypeListUsed; i++ {
+			hashType(h, ps, ts, ts.TypeList[t.A+i], depth+1)
+		}
+		return
+	}
+	if t.Kind == types.TKindSig {
+		hashU8(h, t.Op)
+		hashU32(h, t.B)
+		for i := u32(0); i < t.B && t.A+i < ts.TypeListUsed; i++ {
+			hashType(h, ps, ts, ts.TypeList[t.A+i], depth+1)
+		}
+		hashU32(h, t.D)
+		for i := u32(0); i < t.D && t.C+i < ts.TypeListUsed; i++ {
+			hashType(h, ps, ts, ts.TypeList[t.C+i], depth+1)
+		}
+		return
+	}
+	if t.Kind == types.TKindEffect {
+		hashSymQualName(h, ps, ts, t.A)
+		hashU32(h, t.D)
+		for i := u32(0); i < t.D && t.C+i < ts.TypeListUsed; i++ {
+			hashType(h, ps, ts, ts.TypeList[t.C+i], depth+1)
+		}
+		return
+	}
+	hashU32(h, t.A)
+	hashU32(h, t.B)
+}
+
+// hashFuncEffects hashes a function's effect layer and declared effect list (`with ...`).
+func hashFuncEffects(h *sha256.Hasher, ps *pool.State, ts const *types.State, sym u32) {
+	hashStr(h, "EFF:")
+	if sym == 0 || sym >= ts.SymCount {
+		return
+	}
+	s := ts.Syms[sym]
+	sigTy := s.TypeID
+	if sigTy != 0 && sigTy < ts.TypeCount && ts.Types[sigTy].Kind == types.TKindSig {
+		hashU8(h, ts.Types[sigTy].Op)
+		es := ts.SigTypeEffStart[sigTy]
+		ec := ts.SigTypeEffCount[sigTy]
+		hashU32(h, ec)
+		for i := u32(0); i < ec && es+i < ts.TypeListUsed; i++ {
+			hashType(h, ps, ts, ts.TypeList[es+i], 0)
+		}
+	} else {
+		hashU8(h, 0)
+		hashU32(h, 0)
+	}
+}
+
+// hashFuncSig hashes a function's receiver, parameters, returns, and effects.
+func hashFuncSig(h *sha256.Hasher, ps *pool.State, ts const *types.State, sym u32) {
+	hashStr(h, "SIG:")
+	if sym == 0 || sym >= ts.SymCount {
+		return
+	}
+	s := ts.Syms[sym]
+	if s.Kind == types.SymMethod && s.Extra != 0 && s.Extra < ts.SymCount {
+		hashU8(h, 1)
+		hashU8(h, s.Flags&8)
+		hashSymQualName(h, ps, ts, s.Extra)
+	} else {
+		hashU8(h, 0)
+	}
+	hashType(h, ps, ts, s.TypeID, 0)
+	hashFuncEffects(h, ps, ts, sym)
+}
+
+// Canonical local symbol table for AST fallback hashing (renaming locals preserves hash).
+type astLocalCanon struct {
+	syms  [512]u32
+	count u32
+}
+
+func (c *astLocalCanon) mapLocal(sym u32) u32 {
+	for i := u32(0); i < c.count; i++ {
+		if c.syms[i] == sym {
+			return i + 1
+		}
+	}
+	if c.count < 512 {
+		c.syms[c.count] = sym
+		c.count++
+		return c.count
+	}
+	return 0
+}
+
+type calleeCollector struct {
+	syms  [256]u32
+	count u32
+}
+
+func (cc *calleeCollector) add(sym u32) {
+	if sym == 0 {
+		return
+	}
+	for i := u32(0); i < cc.count; i++ {
+		if cc.syms[i] == sym {
+			return
+		}
+	}
+	if cc.count < 256 {
+		cc.syms[cc.count] = sym
+		cc.count++
+	}
+}
+
+// hashAstNode hashes an AST subtree canonically (ignoring source offsets, comments, whitespace,
+// and local variable names) while collecting direct SymFunc call targets.
+func hashAstNode(
+	h *sha256.Hasher,
+	ps *pool.State,
+	st const *syntax.State,
+	ts const *types.State,
+	nid u32,
+	lc *astLocalCanon,
+	cc *calleeCollector,
+	depth u32,
+) decreases(MaxHashAstDepth - depth) {
+	if nid == 0 || nid >= st.NodeCount || depth >= MaxHashAstDepth {
+		hashU8(h, 0)
+		return
+	}
+	n := st.Nodes[nid]
+	hashU8(h, n.Kind)
+	hashU8(h, n.Op)
+	hashU16(h, n.Flags)
+
+	if n.Kind == syntax.NKIntLit {
+		hashU64(h, st.U64Pool[n.B])
+		return
+	}
+	if n.Kind == syntax.NKFloatLit {
+		hashU64(h, st.U64Pool[n.B])
+		return
+	}
+	if n.Kind == syntax.NKStrLit {
+		hashBytesLen(h, ps.StrSlice(n.A))
+		return
+	}
+	if n.Kind == syntax.NKBoolLit {
+		hashU32(h, n.A)
+		return
+	}
+	if n.Kind == syntax.NKNilLit {
+		return
+	}
+	if n.Kind == syntax.NKIdent {
+		sym := ts.NodeSym[nid]
+		if sym != 0 && sym < ts.SymCount {
+			sk := ts.Syms[sym].Kind
+			if sk == types.SymLocal || sk == types.SymParam {
+				hashU8(h, 1)
+				hashU32(h, lc.mapLocal(sym))
+				hashType(h, ps, ts, ts.Syms[sym].TypeID, 0)
+				return
+			}
+			if sk == types.SymFunc {
+				cc.add(sym)
+			}
+			hashU8(h, 2)
+			hashSymQualName(h, ps, ts, sym)
+			return
+		}
+		hashU8(h, 3)
+		hashBytesLen(h, ps.StrSlice(n.A))
+		return
+	}
+	if n.Kind == syntax.NKBlock {
+		hashU32(h, n.B)
+		for i := u32(0); i < n.B; i++ {
+			hashAstNode(h, ps, st, ts, st.ListPool[n.A+i], lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKCall {
+		if cid := ts.NodeCall[nid]; cid != 0 && cid < ts.CallCount {
+			csym := ts.Calls[cid].CalleeSym
+			if csym != 0 && csym < ts.SymCount && (ts.Syms[csym].Kind == types.SymFunc || ts.Syms[csym].Kind == types.SymMethod) {
+				cc.add(csym)
+				hashU8(h, 0xCC)
+				hashSymQualName(h, ps, ts, csym)
+			}
+		} else if csym := ts.NodeSym[nid]; csym != 0 && csym < ts.SymCount && (ts.Syms[csym].Kind == types.SymFunc || ts.Syms[csym].Kind == types.SymMethod) {
+			cc.add(csym)
+			hashU8(h, 0xCC)
+			hashSymQualName(h, ps, ts, csym)
+		}
+		hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+		hashU32(h, n.C)
+		for i := u32(0); i < n.C; i++ {
+			hashAstNode(h, ps, st, ts, st.ListPool[n.B+i], lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKSelector {
+		hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+		if sym := ts.NodeSym[nid]; sym != 0 && sym < ts.SymCount {
+			if ts.Syms[sym].Kind == types.SymFunc {
+				cc.add(sym)
+			}
+			hashSymQualName(h, ps, ts, sym)
+		} else {
+			hashBytesLen(h, ps.StrSlice(n.B))
+		}
+		return
+	}
+	if n.Kind == syntax.NKShortDecl || n.Kind == syntax.NKAssign {
+		hashU32(h, n.B)
+		for i := u32(0); i < n.B; i++ {
+			hashAstNode(h, ps, st, ts, st.ListPool[n.A+i], lc, cc, depth+1)
+		}
+		hashU32(h, n.D)
+		for i := u32(0); i < n.D; i++ {
+			hashAstNode(h, ps, st, ts, st.ListPool[n.C+i], lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKVarDecl {
+		if sym := ts.NodeSym[nid]; sym != 0 && sym < ts.SymCount {
+			hashU32(h, lc.mapLocal(sym))
+			hashType(h, ps, ts, ts.Syms[sym].TypeID, 0)
+		}
+		hashAstNode(h, ps, st, ts, n.C, lc, cc, depth+1)
+		return
+	}
+	if n.Kind == syntax.NKReturn {
+		hashU32(h, n.B)
+		for i := u32(0); i < n.B; i++ {
+			hashAstNode(h, ps, st, ts, st.ListPool[n.A+i], lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKIf || n.Kind == syntax.NKFor || n.Kind == syntax.NKForRange {
+		hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+		hashAstNode(h, ps, st, ts, n.B, lc, cc, depth+1)
+		hashAstNode(h, ps, st, ts, n.C, lc, cc, depth+1)
+		hashAstNode(h, ps, st, ts, n.D, lc, cc, depth+1)
+		return
+	}
+	if n.Kind == syntax.NKMatchStmt || n.Kind == syntax.NKMatchExpr {
+		hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+		hashU32(h, n.C)
+		for i := u32(0); i < n.C; i++ {
+			arm := st.Nodes[st.ListPool[n.B+i]]
+			hashAstNode(h, ps, st, ts, arm.A, lc, cc, depth+1)
+			hashAstNode(h, ps, st, ts, arm.B, lc, cc, depth+1)
+			hashAstNode(h, ps, st, ts, arm.C, lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKHandleStmt || n.Kind == syntax.NKHandleExpr {
+		hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+		hashU32(h, n.C)
+		for i := u32(0); i < n.C; i++ {
+			arm := st.Nodes[st.ListPool[n.B+i]]
+			hashBytesLen(h, ps.StrSlice(arm.A))
+			hashAstNode(h, ps, st, ts, arm.D, lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKStructLit || n.Kind == syntax.NKArrayLit {
+		hashType(h, ps, ts, ts.NodeType[nid], 0)
+		hashU32(h, n.C)
+		for i := u32(0); i < n.C; i++ {
+			hashAstNode(h, ps, st, ts, st.ListPool[n.B+i], lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKIndex {
+		hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+		if n.C > 0 {
+			hashAstNode(h, ps, st, ts, st.ListPool[n.B], lc, cc, depth+1)
+		}
+		return
+	}
+	if n.Kind == syntax.NKSlice {
+		hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+		hashAstNode(h, ps, st, ts, n.B, lc, cc, depth+1)
+		hashAstNode(h, ps, st, ts, n.C, lc, cc, depth+1)
+		return
+	}
+	// Generic unary/binary/expr-stmt/defer/try/etc.
+	hashAstNode(h, ps, st, ts, n.A, lc, cc, depth+1)
+	hashAstNode(h, ps, st, ts, n.B, lc, cc, depth+1)
+	hashAstNode(h, ps, st, ts, n.C, lc, cc, depth+1)
+	hashAstNode(h, ps, st, ts, n.D, lc, cc, depth+1)
+}
+
+// hashMirFunc hashes an optimized MIR function canonically (alpha-equivalent local IDs,
+// skipping Nop and dead locals, hashing string content and qualified symbol names).
+func hashMirFunc(
+	h *sha256.Hasher,
+	ps *pool.State,
+	ts const *types.State,
+	f const *Func,
+	cc *calleeCollector,
+) {
+	hashStr(h, "MIR-v1:")
+	hashU16(h, f.NumParams)
+	hashU16(h, f.NumRets)
+	hashType(h, ps, ts, f.RetType, 0)
+
+	// Canonical renumbering of active locals: params first, then first-seen order in non-Nop insts
+	var lmap [MaxLocals]u16
+	var nextID u16 = 1
+	for pi := u16(1); pi <= f.NumParams && pi < f.NumLocals; pi++ {
+		lmap[pi] = nextID
+		nextID++
+	}
+	// Map helper closure-free inline lambda logic via loop
+	for idx := u32(0); idx < f.NumInsts; idx++ {
+		ins := f.Insts[idx]
+		if ins.Op == Opcode.Nop {
+			continue
+		}
+		if ins.Dst != 0 && ins.Dst < f.NumLocals && lmap[ins.Dst] == 0 {
+			lmap[ins.Dst] = nextID
+			nextID++
+		}
+		if ins.Op == Opcode.Call {
+			for ai := u16(0); ai < ins.B && usize(ins.A)+usize(ai) < usize(f.NumArgs); ai++ {
+				lid := f.Args[usize(ins.A)+usize(ai)]
+				if lid != 0 && lid < f.NumLocals && lmap[lid] == 0 {
+					lmap[lid] = nextID
+					nextID++
+				}
+			}
+		} else if ins.Op == Opcode.Return && ins.B > 1 {
+			for ri := u16(0); ri < ins.B && usize(ins.A)+usize(ri) < usize(f.NumArgs); ri++ {
+				lid := f.Args[usize(ins.A)+usize(ri)]
+				if lid != 0 && lid < f.NumLocals && lmap[lid] == 0 {
+					lmap[lid] = nextID
+					nextID++
+				}
+			}
+		} else {
+			usesA := ins.Op != Opcode.ConstInt && ins.Op != Opcode.ConstFloat && ins.Op != Opcode.ConstStr &&
+				ins.Op != Opcode.AddrGlobal && ins.Op != Opcode.ZeroInit && ins.Op != Opcode.MultiRetGet &&
+				ins.Op != Opcode.Else && ins.Op != Opcode.EndIf && ins.Op != Opcode.Loop &&
+				ins.Op != Opcode.LoopCont && ins.Op != Opcode.EndLoop && ins.Op != Opcode.Break &&
+				ins.Op != Opcode.Continue && ins.Op != Opcode.HandleBegin && ins.Op != Opcode.HandleEnd
+			if usesA && ins.A != 0 && ins.A < f.NumLocals && lmap[ins.A] == 0 {
+				lmap[ins.A] = nextID
+				nextID++
+			}
+			usesB := ins.Op == Opcode.Binary || ins.Op == Opcode.Store || ins.Op == Opcode.IndexAddr || ins.Op == Opcode.SliceMake
+			if usesB && ins.B != 0 && ins.B < f.NumLocals && lmap[ins.B] == 0 {
+				lmap[ins.B] = nextID
+				nextID++
+			}
+		}
+	}
+
+	// Hash canonical local table (types, sizes, alignments, flags — NO variable names!)
+	hashU16(h, nextID-1)
+	for cid := u16(1); cid < nextID; cid++ {
+		for id := u16(1); id < f.NumLocals; id++ {
+			if lmap[id] == cid {
+				loc := f.Locals[id]
+				hashU8(h, loc.Flags&(LocParam|LocRet|LocAddrTaken))
+				hashU32(h, loc.Size)
+				hashU16(h, loc.Align)
+				hashType(h, ps, ts, loc.TypeID, 0)
+				break
+			}
+		}
+	}
+
+	// Hash normalized instruction stream
+	for idx := u32(0); idx < f.NumInsts; idx++ {
+		ins := f.Insts[idx]
+		if ins.Op == Opcode.Nop {
+			continue
+		}
+		hashU8(h, u8(ins.Op))
+		hashU8(h, ins.SubOp)
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			hashU16(h, lmap[ins.Dst])
+		} else {
+			hashU16(h, 0)
+		}
+		hashType(h, ps, ts, ins.TypeID, 0)
+
+		if ins.Op == Opcode.ConstInt || ins.Op == Opcode.ConstFloat || ins.Op == Opcode.ZeroInit || ins.Op == Opcode.MultiRetGet {
+			hashU64(h, ins.Imm)
+		} else if ins.Op == Opcode.ConstStr {
+			hashBytesLen(h, ps.StrSlice(ins.Aux))
+		} else if ins.Op == Opcode.AddrGlobal {
+			hashSymQualName(h, ps, ts, ins.Aux)
+			hashU64(h, ins.Imm)
+		} else if ins.Op == Opcode.Call {
+			if ins.SubOp == CallDirect {
+				cc.add(ins.Aux)
+				hashSymQualName(h, ps, ts, ins.Aux)
+			} else if ins.SubOp == CallBuiltin {
+				hashU32(h, ins.Aux)
+			} else {
+				hashU16(h, lmap[ins.Aux])
+			}
+			hashU16(h, ins.B)
+			for ai := u16(0); ai < ins.B && usize(ins.A)+usize(ai) < usize(f.NumArgs); ai++ {
+				lid := f.Args[usize(ins.A)+usize(ai)]
+				if lid < f.NumLocals {
+					hashU16(h, lmap[lid])
+				} else {
+					hashU16(h, 0)
+				}
+			}
+		} else if ins.Op == Opcode.Return {
+			hashU16(h, ins.B)
+			if ins.B == 1 && ins.A < f.NumLocals {
+				hashU16(h, lmap[ins.A])
+			} else if ins.B > 1 {
+				for ri := u16(0); ri < ins.B && usize(ins.A)+usize(ri) < usize(f.NumArgs); ri++ {
+					lid := f.Args[usize(ins.A)+usize(ri)]
+					if lid < f.NumLocals {
+						hashU16(h, lmap[lid])
+					} else {
+						hashU16(h, 0)
+					}
+				}
+			}
+		} else {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				hashU16(h, lmap[ins.A])
+			} else {
+				hashU16(h, 0)
+			}
+			if ins.B != 0 && ins.B < f.NumLocals {
+				hashU16(h, lmap[ins.B])
+			} else {
+				hashU16(h, 0)
+			}
+			hashU64(h, ins.Imm)
+			if ins.Op == Opcode.IndexAddr || ins.Op == Opcode.Break || ins.Op == Opcode.Continue {
+				hashU32(h, ins.Aux)
+			}
+		}
+	}
+}
+
+// ComputeProgramHashes computes canonical SigHash, EffHash, SelfHash, and transitive
+// Merkle TransHash for every defined function across `ts.PkgOrder`.
+func ComputeProgramHashes(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	cfg TargetConfig,
+	scratchFn *Func,
+	ht *HashTable,
+) {
+	ht.Reset()
+	// 1. Register all defined functions/methods across loaded packages
+	for po := u32(0); po < ts.PkgOrderCount; po++ {
+		pid := ts.PkgOrder[po]
+		p := ts.Pkgs[pid]
+		for si := u32(0); si < p.SymCount; si++ {
+			sym := ts.PkgSyms[p.SymStart+si]
+			if sym == 0 || sym >= ts.SymCount {
+				continue
+			}
+			s := ts.Syms[sym]
+			if s.Kind != types.SymFunc && s.Kind != types.SymMethod {
+				continue
+			}
+			if s.DeclNode == 0 {
+				continue
+			}
+			dn := st.Nodes[s.DeclNode]
+			if dn.Kind != syntax.NKFuncDecl || dn.D == 0 {
+				continue
+			}
+			if ht.Count >= MaxHashFuncs {
+				break
+			}
+			ht.Syms[ht.Count] = sym
+			ht.Count++
+		}
+	}
+
+	// 2. Compute SigHash, EffHash, SelfHash, and direct call edges for each function
+	var emptyU32 [0]u32
+	for i := u32(0); i < ht.Count; i++ {
+		sym := ht.Syms[i]
+		s := ts.Syms[sym]
+		dn := st.Nodes[s.DeclNode]
+
+		// EffHash
+		he := sha256.New()
+		hashFuncEffects(&he, ps, ts, sym)
+		ht.EffHash[i] = he.Sum()
+
+		// SigHash
+		hs := sha256.New()
+		hashFuncSig(&hs, ps, ts, sym)
+		ht.SigHash[i] = hs.Sum()
+
+		// SelfHash (MIR-first, canonical AST fallback for generic templates / closures / handles)
+		hb := sha256.New()
+		hb.Write(ht.SigHash[i][:])
+		var cc calleeCollector
+		isGenericTemplate := (s.Kind == types.SymFunc && s.Extra2 > 0) ||
+			(s.Kind == types.SymMethod && s.Extra != 0 && s.Extra < ts.SymCount && ts.Syms[s.Extra].Extra2 > 0)
+		usedMir := false
+		if !isGenericTemplate && LowerFuncRaw(ps, st, ts, sym, emptyU32[:], emptyU32[:], cfg, scratchFn) {
+			OptimizeFunc(ts, scratchFn, cfg)
+			hashMirFunc(&hb, ps, ts, scratchFn, &cc)
+			usedMir = true
+		} else {
+			hashStr(&hb, "AST-v1:")
+			var lc astLocalCanon
+			// Pre-seed params in declaration order for canonical alpha-equivalence
+			if dn.C != 0 {
+				sigN := st.Nodes[dn.C]
+				for pi := u32(0); pi < sigN.D; pi++ {
+					pn := st.ListPool[sigN.C+pi]
+					if psym := ts.NodeSym[pn]; psym != 0 {
+						_ = lc.mapLocal(psym)
+					}
+				}
+			}
+			hashAstNode(&hb, ps, st, ts, dn.D, &lc, &cc, 0)
+		}
+		ht.UsedMir[i] = usedMir
+		ht.SelfHash[i] = hb.Sum()
+		ht.TransHash[i] = ht.SelfHash[i]
+
+		// Record unique callee edges (indices into ht)
+		ht.EdgeStart[i] = ht.EdgeTotal
+		var ec u16 = 0
+		for ci := u32(0); ci < cc.count; ci++ {
+			if tidx, ok := ht.FindSym(cc.syms[ci]); ok {
+				if ht.EdgeTotal < MaxHashEdges {
+					ht.Edges[ht.EdgeTotal] = tidx
+					ht.EdgeTotal++
+					ec++
+				}
+			}
+		}
+		ht.EdgeCount[i] = ec
+	}
+
+	// 3. Transitive Merkle fixed-point propagation (converges in <= call depth rounds;
+	// handles cycles deterministically in bounded rounds).
+	var nextHashes [MaxHashFuncs][32]byte
+	for round := u32(0); round < MaxHashRounds; round++ {
+		changed := false
+		for i := u32(0); i < ht.Count; i++ {
+			ec := u32(ht.EdgeCount[i])
+			if ec == 0 {
+				nextHashes[i] = ht.SelfHash[i]
+				continue
+			}
+			hm := sha256.New()
+			hashStr(&hm, "MERKLE-v1:")
+			hm.Write(ht.SelfHash[i][:])
+			hashU32(&hm, ec)
+			es := ht.EdgeStart[i]
+			for ei := u32(0); ei < ec; ei++ {
+				target := ht.Edges[es+ei]
+				hm.Write(ht.TransHash[target][:])
+			}
+			nh := hm.Sum()
+			nextHashes[i] = nh
+			if !HashEq(&nh, &ht.TransHash[i]) {
+				changed = true
+			}
+		}
+		for i := u32(0); i < ht.Count; i++ {
+			ht.TransHash[i] = nextHashes[i]
+		}
+		if !changed {
+			break
+		}
+	}
+}

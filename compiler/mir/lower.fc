@@ -56,8 +56,30 @@ scoped type Lowerer struct {
 	retTypes [16]u32
 	nRets    u16
 
+	// Structured loop nesting depth (for Break Aux computation)
+	loopDepth u32
+
 	// Handler ID counter
 	handlerSeq u32
+
+	// Active Tier-1 tail-resumptive algebraic effect handlers (EvLocalSym -> handle AST node)
+	evSyms    [32]u32
+	evHandles [32]u32
+	nEvMap    u32
+
+	// Active Tier-1 handler arm resume targets (`resume(val)` -> copy + break)
+	resumeResLoc    [16]u16
+	resumeResTy     [16]u32
+	resumeLoopDepth [16]u32
+	nResume         u32
+
+	// Active inlined effectful callee frames (`return val` -> copy + break)
+	inlineRetLoc    [8]u16
+	inlineRetTy     [8]u32
+	inlineLoopDepth [8]u32
+	inlineDeferBase [8]u32
+	inliningSyms    [8]u32
+	nInline         u32
 }
 
 func (l *Lowerer) subst(ty u32) u32 {
@@ -283,11 +305,11 @@ func tokToBinOp(tok u8) BinOp {
 }
 
 // emitDefersLIFO splices all active deferred calls in reverse registration order.
-func (l *Lowerer) emitDefersLIFO() {
-	if l.nDefers == 0 {
+func (l *Lowerer) emitDefersLIFOFrom(base u32) {
+	if l.nDefers <= base {
 		return
 	}
-	for di := l.nDefers; di > 0; di-- {
+	for di := l.nDefers; di > base; di-- {
 		de := l.defers[di-1]
 		l.fn.Emit(Inst{Op: Opcode.If, A: de.ActiveLoc})
 		var args [17]u16
@@ -310,6 +332,310 @@ func (l *Lowerer) emitDefersLIFO() {
 		})
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
 	}
+}
+
+func (l *Lowerer) emitDefersLIFO() {
+	l.emitDefersLIFOFrom(0)
+}
+
+func (l *Lowerer) lookupEvHandle(evSym u32) (u32, bool) {
+	for i := l.nEvMap; i > 0; i-- {
+		if l.evSyms[i-1] == evSym {
+			return l.evHandles[i-1], true
+		}
+	}
+	return 0, false
+}
+
+func (l *Lowerer) isInliningSym(sym u32) bool {
+	for i := u32(0); i < l.nInline; i++ {
+		if l.inliningSyms[i] == sym {
+			return true
+		}
+	}
+	return false
+}
+
+// lowerHandle lowers Tier-1 tail-resumptive `handle` statements/expressions directly
+// into zero-cost pure structured MIR (working across x86_64, Wasm32, Thumb-16, AVR,
+// GPU, and EvalVM with zero runtime thunks or stack switches).
+// Tier-2/3 abortive/deep handlers safely fall back to x86_64 `codegen_effect.fc`.
+func (l *Lowerer) lowerHandle(hn u32, isExpr bool) u16 decreases(MaxLowerDepth - l.depth) {
+	hid := l.ts.NodeHandle[hn]
+	if hid == 0 || hid > l.ts.HandleCount {
+		l.fn.HasHandle = true
+		l.fail(hn)
+		return 0
+	}
+	hi := l.ts.Handles[hid]
+	if !hi.IsTailResump {
+		l.fn.HasHandle = true
+		l.fail(hn)
+		return 0
+	}
+	if l.nEvMap >= 32 {
+		l.fn.HasHandle = true
+		l.fail(hn)
+		return 0
+	}
+	n := l.st.Nodes[hn]
+	savedEv := l.nEvMap
+	l.evSyms[l.nEvMap] = hi.EvLocalSym
+	l.evHandles[l.nEvMap] = hn
+	l.nEvMap++
+
+	var resLoc u16 = 0
+	if isExpr {
+		resTy := l.subst(hi.ResType)
+		if resTy == 0 {
+			resTy = l.typeOf(hn)
+		}
+		if resTy != 0 {
+			resLoc = l.allocTemp(resTy)
+			rsz, _ := l.ts.LayoutOf(resTy)
+			l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: resLoc, TypeID: resTy, Imm: rsz})
+		}
+		if (n.Flags & 1) != 0 && l.st.Nodes[n.A].Kind == syntax.NKBlock {
+			l.lowerBlockExpr(n.A, resLoc)
+		} else {
+			v := l.lowerExprForType(n.A, resTy)
+			if resLoc != 0 && v != 0 {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: resLoc, A: v, TypeID: resTy})
+			}
+		}
+	} else {
+		if (n.Flags & 1) != 0 && l.st.Nodes[n.A].Kind == syntax.NKBlock {
+			l.lowerStmt(n.A)
+		} else {
+			_ = l.lowerExpr(n.A)
+		}
+	}
+	l.lowerNodeDrops(hn)
+	l.nEvMap = savedEv
+	return resLoc
+}
+
+// lowerEffectOpInline expands a Tier-1 tail-resumptive effect operation (`CKEffectOp`)
+// directly inline using the enclosing handler arm's AST body.
+func (l *Lowerer) lowerEffectOpInline(en u32, ci types.CallInfo, ety u32) u16 decreases(MaxLowerDepth - l.depth) {
+	hn, ok := l.lookupEvHandle(ci.CalleeSym)
+	if !ok || l.nResume >= 16 {
+		l.fn.HasHandle = true
+		l.fail(en)
+		return 0
+	}
+	hnode := l.st.Nodes[hn]
+	var armNode u32 = 0
+	for ai := u32(0); ai < hnode.C; ai++ {
+		an := l.st.ListPool[hnode.B+ai]
+		if l.ts.HandleArmOpIdx[an] == ci.VarIdx {
+			armNode = an
+			break
+		}
+	}
+	if armNode == 0 {
+		l.fn.HasHandle = true
+		l.fail(en)
+		return 0
+	}
+	n := l.st.Nodes[en]
+	sigTy := l.subst(ci.SigType)
+	sig := l.ts.Types[sigTy]
+	var argLocs [16]u16
+	for i := u32(0); i < n.C && i < 16; i++ {
+		var pty u32 = 0
+		if sigTy != 0 && sig.Kind == types.TKindSig && i < sig.B {
+			pty = l.subst(l.ts.TypeList[sig.A+i])
+		}
+		argLocs[i] = l.lowerExprForType(l.st.ListPool[n.B+i], pty)
+	}
+
+	arm := l.st.Nodes[armNode]
+	oldScope := l.curScope
+	l.scopeSeq++
+	l.curScope = l.scopeSeq
+
+	// Snapshot shadowed arm parameter bindings so repeated calls to the same op stay clean
+	var savedParamSyms [16]u32
+	var savedParamOld [16]u16
+	var savedParamHad [16]bool
+	var nSaved u32 = 0
+	for j := u32(0); j < arm.C && j < 16; j++ {
+		bn := l.st.ListPool[arm.B+j]
+		if l.st.Nodes[bn].Kind == syntax.NKIdent && l.ts.NodeSym[bn] != 0 {
+			psym := l.ts.NodeSym[bn]
+			pty := l.subst(l.ts.Syms[psym].TypeID)
+			if pty == 0 && sigTy != 0 && sig.Kind == types.TKindSig && j < sig.B {
+				pty = l.subst(l.ts.TypeList[sig.A+j])
+			}
+			oldLoc, had := l.lookupLocal(psym)
+			savedParamSyms[nSaved] = psym
+			savedParamOld[nSaved] = oldLoc
+			savedParamHad[nSaved] = had
+			nSaved++
+			ploc := l.fn.AllocLocal(l.ts, psym, pty, l.curScope, 0)
+			l.bindLocal(psym, ploc)
+			if j < n.C && argLocs[j] != 0 {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ploc, A: argLocs[j], TypeID: pty})
+			}
+		}
+	}
+
+	var opResLoc u16 = 0
+	if ety != 0 {
+		opResLoc = l.allocTemp(ety)
+		rsz, _ := l.ts.LayoutOf(ety)
+		l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: opResLoc, TypeID: ety, Imm: rsz})
+	}
+
+	l.fn.Emit(Inst{Op: Opcode.Loop})
+	l.loopDepth++
+	rIdx := l.nResume
+	l.resumeResLoc[rIdx] = opResLoc
+	l.resumeResTy[rIdx] = ety
+	l.resumeLoopDepth[rIdx] = l.loopDepth
+	l.nResume++
+
+	if l.st.Nodes[arm.D].Kind == syntax.NKBlock {
+		l.lowerStmt(arm.D)
+	} else {
+		_ = l.lowerExpr(arm.D)
+	}
+	l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+	l.fn.Emit(Inst{Op: Opcode.EndLoop})
+	l.loopDepth--
+	l.nResume = rIdx
+
+	// Restore shadowed arm param bindings
+	for k := u32(0); k < nSaved; k++ {
+		if savedParamHad[k] {
+			l.bindLocal(savedParamSyms[k], savedParamOld[k])
+		}
+	}
+	l.curScope = oldScope
+	return opResLoc
+}
+
+// lowerInlinedEffectfulCall specializes and inlines an effectful callee (`CallEvCount > 0`)
+// when all its evidence arguments resolve to active Tier-1 tail-resumptive handlers.
+func (l *Lowerer) lowerInlinedEffectfulCall(en u32, cid u32, ci types.CallInfo, ety u32, args []u16) (u16, bool) decreases(MaxLowerDepth - l.depth) {
+	evCnt := l.ts.CallEvCount[cid]
+	evStart := l.ts.CallEvStart[cid]
+	if evCnt == 0 || l.nInline >= 8 || l.isInliningSym(ci.CalleeSym) {
+		return 0, false
+	}
+	csym := ci.CalleeSym
+	if csym == 0 || csym >= l.ts.SymCount {
+		return 0, false
+	}
+	declN := l.ts.Syms[csym].DeclNode
+	if declN == 0 || l.st.Nodes[declN].Kind != syntax.NKFuncDecl || (l.st.Nodes[declN].Flags&1) != 0 || l.st.Nodes[declN].D == 0 {
+		return 0, false
+	}
+	if l.ts.FnEvCount[declN] != evCnt {
+		return 0, false
+	}
+	var resolvedH [16]u32
+	for k := u32(0); k < evCnt && k < 16; k++ {
+		callerEv := l.ts.CallEvSyms[evStart+k]
+		hn, ok := l.lookupEvHandle(callerEv)
+		if !ok {
+			return 0, false
+		}
+		resolvedH[k] = hn
+	}
+	csigTy := l.ts.Syms[csym].TypeID
+	if csigTy != 0 && l.ts.Types[csigTy].Kind == types.TKindSig && l.ts.Types[csigTy].D > 1 {
+		return 0, false
+	}
+	if l.nEvMap+evCnt > 32 {
+		return 0, false
+	}
+
+	// Snapshot local symbol map so nested/repeated inlines never clobber caller locals
+	savedSymCnt := l.nSymMap
+	var savedSymLocs [MaxSymMap]u16
+	for si := u32(0); si < savedSymCnt; si++ {
+		savedSymLocs[si] = l.symLocs[si]
+	}
+	savedEv := l.nEvMap
+	savedScope := l.curScope
+	savedDefer := l.nDefers
+	l.scopeSeq++
+	l.curScope = l.scopeSeq
+
+	// Bind callee formal evidence syms -> active handler nodes
+	fnEvStart := l.ts.FnEvStart[declN]
+	for k := u32(0); k < evCnt && k < 16; k++ {
+		l.evSyms[l.nEvMap] = l.ts.CallEvSyms[fnEvStart+k]
+		l.evHandles[l.nEvMap] = resolvedH[k]
+		l.nEvMap++
+	}
+
+	// Bind receiver (if method) and regular formal parameters
+	fnode := l.st.Nodes[declN]
+	argIdx := usize(0)
+	if fnode.B != 0 {
+		rn := l.st.Nodes[fnode.B]
+		rsym := l.ts.NodeSym[fnode.B]
+		if rsym == 0 && rn.A != 0 {
+			rsym = l.ts.NodeSym[rn.A]
+		}
+		if rsym != 0 && argIdx < len(args) {
+			rty := l.subst(l.ts.Syms[rsym].TypeID)
+			rloc := l.fn.AllocLocal(l.ts, rsym, rty, l.curScope, 0)
+			l.bindLocal(rsym, rloc)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: rloc, A: args[argIdx], TypeID: rty})
+		}
+		argIdx++
+	}
+	sigN := l.st.Nodes[fnode.C]
+	for pi := u32(0); pi < sigN.D; pi++ {
+		pn := l.st.ListPool[sigN.C+pi]
+		psym := l.ts.NodeSym[pn]
+		if psym != 0 && argIdx < len(args) {
+			pty := l.subst(l.ts.Syms[psym].TypeID)
+			ploc := l.fn.AllocLocal(l.ts, psym, pty, l.curScope, 0)
+			l.bindLocal(psym, ploc)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ploc, A: args[argIdx], TypeID: pty})
+		}
+		argIdx++
+	}
+
+	var retLoc u16 = 0
+	if ety != 0 {
+		retLoc = l.allocTemp(ety)
+		rsz, _ := l.ts.LayoutOf(ety)
+		l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: retLoc, TypeID: ety, Imm: rsz})
+	}
+
+	l.fn.Emit(Inst{Op: Opcode.Loop})
+	l.loopDepth++
+	inIdx := l.nInline
+	l.inlineRetLoc[inIdx] = retLoc
+	l.inlineRetTy[inIdx] = ety
+	l.inlineLoopDepth[inIdx] = l.loopDepth
+	l.inlineDeferBase[inIdx] = savedDefer
+	l.inliningSyms[inIdx] = csym
+	l.nInline++
+
+	l.lowerStmt(fnode.D)
+	l.lowerNodeDrops(declN)
+	l.emitDefersLIFOFrom(savedDefer)
+	l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+	l.fn.Emit(Inst{Op: Opcode.EndLoop})
+	l.loopDepth--
+	l.nInline = inIdx
+
+	// Restore caller symbol map & handler frames
+	l.nSymMap = savedSymCnt
+	for si := u32(0); si < savedSymCnt; si++ {
+		l.symLocs[si] = savedSymLocs[si]
+	}
+	l.nEvMap = savedEv
+	l.nDefers = savedDefer
+	l.curScope = savedScope
+	return retLoc, true
 }
 
 func (l *Lowerer) isAddressable(en u32) bool {
@@ -648,6 +974,10 @@ func (l *Lowerer) lowerBlockExpr(blkNode u32, dstLoc u16) decreases(MaxLowerDept
 // lowerTry lowers postfix `?` (`NKTry`) ONCE for `error`, `(T, error)`, `Result[T, E]`, and `Option[T]`,
 // splicing LIFO defers before the early error return!
 func (l *Lowerer) lowerTry(nid u32) u16 decreases(MaxLowerDepth - l.depth) {
+	if l.nInline > 0 {
+		l.fail(nid)
+		return 0
+	}
 	l.fn.HasTry = true
 	n := l.st.Nodes[nid]
 	innerTy := l.typeOf(n.A)
@@ -814,6 +1144,7 @@ func (l *Lowerer) lowerSelect(nid u32) decreases(MaxLowerDepth - l.depth) {
 	doneLoc := l.emitConstBool(false)
 
 	l.fn.Emit(Inst{Op: Opcode.Loop})
+	l.loopDepth++
 	var defArm u32 = 0
 	for ai := u32(0); ai < n.B; ai++ {
 		an := l.st.ListPool[n.A+ai]
@@ -887,6 +1218,7 @@ func (l *Lowerer) lowerSelect(nid u32) decreases(MaxLowerDepth - l.depth) {
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
 	}
 	l.fn.Emit(Inst{Op: Opcode.EndLoop})
+	l.loopDepth--
 }
 
 func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
@@ -1250,6 +1582,11 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		l.depth--
 		return res
 	}
+	if n.Kind == syntax.NKHandleExpr {
+		res := l.lowerHandle(en, true)
+		l.depth--
+		return res
+	}
 	if n.Kind == syntax.NKCall {
 		cid := l.ts.NodeCall[en]
 		if cid == 0 || cid >= l.ts.CallCount {
@@ -1351,6 +1688,17 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				args[nA] = l.lowerExprForType(l.st.ListPool[n.B+i], pty)
 				nA++
 			}
+			// Effectful callee (`with E`): specialize & inline directly under active Tier-1 handlers!
+			if l.ts.CallEvCount[cid] > 0 {
+				if inRes, inOk := l.lowerInlinedEffectfulCall(en, cid, ci, ety, args[:nA]); inOk {
+					l.depth--
+					return inRes
+				}
+				l.fn.HasHandle = true
+				l.fail(en)
+				l.depth--
+				return 0
+			}
 			as, ac := l.fn.PushArgs(args[:nA])
 			var dst u16 = 0
 			if ety != 0 {
@@ -1375,38 +1723,30 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		}
 		// Effect operation perform (`CKEffectOp`)
 		if ci.Kind == types.CKEffectOp {
-			var args [16]u16
-			nA := usize(0)
-			for i := u32(0); i < n.C && nA < 16; i++ {
-				args[nA] = l.lowerExpr(l.st.ListPool[n.B+i])
-				nA++
-			}
-			as, ac := l.fn.PushArgs(args[:nA])
-			var dst u16 = 0
-			if ety != 0 {
-				dst = l.allocTemp(ety)
-			}
-			l.fn.Emit(Inst{
-				Op:     Opcode.Perform,
-				Dst:    dst,
-				A:      as,
-				B:      ac,
-				TypeID: ety,
-				Aux:    ci.VarIdx,
-				Imm:    u64(ci.CalleeSym),
-			})
+			res := l.lowerEffectOpInline(en, ci, ety)
 			l.depth--
-			return dst
+			return res
 		}
 		// Resume inside handler (`CKResume`)
 		if ci.Kind == types.CKResume {
-			var vLoc u16 = 0
-			var hasV u16 = 0
-			if n.C >= 1 {
-				vLoc = l.lowerExpr(l.st.ListPool[n.B])
-				hasV = 1
+			if l.nResume == 0 {
+				l.fn.HasHandle = true
+				l.fail(en)
+				l.depth--
+				return 0
 			}
-			l.fn.Emit(Inst{Op: Opcode.Resume, A: vLoc, B: hasV, TypeID: ety})
+			top := l.nResume - 1
+			resLoc := l.resumeResLoc[top]
+			resTy := l.resumeResTy[top]
+			if n.C >= 1 && resLoc != 0 {
+				vLoc := l.lowerExprForType(l.st.ListPool[n.B], resTy)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: resLoc, A: vLoc, TypeID: resTy})
+			}
+			var brDepth u32 = 0
+			if l.loopDepth >= l.resumeLoopDepth[top] {
+				brDepth = l.loopDepth - l.resumeLoopDepth[top]
+			}
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: brDepth})
 			l.depth--
 			return 0
 		}
@@ -1719,6 +2059,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			l.lowerStmt(s.A)
 		}
 		l.fn.Emit(Inst{Op: Opcode.Loop})
+		l.loopDepth++
 		if s.B != 0 {
 			cond := l.lowerExpr(s.B)
 			notCond := l.allocTemp(types.TYBool)
@@ -1733,6 +2074,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			l.lowerStmt(s.C)
 		}
 		l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		l.loopDepth--
 		l.lowerNodeDrops(sn)
 		l.curScope = oldScope
 		l.depth--
@@ -1823,6 +2165,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		}
 
 		l.fn.Emit(Inst{Op: Opcode.Loop})
+		l.loopDepth++
 		cond := l.allocTemp(types.TYBool)
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Lt), Dst: cond, A: idxLoc, B: limitLoc, TypeID: types.TYBool})
 		notCond := l.allocTemp(types.TYBool)
@@ -1851,6 +2194,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: nextIdx, A: idxLoc, B: oneLoc, TypeID: keyTy})
 		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idxLoc, A: nextIdx, TypeID: keyTy})
 		l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		l.loopDepth--
 		l.lowerNodeDrops(sn)
 		l.curScope = oldScope
 		l.depth--
@@ -1940,6 +2284,31 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		return
 	}
 	if s.Kind == syntax.NKReturn {
+		// Inlined effectful callee return -> copy into inlineRetLoc + break out of callee wrapper loop
+		if l.nInline > 0 {
+			top := l.nInline - 1
+			rLoc := l.inlineRetLoc[top]
+			rTy := l.inlineRetTy[top]
+			var valCopy u16 = 0
+			if s.B >= 1 && rLoc != 0 {
+				re := l.st.ListPool[s.A]
+				tmp := l.lowerExprForType(re, rTy)
+				valCopy = l.allocTemp(rTy)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: valCopy, A: tmp, TypeID: rTy})
+			}
+			l.lowerNodeDrops(sn)
+			l.emitDefersLIFOFrom(l.inlineDeferBase[top])
+			if valCopy != 0 && rLoc != 0 {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: rLoc, A: valCopy, TypeID: rTy})
+			}
+			var brDepth u32 = 0
+			if l.loopDepth >= l.inlineLoopDepth[top] {
+				brDepth = l.loopDepth - l.inlineLoopDepth[top]
+			}
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: brDepth})
+			l.depth--
+			return
+		}
 		// Evaluate return values into temps BEFORE running LIFO defers!
 		var retLocs [16]u16
 		var nRet u16 = 0
@@ -1993,17 +2362,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		return
 	}
 	if s.Kind == syntax.NKHandleStmt {
-		l.fn.HasHandle = true
-		hid := l.ts.NodeHandle[sn]
-		var effTy u32 = 0
-		if hid != 0 && hid <= l.ts.HandleCount {
-			effTy = l.ts.Handles[hid-1].EffType
-		}
-		l.handlerSeq++
-		myH := l.handlerSeq
-		l.fn.Emit(Inst{Op: Opcode.HandleBegin, Aux: effTy, Imm: u64(myH)})
-		l.lowerStmt(s.A)
-		l.fn.Emit(Inst{Op: Opcode.HandleEnd, Aux: effTy, Imm: u64(myH)})
+		_ = l.lowerHandle(sn, false)
 		l.depth--
 		return
 	}

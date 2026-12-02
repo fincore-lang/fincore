@@ -98,8 +98,8 @@ test-examples: finc ## compile all examples/*.fc and versioned examples/v0{3,4,5
 integration: finc0 ## run end-to-end native TCP echo + corpus integration tests
 	FINC0=$$(pwd)/$(FINC0) $(GO) test -count=1 -v ./testdata/integration/
 
-test-compiler: finc ## run native FinCore compiler unit tests (bundle, mir, codegen, AVR VM, RP2040 Emu, Wasm32, sema, doc, explain, lsp)
-	@set -eo pipefail; for p in ./compiler/bundle ./compiler/mir ./compiler/codegen ./compiler/analysis ./compiler/sema ./compiler/cmd/build ./compiler/cmd/doc ./compiler/cmd/explain ./compiler/cmd/lsp; do \
+test-compiler: finc ## run native FinCore compiler unit tests (bundle, mir, codegen, AVR VM, RP2040 Emu, Wasm32, sema, doc, explain, lsp, query)
+	@set -eo pipefail; for p in ./compiler/bundle ./compiler/mir ./compiler/codegen ./compiler/analysis ./compiler/sema ./compiler/cmd/build ./compiler/cmd/doc ./compiler/cmd/explain ./compiler/cmd/lsp ./compiler/cmd/query; do \
 	  $(FINC) test -v "$$p"; \
 	done
 

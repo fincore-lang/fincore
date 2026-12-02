@@ -15,6 +15,7 @@ var mirTestSem sema.State
 var mirTestMod Module
 var mirTestVM EvalVM
 var mirTestFn Func
+var mirTestHT HashTable
 var mirTestBuf [16384]byte
 
 func mirTestCheckSrc(env Env, src string) bool {
@@ -238,4 +239,144 @@ func TestMIRPrinterAndBoundsProvenTag(t *testing.T, env Env) {
 	t.Assert(pool.BytesContains(dump, strBytes("index_addr[array]")), "MIR dump contains index_addr[array]")
 	t.Assert(pool.BytesContains(dump, strBytes("[bounds_proven]")), "MIR dump annotates [bounds_proven]")
 	t.Assert(pool.BytesContains(dump, strBytes("loop {")), "MIR dump prints structured loop")
+}
+
+func TestMIRContentAddressedSemanticHashAndTransitiveMerkle(t *testing.T, env Env) {
+	cfg := ConfigForArch(types.TargetX86_64)
+
+	// Program A: baseline
+	srcA := "package main\n" +
+		"func leaf(x i32) i32 { return x * 2 + 1 }\n" +
+		"func caller(a i32) i32 {\n" +
+		"  tmp := leaf(a)\n" +
+		"  return tmp + 5\n" +
+		"}\n" +
+		"func unrelated(z i32) i32 { return z - 9 }\n" +
+		"func main() { _ = caller(3) + unrelated(1) }\n"
+
+	// Program B: reformatted, comments added, local variables renamed (`x`->`val`, `tmp`->`res`)
+	srcB := "package main\n" +
+		"// comment on unrelated\n" +
+		"func unrelated(k i32) i32 {\n" +
+		"  // subtract nine\n" +
+		"  return k - 9\n" +
+		"}\n" +
+		"func leaf(val i32) i32 {\n" +
+		"  /* multiply and add */\n" +
+		"  return val * 2 + 1\n" +
+		"}\n" +
+		"func caller(input i32) i32 {\n" +
+		"  res := leaf(input)\n" +
+		"  return res + 5\n" +
+		"}\n" +
+		"func main() { _ = caller(3) + unrelated(1) }\n"
+
+	// Program C: semantic change ONLY inside `leaf` (+1 -> +2)
+	srcC := "package main\n" +
+		"func leaf(x i32) i32 { return x * 2 + 2 }\n" +
+		"func caller(a i32) i32 {\n" +
+		"  tmp := leaf(a)\n" +
+		"  return tmp + 5\n" +
+		"}\n" +
+		"func unrelated(z i32) i32 { return z - 9 }\n" +
+		"func main() { _ = caller(3) + unrelated(1) }\n"
+
+	t.Assert(mirTestCheckSrc(env, srcA), "parse/check srcA")
+	ComputeProgramHashes(&mirTestP, &mirTestS, &mirTestT, cfg, &mirTestFn, &mirTestHT)
+	iaLeaf, okAL := mirTestHT.FindSym(mirTestFindFn("leaf"))
+	iaCaller, okAC := mirTestHT.FindSym(mirTestFindFn("caller"))
+	iaUnrel, okAU := mirTestHT.FindSym(mirTestFindFn("unrelated"))
+	t.Assert(okAL && okAC && okAU, "found A funcs")
+	t.Assert(mirTestHT.UsedMir[iaLeaf] && mirTestHT.UsedMir[iaCaller], "MIR hash used")
+	aLeafSelf := mirTestHT.SelfHash[iaLeaf]
+	aLeafTrans := mirTestHT.TransHash[iaLeaf]
+	aCallerSelf := mirTestHT.SelfHash[iaCaller]
+	aCallerTrans := mirTestHT.TransHash[iaCaller]
+	aUnrelTrans := mirTestHT.TransHash[iaUnrel]
+
+	var hexBuf [64]byte
+	t.AssertEqUint(u64(HashToHex(&aCallerTrans, hexBuf[:])), 64, "64-char sha256 hex")
+
+	// Program B must match Program A identically!
+	t.Assert(mirTestCheckSrc(env, srcB), "parse/check srcB")
+	ComputeProgramHashes(&mirTestP, &mirTestS, &mirTestT, cfg, &mirTestFn, &mirTestHT)
+	ibLeaf, _ := mirTestHT.FindSym(mirTestFindFn("leaf"))
+	ibCaller, _ := mirTestHT.FindSym(mirTestFindFn("caller"))
+	ibUnrel, _ := mirTestHT.FindSym(mirTestFindFn("unrelated"))
+	t.Assert(HashEq(&aLeafSelf, &mirTestHT.SelfHash[ibLeaf]), "comments/rename preserve leaf SelfHash")
+	t.Assert(HashEq(&aCallerSelf, &mirTestHT.SelfHash[ibCaller]), "comments/rename preserve caller SelfHash")
+	t.Assert(HashEq(&aCallerTrans, &mirTestHT.TransHash[ibCaller]), "comments/rename preserve caller TransHash")
+	t.Assert(HashEq(&aUnrelTrans, &mirTestHT.TransHash[ibUnrel]), "reordering/rename preserves unrelated TransHash")
+
+	// Program C: leaf changes -> caller SelfHash unchanged, caller TransHash INVALIDATED, unrelated UNCHANGED!
+	t.Assert(mirTestCheckSrc(env, srcC), "parse/check srcC")
+	ComputeProgramHashes(&mirTestP, &mirTestS, &mirTestT, cfg, &mirTestFn, &mirTestHT)
+	icLeaf, _ := mirTestHT.FindSym(mirTestFindFn("leaf"))
+	icCaller, _ := mirTestHT.FindSym(mirTestFindFn("caller"))
+	icUnrel, _ := mirTestHT.FindSym(mirTestFindFn("unrelated"))
+	t.Assert(!HashEq(&aLeafTrans, &mirTestHT.TransHash[icLeaf]), "leaf TransHash changes when body changes")
+	t.Assert(HashEq(&aCallerSelf, &mirTestHT.SelfHash[icCaller]), "caller SelfHash stays same")
+	t.Assert(!HashEq(&aCallerTrans, &mirTestHT.TransHash[icCaller]), "caller TransHash invalidated by leaf change")
+	t.Assert(HashEq(&aUnrelTrans, &mirTestHT.TransHash[icUnrel]), "unrelated TransHash completely unaffected")
+}
+
+func TestMIRZeroCostAlgebraicEffectsDI(t *testing.T, env Env) {
+	src := "package main\n" +
+		"effect State[T any] { get() T; put(v T) }\n" +
+		"effect Yield[T any] { yield(v T) }\n" +
+		"func bump(delta i32) with State[i32] {\n" +
+		"  cur := get()\n" +
+		"  put(cur + delta)\n" +
+		"}\n" +
+		"func runWork(n i32) i32 with State[i32], Yield[i32] {\n" +
+		"  for i := i32(1); i <= n; i++ {\n" +
+		"    bump(i)\n" +
+		"    yield(get())\n" +
+		"  }\n" +
+		"  return get()\n" +
+		"}\n" +
+		"func computeDI(n i32) i32 {\n" +
+		"  var st i32 = 10\n" +
+		"  var ySum i32 = 0\n" +
+		"  var fin i32 = 0\n" +
+		"  handle {\n" +
+		"    fin = handle runWork(n) {\n" +
+		"      get() -> { resume(st) }\n" +
+		"      put(v) -> { st = v; resume() }\n" +
+		"    }\n" +
+		"  } with Yield[i32] {\n" +
+		"    yield(v) -> { ySum += v; resume() }\n" +
+		"  }\n" +
+		"  return fin * 1000 + ySum\n" +
+		"}\n" +
+		"func main() { _ = computeDI(4) }\n"
+
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "J3 algebraic effects DI parses and typechecks")
+	if !ok {
+		return
+	}
+	sym := mirTestFindFn("computeDI")
+	t.Assert(sym != 0, "found computeDI")
+
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+	t.Assert(LowerFuncRaw(&mirTestP, &mirTestS, &mirTestT, sym, empty[:], empty[:], cfg, &mirTestFn), "Tier-1 multi-effect handle lowers to pure MIR")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	vok, _ := VerifyFunc(&mirTestFn)
+	t.Assert(vok, "lowered algebraic effects MIR verifies cleanly")
+	t.Assert(!mirTestFn.HasHandle, "zero runtime handle overhead left in MIR")
+	for i := u32(0); i < mirTestFn.NumInsts; i++ {
+		op := mirTestFn.Insts[i].Op
+		t.Assert(op != Opcode.HandleBegin && op != Opcode.Perform && op != Opcode.Resume, "no residual effect opcodes")
+	}
+
+	mirTestMod.Reset()
+	fi, _ := mirTestMod.AddFunc(&mirTestFn)
+	mirTestVM.Reset()
+	var args [1]u64
+	args[0] = 4
+	res, eok := mirTestVM.EvalFunc(&mirTestT, &mirTestMod, fi, args[:])
+	t.Assert(eok, "EvalVM executes zero-cost algebraic effects MIR")
+	t.AssertEqUint(res, 20060, "computeDI(4) == 20*1000 + (11+13+16+20) == 20060")
 }

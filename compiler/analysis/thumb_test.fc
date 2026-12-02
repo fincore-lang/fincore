@@ -897,7 +897,7 @@ func TestRP2040UnifiedLanguageAndGuard(t *testing.T, env Env) with Div {
 	store.T.MainFuncSym = 0
 	store.Sem.TestMode = false
 	store.T.SetTargetArch(types.TargetRP2040)
-	badSrc := "package main\neffect Ping { ping() i32 }\nfunc f() i32 with Ping { return ping() }\nfunc main() { handle f() { ping() -> { resume(1) } } }\n"
+	badSrc := "package main\neffect Fail { fail() }\nfunc f() with Fail { fail() }\nfunc main() { handle f() { fail() -> {} } }\n"
 	bsb := strBytes(badSrc)
 	copy(store.P.SrcBuf[:len(bsb)], bsb)
 	store.P.SrcUsed = u32(len(bsb))
@@ -1079,6 +1079,111 @@ func main() with Unsafe {
 		}
 		t.Assert(emu.halted, "RP2040 H4 firmware halted cleanly")
 		t.AssertEqUint(u64(emu.resultReg), vmRes, "RP2040 Thumb-16 Emulator == MIR EvalVM (65)")
+	}
+	store.T.SetTargetArch(types.TargetX86_64)
+}
+
+func TestRP2040Thumb16AlgebraicEffectsDI(t *testing.T, env Env) {
+	cCtx := store.CodegenCtx()
+	src := "package main\n" +
+		"effect State[T any] { get() T; put(v T) }\n" +
+		"effect Yield[T any] { yield(v T) }\n" +
+		"func bump(delta i32) with State[i32] {\n" +
+		"  cur := get()\n" +
+		"  put(cur + delta)\n" +
+		"}\n" +
+		"func runWork(n i32) i32 with State[i32], Yield[i32] {\n" +
+		"  for i := i32(1); i <= n; i++ {\n" +
+		"    bump(i)\n" +
+		"    yield(get())\n" +
+		"  }\n" +
+		"  return get()\n" +
+		"}\n" +
+		"func computeDI(n i32) i32 {\n" +
+		"  var st i32 = 10\n" +
+		"  var ySum i32 = 0\n" +
+		"  var fin i32 = 0\n" +
+		"  handle {\n" +
+		"    fin = handle runWork(n) {\n" +
+		"      get() -> { resume(st) }\n" +
+		"      put(v) -> { st = v; resume() }\n" +
+		"    }\n" +
+		"  } with Yield[i32] {\n" +
+		"    yield(v) -> { ySum += v; resume() }\n" +
+		"  }\n" +
+		"  return fin * 1000 + ySum\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"  r := computeDI(4)\n" +
+		"  unsafe { mmioWrite32(0x50000000, u32(r)) }\n" +
+		"}\n"
+
+	store.P.PoolInit()
+	store.S.LexerInit(&store.P)
+	store.S.AstInit()
+	store.T.TypesInit(&store.P, &store.S)
+	sCtx := store.SemaCtx()
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	store.T.PkgCount = 0
+	store.T.PkgFileCount = 0
+	store.T.PkgOrderCount = 0
+	store.T.MainFuncSym = 0
+	store.Sem.TestMode = false
+	store.T.SetTargetArch(types.TargetRP2040)
+
+	sb := strBytes(src)
+	copy(store.P.SrcBuf[:len(sb)], sb)
+	store.P.SrcUsed = u32(len(sb))
+	fid := store.P.AddSourceFile(strBytes("rp2040_j3_eff.fc"), 0, u32(len(sb)))
+	store.S.LexFile(&store.P, fid)
+	_ = store.S.ParseFile(&store.P, fid)
+	pid := store.T.PkgCount
+	store.T.PkgCount++
+	store.T.Pkgs[pid] = types.Pkg{
+		ImportPathStr: store.P.InternStr("main"),
+		NameStr:       store.P.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	store.T.PkgFiles[0] = fid
+	store.T.PkgFileCount = 1
+	store.T.PkgOrder[0] = pid
+	store.T.PkgOrderCount = 1
+	store.T.RootPkgID = pid
+	sCtx.RegisterPkgDecls(pid)
+	sCtx.ResolvePkgSignatures(pid)
+	sCtx.CheckProgram()
+	t.AssertEqUint(u64(store.P.DiagCount), 0, "J3 RP2040 algebraic effects program typechecks")
+
+	// Compile to RP2040 Cortex-M0+ Thumb-16 UF2 and execute on live emulator!
+	store.Cg.Asm.MirEmittedCount = 0
+	ok := cCtx.GenerateRP2040Image()
+	t.Assert(ok, "RP2040 J3 algebraic effects firmware builds cleanly")
+	t.Assert(store.Cg.Asm.MirEmittedCount >= 1, "RP2040 emitted computeDI via MIR")
+	if ok {
+		var emu RP2040Emu
+		numBlocks := store.Cg.Th.ThUF2Len / 512
+		for b := usize(0); b < numBlocks; b++ {
+			boff := b * 512
+			for k := usize(0); k < 256; k++ {
+				if b*256+k < len(emu.flash) {
+					emu.flash[b*256+k] = store.Cg.Th.ThUF2Buf[boff+32+k]
+				}
+			}
+		}
+		emu.regs[13] = 0x20041F00
+		emu.regs[14] = 0
+		emu.regs[15] = codegen.RP2040FlashBase
+		for step := u32(0); step < 200000; step++ {
+			if emu.halted {
+				break
+			}
+			emu.step()
+		}
+		t.Assert(emu.halted, "RP2040 J3 algebraic effects firmware halted cleanly")
+		t.AssertEqUint(u64(emu.resultReg), 20060, "RP2040 Thumb-16 Emulator algebraic effects == 20060")
 	}
 	store.T.SetTargetArch(types.TargetX86_64)
 }

@@ -1,0 +1,844 @@
+package query with FS, Env, Stdio
+
+import (
+	"finc/analysis"
+	"finc/cli"
+	"finc/mir"
+	"finc/pool"
+	"finc/sema"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Subcommands: `finc query <symbols|callers|callees|effects|affected-tests|diff>`
+// and `finc diff [--semantic] [--json] <pathA> <pathB>` (J2).
+//
+// 100% Globals-free, zero-GC semantic code database over ordinary `.fc` files.
+// Uses content-addressed MIR/AST SHA-256 hashes from `finc/mir` so AI agents and
+// developers can query callers, callees, effect provenance, affected tests, and
+// semantic diffs without grepping whole repositories or leaving Git.
+
+type DiffSnap struct {
+	Count     u32
+	NameBuf   [32768]byte
+	NameOff   [mir.MaxHashFuncs]usize
+	NameLen   [mir.MaxHashFuncs]usize
+	SigHash   [mir.MaxHashFuncs][32]byte
+	EffHash   [mir.MaxHashFuncs][32]byte
+	SelfHash  [mir.MaxHashFuncs][32]byte
+	TransHash [mir.MaxHashFuncs][32]byte
+	EffBuf    [16384]byte
+	EffOff    [mir.MaxHashFuncs]usize
+	EffLen    [mir.MaxHashFuncs]usize
+}
+
+type State struct {
+	MirFn mir.Func
+	HT    mir.HashTable
+	SnapA DiffSnap
+	W     cli.GraphWriter
+}
+
+const (
+	DiffUnchanged      u8 = 0
+	DiffEffectsChanged u8 = 1
+	DiffSigChanged     u8 = 2
+	DiffBodyChanged    u8 = 3
+	DiffDepChanged     u8 = 4
+	DiffAdded          u8 = 5
+	DiffRemoved        u8 = 6
+)
+
+func diffKindName(k u8) string {
+	if k == DiffUnchanged {
+		return "unchanged"
+	}
+	if k == DiffEffectsChanged {
+		return "effects-changed"
+	}
+	if k == DiffSigChanged {
+		return "sig-changed"
+	}
+	if k == DiffBodyChanged {
+		return "body-changed"
+	}
+	if k == DiffDepChanged {
+		return "dep-changed"
+	}
+	if k == DiffAdded {
+		return "added"
+	}
+	return "removed"
+}
+
+// formatFnEffects formats a function's capabilities + `with` effects as a compact string (or "pure").
+func formatFnEffects(ps *pool.State, ts *types.State, sym u32, dst []byte) usize {
+	pos := usize(0)
+	s := ts.Syms[sym]
+	if s.TypeID == 0 || s.TypeID >= ts.TypeCount || ts.Types[s.TypeID].Kind != types.TKindSig {
+		return pool.BufAppendStr(dst, 0, "pure")
+	}
+	sig := ts.Types[s.TypeID]
+	// Capabilities from explicit params
+	for pi := u32(0); pi < sig.B; pi++ {
+		cn := types.GraphCapParamName(ts.TypeList[sig.A+pi])
+		if len(cn) > 0 {
+			if pos > 0 {
+				pos = pool.BufAppendByte(dst, pos, ',')
+			}
+			pos = pool.BufAppendStr(dst, pos, cn)
+		}
+	}
+	// Declared `with` effects
+	var ebuf [128]byte
+	es := ts.SigTypeEffStart[s.TypeID]
+	ec := ts.SigTypeEffCount[s.TypeID]
+	for ei := u32(0); ei < ec; ei++ {
+		el := ts.GraphEffectName(ps, ebuf[:], ts.TypeList[es+ei])
+		if el > 0 {
+			if pos > 0 {
+				pos = pool.BufAppendByte(dst, pos, ',')
+			}
+			pos = pool.BufAppend(dst, pos, ebuf[:el])
+		}
+	}
+	if sig.Op == syntax.EffDriver && !pool.BytesContains(dst[:pos], strBytes("Div")) {
+		if pos > 0 {
+			pos = pool.BufAppendByte(dst, pos, ',')
+		}
+		pos = pool.BufAppendStr(dst, pos, "Div")
+	}
+	if (s.Flags & 32) != 0 && !pool.BytesContains(dst[:pos], strBytes("Unsafe")) {
+		if pos > 0 {
+			pos = pool.BufAppendByte(dst, pos, ',')
+		}
+		pos = pool.BufAppendStr(dst, pos, "Unsafe")
+	}
+	if pos == 0 {
+		return pool.BufAppendStr(dst, 0, "pure")
+	}
+	return pos
+}
+
+// matchSymQuery checks if function `sym` matches query `q` (exact bare name,
+// exact qualified name `pkg.Name` / `pkg.Type.Method`, or `.Name` suffix).
+func matchSymQuery(ps *pool.State, ts *types.State, sym u32, q []byte) bool {
+	if len(q) == 0 || sym == 0 || sym >= ts.SymCount {
+		return false
+	}
+	bare := ps.StrSlice(ts.Syms[sym].NameStr)
+	if pool.SliceEq(bare, q) {
+		return true
+	}
+	var qbuf [256]byte
+	ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+	if pool.SliceEq(qbuf[:ql], q) {
+		return true
+	}
+	// Match `Type.Method` suffix
+	if ql > len(q) && qbuf[ql-len(q)-1] == '.' && pool.SliceEq(qbuf[ql-len(q):ql], q) {
+		return true
+	}
+	return false
+}
+
+func isTestFuncName(nm []byte) bool {
+	if len(nm) >= 4 && nm[0] == 'T' && nm[1] == 'e' && nm[2] == 's' && nm[3] == 't' {
+		return true
+	}
+	if len(nm) >= 4 && nm[0] == 'P' && nm[1] == 'r' && nm[2] == 'o' && nm[3] == 'p' {
+		return true
+	}
+	if len(nm) >= 5 && nm[0] == 'B' && nm[1] == 'e' && nm[2] == 'n' && nm[3] == 'c' && nm[4] == 'h' {
+		return true
+	}
+	return false
+}
+
+// loadAndHashProgram loads, typechecks, and computes content-addressed MIR/AST hashes for `target`.
+func loadAndHashProgram(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	sem *sema.State,
+	qs *State,
+	io Stdio,
+	env Env,
+	fs FS,
+	target []byte,
+	includeTests bool,
+) error {
+	ps.PoolInit()
+	st.LexerInit(ps)
+	st.AstInit()
+	ts.TypesInit(ps, st)
+	sCtx := sema.NewCtx(ps, st, ts, sem)
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	sem.ComptimeFuelBudget = 1_000_000
+	sem.TestMode = includeTests
+	sem.TestHarnessLen = 0
+	if err := sCtx.LoadProgram(fs, target); err != nil {
+		sem.TestMode = false
+		return err
+	}
+	if ps.DiagCount == 0 {
+		sCtx.CheckProgram()
+	}
+	sem.TestMode = false
+	if ps.DiagCount > 0 {
+		_ = cli.PrintDiags(ps, io)
+		return ErrIO
+	}
+	mir.ComputeProgramHashes(ps, st, ts, mir.ConfigForArch(types.TargetX86_64), &qs.MirFn, &qs.HT)
+	return nil
+}
+
+// computeReverseReach computes shortest reverse-call-graph distance from target indices in `qs.HT`.
+// dist[i] == 0 for seed targets, 1..N for callers, 0xFFFF if unreachable.
+func computeReverseReach(ht const *mir.HashTable, isSeed const []bool, dist []u16) {
+	n := ht.Count
+	for i := u32(0); i < n; i++ {
+		if isSeed[i] {
+			dist[i] = 0
+		} else {
+			dist[i] = 0xFFFF
+		}
+	}
+	for round := u32(0); round < 32; round++ {
+		changed := false
+		for caller := u32(0); caller < n; caller++ {
+			es := ht.EdgeStart[caller]
+			ec := u32(ht.EdgeCount[caller])
+			for ei := u32(0); ei < ec; ei++ {
+				callee := ht.Edges[es+ei]
+				if dist[callee] < 0xFFFE {
+					cand := dist[callee] + 1
+					if cand < dist[caller] {
+						dist[caller] = cand
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+func captureSnapshot(ps *pool.State, ts *types.State, ht const *mir.HashTable, snap *DiffSnap) {
+	snap.Count = ht.Count
+	npos := usize(0)
+	epos := usize(0)
+	var qbuf [256]byte
+	var ebuf [256]byte
+	for i := u32(0); i < ht.Count; i++ {
+		sym := ht.Syms[i]
+		ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+		snap.NameOff[i] = npos
+		if npos+ql <= len(snap.NameBuf) {
+			snap.NameLen[i] = copy(snap.NameBuf[npos:], qbuf[:ql])
+			npos += snap.NameLen[i]
+		} else {
+			snap.NameLen[i] = 0
+		}
+		el := formatFnEffects(ps, ts, sym, ebuf[:])
+		snap.EffOff[i] = epos
+		if epos+el <= len(snap.EffBuf) {
+			snap.EffLen[i] = copy(snap.EffBuf[epos:], ebuf[:el])
+			epos += snap.EffLen[i]
+		} else {
+			snap.EffLen[i] = 0
+		}
+		snap.SigHash[i] = ht.SigHash[i]
+		snap.EffHash[i] = ht.EffHash[i]
+		snap.SelfHash[i] = ht.SelfHash[i]
+		snap.TransHash[i] = ht.TransHash[i]
+	}
+}
+
+func runQuerySymbols(ps *pool.State, ts *types.State, qs *State, io Stdio, jsonMode bool) {
+	w := &qs.W
+	w.Pos = 0
+	var qbuf [256]byte
+	var ebuf [256]byte
+	var sHex [64]byte
+	var tHex [64]byte
+	if jsonMode {
+		w.PutStr(io, "{\"symbols\":[")
+		for i := u32(0); i < qs.HT.Count; i++ {
+			if i > 0 {
+				w.PutByte(io, ',')
+			}
+			sym := qs.HT.Syms[i]
+			s := ts.Syms[sym]
+			ln, _ := ps.OffsetToLineCol(s.FileID, s.Off)
+			ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+			el := formatFnEffects(ps, ts, sym, ebuf[:])
+			sn := mir.HashToHex(&qs.HT.SelfHash[i], sHex[:])
+			tn := mir.HashToHex(&qs.HT.TransHash[i], tHex[:])
+			w.PutStr(io, "\n  {\"name\":")
+			w.PutJSONStr(io, qbuf[:ql])
+			w.PutStr(io, ",\"file\":")
+			if s.FileID < ps.FileCount {
+				w.PutJSONStr(io, ps.StrSlice(ps.Files[s.FileID].PathID))
+			} else {
+				w.PutStr(io, "\"\"")
+			}
+			w.PutStr(io, ",\"line\":")
+			w.PutU64(io, u64(ln))
+			w.PutStr(io, ",\"effects\":")
+			w.PutJSONStr(io, ebuf[:el])
+			w.PutStr(io, ",\"mir\":")
+			if qs.HT.UsedMir[i] {
+				w.PutStr(io, "true")
+			} else {
+				w.PutStr(io, "false")
+			}
+			w.PutStr(io, ",\"self_sha256\":")
+			w.PutJSONStr(io, sHex[:sn])
+			w.PutStr(io, ",\"trans_sha256\":")
+			w.PutJSONStr(io, tHex[:tn])
+			w.PutByte(io, '}')
+		}
+		w.PutStr(io, "\n]}\n")
+		w.Flush(io)
+		return
+	}
+	for i := u32(0); i < qs.HT.Count; i++ {
+		sym := qs.HT.Syms[i]
+		s := ts.Syms[sym]
+		ln, _ := ps.OffsetToLineCol(s.FileID, s.Off)
+		ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+		el := formatFnEffects(ps, ts, sym, ebuf[:])
+		_ = mir.HashToHex(&qs.HT.TransHash[i], tHex[:])
+		w.PutBytes(io, tHex[:12])
+		w.PutStr(io, "  ")
+		w.PutBytes(io, qbuf[:ql])
+		w.PutStr(io, "  [")
+		w.PutBytes(io, ebuf[:el])
+		w.PutStr(io, "]  ")
+		if s.FileID < ps.FileCount {
+			w.PutBytes(io, ps.StrSlice(ps.Files[s.FileID].PathID))
+		}
+		w.PutByte(io, ':')
+		w.PutU64(io, u64(ln))
+		w.PutByte(io, '\n')
+	}
+	w.Flush(io)
+}
+
+func runQueryCallers(ps *pool.State, ts *types.State, qs *State, io Stdio, querySym []byte, onlyTests bool, jsonMode bool) {
+	var isSeed [mir.MaxHashFuncs]bool
+	var dist [mir.MaxHashFuncs]u16
+	for i := u32(0); i < qs.HT.Count; i++ {
+		if matchSymQuery(ps, ts, qs.HT.Syms[i], querySym) {
+			isSeed[i] = true
+		}
+	}
+	computeReverseReach(&qs.HT, isSeed[:], dist[:])
+
+	w := &qs.W
+	w.Pos = 0
+	var qbuf [256]byte
+	var tHex [64]byte
+	key := "callers"
+	if onlyTests {
+		key = "affected_tests"
+	}
+	if jsonMode {
+		w.PutStr(io, "{\"target\":")
+		w.PutJSONStr(io, querySym)
+		w.PutStr(io, ",\"")
+		w.PutStr(io, key)
+		w.PutStr(io, "\":[")
+		first := true
+		for i := u32(0); i < qs.HT.Count; i++ {
+			if dist[i] == 0xFFFF {
+				continue
+			}
+			if !onlyTests && dist[i] == 0 {
+				continue
+			}
+			sym := qs.HT.Syms[i]
+			if onlyTests && !isTestFuncName(ps.StrSlice(ts.Syms[sym].NameStr)) {
+				continue
+			}
+			if !first {
+				w.PutByte(io, ',')
+			}
+			first = false
+			s := ts.Syms[sym]
+			ln, _ := ps.OffsetToLineCol(s.FileID, s.Off)
+			ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+			tn := mir.HashToHex(&qs.HT.TransHash[i], tHex[:])
+			w.PutStr(io, "\n  {\"name\":")
+			w.PutJSONStr(io, qbuf[:ql])
+			w.PutStr(io, ",\"depth\":")
+			w.PutU64(io, u64(dist[i]))
+			w.PutStr(io, ",\"file\":")
+			if s.FileID < ps.FileCount {
+				w.PutJSONStr(io, ps.StrSlice(ps.Files[s.FileID].PathID))
+			} else {
+				w.PutStr(io, "\"\"")
+			}
+			w.PutStr(io, ",\"line\":")
+			w.PutU64(io, u64(ln))
+			w.PutStr(io, ",\"trans_sha256\":")
+			w.PutJSONStr(io, tHex[:tn])
+			w.PutByte(io, '}')
+		}
+		w.PutStr(io, "\n]}\n")
+		w.Flush(io)
+		return
+	}
+	var cnt u32 = 0
+	for i := u32(0); i < qs.HT.Count; i++ {
+		if dist[i] == 0xFFFF {
+			continue
+		}
+		if !onlyTests && dist[i] == 0 {
+			continue
+		}
+		sym := qs.HT.Syms[i]
+		if onlyTests && !isTestFuncName(ps.StrSlice(ts.Syms[sym].NameStr)) {
+			continue
+		}
+		s := ts.Syms[sym]
+		ln, _ := ps.OffsetToLineCol(s.FileID, s.Off)
+		ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+		_ = mir.HashToHex(&qs.HT.TransHash[i], tHex[:])
+		w.PutStr(io, "depth=")
+		w.PutU64(io, u64(dist[i]))
+		w.PutStr(io, "  ")
+		w.PutBytes(io, qbuf[:ql])
+		w.PutStr(io, "  (")
+		if s.FileID < ps.FileCount {
+			w.PutBytes(io, ps.StrSlice(ps.Files[s.FileID].PathID))
+		}
+		w.PutByte(io, ':')
+		w.PutU64(io, u64(ln))
+		w.PutStr(io, ")  sha256:")
+		w.PutBytes(io, tHex[:12])
+		w.PutByte(io, '\n')
+		cnt++
+	}
+	if cnt == 0 {
+		w.PutStr(io, "(none)\n")
+	}
+	w.Flush(io)
+}
+
+func runQueryCalleesOrEffects(ps *pool.State, ts *types.State, qs *State, io Stdio, querySym []byte, showEffects bool, jsonMode bool) {
+	w := &qs.W
+	w.Pos = 0
+	var qbuf [256]byte
+	var cbuf [256]byte
+	var ebuf [256]byte
+	var tHex [64]byte
+	if jsonMode {
+		w.PutStr(io, "{\"target\":")
+		w.PutJSONStr(io, querySym)
+		w.PutStr(io, ",\"matches\":[")
+		firstM := true
+		for i := u32(0); i < qs.HT.Count; i++ {
+			sym := qs.HT.Syms[i]
+			if !matchSymQuery(ps, ts, sym, querySym) {
+				continue
+			}
+			if !firstM {
+				w.PutByte(io, ',')
+			}
+			firstM = false
+			ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+			el := formatFnEffects(ps, ts, sym, ebuf[:])
+			tn := mir.HashToHex(&qs.HT.TransHash[i], tHex[:])
+			w.PutStr(io, "\n  {\"name\":")
+			w.PutJSONStr(io, qbuf[:ql])
+			w.PutStr(io, ",\"effects\":")
+			w.PutJSONStr(io, ebuf[:el])
+			w.PutStr(io, ",\"trans_sha256\":")
+			w.PutJSONStr(io, tHex[:tn])
+			w.PutStr(io, ",\"callees\":[")
+			es := qs.HT.EdgeStart[i]
+			ec := u32(qs.HT.EdgeCount[i])
+			firstC := true
+			for ei := u32(0); ei < ec; ei++ {
+				ci := qs.HT.Edges[es+ei]
+				csym := qs.HT.Syms[ci]
+				cel := formatFnEffects(ps, ts, csym, ebuf[:])
+				if showEffects && pool.SliceEq(ebuf[:cel], strBytes("pure")) {
+					continue
+				}
+				if !firstC {
+					w.PutByte(io, ',')
+				}
+				firstC = false
+				cl := analysis.GraphQualFnName(ps, ts, cbuf[:], csym)
+				w.PutStr(io, "{\"name\":")
+				w.PutJSONStr(io, cbuf[:cl])
+				w.PutStr(io, ",\"effects\":")
+				w.PutJSONStr(io, ebuf[:cel])
+				w.PutByte(io, '}')
+			}
+			w.PutStr(io, "]}")
+		}
+		w.PutStr(io, "\n]}\n")
+		w.Flush(io)
+		return
+	}
+	found := false
+	for i := u32(0); i < qs.HT.Count; i++ {
+		sym := qs.HT.Syms[i]
+		if !matchSymQuery(ps, ts, sym, querySym) {
+			continue
+		}
+		found = true
+		ql := analysis.GraphQualFnName(ps, ts, qbuf[:], sym)
+		el := formatFnEffects(ps, ts, sym, ebuf[:])
+		w.PutBytes(io, qbuf[:ql])
+		w.PutStr(io, "  [")
+		w.PutBytes(io, ebuf[:el])
+		w.PutStr(io, "]\n")
+		es := qs.HT.EdgeStart[i]
+		ec := u32(qs.HT.EdgeCount[i])
+		for ei := u32(0); ei < ec; ei++ {
+			ci := qs.HT.Edges[es+ei]
+			csym := qs.HT.Syms[ci]
+			cel := formatFnEffects(ps, ts, csym, ebuf[:])
+			if showEffects && pool.SliceEq(ebuf[:cel], strBytes("pure")) {
+				continue
+			}
+			cl := analysis.GraphQualFnName(ps, ts, cbuf[:], csym)
+			w.PutStr(io, "  -> ")
+			w.PutBytes(io, cbuf[:cl])
+			w.PutStr(io, "  [")
+			w.PutBytes(io, ebuf[:cel])
+			w.PutStr(io, "]\n")
+		}
+	}
+	if !found {
+		w.PutStr(io, "(no matching symbol)\n")
+	}
+	w.Flush(io)
+}
+
+func emitSemanticDiff(ps *pool.State, ts *types.State, qs *State, io Stdio, pathA []byte, pathB []byte, jsonMode bool) {
+	w := &qs.W
+	w.Pos = 0
+	var matchedA [mir.MaxHashFuncs]bool
+	var qbuf [256]byte
+	var ebuf [256]byte
+	var aHex [64]byte
+	var bHex [64]byte
+
+	var nUnchanged u32 = 0
+	var nChanged u32 = 0
+	var nAdded u32 = 0
+	var nRemoved u32 = 0
+
+	if jsonMode {
+		w.PutStr(io, "{\"path_a\":")
+		w.PutJSONStr(io, pathA)
+		w.PutStr(io, ",\"path_b\":")
+		w.PutJSONStr(io, pathB)
+		w.PutStr(io, ",\"entries\":[")
+	}
+	first := true
+
+	// Compare every function in B against snapshot A
+	for bi := u32(0); bi < qs.HT.Count; bi++ {
+		symB := qs.HT.Syms[bi]
+		ql := analysis.GraphQualFnName(ps, ts, qbuf[:], symB)
+		elB := formatFnEffects(ps, ts, symB, ebuf[:])
+		var aiFound u32 = 0
+		foundA := false
+		for ai := u32(0); ai < qs.SnapA.Count; ai++ {
+			nmA := qs.SnapA.NameBuf[qs.SnapA.NameOff[ai] : qs.SnapA.NameOff[ai]+qs.SnapA.NameLen[ai]]
+			if pool.SliceEq(nmA, qbuf[:ql]) {
+				aiFound = ai
+				foundA = true
+				matchedA[ai] = true
+				break
+			}
+		}
+		var kind u8 = DiffAdded
+		if foundA {
+			if mir.HashEq(&qs.SnapA.TransHash[aiFound], &qs.HT.TransHash[bi]) &&
+				mir.HashEq(&qs.SnapA.SelfHash[aiFound], &qs.HT.SelfHash[bi]) {
+				kind = DiffUnchanged
+				nUnchanged++
+			} else {
+				nChanged++
+				if !mir.HashEq(&qs.SnapA.EffHash[aiFound], &qs.HT.EffHash[bi]) {
+					kind = DiffEffectsChanged
+				} else if !mir.HashEq(&qs.SnapA.SigHash[aiFound], &qs.HT.SigHash[bi]) {
+					kind = DiffSigChanged
+				} else if !mir.HashEq(&qs.SnapA.SelfHash[aiFound], &qs.HT.SelfHash[bi]) {
+					kind = DiffBodyChanged
+				} else {
+					kind = DiffDepChanged
+				}
+			}
+		} else {
+			nAdded++
+		}
+		_ = mir.HashToHex(&qs.HT.TransHash[bi], bHex[:])
+		if jsonMode {
+			if !first {
+				w.PutByte(io, ',')
+			}
+			first = false
+			w.PutStr(io, "\n  {\"name\":")
+			w.PutJSONStr(io, qbuf[:ql])
+			w.PutStr(io, ",\"status\":")
+			w.PutJSONStr(io, strView(diffKindName(kind)))
+			w.PutStr(io, ",\"effects_b\":")
+			w.PutJSONStr(io, ebuf[:elB])
+			w.PutStr(io, ",\"sha256_b\":")
+			w.PutJSONStr(io, bHex[:])
+			if foundA {
+				_ = mir.HashToHex(&qs.SnapA.TransHash[aiFound], aHex[:])
+				effA := qs.SnapA.EffBuf[qs.SnapA.EffOff[aiFound] : qs.SnapA.EffOff[aiFound]+qs.SnapA.EffLen[aiFound]]
+				w.PutStr(io, ",\"effects_a\":")
+				w.PutJSONStr(io, effA)
+				w.PutStr(io, ",\"sha256_a\":")
+				w.PutJSONStr(io, aHex[:])
+			}
+			w.PutByte(io, '}')
+		} else if kind != DiffUnchanged {
+			w.PutStr(io, diffKindName(kind))
+			w.PutStr(io, "  ")
+			w.PutBytes(io, qbuf[:ql])
+			w.PutStr(io, "  [")
+			w.PutBytes(io, ebuf[:elB])
+			w.PutStr(io, "]  ")
+			if foundA {
+				_ = mir.HashToHex(&qs.SnapA.TransHash[aiFound], aHex[:])
+				w.PutBytes(io, aHex[:10])
+				w.PutStr(io, " -> ")
+			}
+			w.PutBytes(io, bHex[:10])
+			w.PutByte(io, '\n')
+		}
+	}
+
+	// Functions removed from A
+	for ai := u32(0); ai < qs.SnapA.Count; ai++ {
+		if matchedA[ai] {
+			continue
+		}
+		nRemoved++
+		nmA := qs.SnapA.NameBuf[qs.SnapA.NameOff[ai] : qs.SnapA.NameOff[ai]+qs.SnapA.NameLen[ai]]
+		effA := qs.SnapA.EffBuf[qs.SnapA.EffOff[ai] : qs.SnapA.EffOff[ai]+qs.SnapA.EffLen[ai]]
+		_ = mir.HashToHex(&qs.SnapA.TransHash[ai], aHex[:])
+		if jsonMode {
+			if !first {
+				w.PutByte(io, ',')
+			}
+			first = false
+			w.PutStr(io, "\n  {\"name\":")
+			w.PutJSONStr(io, nmA)
+			w.PutStr(io, ",\"status\":\"removed\",\"effects_a\":")
+			w.PutJSONStr(io, effA)
+			w.PutStr(io, ",\"sha256_a\":")
+			w.PutJSONStr(io, aHex[:])
+			w.PutByte(io, '}')
+		} else {
+			w.PutStr(io, "removed  ")
+			w.PutBytes(io, nmA)
+			w.PutStr(io, "  [")
+			w.PutBytes(io, effA)
+			w.PutStr(io, "]  ")
+			w.PutBytes(io, aHex[:10])
+			w.PutByte(io, '\n')
+		}
+	}
+
+	if jsonMode {
+		w.PutStr(io, "\n],\"summary\":{\"unchanged\":")
+		w.PutU64(io, u64(nUnchanged))
+		w.PutStr(io, ",\"changed\":")
+		w.PutU64(io, u64(nChanged))
+		w.PutStr(io, ",\"added\":")
+		w.PutU64(io, u64(nAdded))
+		w.PutStr(io, ",\"removed\":")
+		w.PutU64(io, u64(nRemoved))
+		w.PutStr(io, "}}\n")
+	} else {
+		w.PutStr(io, "semantic diff: ")
+		w.PutU64(io, u64(nUnchanged))
+		w.PutStr(io, " unchanged, ")
+		w.PutU64(io, u64(nChanged))
+		w.PutStr(io, " changed, ")
+		w.PutU64(io, u64(nAdded))
+		w.PutStr(io, " added, ")
+		w.PutU64(io, u64(nRemoved))
+		w.PutStr(io, " removed\n")
+	}
+	w.Flush(io)
+}
+
+// RunSemanticDiff compares two paths semantically via content-addressed MIR/AST hashes.
+func RunSemanticDiff(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	sem *sema.State,
+	qs *State,
+	io Stdio,
+	env Env,
+	fs FS,
+	pathA []byte,
+	pathB []byte,
+	jsonMode bool,
+) error {
+	if err := loadAndHashProgram(ps, st, ts, sem, qs, io, env, fs, pathA, false); err != nil {
+		return err
+	}
+	captureSnapshot(ps, ts, &qs.HT, &qs.SnapA)
+	if err := loadAndHashProgram(ps, st, ts, sem, qs, io, env, fs, pathB, false); err != nil {
+		return err
+	}
+	emitSemanticDiff(ps, ts, qs, io, pathA, pathB, jsonMode)
+	return nil
+}
+
+func printQueryUsage(io Stdio) {
+	_ = io.WriteStderr(strView(
+		"usage:\n" +
+			"  finc query symbols [--json] [path]\n" +
+			"  finc query callers <sym> [--json] [path]\n" +
+			"  finc query callees <sym> [--json] [path]\n" +
+			"  finc query effects <sym> [--json] [path]\n" +
+			"  finc query affected-tests <sym> [--json] [path]\n" +
+			"  finc query diff [--json] <pathA> <pathB>\n" +
+			"  finc diff [--semantic] [--json] <pathA> <pathB>\n",
+	))
+}
+
+// CmdQuery implements `finc query <subcommand> ...`.
+func CmdQuery(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	sem *sema.State,
+	qs *State,
+	io Stdio,
+	env Env,
+	fs FS,
+) error {
+	argc := env.ArgsCount()
+	if argc < 3 {
+		printQueryUsage(io)
+		return ErrIO
+	}
+	sub := strBytes(env.Arg(2))
+	if pool.SliceEq(sub, strBytes("-h")) || pool.SliceEq(sub, strBytes("--help")) {
+		printQueryUsage(io)
+		return nil
+	}
+	jsonMode := false
+	var posArgs [4][512]byte
+	var posLens [4]usize
+	var nPos usize = 0
+	for i := usize(3); i < argc; i++ {
+		a := strBytes(env.Arg(i))
+		if pool.SliceEq(a, strBytes("--json")) || pool.SliceEq(a, strBytes("-json")) {
+			jsonMode = true
+		} else if pool.SliceEq(a, strBytes("--semantic")) {
+			// accepted alias
+		} else if pool.SliceEq(a, strBytes("-h")) || pool.SliceEq(a, strBytes("--help")) {
+			printQueryUsage(io)
+			return nil
+		} else if nPos < 4 {
+			posLens[nPos] = copy(posArgs[nPos][:], a)
+			nPos++
+		}
+	}
+
+	if pool.SliceEq(sub, strBytes("symbols")) {
+		var tgt []byte = strBytes(".")
+		if nPos >= 1 {
+			tgt = posArgs[0][:posLens[0]]
+		}
+		if err := loadAndHashProgram(ps, st, ts, sem, qs, io, env, fs, tgt, false); err != nil {
+			return err
+		}
+		runQuerySymbols(ps, ts, qs, io, jsonMode)
+		return nil
+	}
+	if pool.SliceEq(sub, strBytes("diff")) {
+		if nPos < 2 {
+			printQueryUsage(io)
+			return ErrIO
+		}
+		return RunSemanticDiff(ps, st, ts, sem, qs, io, env, fs, posArgs[0][:posLens[0]], posArgs[1][:posLens[1]], jsonMode)
+	}
+	if pool.SliceEq(sub, strBytes("callers")) || pool.SliceEq(sub, strBytes("callees")) ||
+		pool.SliceEq(sub, strBytes("effects")) || pool.SliceEq(sub, strBytes("affected-tests")) {
+		if nPos < 1 {
+			printQueryUsage(io)
+			return ErrIO
+		}
+		symQ := posArgs[0][:posLens[0]]
+		var tgt []byte = strBytes(".")
+		if nPos >= 2 {
+			tgt = posArgs[1][:posLens[1]]
+		}
+		isAff := pool.SliceEq(sub, strBytes("affected-tests"))
+		if err := loadAndHashProgram(ps, st, ts, sem, qs, io, env, fs, tgt, isAff); err != nil {
+			return err
+		}
+		if pool.SliceEq(sub, strBytes("callers")) {
+			runQueryCallers(ps, ts, qs, io, symQ, false, jsonMode)
+		} else if isAff {
+			runQueryCallers(ps, ts, qs, io, symQ, true, jsonMode)
+		} else if pool.SliceEq(sub, strBytes("callees")) {
+			runQueryCalleesOrEffects(ps, ts, qs, io, symQ, false, jsonMode)
+		} else {
+			runQueryCalleesOrEffects(ps, ts, qs, io, symQ, true, jsonMode)
+		}
+		return nil
+	}
+	printQueryUsage(io)
+	return ErrIO
+}
+
+// CmdDiff implements top-level `finc diff [--semantic] [--json] <pathA> <pathB>`.
+func CmdDiff(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	sem *sema.State,
+	qs *State,
+	io Stdio,
+	env Env,
+	fs FS,
+) error {
+	argc := env.ArgsCount()
+	jsonMode := false
+	var posArgs [2][512]byte
+	var posLens [2]usize
+	var nPos usize = 0
+	for i := usize(2); i < argc; i++ {
+		a := strBytes(env.Arg(i))
+		if pool.SliceEq(a, strBytes("--json")) || pool.SliceEq(a, strBytes("-json")) {
+			jsonMode = true
+		} else if pool.SliceEq(a, strBytes("--semantic")) {
+			// default mode
+		} else if pool.SliceEq(a, strBytes("-h")) || pool.SliceEq(a, strBytes("--help")) {
+			printQueryUsage(io)
+			return nil
+		} else if nPos < 2 {
+			posLens[nPos] = copy(posArgs[nPos][:], a)
+			nPos++
+		}
+	}
+	if nPos < 2 {
+		printQueryUsage(io)
+		return ErrIO
+	}
+	return RunSemanticDiff(ps, st, ts, sem, qs, io, env, fs, posArgs[0][:posLens[0]], posArgs[1][:posLens[1]], jsonMode)
+}
