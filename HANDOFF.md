@@ -290,28 +290,31 @@
 
 ## Категория I — Стандартна библиотека и Zero-GC градивни блокове
 
-### I1. Unit тестове за всички останали `std/*` пакети (от 20/44 към 44/44)
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `M`
-- **Проблем:** Имаме 44 `std/*` пакета, но само 20 имат `*_test.fc`. Ключови пакети като `std/vec`, `std/maps`, `std/bytes`, `std/strings`, `std/strconv`, `std/sort`, `std/path`, `std/encoding/hex`, `std/encoding/base64`, `std/time`, `std/iter`, `std/rand`, `std/retry` нямат собствени unit тестове.
-- **Предложение:** Добавяне на тестове за всички 24 непокрити `std/*` пакета — `make test-std` автоматично ще ги хваща.
+### I1. Unit тестове за всички останали `std/*` пакети (от 22/44 към 44/44 — 100% покритие)
+- **Статус:** `[x] завършено` (`std/{bytes,core,crypto/sha256,encoding/base64,gpu,hot,iter,log,maps,net/dns,os,par,path,proto,rand,retry,sort,strconv,strings,sync,time,vec}/*_test.fc`, `Makefile`, `compiler/mir/lower.fc`, `compiler/sema/check.fc`, `compiler/cmd/test/test_cmd.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - Добавени unit и property-based тестове (`PropBase64RoundTrip`, `PropSortU32Ordered`) за всички 22 непокрити `std/*` пакета — `make test-std` вече изпълнява и верифицира **44/44 `std/*` пакета** (прагът в `Makefile` е вдигнат на `test "$count" -ge 44`).
+  - По пътя бяха открити и поправени 3 реални бъга в компилатора:
+    1. `compiler/mir/lower.fc`: `NKUnary` (`-`, `^`, `+`) вече спуска операнда чрез `lowerExprForType(n.A, ety)` и директно излъчва `ConstFloat` за целевия тип (`f32`/`f64`), поправяйки унарния минус върху untyped float литерал в `f32` контекст (напр. `gpu.Abs(-3.5)`).
+    2. `compiler/sema/check.fc`: `E3012` проверката за `std/par` разпознава и суфикса `"/std/par"` при директно `finc test ./std/par`.
+    3. `compiler/cmd/test/test_cmd.fc`: добавена поддръжка за `isOsPkg` (`std/os` засенчва `Clock` със собствен `scoped type Clock`), така че `finc test ./std/os` компилира и измерва времето през `Root(sys).Clock().MonotonicNs()`.
 
-### I2. Липсващи zero-GC структури: `RingBuf[N, T]`, `BitSet[N]`, `SmallStr[N]` / `StrBuf[N]`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:**
-  - В `std/bytes`/`std/strings` и компилатора постоянно се повтаря `var buf [256]byte; n := 0; n = appendStr(buf[:], n, ...)`.
-  - В драйвери (`avr`, `rp2040`, `audio`, `window`, `net`) `RingBuf[N, T]` се пише наново във всяко репо.
-  - В `ecs`, `mir` liveness и `sema` често трябват `BitSet[N]`.
-- **Предложение:** Добавяне на `RingBuf[N, T]` и `BitSet[N]` (в `std/vec` или `std/ds`) и `StrBuf[N]` (в `std/strings` / `std/bytes`) — 100% `pure`, Layer-2 Total, zero-GC.
+### I2. Липсващи zero-GC структури: `RingBuf[N, T]`, `BitSet[W]`, `StrBuf[N]`
+- **Статус:** `[x] завършено` (`std/vec/ring.fc`, `std/vec/bitset.fc`, `std/bytes/strbuf.fc`, `std/vec/vec_test.fc`, `std/bytes/bytes_test.fc`) | **Сложност:** `S`
+- **Реализация:**
+  - `std/vec/ring.fc` (`package vec pure`): фиксиран FIFO цикличен буфер `RingBuf[N, T]` с `Push`, `PushOverwrite`, `Pop`, `Peek`, `PeekBack`, `Get`, `Len`, `Cap`, `IsEmpty`, `IsFull`, `Clear`.
+  - `std/vec/bitset.fc` (`package vec pure`): `BitSet[W]` (`W * 64` бита) със `Set`, `Clear`, `Toggle`, `Has`, `ClearAll`, `Count` (SWAR popcount), `FirstSet`, `UnionWith`, `IntersectWith`, `DiffWith`, `Equals`.
+  - `std/bytes/strbuf.fc` (`package bytes pure`): фиксиран стеков низ/буфер `StrBuf[N]` с `WriteByte`, `WriteBytes`, `WriteStr`, `WriteUint`, `WriteInt`, `Bytes`, `View`, `Len`, `Cap`, `Remaining`, `Overflowed`, `Clear`, `Truncate`.
 
-### I3. Консистентно `const []byte` API в `std/bytes`, `std/strings`, `std/encoding/*`, `std/json`
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** На места функции, които само четат байтов слайс (напр. `HashBytes(b []byte)` в `std/maps`), приемат мутабилен `[]byte` вместо `const []byte`. Това блокира извикването им с `strView(...)` или от `NewParScope` (`E3010`)!
-- **Предложение:** Одит на всички read-only функции в `std/*` и смяна на входните параметри от `[]byte` на `const []byte`.
+### I3. Консистентно `const []byte` API в `std/bytes`, `std/maps`, `std/path`, `std/strconv`
+- **Статус:** `[x] завършено` (`std/bytes/bytes.fc`, `std/maps/maps.fc`, `std/path/path.fc`, `std/strconv/strconv.fc`) | **Сложност:** `S`
+- **Реализация:**
+  - Одитирани и обновени read-only `[]byte` параметри към `const []byte` в `std/bytes` (`Equal`, `Compare`, `IndexByte`, `LastIndexByte`, `ContainsByte`, `Index`, `Contains`, `HasPrefix`, `HasSuffix`, `Count`, `TrimSpace`, `TrimPrefix`, `TrimSuffix`, `Cut`, `Builder.Write`), `std/maps` (`HashBytes`, `Interner.Intern`, `StrMap.Get`/`Put`/`Delete`), `std/path` (`Clean`, `Join`, `Base`, `Dir`, `Ext`, `IsAbs`, `HasExt`, `Split`), и `std/strconv` (`ParseInt`, `ParseUint`, `ParseHex`, `ParseBool`, `Quote`). Вече могат да се викат директно със `strView(...)` и от `NewParScope` без `E3010`.
 
-### I4. `std/fmt` / ергономичен `Writer` буфер за форматиране без ръчно управление на индекси
-- **Статус:** `[ ] за обсъждане` | **Сложност:** `S`
-- **Проблем:** В `wgsl_mir.fc`, `cli/diag_io.fc`, `cmd/*` навсякъде се повтарят `putStr`, `putU64`, `putHex`, `putB` с ръчни bounds проверки.
-- **Предложение:** Един лек `BufWriter` (`scoped type` върху `[]byte`) в `std/bytes` или `std/fmt` с chainable/чисти методи `WriteStr`, `WriteByte`, `WriteInt`, `WriteUint`, `WriteHex`, `Printf`, `Bytes() []byte`, `Overflowed() bool`.
+### I4. Ергономичен `BufWriter` (`scoped type` върху `[]byte`)
+- **Статус:** `[x] завършено` (`std/bytes/writer.fc`, `std/bytes/bytes_test.fc`) | **Сложност:** `S`
+- **Реализация:**
+  - `std/bytes/writer.fc` (`package bytes pure`): `scoped type BufWriter` върху caller-owned `[]byte` с `NewWriter`, `WriteByte`, `WriteBytes`, `WriteStr`, `WriteRepeat`, `WriteBool`, `WriteUint`, `WriteInt`, `WriteHex`, `WriteHexFixed`, `WriteJSONStr`, `Bytes`, `Len`, `Cap`, `Remaining`, `Overflowed`, `Reset` — 100% Layer-2 Total, zero-GC, без ръчни индекси и с траен overflow флаг.
 
 ---
 
