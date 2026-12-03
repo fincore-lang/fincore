@@ -1,0 +1,213 @@
+// FinCore Differentiable FM Audio Synthesizer — "Clone the Sound" (#4)
+//
+// Zero GC, zero Python, zero C libm, zero Unsafe, zero Globals, Layer-2 Total!
+//   1. Starts from a wrong FM + IIR synth preset: (fc=1.10, modIdx=0.25, alpha=0.85)
+//   2. Learns exact target bell parameters (fc=1.50, modIdx=0.80, alpha=0.35)
+//      directly from raw waveform samples using reverse-mode MIR `grad` (`std/dsp`)
+//   3. Draws a live ASCII oscilloscope comparing Initial vs Target vs Cloned
+//   4. Writes a real 22.05 kHz 16-bit PCM WAV file (`fm_clone.wav`) with 3 notes:
+//        [0.0s..0.85s] Initial (wrong)  ->  [1.0s..1.85s] Target  ->  [2.0s..2.85s] Cloned!
+package main with Stdio, FS, Clock
+
+import (
+	"std/audio"
+	"std/dsp"
+	"std/physics"
+)
+
+const (
+	SampleRate  u32   = 22050
+	NoteFrames  usize = 18742 // ~0.85 s per note
+	GapFrames   usize = 3308  // ~0.15 s silence between notes
+	TotalFrames usize = NoteFrames*3 + GapFrames*2
+	WavDataSize usize = TotalFrames * 2
+	WavTotalSz  usize = 44 + WavDataSize
+	BaseHz      f64   = 293.66 // D4 base pitch (carrier 1.50 -> ~440.5 Hz A4 bell!)
+	ModRatio    f64   = 2.00   // harmonic modulator ratio
+)
+
+func putU16LE(dst []byte, off usize, v u16) {
+	dst[off] = byte(v & 0xFF)
+	dst[off+1] = byte((v >> 8) & 0xFF)
+}
+
+func putU32LE(dst []byte, off usize, v u32) {
+	dst[off] = byte(v & 0xFF)
+	dst[off+1] = byte((v >> 8) & 0xFF)
+	dst[off+2] = byte((v >> 16) & 0xFF)
+	dst[off+3] = byte((v >> 24) & 0xFF)
+}
+
+func writeWavHeader(buf []byte, dataBytes u32) {
+	// "RIFF"
+	buf[0] = 'R'
+	buf[1] = 'I'
+	buf[2] = 'F'
+	buf[3] = 'F'
+	putU32LE(buf, 4, 36+dataBytes)
+	// "WAVEfmt "
+	buf[8] = 'W'
+	buf[9] = 'A'
+	buf[10] = 'V'
+	buf[11] = 'E'
+	buf[12] = 'f'
+	buf[13] = 'm'
+	buf[14] = 't'
+	buf[15] = ' '
+	putU32LE(buf, 16, 16)           // PCM fmt chunk size
+	putU16LE(buf, 20, 1)            // PCM format
+	putU16LE(buf, 22, 1)            // 1 channel (mono)
+	putU32LE(buf, 24, SampleRate)   // sample rate
+	putU32LE(buf, 28, SampleRate*2) // byte rate (2 bytes/sample)
+	putU16LE(buf, 32, 2)            // block align
+	putU16LE(buf, 34, 16)           // bits per sample
+	// "data"
+	buf[36] = 'd'
+	buf[37] = 'a'
+	buf[38] = 't'
+	buf[39] = 'a'
+	putU32LE(buf, 40, dataBytes)
+}
+
+// renderBellNote synthesizes one musical FM+IIR bell note into PCM 16-bit LE WAV bytes.
+func renderBellNote(buf []byte, frameStart usize, fc f64, modIdx f64, alpha f64) {
+	var lp f64 = 0.0
+	var cPhase f64 = 0.0
+	var mPhase f64 = 0.0
+	dt := 1.0 / f64(SampleRate)
+	cInc := physics.TwoPi64 * (BaseHz * fc) * dt
+	mInc := physics.TwoPi64 * (BaseHz * ModRatio) * dt
+
+	for i := usize(0); i < NoteFrames; i++ {
+		// Smooth attack (first 250 samples) + cubic decay envelope (zero clicks!)
+		u := f64(i) / f64(NoteFrames)
+		rem := 1.0 - u
+		env := rem * rem * rem
+		if i < 250 {
+			env = env * (f64(i) / 250.0)
+		}
+
+		// FM bell: modulation index gently decays for authentic metallic chime
+		mod := physics.Sin64(mPhase) * (modIdx * (0.4 + 0.6*rem))
+		raw := physics.Sin64(cPhase + mod)
+
+		// 1-pole IIR low-pass brightness filter (learned alpha!)
+		lp = alpha*raw + (1.0-alpha)*lp
+		sample := lp * env * 0.85
+
+		// Soft clamp to [-1, 1] and quantize to signed 16-bit PCM
+		if sample > 1.0 {
+			sample = 1.0
+		} else if sample < -1.0 {
+			sample = -1.0
+		}
+		pcm := i16(sample * 32000.0)
+		off := 44 + (frameStart+i)*2
+		putU16LE(buf, off, u16(pcm))
+
+		cPhase = physics.WrapPi64(cPhase + cInc)
+		mPhase = physics.WrapPi64(mPhase + mInc)
+	}
+}
+
+func renderScopeRow(io Stdio, label string, fc f64, modIdx f64) {
+	var line [96]byte
+	pos := usize(0)
+	lb := strBytes(label)
+	for k := usize(0); k < len(lb) && pos < len(line); k++ {
+		line[pos] = lb[k]
+		pos++
+	}
+	// Sample 48 points across one cycle and map amplitude [-1, 1] to ASCII height bars
+	bars := strBytes(" .:-=+*#%@")
+	for x := usize(0); x < 48 && pos < len(line)-1; x++ {
+		t := f64(x) * 0.004
+		v := dsp.FMSample(t, fc, modIdx, 2.0)
+		idx := i64((v + 1.0) * 4.5)
+		if idx < 0 {
+			idx = 0
+		}
+		if idx > 9 {
+			idx = 9
+		}
+		line[pos] = bars[usize(idx)]
+		pos++
+	}
+	line[pos] = '\n'
+	pos++
+	_ = io.WriteStdout(line[:pos])
+}
+
+func fmtFixed2(v f64) (i64, i64) {
+	scaled := i64(v*100.0 + 0.5)
+	if scaled < 0 {
+		scaled = 0
+	}
+	return scaled / 100, scaled % 100
+}
+
+func main(io Stdio, fs FS, clock Clock) error {
+	initFc := 1.10
+	initMod := 0.25
+	initAlpha := 0.85
+
+	targetFc := 1.50
+	targetMod := 0.80
+	targetAlpha := 0.35
+
+	initFM := dsp.FMParamMatchLoss(initFc, initMod)
+	initIIR := dsp.FilterCutoffLoss(initAlpha)
+
+	// Train FM synth + IIR filter from raw audio waveforms via reverse-mode MIR `grad`!
+	t0 := clock.Now()
+	fitFc, fitMod := dsp.FitFMSynth(initFc, initMod, 250)
+	fitAlpha := dsp.FitFilterCutoff(initAlpha, 150)
+	elapsedUs := (clock.Now() - t0) / 1000
+
+	finalFM := dsp.FMParamMatchLoss(fitFc, fitMod)
+	finalIIR := dsp.FilterCutoffLoss(fitAlpha)
+
+	fcI, fcF := fmtFixed2(fitFc)
+	mI, mF := fmtFixed2(fitMod)
+	aI, aF := fmtFixed2(fitAlpha)
+
+	var out [1024]byte
+	n := formatTo(out[:],
+		"=== FinCore Differentiable FM Synth: Sound Cloner ===\n"+
+			"  Initial : fc=1.10  modIdx=0.25  alpha=0.85  (FM_MSE=%d.%04d  IIR_MSE=%d.%04d)\n"+
+			"  Target  : fc=1.50  modIdx=0.80  alpha=0.35\n"+
+			"  Cloned  : fc=%d.%02d  modIdx=%d.%02d  alpha=%d.%02d  (FM_MSE=0.%06d  IIR_MSE=0.%06d)\n"+
+			"  Learned via reverse-mode MIR `grad` in %d us (0 GC, 0 Python, 0 libm!)\n\n"+
+			"Waveform Scope (amplitude: ' '=-1.0 .. '@'= +1.0):\n",
+		i64(initFM), i64((initFM-f64(i64(initFM)))*10000.0),
+		i64(initIIR), i64((initIIR-f64(i64(initIIR)))*10000.0),
+		fcI, fcF, mI, mF, aI, aF,
+		i64(finalFM*1000000.0), i64(finalIIR*1000000.0),
+		elapsedUs,
+	)
+	io.WriteStdout(out[:n])?
+
+	renderScopeRow(io, "  Initial : |", initFc, initMod)
+	renderScopeRow(io, "  Target  : |", targetFc, targetMod)
+	renderScopeRow(io, "  Cloned  : |", fitFc, fitMod)
+
+	// Synthesize 3-note comparison WAV: [1] Initial (wrong) -> [2] Target -> [3] Cloned!
+	var wav [WavTotalSz]byte
+	writeWavHeader(wav[:], u32(WavDataSize))
+	renderBellNote(wav[:], 0, initFc, initMod, initAlpha)
+	renderBellNote(wav[:], NoteFrames+GapFrames, targetFc, targetMod, targetAlpha)
+	renderBellNote(wav[:], (NoteFrames+GapFrames)*2, fitFc, fitMod, fitAlpha)
+
+	// Self-verify WAV header with `std/audio.ParseWAV`
+	hdr := audio.ParseWAV(wav[:])
+	fs.WriteFile("fm_clone.wav", wav[:])?
+
+	n2 := formatTo(out[:],
+		"\nWrote fm_clone.wav (%d bytes, %d Hz, %d-bit mono, valid=%v)\n"+
+			"  0.0s-0.85s: Initial preset (wrong pitch & harsh filter)\n"+
+			"  1.0s-1.85s: Target FM bell\n"+
+			"  2.0s-2.85s: Cloned FM bell (learned by MIR grad!)\n",
+		len(wav), u64(hdr.SampleRate), u64(hdr.Bits), hdr.Valid,
+	)
+	return io.WriteStdout(out[:n2])
+}
