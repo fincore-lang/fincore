@@ -1,0 +1,748 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// First-Class Unified Temporal Tensor-Flow Typechecker & Causality Verifier (`compiler/sema/flow_temporal.fc`).
+//
+// Regime C of the unified `flow` block:
+//   - Causal discrete-time signals indexed by monotonic time `t` (`hp(t)`, `hp(t - 1)`, `w(t + 1, k)`)
+//   - Einstein summation / Tensor Logic aggregation (`y(t) += w(t, k) * hp(t - 16 - k) for k in 0..16`)
+//   - Inline compile-time symbolic reverse-mode `grad(target(t), param(t, k))` and `stop_grad(expr)`
+//   - Automatic static ring-buffer sizing & compile-time capacity verification for `using &state`
+//   - Static causality (algebraic-loop) rejection via topological ordering at timestep `t`
+
+const (
+	MaxTFSigs  usize = 24
+	MaxTFDim   u32   = 32
+	MaxTFBinds usize = 4
+	MaxTFLag   u32   = 128
+)
+
+type tfSig struct {
+	nameStr   u32
+	arity     u32
+	dim       u32
+	maxLag    u32
+	isInput   bool
+	hasCurDef bool
+	hasNext   bool
+	hasInit   bool
+	declNode  u32
+}
+
+type tfBind struct {
+	nameStr u32
+	sym     u32
+	lo      i64
+	hi      i64
+	node    u32
+}
+
+func tfPow2Strict(maxLag u32) u32 {
+	p := u32(2)
+	for i := u32(0); i < 12; i++ {
+		if p > maxLag {
+			return p
+		}
+		p = p * 2
+	}
+	return p
+}
+
+func tfFindSig(sigs []tfSig, nameStr u32) (usize, bool) {
+	for i := usize(0); i < len(sigs); i++ {
+		if sigs[i].nameStr == nameStr {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func tfAddOrGetSig(
+	c *Checker,
+	sigs []tfSig,
+	nSigs *usize,
+	nameStr u32,
+	arity u32,
+	node u32,
+) usize {
+	if idx, ok := tfFindSig(sigs[:*nSigs], nameStr); ok {
+		if sigs[idx].arity != arity {
+			nd := c.x.S.Nodes[node]
+			c.x.emitArityMismatch(nd.FileID, nd.Off, "flow signal arity mismatch", arity, sigs[idx].arity)
+		}
+		return idx
+	}
+	if arity == 0 || arity > 2 {
+		nd := c.x.S.Nodes[node]
+		c.x.P.AddDiagStr(pool.E2002, nd.FileID, nd.Off, "temporal flow signal arity must be 1 (scalar) or 2 (indexed)")
+	}
+	if *nSigs >= MaxTFSigs {
+		nd := c.x.S.Nodes[node]
+		c.x.P.AddDiagStr(pool.E2002, nd.FileID, nd.Off, "too many signals in temporal flow block (max 24)")
+		return 0
+	}
+	idx := *nSigs
+	sigs[idx] = tfSig{
+		nameStr:  nameStr,
+		arity:    arity,
+		dim:      1,
+		declNode: node,
+	}
+	*nSigs = idx + 1
+	return idx
+}
+
+func (c *Checker) tfEvalTimeExpr(
+	en u32,
+	timeStr u32,
+	bNames []u32,
+	bVals []i64,
+	nBinds usize,
+	depth u32,
+) (bool, i64, bool) decreases(32 - depth) {
+	if en == 0 || depth >= 32 {
+		return false, 0, false
+	}
+	n := c.x.S.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return false, i64(c.x.S.U64Pool[n.B]), true
+	}
+	if n.Kind == syntax.NKIdent {
+		if timeStr != 0 && n.A == timeStr {
+			return true, 0, true
+		}
+		for i := usize(0); i < nBinds; i++ {
+			if bNames[i] == n.A {
+				return false, bVals[i], true
+			}
+		}
+		if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok && v != 0 && c.x.Sem.Vals[v].Kind == VKInt {
+			return false, i64(c.x.Sem.Vals[v].U64Val), true
+		}
+		return false, 0, false
+	}
+	if n.Kind == syntax.NKUnary {
+		ht, dv, ok := c.tfEvalTimeExpr(n.A, timeStr, bNames, bVals, nBinds, depth+1)
+		if !ok || ht {
+			return false, 0, false
+		}
+		if n.Op == syntax.TKSub {
+			return false, -dv, true
+		}
+		if n.Op == syntax.TKAdd {
+			return false, dv, true
+		}
+		return false, 0, false
+	}
+	if n.Kind == syntax.NKBinary {
+		htL, vL, okL := c.tfEvalTimeExpr(n.A, timeStr, bNames, bVals, nBinds, depth+1)
+		htR, vR, okR := c.tfEvalTimeExpr(n.B, timeStr, bNames, bVals, nBinds, depth+1)
+		if !okL || !okR {
+			return false, 0, false
+		}
+		if n.Op == syntax.TKAdd {
+			if htL && htR {
+				return false, 0, false
+			}
+			return htL || htR, vL + vR, true
+		}
+		if n.Op == syntax.TKSub {
+			if htR {
+				return false, 0, false
+			}
+			return htL, vL - vR, true
+		}
+		if n.Op == syntax.TKMul {
+			if htL || htR {
+				return false, 0, false
+			}
+			return false, vL * vR, true
+		}
+	}
+	return false, 0, false
+}
+
+func (c *Checker) isTemporalFlow(nid u32) bool {
+	n := c.x.S.Nodes[nid]
+	if (n.Flags & 1) != 0 {
+		return true
+	}
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := c.x.S.ListPool[n.C+ci]
+		cl := c.x.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLRule {
+			return false
+		}
+		if cl.Kind == syntax.NKDLFact {
+			if (cl.Flags & 4) != 0 {
+				return true
+			}
+			if (cl.Flags&3) == 0 && cl.E != 0 {
+				return true
+			}
+			if (cl.Flags&3) == 0 && cl.D != 0 && cl.C >= 1 {
+				a0 := c.x.S.Nodes[c.x.S.ListPool[cl.B]]
+				if a0.Kind == syntax.NKBinary && a0.Op == syntax.TKAdd {
+					return true
+				}
+				if a0.Kind == syntax.NKIdent {
+					if _, locOk := c.lookupLocal(a0.A); !locOk && c.x.lookupPkgOrUniverse(c.PkgID, a0.A) == 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (c *Checker) tfParseBinds(headBind u32, binds []tfBind) usize {
+	nb := usize(0)
+	cur := headBind
+	for step := usize(0); step < MaxTFBinds && cur != 0; step++ {
+		bn := c.x.S.Nodes[cur]
+		vn := c.x.S.Nodes[bn.A]
+		var loV i64 = 0
+		var hiV i64 = 0
+		okLo := false
+		okHi := false
+		if v, ok := c.x.evalConstExpr(c.PkgID, bn.B, 0); ok && v != 0 && c.x.Sem.Vals[v].Kind == VKInt {
+			loV = i64(c.x.Sem.Vals[v].U64Val)
+			okLo = true
+		}
+		if v, ok := c.x.evalConstExpr(c.PkgID, bn.C, 0); ok && v != 0 && c.x.Sem.Vals[v].Kind == VKInt {
+			hiV = i64(c.x.Sem.Vals[v].U64Val)
+			okHi = true
+		}
+		if !okLo || !okHi || loV < 0 || hiV <= loV || u32(hiV) > MaxTFDim {
+			c.x.P.AddDiagStr(pool.E2002, bn.FileID, bn.Off, "flow index range must have compile-time integer bounds 0 <= lo < hi <= 32")
+			loV = 0
+			hiV = 1
+		}
+		c.x.T.NodeSelIdx[cur] = (u32(loV) << 16) | u32(hiV)
+		binds[nb] = tfBind{
+			nameStr: vn.A,
+			lo:      loV,
+			hi:      hiV,
+			node:    cur,
+		}
+		nb++
+		cur = bn.D
+	}
+	return nb
+}
+
+func (c *Checker) tfCheckSignalRead(
+	en u32,
+	sidx usize,
+	sigs []tfSig,
+	timeStr u32,
+	binds []tfBind,
+	nBinds usize,
+	curSig usize,
+	curIsCurStep bool,
+	deps []u32,
+	weightTy u32,
+) u32 {
+	n := c.x.S.Nodes[en]
+	if n.C != sigs[sidx].arity {
+		c.x.emitArityMismatch(n.FileID, n.Off, "flow signal reference arity mismatch", n.C, sigs[sidx].arity)
+		c.x.T.NodeType[en] = weightTy
+		return weightTy
+	}
+	arg0 := c.x.S.ListPool[n.B]
+	var arg1 u32 = 0
+	if n.C == 2 {
+		arg1 = c.x.S.ListPool[n.B+1]
+	}
+
+	var bNames [MaxTFBinds]u32
+	var bVals [MaxTFBinds]i64
+	var bCount u32 = 1
+	for i := usize(0); i < nBinds; i++ {
+		bNames[i] = binds[i].nameStr
+		bVals[i] = binds[i].lo
+		span := u32(binds[i].hi - binds[i].lo)
+		if span == 0 {
+			span = 1
+		}
+		bCount = bCount * span
+		if bCount > 1024 {
+			bCount = 1024
+		}
+	}
+
+	sawZeroLag := false
+	reportedTimeErr := false
+	reportedIdxErr := false
+	for combo := u32(0); combo < bCount; combo++ {
+		rem := combo
+		for i := usize(0); i < nBinds; i++ {
+			span := u32(binds[i].hi - binds[i].lo)
+			if span == 0 {
+				span = 1
+			}
+			if span != 0 {
+				bVals[i] = binds[i].lo + i64(rem%span)
+				rem = rem / span
+			}
+		}
+		ht, dv, ok := c.tfEvalTimeExpr(arg0, timeStr, bNames[:], bVals[:], nBinds, 0)
+		if !ok || !ht || dv > 0 {
+			if !reportedTimeErr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "temporal flow signal read must be causal (t or t - k with constant k >= 0)")
+				reportedTimeErr = true
+			}
+		} else {
+			lag := u32(-dv)
+			if lag > MaxTFLag {
+				if !reportedTimeErr {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "temporal flow delay exceeds maximum supported lag (128)")
+					reportedTimeErr = true
+				}
+			} else {
+				if lag == 0 {
+					sawZeroLag = true
+				}
+				if lag > sigs[sidx].maxLag {
+					sigs[sidx].maxLag = lag
+				}
+			}
+		}
+		if arg1 != 0 {
+			ht1, idxV, ok1 := c.tfEvalTimeExpr(arg1, timeStr, bNames[:], bVals[:], nBinds, 0)
+			if !ok1 || ht1 || idxV < 0 || u32(idxV) >= MaxTFDim {
+				if !reportedIdxErr {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "temporal flow spatial index must be a compile-time constant in 0..31")
+					reportedIdxErr = true
+				}
+			} else if u32(idxV)+1 > sigs[sidx].dim {
+				sigs[sidx].dim = u32(idxV) + 1
+			}
+		}
+	}
+
+	if sawZeroLag && curIsCurStep && sigs[sidx].hasCurDef {
+		deps[curSig] |= u32(1) << u32(sidx)
+	}
+	c.x.T.NodeSelIdx[en] = u32(sidx + 1)
+	c.x.T.NodeType[en] = weightTy
+	return weightTy
+}
+
+func (c *Checker) checkTemporalExpr(
+	en u32,
+	sigs []tfSig,
+	nSigs usize,
+	timeStr u32,
+	binds []tfBind,
+	nBinds usize,
+	curSig usize,
+	curIsCurStep bool,
+	deps []u32,
+	weightTy u32,
+	depth u32,
+) u32 decreases(64 - depth) {
+	if en == 0 || depth >= 64 {
+		return weightTy
+	}
+	n := c.x.S.Nodes[en]
+	if n.Kind == syntax.NKFloatLit {
+		c.x.T.NodeType[en] = weightTy
+		return weightTy
+	}
+	if n.Kind == syntax.NKUnary {
+		t := c.checkTemporalExpr(n.A, sigs, nSigs, timeStr, binds, nBinds, curSig, curIsCurStep, deps, weightTy, depth+1)
+		c.x.T.NodeType[en] = t
+		return t
+	}
+	if n.Kind == syntax.NKBinary {
+		lt := c.checkTemporalExpr(n.A, sigs, nSigs, timeStr, binds, nBinds, curSig, curIsCurStep, deps, weightTy, depth+1)
+		rt := c.checkTemporalExpr(n.B, sigs, nSigs, timeStr, binds, nBinds, curSig, curIsCurStep, deps, weightTy, depth+1)
+		if n.Op == syntax.TKEql || n.Op == syntax.TKNeq || n.Op == syntax.TKLss || n.Op == syntax.TKLeq || n.Op == syntax.TKGtr || n.Op == syntax.TKGeq || n.Op == syntax.TKLAnd || n.Op == syntax.TKLOr {
+			c.x.T.NodeType[en] = types.TYBool
+			return types.TYBool
+		}
+		resTy := weightTy
+		if c.x.T.IsIntType(lt) && c.x.T.IsIntType(rt) {
+			resTy = lt
+		}
+		c.x.T.NodeType[en] = resTy
+		return resTy
+	}
+	if n.Kind == syntax.NKCall {
+		fnNode := c.x.S.Nodes[n.A]
+		if fnNode.Kind == syntax.NKIdent {
+			// 1. Inline symbolic `grad(target(t), param(t, k))`
+			if pool.SliceEq(c.x.P.StrSlice(fnNode.A), strBytes("grad")) && n.C == 2 {
+				targNode := c.x.S.ListPool[n.B]
+				paramNode := c.x.S.ListPool[n.B+1]
+				tn := c.x.S.Nodes[targNode]
+				pn := c.x.S.Nodes[paramNode]
+				if tn.Kind == syntax.NKCall && pn.Kind == syntax.NKCall &&
+					c.x.S.Nodes[tn.A].Kind == syntax.NKIdent && c.x.S.Nodes[pn.A].Kind == syntax.NKIdent {
+					tIdx, tOk := tfFindSig(sigs[:nSigs], c.x.S.Nodes[tn.A].A)
+					pIdx, pOk := tfFindSig(sigs[:nSigs], c.x.S.Nodes[pn.A].A)
+					if tOk && pOk {
+						_ = c.tfCheckSignalRead(targNode, tIdx, sigs, timeStr, binds, nBinds, curSig, curIsCurStep, deps, weightTy)
+						_ = c.tfCheckSignalRead(paramNode, pIdx, sigs, timeStr, binds, nBinds, curSig, false, deps, weightTy)
+						if !sigs[tIdx].hasCurDef {
+							c.x.P.AddDiagStr(pool.E2002, tn.FileID, tn.Off, "grad target in flow block must be a signal computed at timestep t")
+						}
+						if curIsCurStep {
+							deps[curSig] |= u32(1) << u32(tIdx)
+						}
+						c.x.T.NodeSelIdx[en] = (u32(tIdx+1) << 16) | u32(pIdx+1)
+						c.x.T.NodeType[en] = weightTy
+						return weightTy
+					}
+				}
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "grad inside temporal flow expects two signal references: grad(target(t), param(t, k))")
+				c.x.T.NodeType[en] = weightTy
+				return weightTy
+			}
+			// 2. Builtin `stop_grad(expr)`
+			if pool.SliceEq(c.x.P.StrSlice(fnNode.A), strBytes("stop_grad")) && n.C == 1 {
+				at := c.checkTemporalExpr(c.x.S.ListPool[n.B], sigs, nSigs, timeStr, binds, nBinds, curSig, curIsCurStep, deps, weightTy, depth+1)
+				cid := c.x.newCallInfo(types.CallInfo{Kind: types.CKBuiltin, BuiltinID: types.BFStopGrad})
+				c.x.T.NodeCall[en] = cid
+				c.x.T.NodeType[en] = at
+				return at
+			}
+			// 3. Signal read `sig(t)` / `sig(t - k)` / `sig(t, k)`
+			if sidx, ok := tfFindSig(sigs[:nSigs], fnNode.A); ok {
+				return c.tfCheckSignalRead(en, sidx, sigs, timeStr, binds, nBinds, curSig, curIsCurStep, deps, weightTy)
+			}
+		}
+		// 4. Ordinary pure FinCore function call (e.g. `math.Sigmoid(expr)`, `math.Sin(expr)`)
+		var sym u32 = 0
+		if fnNode.Kind == syntax.NKIdent {
+			sym = c.x.lookupPkgOrUniverse(c.PkgID, fnNode.A)
+		} else if fnNode.Kind == syntax.NKSelector {
+			_ = c.checkSelector(n.A, 0)
+			sym = c.x.T.NodeSym[n.A]
+		}
+		if sym != 0 && sym < c.x.T.SymCount && c.x.T.Syms[sym].Kind == types.SymFunc {
+			sigTy := c.x.T.Syms[sym].TypeID
+			sig := c.x.T.Types[sigTy]
+			if sig.Op != syntax.EffTotal {
+				c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "temporal flow expressions may only call pure total functions")
+			}
+			if n.C != sig.B {
+				c.x.emitArityMismatch(n.FileID, n.Off, "argument count mismatch in flow call", n.C, sig.B)
+			}
+			for ai := u32(0); ai < n.C; ai++ {
+				want := weightTy
+				if ai < sig.B {
+					want = c.x.T.TypeList[sig.A+ai]
+				}
+				_ = c.checkTemporalExpr(c.x.S.ListPool[n.B+ai], sigs, nSigs, timeStr, binds, nBinds, curSig, curIsCurStep, deps, want, depth+1)
+			}
+			cid := c.x.newCallInfo(types.CallInfo{Kind: types.CKFunc, CalleeSym: sym, SigType: sigTy})
+			c.x.T.NodeCall[en] = cid
+			retTy := weightTy
+			if sig.D == 1 {
+				retTy = c.x.T.TypeList[sig.C]
+			}
+			c.x.T.NodeType[en] = retTy
+			return retTy
+		}
+	}
+	return c.checkExpr(en, weightTy)
+}
+
+func (c *Checker) checkTemporalFlow(nid u32, isExpr bool) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[nid]
+	weightTy := types.TYF64
+	if n.A != 0 {
+		weightTy = c.x.resolveTypeNode(c.PkgID, n.A)
+		c.x.T.NodeType[n.A] = weightTy
+		u := c.x.T.Under(weightTy)
+		if u != types.TYF64 && u != types.TYF32 {
+			an := c.x.S.Nodes[n.A]
+			c.x.P.AddDiagStr(pool.E2002, an.FileID, an.Off, "temporal flow weight type must be f64 or f32")
+			weightTy = types.TYF64
+		}
+	}
+
+	// Find time variable name `t` from first input or temporal equation
+	var timeStr u32 = 0
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := c.x.S.ListPool[n.C+ci]
+		cl := c.x.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact && cl.C >= 1 {
+			a0 := c.x.S.Nodes[c.x.S.ListPool[cl.B]]
+			if a0.Kind == syntax.NKIdent {
+				timeStr = a0.A
+				break
+			}
+			if a0.Kind == syntax.NKBinary && a0.Op == syntax.TKAdd && c.x.S.Nodes[a0.A].Kind == syntax.NKIdent {
+				timeStr = c.x.S.Nodes[a0.A].A
+				break
+			}
+		}
+	}
+	if timeStr == 0 {
+		timeStr = c.x.P.InternStr("t")
+	}
+
+	var sigs [MaxTFSigs]tfSig
+	nSigs := usize(0)
+	hasInput := false
+	hasEmit := false
+
+	// Pass 1: Register all signals, check input slices, and validate head indices/domains
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := c.x.S.ListPool[n.C+ci]
+		cl := c.x.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact {
+			sidx := tfAddOrGetSig(c, sigs[:], &nSigs, cl.A, cl.C, cn)
+			c.x.T.NodeSelIdx[cn] = u32(sidx + 1)
+			if (cl.Flags & 3) == 2 {
+				// Input stream: `d(t) <- rawChunk`
+				hasInput = true
+				sigs[sidx].isInput = true
+				sigs[sidx].hasCurDef = true
+				if cl.C != 1 {
+					c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "temporal flow input stream must have arity 1: sig(t) <- slice")
+				}
+				sty := c.checkExpr(cl.E, 0)
+				su := c.x.T.Under(sty)
+				st := c.x.T.Types[su]
+				elemOk := (st.Kind == types.TKindSlice || st.Kind == types.TKindArray) && c.x.T.Under(st.A) == c.x.T.Under(weightTy)
+				if !elemOk && sty != types.TYInvalid {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[cl.E].FileID, c.x.S.Nodes[cl.E].Off, "temporal flow input source must be a slice or array matching the flow float type")
+				}
+			} else if (cl.Flags & 3) == 0 && cl.D != 0 {
+				var binds [MaxTFBinds]tfBind
+				nb := c.tfParseBinds(cl.E, binds[:])
+				var bNames [MaxTFBinds]u32
+				var bVals [MaxTFBinds]i64
+				for bi := usize(0); bi < nb; bi++ {
+					bNames[bi] = binds[bi].nameStr
+					bVals[bi] = binds[bi].lo
+				}
+				a0 := c.x.S.ListPool[cl.B]
+				ht, dv, ok := c.tfEvalTimeExpr(a0, timeStr, bNames[:], bVals[:], nb, 0)
+				if !ok {
+					c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "invalid temporal head time expression (expected t, t + 1, or 0)")
+				} else if ht && dv == 0 {
+					sigs[sidx].hasCurDef = true
+				} else if ht && dv == 1 {
+					sigs[sidx].hasNext = true
+				} else if !ht && dv == 0 {
+					sigs[sidx].hasInit = true
+				} else {
+					c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "temporal flow head time must be t, t + 1, or 0")
+				}
+				if cl.C == 2 {
+					arg1 := c.x.S.ListPool[cl.B+1]
+					// Determine spatial dimension across index domain
+					var bCount u32 = 1
+					for bi := usize(0); bi < nb; bi++ {
+						span := u32(binds[bi].hi - binds[bi].lo)
+						if span == 0 {
+							span = 1
+						}
+						bCount = bCount * span
+					}
+					for combo := u32(0); combo < bCount && combo < 256; combo++ {
+						rem := combo
+						for bi := usize(0); bi < nb; bi++ {
+							span := u32(binds[bi].hi - binds[bi].lo)
+							if span == 0 {
+								span = 1
+							}
+							if span != 0 {
+								bVals[bi] = binds[bi].lo + i64(rem%span)
+								rem = rem / span
+							}
+						}
+						ht1, iv, ok1 := c.tfEvalTimeExpr(arg1, timeStr, bNames[:], bVals[:], nb, 0)
+						if !ok1 || ht1 || iv < 0 || u32(iv) >= MaxTFDim {
+							c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "temporal flow head spatial index must be in 0..31")
+							break
+						}
+						if u32(iv)+1 > sigs[sidx].dim {
+							sigs[sidx].dim = u32(iv) + 1
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 2: Typecheck RHS expressions, gather maxLags & instantaneous dependencies
+	var deps [MaxTFSigs]u32
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := c.x.S.ListPool[n.C+ci]
+		cl := c.x.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact && (cl.Flags&3) == 0 && cl.D != 0 {
+			sidx := usize(c.x.T.NodeSelIdx[cn] - 1)
+			var binds [MaxTFBinds]tfBind
+			nb := c.tfParseBinds(cl.E, binds[:])
+
+			savedLocals := c.nLocals
+			for bi := usize(0); bi < nb; bi++ {
+				bn := c.x.S.Nodes[binds[bi].node]
+				vn := c.x.S.Nodes[bn.A]
+				sym := c.x.addSym(types.Sym{Kind: types.SymLocal, NameStr: vn.A, PkgID: c.PkgID, FileID: vn.FileID, Off: vn.Off, DeclNode: bn.A, TypeID: types.TYUsize})
+				c.x.T.NodeSym[bn.A] = sym
+				c.x.T.NodeType[bn.A] = types.TYUsize
+				c.pushLocal(vn.A, sym, types.TYUsize, 0)
+				binds[bi].sym = sym
+			}
+			// Check whether head is at current timestep `t`
+			var bNames [MaxTFBinds]u32
+			var bVals [MaxTFBinds]i64
+			for bi := usize(0); bi < nb; bi++ {
+				bNames[bi] = binds[bi].nameStr
+				bVals[bi] = binds[bi].lo
+			}
+			ht, dv, ok := c.tfEvalTimeExpr(c.x.S.ListPool[cl.B], timeStr, bNames[:], bVals[:], nb, 0)
+			curIsCurStep := ok && ht && dv == 0
+			_ = c.checkTemporalExpr(cl.D, sigs[:], nSigs, timeStr, binds[:], nb, sidx, curIsCurStep, deps[:], weightTy, 0)
+			c.nLocals = savedLocals
+		} else if cl.Kind == syntax.NKDLEmit {
+			hasEmit = true
+			sidx, ok := tfFindSig(sigs[:nSigs], cl.A)
+			if !ok {
+				c.x.P.AddDiagStr(pool.E2001, cl.FileID, cl.Off, "emit references unknown signal in flow block")
+				continue
+			}
+			c.x.T.NodeSelIdx[cn] = u32(sidx + 1)
+			if sigs[sidx].arity != 1 {
+				c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "temporal flow emit requires a scalar signal")
+			}
+			if (cl.Flags & 1) != 0 {
+				sty := c.checkExpr(cl.D, 0)
+				su := c.x.T.Under(sty)
+				st := c.x.T.Types[su]
+				if st.Kind != types.TKindSlice || c.x.T.Under(st.A) != c.x.T.Under(weightTy) {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[cl.D].FileID, c.x.S.Nodes[cl.D].Off, "temporal flow emit target must be a mutable slice matching the flow float type")
+				} else if (st.Flags & 1) != 0 {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[cl.D].FileID, c.x.S.Nodes[cl.D].Off, "cannot emit into read-only const slice")
+				}
+			} else {
+				c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "temporal flow emit expects 'emit sig -> outSlice'")
+			}
+		}
+	}
+
+	if !hasInput {
+		c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "temporal flow block must have at least one input stream (e.g. d(t) <- raw)")
+	}
+
+	// Pass 3: Causality (algebraic-loop) verification via Kahn's topological sort
+	var done [MaxTFSigs]bool
+	scheduled := usize(0)
+	curCount := usize(0)
+	for i := usize(0); i < nSigs; i++ {
+		if sigs[i].hasCurDef {
+			curCount++
+		} else {
+			done[i] = true
+		}
+	}
+	for round := usize(0); round < nSigs; round++ {
+		progressed := false
+		for i := usize(0); i < nSigs; i++ {
+			if done[i] {
+				continue
+			}
+			ready := true
+			mask := deps[i]
+			for j := usize(0); j < nSigs; j++ {
+				if (mask&(u32(1)<<u32(j))) != 0 && !done[j] {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				done[i] = true
+				scheduled++
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	if scheduled < curCount {
+		for i := usize(0); i < nSigs; i++ {
+			if !done[i] {
+				dn := c.x.S.Nodes[sigs[i].declNode]
+				c.x.P.AddDiagStr(pool.E2002, dn.FileID, dn.Off, "causal cycle at timestep t in flow block (use t-1 delay to break algebraic loop)")
+				break
+			}
+		}
+	}
+
+	// Pass 4: Exact deterministic static state-slot calculation & `using` check
+	hasAnyRing := false
+	hasAnyInit := false
+	for i := usize(0); i < nSigs; i++ {
+		if sigs[i].maxLag > 1 {
+			hasAnyRing = true
+		}
+		if sigs[i].hasInit {
+			hasAnyInit = true
+		}
+	}
+	slots := u32(0)
+	if hasAnyRing {
+		slots++ // shared ringPos cursor
+	}
+	if hasAnyInit && (n.Flags&1) != 0 {
+		slots++ // one-shot `inited` guard flag
+	}
+	for i := usize(0); i < nSigs; i++ {
+		if sigs[i].hasNext || sigs[i].hasInit {
+			slots += sigs[i].dim
+		}
+		if sigs[i].maxLag == 1 {
+			slots += sigs[i].dim
+		} else if sigs[i].maxLag > 1 {
+			slots += tfPow2Strict(sigs[i].maxLag) * sigs[i].dim
+		}
+	}
+
+	if (n.Flags & 1) != 0 {
+		uTy := c.checkExpr(n.E, 0)
+		uu := c.x.T.Under(uTy)
+		ut := c.x.T.Types[uu]
+		okUsing := false
+		if ut.Kind == types.TKindPtr {
+			eu := c.x.T.Under(ut.A)
+			et := c.x.T.Types[eu]
+			if et.Kind == types.TKindArray && c.x.T.Under(et.A) == c.x.T.Under(weightTy) {
+				okUsing = true
+				if u64(slots) > et.LenVal {
+					un := c.x.S.Nodes[n.E]
+					c.x.P.AddDiagStr(pool.E2002, un.FileID, un.Off, "flow 'using' state array is smaller than required persistent ring-buffer & parameter state")
+				}
+			}
+		} else if ut.Kind == types.TKindSlice && c.x.T.Under(ut.A) == c.x.T.Under(weightTy) && (ut.Flags&1) == 0 {
+			okUsing = true
+		}
+		if !okUsing && uTy != types.TYInvalid {
+			un := c.x.S.Nodes[n.E]
+			c.x.P.AddDiagStr(pool.E2002, un.FileID, un.Off, "flow 'using' requires pointer to fixed float array (*[N]f64) or mutable float slice ([]f64)")
+		}
+	}
+
+	c.x.T.NodeSelIdx[nid] = 0x80000000 | (slots & 0x7FFFFFFF)
+	retTy := weightTy
+	if isExpr {
+		if hasEmit {
+			retTy = types.TYUsize
+		}
+	}
+	c.x.T.NodeType[nid] = retTy
+	return retTy
+}

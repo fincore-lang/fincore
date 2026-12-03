@@ -14,95 +14,6 @@
 .equ ERR_IO,             6
 
 # ---------------------------------------------------------------------------
-# Scoped Arena (VirtualAlloc / VirtualFree)
-# Header (32 bytes): +0 cap, +8 used, +16 total_size, +24 reserved
-
-.global _fc_rt_arena_new
-_fc_rt_arena_new:
-    pushq   %rbp
-    movq    %rsp, %rbp
-    pushq   %rbx
-    pushq   %r12
-    subq    $48, %rsp
-    movq    %rdi, %rbx              # cap
-    leaq    32(%rbx), %r12
-    addq    $4095, %r12
-    andq    $-4096, %r12            # total_size (page-aligned)
-
-    xorq    %rcx, %rcx              # lpAddress = NULL
-    movq    %r12, %rdx              # dwSize
-    movq    $MEM_COMMIT_RESERVE, %r8
-    movq    $PAGE_READWRITE, %r9
-    call    *__imp_VirtualAlloc(%rip)
-    testq   %rax, %rax
-    jz      .L_an_oom
-    movq    %rbx, 0(%rax)
-    movq    $0, 8(%rax)
-    movq    %r12, 16(%rax)
-    movq    $0, 24(%rax)
-    addq    $48, %rsp
-    popq    %r12
-    popq    %rbx
-    popq    %rbp
-    ret
-.L_an_oom:
-    leaq    .L_arena_oom(%rip), %rdi
-    movq    $29, %rsi
-    call    _fc_rt_panic
-
-.global _fc_rt_arena_alloc_bytes
-_fc_rt_arena_alloc_bytes:
-    movq    %rsi, %r8
-    addq    $7, %r8
-    andq    $-8, %r8
-    movq    8(%rdi), %r9
-    movq    %r9, %r10
-    addq    %r8, %r10
-    cmpq    0(%rdi), %r10
-    ja      .L_aa_fail
-    movq    %r10, 8(%rdi)
-    leaq    32(%rdi, %r9, 1), %rax
-    movq    %rsi, %rdx
-    movq    $1, %rcx
-    ret
-.L_aa_fail:
-    xorq    %rax, %rax
-    xorq    %rdx, %rdx
-    xorq    %rcx, %rcx
-    ret
-
-.global _fc_rt_arena_used
-_fc_rt_arena_used:
-    movq    8(%rdi), %rax
-    ret
-
-.global _fc_rt_arena_cap
-_fc_rt_arena_cap:
-    movq    0(%rdi), %rax
-    ret
-
-.global _fc_rt_arena_reset
-_fc_rt_arena_reset:
-    movq    $0, 8(%rdi)
-    ret
-
-.global _fc_rt_arena_destroy
-_fc_rt_arena_destroy:
-    testq   %rdi, %rdi
-    jz      .L_ad_done
-    pushq   %rbp
-    movq    %rsp, %rbp
-    subq    $32, %rsp
-    movq    %rdi, %rcx
-    xorq    %rdx, %rdx
-    movq    $MEM_RELEASE, %r8
-    call    *__imp_VirtualFree(%rip)
-    addq    $32, %rsp
-    popq    %rbp
-.L_ad_done:
-    ret
-
-# ---------------------------------------------------------------------------
 # Structured Concurrency Scope (Win32 CreateThread)
 # Scope header (48 bytes):
 #   +0:  max_slots (u64)
@@ -617,6 +528,79 @@ _fc_rt_select_rr:
 .balign 8
 _fc_select_rr: .skip 8
 
+# ---------------------------------------------------------------------------
+# Boot-Time Capability `Mem` Scoped Slab (`VirtualAlloc` / `VirtualFree`)
+# Header (16 bytes): +0 cap_bytes, +8 total_size, +16 data[cap_bytes]
+
+.global _fc_rt_mem_reserve
+_fc_rt_mem_reserve:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    subq    $48, %rsp
+    movq    %rdi, %rbx
+    leaq    16(%rbx), %r12
+    addq    $4095, %r12
+    andq    $-4096, %r12
+
+    xorq    %rcx, %rcx
+    movq    %r12, %rdx
+    movq    $MEM_COMMIT_RESERVE, %r8
+    movq    $PAGE_READWRITE, %r9
+    call    *__imp_VirtualAlloc(%rip)
+    testq   %rax, %rax
+    jz      .L_wm_oom
+    movq    %rbx, 0(%rax)
+    movq    %r12, 8(%rax)
+    addq    $48, %rsp
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+.L_wm_oom:
+    leaq    .L_slab_oom(%rip), %rdi
+    movq    $28, %rsi
+    call    _fc_rt_panic
+
+.global _fc_rt_slab_bytes
+_fc_rt_slab_bytes:
+    testq   %rdi, %rdi
+    jz      .L_wsb_nil
+    leaq    16(%rdi), %rax
+    movq    0(%rdi), %rdx
+    ret
+.L_wsb_nil:
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+    ret
+
+.global _fc_rt_slab_len
+_fc_rt_slab_len:
+    testq   %rdi, %rdi
+    jz      .L_wsl_zero
+    movq    0(%rdi), %rax
+    ret
+.L_wsl_zero:
+    xorq    %rax, %rax
+    ret
+
+.global _fc_rt_slab_release
+_fc_rt_slab_release:
+    testq   %rdi, %rdi
+    jz      .L_wsr_done
+    pushq   %rbp
+    movq    %rsp, %rbp
+    subq    $32, %rsp
+    movq    %rdi, %rcx
+    xorq    %rdx, %rdx
+    movq    $MEM_RELEASE, %r8
+    call    *__imp_VirtualFree(%rip)
+    addq    $32, %rsp
+    popq    %rbp
+.L_wsr_done:
+    ret
+
 .section .rodata
-.L_arena_oom: .ascii "panic: arena VirtualAlloc OOM"
 .L_scope_oom: .ascii "panic: scope VirtualAlloc OOM"
+.L_slab_oom:  .ascii "panic: slab VirtualAlloc OOM"

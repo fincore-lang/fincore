@@ -41,7 +41,54 @@ const (
 	ADIntrAbs  u8 = 2
 	ADIntrMin  u8 = 3
 	ADIntrMax  u8 = 4
+	ADIntrSin  u8 = 5
+	ADIntrCos  u8 = 6
+	ADIntrExp  u8 = 7
+	ADIntrLog  u8 = 8
 )
+
+func adIsUnaryFloatSig(ts *types.State, sym u32) (u32, bool) {
+	if sym == 0 || sym >= ts.SymCount {
+		return 0, false
+	}
+	st := ts.Syms[sym].TypeID
+	if st == 0 || st >= ts.TypeCount {
+		return 0, false
+	}
+	sig := ts.Types[st]
+	if sig.Kind != types.TKindSig || sig.B != 1 || sig.D != 1 {
+		return 0, false
+	}
+	pt := ts.Under(ts.TypeList[sig.A])
+	rt := ts.Under(ts.TypeList[sig.C])
+	if pt == rt && (pt == types.TYF32 || pt == types.TYF64) {
+		return pt, true
+	}
+	return 0, false
+}
+
+func adFindSiblingUnaryFloat(ps *pool.State, ts *types.State, sym u32, wantName string) u32 {
+	wantTy, ok := adIsUnaryFloatSig(ts, sym)
+	if !ok {
+		return 0
+	}
+	pkgID := ts.Syms[sym].PkgID
+	want := adStrBytes(wantName)
+	for si := u32(1); si < ts.SymCount; si++ {
+		s := ts.Syms[si]
+		if s.Kind != types.SymFunc || s.PkgID != pkgID {
+			continue
+		}
+		if !pool.SliceEq(ps.StrSlice(s.NameStr), want) {
+			continue
+		}
+		ft, fok := adIsUnaryFloatSig(ts, si)
+		if fok && ft == wantTy {
+			return si
+		}
+	}
+	return 0
+}
 
 func adMatchMathIntrinsic(ps *pool.State, ts *types.State, sym u32) u8 {
 	if sym == 0 || sym >= ts.SymCount {
@@ -59,6 +106,22 @@ func adMatchMathIntrinsic(ps *pool.State, ts *types.State, sym u32) u8 {
 	}
 	if pool.SliceEq(nm, adStrBytes("Max")) {
 		return ADIntrMax
+	}
+	if pool.SliceEq(nm, adStrBytes("Sin")) && adFindSiblingUnaryFloat(ps, ts, sym, "Cos") != 0 {
+		return ADIntrSin
+	}
+	if pool.SliceEq(nm, adStrBytes("Cos")) && adFindSiblingUnaryFloat(ps, ts, sym, "Sin") != 0 {
+		return ADIntrCos
+	}
+	if pool.SliceEq(nm, adStrBytes("Exp")) {
+		if _, ok := adIsUnaryFloatSig(ts, sym); ok {
+			return ADIntrExp
+		}
+	}
+	if pool.SliceEq(nm, adStrBytes("Log")) {
+		if _, ok := adIsUnaryFloatSig(ts, sym); ok {
+			return ADIntrLog
+		}
 	}
 	return ADIntrNone
 }
@@ -112,11 +175,15 @@ func adStmtHasNestedReturn(st *syntax.State, sn u32, inBranch bool, depth u32) b
 	return false
 }
 
-// lowerPureCallInline lowers a pure non-generic callee's body directly into `l.fn`,
+// lowerPureBodyForAD lowers a pure callee's body directly into `l.fn`,
 // binding its parameter symbols to `argLocs` and routing all `return` statements
 // into `retLoc`. When the body has no early returns inside branches/loops, it
 // lowers 100% flat without a synthetic `Loop`/`Break` wrapper!
 func (l *Lowerer) lowerPureBodyForAD(calleeSym u32, argLocs []u16, retTy u32) (u16, bool) decreases(MaxLowerDepth - l.depth) {
+	return l.lowerPureBodyForADEx(calleeSym, argLocs, 0, retTy, true)
+}
+
+func (l *Lowerer) lowerPureBodyForADEx(calleeSym u32, argLocs []u16, activeArrMask u32, retTy u32, setADPrimal bool) (u16, bool) decreases(MaxLowerDepth - l.depth) {
 	if l.nInline >= 8 || calleeSym == 0 || calleeSym >= l.ts.SymCount {
 		return 0, false
 	}
@@ -138,16 +205,31 @@ func (l *Lowerer) lowerPureBodyForAD(calleeSym u32, argLocs []u16, retTy u32) (u
 	savedScope := l.curScope
 	savedDefer := l.nDefers
 	savedInAD := l.inADPrimal
+	savedArrCnt := l.adArrParamCount
+	var savedArrSyms [4]u32
+	for i := u32(0); i < 4; i++ {
+		savedArrSyms[i] = l.adArrParamSyms[i]
+	}
 	l.scopeSeq++
 	l.curScope = l.scopeSeq
-	l.inADPrimal = true
+	l.inADPrimal = setADPrimal
+	if activeArrMask != 0 {
+		l.adArrParamCount = 0
+	}
 
 	// Bind callee parameters directly to caller primal argument locals
 	for pi := u32(0); pi < sigNode.D; pi++ {
 		pn := l.st.ListPool[sigNode.C+pi]
 		psym := l.ts.NodeSym[pn]
 		if psym != 0 {
-			l.bindLocal(psym, argLocs[pi])
+			if (activeArrMask & (u32(1) << pi)) != 0 {
+				if l.adArrParamCount < 4 {
+					l.adArrParamSyms[l.adArrParamCount] = psym
+					l.adArrParamCount++
+				}
+			} else {
+				l.bindLocal(psym, argLocs[pi])
+			}
 		}
 	}
 
@@ -180,6 +262,10 @@ func (l *Lowerer) lowerPureBodyForAD(calleeSym u32, argLocs []u16, retTy u32) (u
 	l.nDefers = savedDefer
 	l.curScope = savedScope
 	l.inADPrimal = savedInAD
+	l.adArrParamCount = savedArrCnt
+	for i := u32(0); i < 4; i++ {
+		l.adArrParamSyms[i] = savedArrSyms[i]
+	}
 	l.nSymMap = savedSymCnt
 	for si := u32(0); si < savedSymCnt; si++ {
 		l.symLocs[si] = savedSymLocs[si]
@@ -256,10 +342,12 @@ func (l *Lowerer) emitJVPFromInsts(
 			continue
 		}
 		if op == Opcode.Copy {
-			l.fn.Emit(ins)
+			outIns := ins
+			outIns.SubOp = 0
+			l.fn.Emit(outIns)
 			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
 				da := zeroF
-				if ins.A < MaxLocals && tanOf[ins.A] != 0 {
+				if ins.SubOp == 0 && ins.A < MaxLocals && tanOf[ins.A] != 0 {
 					da = tanOf[ins.A]
 				}
 				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: da, TypeID: floatTy})
@@ -327,6 +415,14 @@ func (l *Lowerer) emitJVPFromInsts(
 			}
 			continue
 		}
+		if op == Opcode.AddrLocal || op == Opcode.FieldAddr || op == Opcode.IndexAddr ||
+			op == Opcode.SliceLen || op == Opcode.Load {
+			l.fn.Emit(ins)
+			if ins.Dst != 0 && ins.Dst < MaxLocals && tanOf[ins.Dst] != 0 {
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tanOf[ins.Dst], A: zeroF, TypeID: floatTy})
+			}
+			continue
+		}
 		if op == Opcode.Call && ins.SubOp == CallDirect {
 			ik := adMatchMathIntrinsic(l.ps, l.ts, ins.Aux)
 			if ik == ADIntrNone {
@@ -346,6 +442,77 @@ func (l *Lowerer) emitJVPFromInsts(
 				two := l.adConstFloat(floatTy, adFloatTwoBits)
 				den := l.adBin(BinOp.Mul, two, ins.Dst, floatTy)
 				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: tanOf[ins.Dst], A: da, B: den, TypeID: floatTy})
+				continue
+			}
+			if ik == ADIntrSin && ins.B == 1 {
+				cosSym := adFindSiblingUnaryFloat(l.ps, l.ts, ins.Aux, "Cos")
+				if cosSym == 0 {
+					return 0, 0, false
+				}
+				aLoc := srcArgs[usize(ins.A)]
+				da := zeroF
+				if aLoc < MaxLocals && tanOf[aLoc] != 0 {
+					da = tanOf[aLoc]
+				}
+				var ca [1]u16
+				ca[0] = aLoc
+				as, ac := l.fn.PushArgs(ca[:])
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: ins.Dst, A: as, B: ac, TypeID: floatTy, Aux: ins.Aux})
+				// d(sin(a)) = cos(a) * da
+				as2, ac2 := l.fn.PushArgs(ca[:])
+				cosVal := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: cosVal, A: as2, B: ac2, TypeID: floatTy, Aux: cosSym})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: tanOf[ins.Dst], A: cosVal, B: da, TypeID: floatTy})
+				continue
+			}
+			if ik == ADIntrCos && ins.B == 1 {
+				sinSym := adFindSiblingUnaryFloat(l.ps, l.ts, ins.Aux, "Sin")
+				if sinSym == 0 {
+					return 0, 0, false
+				}
+				aLoc := srcArgs[usize(ins.A)]
+				da := zeroF
+				if aLoc < MaxLocals && tanOf[aLoc] != 0 {
+					da = tanOf[aLoc]
+				}
+				var ca [1]u16
+				ca[0] = aLoc
+				as, ac := l.fn.PushArgs(ca[:])
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: ins.Dst, A: as, B: ac, TypeID: floatTy, Aux: ins.Aux})
+				// d(cos(a)) = -sin(a) * da
+				as2, ac2 := l.fn.PushArgs(ca[:])
+				sinVal := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: sinVal, A: as2, B: ac2, TypeID: floatTy, Aux: sinSym})
+				prod := l.adBin(BinOp.Mul, sinVal, da, floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: tanOf[ins.Dst], A: prod, TypeID: floatTy})
+				continue
+			}
+			if ik == ADIntrExp && ins.B == 1 {
+				aLoc := srcArgs[usize(ins.A)]
+				da := zeroF
+				if aLoc < MaxLocals && tanOf[aLoc] != 0 {
+					da = tanOf[aLoc]
+				}
+				var ca [1]u16
+				ca[0] = aLoc
+				as, ac := l.fn.PushArgs(ca[:])
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: ins.Dst, A: as, B: ac, TypeID: floatTy, Aux: ins.Aux})
+				// d(exp(a)) = exp(a) * da
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: tanOf[ins.Dst], A: ins.Dst, B: da, TypeID: floatTy})
+				continue
+			}
+			if ik == ADIntrLog && ins.B == 1 {
+				aLoc := srcArgs[usize(ins.A)]
+				da := zeroF
+				if aLoc < MaxLocals && tanOf[aLoc] != 0 {
+					da = tanOf[aLoc]
+				}
+				var ca [1]u16
+				ca[0] = aLoc
+				as, ac := l.fn.PushArgs(ca[:])
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: ins.Dst, A: as, B: ac, TypeID: floatTy, Aux: ins.Aux})
+				// d(log(a)) = da / a
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: tanOf[ins.Dst], A: da, B: aLoc, TypeID: floatTy})
 				continue
 			}
 			if ik == ADIntrAbs && ins.B == 1 {
@@ -422,6 +589,10 @@ const (
 	TapeIfBegin  u8 = 12 // start of conditional block (A = condFlag local)
 	TapeIfElse   u8 = 13 // switch from then-branch to else-branch
 	TapeIfEnd    u8 = 14 // end of conditional block
+	TapeSin      u8 = 15 // dst = sin(a), Aux = Cos sym
+	TapeCos      u8 = 16 // dst = cos(a), Aux = Sin sym
+	TapeExp      u8 = 17 // dst = exp(a)
+	TapeLog      u8 = 18 // dst = log(a)
 )
 
 type ADTapeStep struct {
@@ -430,6 +601,7 @@ type ADTapeStep struct {
 	A    u16
 	B    u16
 	Cond u16
+	Aux  u32
 }
 
 type ADIfFrame struct {
@@ -665,11 +837,35 @@ func (l *Lowerer) emitGradFromInsts(
 			aVal = curVal[aVal]
 		}
 		bVal := ins.B
-		if bVal < MaxLocals && op == Opcode.Binary {
+		if bVal < MaxLocals && (op == Opcode.Binary || op == Opcode.IndexAddr) {
 			bVal = curVal[bVal]
 		}
 
 		dstIsFloat := ins.Dst != 0 && ins.Dst < MaxLocals && isFloatLoc[ins.Dst]
+
+		if op == Opcode.AddrLocal || op == Opcode.FieldAddr || op == Opcode.IndexAddr ||
+			op == Opcode.SliceLen || op == Opcode.Load {
+			if op == Opcode.AddrLocal && aVal < l.fn.NumLocals {
+				l.fn.Locals[aVal].Flags |= LocAddrTaken
+			}
+			var nd u16 = 0
+			if dstIsFloat {
+				nd = l.allocTemp(floatTy)
+			} else if ins.Dst != 0 && usize(ins.Dst) < len(origTypes) && origTypes[ins.Dst] != 0 {
+				nd = l.allocTemp(origTypes[ins.Dst])
+			}
+			if nd != 0 {
+				outIns := ins
+				outIns.Dst = nd
+				outIns.A = aVal
+				if op == Opcode.IndexAddr {
+					outIns.B = bVal
+				}
+				l.fn.Emit(outIns)
+				curVal[ins.Dst] = nd
+			}
+			continue
+		}
 
 		if op == Opcode.ConstInt || op == Opcode.ZeroInit {
 			if dstIsFloat {
@@ -745,6 +941,13 @@ func (l *Lowerer) emitGradFromInsts(
 					l.fn.Emit(outIns)
 					curVal[ins.Dst] = nd
 				}
+				continue
+			}
+			// `stop_grad(x)` (`Copy` with `SubOp == 1`): preserve exact primal value, cut gradient flow!
+			if op == Opcode.Copy && ins.SubOp == 1 {
+				nv := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nv, A: aVal, TypeID: floatTy})
+				curVal[ins.Dst] = nv
 				continue
 			}
 			// Zero-copy SSA aliasing for plain float Copy! Eliminates 50% of locals & tape!
@@ -908,6 +1111,45 @@ func (l *Lowerer) emitGradFromInsts(
 					}
 					needsAdj[aLoc] = true
 					tape[nTape] = ADTapeStep{Kind: TapeSqrt, Dst: nv, A: aLoc}
+					nTape++
+				}
+				continue
+			}
+			if (ik == ADIntrSin || ik == ADIntrCos || ik == ADIntrExp || ik == ADIntrLog) && ins.B == 1 {
+				var sibSym u32 = 0
+				var tk u8 = TapeExp
+				if ik == ADIntrSin {
+					sibSym = adFindSiblingUnaryFloat(l.ps, l.ts, ins.Aux, "Cos")
+					if sibSym == 0 {
+						return false
+					}
+					tk = TapeSin
+				} else if ik == ADIntrCos {
+					sibSym = adFindSiblingUnaryFloat(l.ps, l.ts, ins.Aux, "Sin")
+					if sibSym == 0 {
+						return false
+					}
+					tk = TapeCos
+				} else if ik == ADIntrLog {
+					tk = TapeLog
+				}
+				aLoc := srcArgs[usize(ins.A)]
+				if aLoc < MaxLocals {
+					aLoc = curVal[aLoc]
+				}
+				nv := l.allocTemp(floatTy)
+				var ca [1]u16
+				ca[0] = aLoc
+				as, ac := l.fn.PushArgs(ca[:])
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: nv, A: as, B: ac, TypeID: floatTy, Aux: ins.Aux})
+				curVal[ins.Dst] = nv
+				if aLoc < MaxLocals && isActive[aLoc] {
+					if nv < MaxLocals {
+						isActive[nv] = true
+						needsAdj[nv] = true
+					}
+					needsAdj[aLoc] = true
+					tape[nTape] = ADTapeStep{Kind: tk, Dst: nv, A: aLoc, Aux: sibSym}
 					nTape++
 				}
 				continue
@@ -1120,6 +1362,32 @@ func (l *Lowerer) emitGradReverseRange(seg []ADTapeStep, adjOf []u16, floatTy u3
 			den := l.adBin(BinOp.Mul, two, st.Dst, floatTy)
 			da := l.adBin(BinOp.Div, ad, den, floatTy)
 			l.adAddToAdj(adjOf, st.A, da, floatTy)
+		} else if st.Kind == TapeSin {
+			// adj[a] += ad * cos(a)
+			var ca [1]u16
+			ca[0] = st.A
+			as, ac := l.fn.PushArgs(ca[:])
+			cosVal := l.allocTemp(floatTy)
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: cosVal, A: as, B: ac, TypeID: floatTy, Aux: st.Aux})
+			da := l.adBin(BinOp.Mul, ad, cosVal, floatTy)
+			l.adAddToAdj(adjOf, st.A, da, floatTy)
+		} else if st.Kind == TapeCos {
+			// adj[a] -= ad * sin(a)
+			var ca [1]u16
+			ca[0] = st.A
+			as, ac := l.fn.PushArgs(ca[:])
+			sinVal := l.allocTemp(floatTy)
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallDirect, Dst: sinVal, A: as, B: ac, TypeID: floatTy, Aux: st.Aux})
+			da := l.adBin(BinOp.Mul, ad, sinVal, floatTy)
+			l.adSubFromAdj(adjOf, st.A, da, floatTy)
+		} else if st.Kind == TapeExp {
+			// adj[a] += ad * exp(a)
+			da := l.adBin(BinOp.Mul, ad, st.Dst, floatTy)
+			l.adAddToAdj(adjOf, st.A, da, floatTy)
+		} else if st.Kind == TapeLog {
+			// adj[a] += ad / a
+			da := l.adBin(BinOp.Div, ad, st.A, floatTy)
+			l.adAddToAdj(adjOf, st.A, da, floatTy)
 		} else if st.Kind == TapeAbs {
 			l.fn.Emit(Inst{Op: Opcode.If, A: st.Cond})
 			l.adAddToAdj(adjOf, st.A, ad, floatTy)
@@ -1201,8 +1469,9 @@ func (l *Lowerer) lowerAutoDiffArrayInline(
 	arrLen u32,
 	arrLoc u16,
 	darrLoc u16,
+	extraLocs []u16,
 ) (u16, bool) decreases(MaxLowerDepth - l.depth) {
-	if arrLen < 1 || arrLen > 16 || calleeSym == 0 || calleeSym >= l.ts.SymCount {
+	if arrLen < 1 || arrLen > 16 || len(extraLocs) > 6 || calleeSym == 0 || calleeSym >= l.ts.SymCount {
 		return 0, false
 	}
 	dn := l.ts.Syms[calleeSym].DeclNode
@@ -1210,7 +1479,7 @@ func (l *Lowerer) lowerAutoDiffArrayInline(
 		return 0, false
 	}
 	sigNode := l.st.Nodes[l.st.Nodes[dn].C]
-	if sigNode.D != 1 {
+	if usize(sigNode.D) != 1+len(extraLocs) {
 		return 0, false
 	}
 	psym := l.ts.NodeSym[l.st.ListPool[sigNode.C]]
@@ -1220,41 +1489,55 @@ func (l *Lowerer) lowerAutoDiffArrayInline(
 	// Unpack input `[N]floatTy` array into `N` scalar locals `xLocs[0..N-1]`
 	var xLocs [16]u16
 	var dxLocs [16]u16
+	pBase := l.allocTemp(ptrTy)
+	l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: pBase, A: arrLoc, TypeID: ptrTy, Imm: 0})
+	var dpBase u16 = 0
+	if !isGrad {
+		dpBase = l.allocTemp(ptrTy)
+		l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: dpBase, A: darrLoc, TypeID: ptrTy, Imm: 0})
+	}
 	for i := u32(0); i < arrLen; i++ {
-		pAddr := l.allocTemp(ptrTy)
-		l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: pAddr, A: arrLoc, TypeID: ptrTy, Imm: u64(i) * elemSz})
 		xv := l.allocTemp(floatTy)
-		l.fn.Emit(Inst{Op: Opcode.Load, Dst: xv, A: pAddr, TypeID: floatTy, Imm: 0})
+		l.fn.Emit(Inst{Op: Opcode.Load, Dst: xv, A: pBase, TypeID: floatTy, Imm: u64(i) * elemSz})
 		xLocs[i] = xv
 		if !isGrad {
-			dpAddr := l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: dpAddr, A: darrLoc, TypeID: ptrTy, Imm: u64(i) * elemSz})
 			dxv := l.allocTemp(floatTy)
-			l.fn.Emit(Inst{Op: Opcode.Load, Dst: dxv, A: dpAddr, TypeID: floatTy, Imm: 0})
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: dxv, A: dpBase, TypeID: floatTy, Imm: u64(i) * elemSz})
 			dxLocs[i] = dxv
 		}
 	}
 
 	// Snapshot scalarization state so nested AD calls never interfere
-	savedSym := l.adArrParamSym
+	savedArrCnt := l.adArrParamCount
+	var savedArrSyms [4]u32
+	for i := u32(0); i < 4; i++ {
+		savedArrSyms[i] = l.adArrParamSyms[i]
+	}
 	savedLen := l.adArrLen
 	var savedElems [16]u16
 	for i := u32(0); i < 16; i++ {
 		savedElems[i] = l.adArrElemLocs[i]
 		l.adArrElemLocs[i] = xLocs[i]
 	}
-	l.adArrParamSym = psym
+	l.adArrParamSyms[0] = psym
+	l.adArrParamCount = 1
 	l.adArrLen = arrLen
 
 	startInst := l.fn.NumInsts
 	startArgs := l.fn.NumArgs
 	startLocals := l.fn.NumLocals
-	var dummyArg [1]u16
-	dummyArg[0] = arrLoc
-	retLoc, ok := l.lowerPureBodyForAD(calleeSym, dummyArg[:], floatTy)
+	var allArgs [7]u16
+	allArgs[0] = arrLoc
+	for i := usize(0); i < len(extraLocs); i++ {
+		allArgs[1+i] = extraLocs[i]
+	}
+	retLoc, ok := l.lowerPureBodyForAD(calleeSym, allArgs[:1+len(extraLocs)], floatTy)
 
 	// Restore scalarization state immediately after primal lowering
-	l.adArrParamSym = savedSym
+	l.adArrParamCount = savedArrCnt
+	for i := u32(0); i < 4; i++ {
+		l.adArrParamSyms[i] = savedArrSyms[i]
+	}
 	l.adArrLen = savedLen
 	for i := u32(0); i < 16; i++ {
 		l.adArrElemLocs[i] = savedElems[i]
@@ -1309,10 +1592,10 @@ func (l *Lowerer) lowerAutoDiffArrayInline(
 		return 0, false
 	}
 	resArr := l.allocTemp(arrTy)
+	rBase := l.allocTemp(ptrTy)
+	l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: rBase, A: resArr, TypeID: ptrTy, Imm: 0})
 	for i := u32(0); i < arrLen; i++ {
-		pAddr := l.allocTemp(ptrTy)
-		l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: pAddr, A: resArr, TypeID: ptrTy, Imm: u64(i) * elemSz})
-		l.fn.Emit(Inst{Op: Opcode.Store, A: pAddr, B: gLocs[i], TypeID: floatTy, Imm: 0})
+		l.fn.Emit(Inst{Op: Opcode.Store, A: rBase, B: gLocs[i], TypeID: floatTy, Imm: u64(i) * elemSz})
 	}
 	l.lastInlineMultiCount = 0
 	return resArr, true
@@ -1327,11 +1610,22 @@ func (l *Lowerer) lowerAutoDiffInline(
 	floatTy u32,
 	xLocs []u16,
 	dxLocs []u16,
+	extraLocs []u16,
 ) (u16, bool) decreases(MaxLowerDepth - l.depth) {
+	if len(xLocs)+len(extraLocs) > 14 {
+		return 0, false
+	}
 	startInst := l.fn.NumInsts
 	startArgs := l.fn.NumArgs
 	startLocals := l.fn.NumLocals
-	retLoc, ok := l.lowerPureBodyForAD(calleeSym, xLocs, floatTy)
+	var allArgs [14]u16
+	for i := usize(0); i < len(xLocs); i++ {
+		allArgs[i] = xLocs[i]
+	}
+	for i := usize(0); i < len(extraLocs); i++ {
+		allArgs[len(xLocs)+i] = extraLocs[i]
+	}
+	retLoc, ok := l.lowerPureBodyForAD(calleeSym, allArgs[:len(xLocs)+len(extraLocs)], floatTy)
 	if !ok {
 		return 0, false
 	}
@@ -1438,7 +1732,8 @@ func BuildAutoDiffFunc(
 		out.NumParams = u16(k)
 	}
 
-	firstLoc, ok := l.lowerAutoDiffInline(calleeSym, isGrad, floatTy, xLocs[:usize(k)], dxLocs[:usize(k)])
+	var noExtra [1]u16
+	firstLoc, ok := l.lowerAutoDiffInline(calleeSym, isGrad, floatTy, xLocs[:usize(k)], dxLocs[:usize(k)], noExtra[:0])
 	if !ok {
 		out.LowerOK = false
 		return false

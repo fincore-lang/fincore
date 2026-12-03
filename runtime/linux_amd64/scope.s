@@ -594,23 +594,19 @@ _fc_rt_scope_spawn:
     syscall
 
 # ---------------------------------------------------------------------------
-# Bounded Runtime Arena (FinCore v0.4 — O(1) bump alloc + O(1) munmap, zero GC)
-#
-# fc_arena header layout (32 bytes, 16-byte aligned data starts at +32):
-#   +0:  cap_bytes       (u64)
-#   +8:  used_bytes      (u64)
-#   +16: total_mmap_size (u64)
-#   +24: reserved        (u64)
-#   +32: data[cap_bytes]
+# Boot-Time Capability `Mem` Scoped Slab (`mem.Reserve(cap)` -> `munmap`)
+# Header (16 bytes, 16-byte aligned data starts at +16):
+#   +0: cap_bytes       (u64)
+#   +8: total_mmap_size (u64)
+#   +16: data[cap_bytes]
 
-# _fc_rt_arena_new(%rdi = cap_bytes) -> %rax = arena_ptr
-.global _fc_rt_arena_new
-_fc_rt_arena_new:
+.global _fc_rt_mem_reserve
+_fc_rt_mem_reserve:
     pushq   %rbx
     movq    %rdi, %rbx          # cap_bytes
-    leaq    32(%rbx), %rsi
+    leaq    16(%rbx), %rsi
     addq    $4095, %rsi
-    andq    $-4096, %rsi        # total_mmap_size = alignUp(32 + cap, 4096)
+    andq    $-4096, %rsi        # total_mmap_size = alignUp(16 + cap, 4096)
     pushq   %rsi
     movq    $SYS_mmap, %rax
     xorq    %rdi, %rdi
@@ -621,93 +617,48 @@ _fc_rt_arena_new:
     syscall
     popq    %rsi
     cmpq    $-4095, %rax
-    jae     .L_anew_fail
+    jae     .L_mres_fail
     movq    %rbx, 0(%rax)       # cap_bytes
-    movq    $0,   8(%rax)       # used_bytes
-    movq    %rsi, 16(%rax)      # total_mmap_size
-    movq    $0,   24(%rax)
+    movq    %rsi, 8(%rax)       # total_mmap_size
     popq    %rbx
     ret
-.L_anew_fail:
-    leaq    .L_arena_oom(%rip), %rdi
-    movq    $25, %rsi
+.L_mres_fail:
+    leaq    .L_slab_oom(%rip), %rdi
+    movq    $24, %rsi
     call    _fc_rt_panic
 
-# _fc_rt_arena_alloc_bytes(%rdi = arena, %rsi = nbytes) -> (%rax = ptr, %rdx = len, %rcx = err)
-.global _fc_rt_arena_alloc_bytes
-_fc_rt_arena_alloc_bytes:
+.global _fc_rt_slab_bytes
+_fc_rt_slab_bytes:
     testq   %rdi, %rdi
-    jz      .L_aa_full
-    cmpq    0(%rdi), %rsi       # overflow guard: nbytes > cap_bytes?
-    ja      .L_aa_full
-    # aligned_n = alignUp(nbytes, 8)
-    movq    %rsi, %r8
-    addq    $7, %r8
-    andq    $-8, %r8
-    movq    8(%rdi), %r9        # cur used
-    leaq    (%r9, %r8), %r10    # new used
-    cmpq    0(%rdi), %r10       # new used > cap_bytes?
-    ja      .L_aa_full
-    movq    %r10, 8(%rdi)
-    leaq    32(%rdi, %r9), %rax # ptr = arena + 32 + old_used
-    movq    %rsi, %rdx          # len = requested nbytes
-    xorq    %rcx, %rcx          # err = nil
+    jz      .L_sb_nil
+    leaq    16(%rdi), %rax
+    movq    0(%rdi), %rdx
     ret
-.L_aa_full:
+.L_sb_nil:
     xorq    %rax, %rax
     xorq    %rdx, %rdx
-    movq    $ERR_ARENAFULL, %rcx
     ret
 
-# _fc_rt_arena_used(%rdi = arena) -> %rax
-.global _fc_rt_arena_used
-_fc_rt_arena_used:
+.global _fc_rt_slab_len
+_fc_rt_slab_len:
     testq   %rdi, %rdi
-    jz      .L_au_zero
-    movq    8(%rdi), %rax
-    ret
-.L_au_zero:
-    xorq    %rax, %rax
-    ret
-
-# _fc_rt_arena_cap(%rdi = arena) -> %rax
-.global _fc_rt_arena_cap
-_fc_rt_arena_cap:
-    testq   %rdi, %rdi
-    jz      .L_ac_zero
+    jz      .L_sl_zero
     movq    0(%rdi), %rax
     ret
-.L_ac_zero:
+.L_sl_zero:
     xorq    %rax, %rax
     ret
 
-# _fc_rt_arena_reset(%rdi = arena)
-.global _fc_rt_arena_reset
-_fc_rt_arena_reset:
+.global _fc_rt_slab_release
+_fc_rt_slab_release:
     testq   %rdi, %rdi
-    jz      .L_ar_done
-    movq    8(%rdi), %rcx
-    testq   %rcx, %rcx
-    jz      .L_ar_done
-    movq    $0, 8(%rdi)
-    leaq    32(%rdi), %rdi
-    xorl    %eax, %eax
-    cld
-    rep stosb
-.L_ar_done:
-    ret
-
-# _fc_rt_arena_destroy(%rdi = arena)
-.global _fc_rt_arena_destroy
-_fc_rt_arena_destroy:
-    testq   %rdi, %rdi
-    jz      .L_ad_done
-    movq    16(%rdi), %rsi      # total_mmap_size
+    jz      .L_sr_done
+    movq    8(%rdi), %rsi       # total_mmap_size
     movq    $SYS_munmap, %rax
     syscall
-.L_ad_done:
+.L_sr_done:
     ret
 
 .section .rodata
 .L_scope_oom: .ascii "panic: scope mmap failed\n"
-.L_arena_oom: .ascii "panic: arena mmap failed\n"
+.L_slab_oom:  .ascii "panic: slab mmap failed\n"

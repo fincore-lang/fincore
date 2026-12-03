@@ -27,30 +27,31 @@ type FileImport struct {
 
 
 
-func (sCtx *Ctx) IsExcludedForTarget(name string) bool {
-	b := strBytes(name)
-	if pool.BytesEndsWith(b, "_windows.fc") {
-		return sCtx.T.TargetArch != types.TargetWin64
+func (sCtx *Ctx) reportTargetHeaderErr(fid u32, data const []byte, res syntax.TargetHeaderResult) {
+	if res.ErrKind == syntax.TargetErrUnknown {
+		s := usize(res.ErrOff)
+		e := s + usize(res.ErrLen)
+		if e > len(data) {
+			e = len(data)
+		}
+		var eb [192]byte
+		en := formatTo(eb[:], "unknown target '%s' in 'package ... on' clause (expected linux, windows, web, wasm32, rp2040, avr, spirv, wgsl)", data[s:e])
+		sCtx.P.AddDiagSpan(pool.E1001, fid, res.ErrOff, res.ErrLen, eb[:en])
+	} else if res.ErrKind == syntax.TargetErrDuplicate {
+		sCtx.P.AddDiagSpan(pool.E1001, fid, res.ErrOff, res.ErrLen, strBytes("duplicate 'on' target clause in package header"))
+	} else {
+		sCtx.P.AddDiagSpan(pool.E1001, fid, res.ErrOff, res.ErrLen, strBytes("invalid target expression in 'package ... on' clause"))
 	}
-	if pool.BytesEndsWith(b, "_linux.fc") {
-		return sCtx.T.TargetArch != types.TargetX86_64 && sCtx.T.TargetArch != types.TargetSpirv && sCtx.T.TargetArch != types.TargetWGSL
+}
+
+// SourceMatchesTarget reports whether src's explicit `package <name> on <expr>` header
+// includes the current compilation target (no filename-suffix magic).
+func (sCtx *Ctx) SourceMatchesTarget(src const []byte) bool {
+	res := syntax.EvalSourceTargetHeader(src)
+	if !res.Ok {
+		return false
 	}
-	if pool.BytesEndsWith(b, "_native.fc") {
-		return sCtx.T.TargetArch != types.TargetX86_64 && sCtx.T.TargetArch != types.TargetWin64 && sCtx.T.TargetArch != types.TargetSpirv && sCtx.T.TargetArch != types.TargetWGSL
-	}
-	if pool.BytesEndsWith(b, "_rp2040.fc") {
-		return sCtx.T.TargetArch != types.TargetRP2040
-	}
-	if pool.BytesEndsWith(b, "_avr.fc") {
-		return sCtx.T.TargetArch != types.TargetAVR
-	}
-	if pool.BytesEndsWith(b, "_web.fc") {
-		return sCtx.T.TargetArch != types.TargetWeb
-	}
-	if pool.BytesEndsWith(b, "_wasm32.fc") {
-		return sCtx.T.TargetArch != types.TargetWasm32 && sCtx.T.TargetArch != types.TargetWeb
-	}
-	return false
+	return syntax.TargetMaskMatches(res.Mask, sCtx.T.TargetArch)
 }
 
 func isTestSourceName(name string) bool {
@@ -184,9 +185,10 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniType("Stdio", types.TYStdio)
 	sCtx.addUniType("Exec", types.TYExec)
 	sCtx.addUniType("Syscall", types.TYSyscall)
+	sCtx.addUniType("Mem", types.TYMem)
+	sCtx.addUniType("Slab", types.TYSlab)
 	sCtx.addUniType("FieldCode", types.TYFieldCode)
 	sCtx.addUniType("ExitStatus", types.TYExitStatus)
-	sCtx.addUniType("Arena", types.TYArena)
 	sCtx.addUniType("Atomic", types.TYAtomicOrigin)
 
 	// Predeclared error sentinels
@@ -227,7 +229,6 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniBuiltin("NewParScope", types.BFNewParScope)
 	sCtx.addUniBuiltin("FiberYield", types.BFFiberYield)
 	sCtx.addUniBuiltin("Cancelled", types.BFCancelled)
-	sCtx.addUniBuiltin("NewArena", types.BFNewArena)
 	sCtx.addUniBuiltin("strView", types.BFStrView)
 	sCtx.addUniBuiltin("embed", types.BFEmbed)
 	sCtx.addUniBuiltin("embedBytes", types.BFEmbedBytes)
@@ -245,6 +246,7 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniBuiltin("compileError", types.BFCompileError)
 	sCtx.addUniBuiltin("jvp", types.BFJvp)
 	sCtx.addUniBuiltin("grad", types.BFGrad)
+	sCtx.addUniBuiltin("stop_grad", types.BFStopGrad)
 	sCtx.addUniBuiltin("formatTo", types.BFFormatTo)
 	sCtx.addUniBuiltin("CodeBool", types.BFCodeBool)
 	sCtx.addUniBuiltin("CodeU8", types.BFCodeU8)
@@ -432,27 +434,20 @@ func (sCtx *Ctx) loadPkg(fs FS, path []byte, isRoot bool, impFileID u32, impOff 
 			return pid, nil
 		}
 		arch := bundle.StdArchive()
-		var baseBuf [128]byte
 		for i := usize(0); i < nEmb; i++ {
 			e := entries[i]
 			pSlice := arch[usize(e.PathOff) : usize(e.PathOff)+usize(e.PathLen)]
-			baseStart := usize(0)
-			for j := usize(0); j < len(pSlice); j++ {
-				if pSlice[j] == '/' {
-					baseStart = j + 1
-				}
-			}
-			bl := len(pSlice) - baseStart
-			if bl > len(baseBuf) {
-				bl = len(baseBuf)
-			}
-			for j := usize(0); j < bl; j++ {
-				baseBuf[j] = pSlice[baseStart+j]
-			}
-			if sCtx.IsExcludedForTarget(bytesToStr(baseBuf[:bl])) {
+			data := arch[usize(e.DataOff) : usize(e.DataOff)+usize(e.DataLen)]
+			res := syntax.EvalSourceTargetHeader(data)
+			if !res.Ok {
+				fid := sCtx.loadMemSource(pSlice, data)?
+				sCtx.reportTargetHeaderErr(fid, data, res)
 				continue
 			}
-			fid := sCtx.loadMemSource(pSlice, arch[usize(e.DataOff):usize(e.DataOff)+usize(e.DataLen)])?
+			if !syntax.TargetMaskMatches(res.Mask, sCtx.T.TargetArch) {
+				continue
+			}
+			fid := sCtx.loadMemSource(pSlice, data)?
 			if nf < len(localFids) {
 				localFids[nf] = fid
 				nf++
@@ -498,9 +493,6 @@ func (sCtx *Ctx) loadPkg(fs FS, path []byte, isRoot bool, impFileID u32, impOff 
 			n := fs.ListSourceFiles(bytesToStr(dirBuf[:dirLen]), names[:])?
 			var fpBuf [512]byte
 			for i := usize(0); i < n; i++ {
-				if sCtx.IsExcludedForTarget(names[i]) {
-					continue
-				}
 				if isTestSourceName(names[i]) && !(sCtx.Sem.TestMode && isRoot) {
 					continue
 				}
@@ -509,7 +501,10 @@ func (sCtx *Ctx) loadPkg(fs FS, path []byte, isRoot bool, impFileID u32, impOff 
 					p = pool.BufAppendByte(fpBuf[:], p, '/')
 				}
 				p = pool.BufAppendStr(fpBuf[:], p, names[i])
-				fid := sCtx.loadFileSource(fs, fpBuf[:p])?
+				fid, inc := sCtx.loadFileIfTargetMatches(fs, fpBuf[:p])?
+				if !inc {
+					continue
+				}
 				if nf < len(localFids) {
 					localFids[nf] = fid
 					nf++
@@ -580,6 +575,40 @@ func IsStdImport(path []byte) bool {
 		return true
 	}
 	return len(path) >= 4 && path[0] == 's' && path[1] == 't' && path[2] == 'd' && path[3] == '/'
+}
+
+func (sCtx *Ctx) loadFileIfTargetMatches(fs FS, path []byte) (u32, bool, error) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
+	if ov, ok := sCtx.P.LookupOverlay(path); ok {
+		res := syntax.EvalSourceTargetHeader(ov)
+		if !res.Ok {
+			fid := sCtx.loadMemSource(path, ov)?
+			sCtx.reportTargetHeaderErr(fid, ov, res)
+			return 0, false, nil
+		}
+		if !syntax.TargetMaskMatches(res.Mask, sCtx.T.TargetArch) {
+			return 0, false, nil
+		}
+		fid := sCtx.loadMemSource(path, ov)?
+		return fid, true, nil
+	}
+	off := sCtx.P.SrcUsed
+	if usize(off) >= pool.MaxSrcBytes {
+		return 0, false, ErrArenaFull
+	}
+	n := fs.ReadFileInto(bytesToStr(path), sCtx.P.SrcBuf[usize(off):])?
+	data := sCtx.P.SrcBuf[usize(off) : usize(off)+n]
+	res := syntax.EvalSourceTargetHeader(data)
+	if !res.Ok {
+		sCtx.P.SrcUsed += u32(n)
+		fid := sCtx.P.AddSourceFile(path, off, u32(n))
+		sCtx.reportTargetHeaderErr(fid, data, res)
+		return 0, false, nil
+	}
+	if !syntax.TargetMaskMatches(res.Mask, sCtx.T.TargetArch) {
+		return 0, false, nil
+	}
+	sCtx.P.SrcUsed += u32(n)
+	return sCtx.P.AddSourceFile(path, off, u32(n)), true, nil
 }
 
 func (sCtx *Ctx) loadFileSource(fs FS, path []byte) (u32, error) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {

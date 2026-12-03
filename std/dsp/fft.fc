@@ -1,0 +1,196 @@
+package dsp pure
+
+import (
+	"std/math"
+)
+
+// Pure, Zero-GC 128-Point Radix-2 FFT / STFT & PCM Signal Processing (`std/dsp/fft.fc`).
+//
+// 100% Layer-2 Total, zero libm, zero heap allocations.
+
+const (
+	FFT128Size usize = 128
+	FFT128Bins usize = 65 // DC .. Nyquist
+)
+
+// FFT128 holds precomputed Hann window and Radix-2 butterfly twiddle tables.
+type FFT128 struct {
+	Hann   [FFT128Size]f64
+	Cos    [FFT128Size / 2]f64
+	Sin    [FFT128Size / 2]f64
+	BitRev [FFT128Size]usize
+}
+
+// NewFFT128 initializes Hann window, bit-reversal, and twiddle tables.
+func NewFFT128() FFT128 {
+	var f FFT128
+	for i := usize(0); i < FFT128Size; i++ {
+		ang := math.TwoPi * f64(i) / f64(FFT128Size)
+		f.Hann[i] = 0.5 * (1.0 - math.Cos(ang))
+		var r usize = 0
+		var v usize = i
+		for b := usize(0); b < 7; b++ {
+			r = (r << 1) | (v & 1)
+			v = v >> 1
+		}
+		f.BitRev[i] = r
+	}
+	for k := usize(0); k < FFT128Size/2; k++ {
+		ang := math.TwoPi * f64(k) / f64(FFT128Size)
+		f.Cos[k] = math.Cos(ang)
+		f.Sin[k] = math.Sin(ang)
+	}
+	return f
+}
+
+// WindowFrame copies 128 samples multiplied by the Hann window into (re, im=0).
+func (f const *FFT128) WindowFrame(samples const []f64, re []f64, im []f64) {
+	for i := usize(0); i < FFT128Size; i++ {
+		re[i] = samples[i] * f.Hann[i]
+		im[i] = 0.0
+	}
+}
+
+// Transform runs an in-place 128-point Radix-2 FFT (inverse=false) or IFFT (inverse=true).
+func (f const *FFT128) Transform(re []f64, im []f64, inverse bool) {
+	for i := usize(0); i < FFT128Size; i++ {
+		j := f.BitRev[i]
+		if i < j {
+			tr := re[i]
+			re[i] = re[j]
+			re[j] = tr
+			ti := im[i]
+			im[i] = im[j]
+			im[j] = ti
+		}
+	}
+	var half usize = 1
+	for stage := usize(0); stage < 7; stage++ {
+		step := half << 1
+		twStep := (FFT128Size / 2) >> stage
+		for base := usize(0); base < FFT128Size; base += step {
+			for k := usize(0); k < half; k++ {
+				twIdx := k * twStep
+				wr := f.Cos[twIdx]
+				wi := -f.Sin[twIdx]
+				if inverse {
+					wi = -wi
+				}
+				u := base + k
+				v := u + half
+				tr := wr*re[v] - wi*im[v]
+				ti := wr*im[v] + wi*re[v]
+				re[v] = re[u] - tr
+				im[v] = im[u] - ti
+				re[u] = re[u] + tr
+				im[u] = im[u] + ti
+			}
+		}
+		half = step
+	}
+	if inverse {
+		invN := 1.0 / f64(FFT128Size)
+		for i := usize(0); i < FFT128Size; i++ {
+			re[i] = re[i] * invN
+			im[i] = im[i] * invN
+		}
+	}
+}
+
+// Forward runs an in-place forward 128-point FFT.
+func (f const *FFT128) Forward(re []f64, im []f64) {
+	f.Transform(re, im, false)
+}
+
+// Inverse runs an in-place inverse 128-point FFT.
+func (f const *FFT128) Inverse(re []f64, im []f64) {
+	f.Transform(re, im, true)
+}
+
+// ScaleMirrorGain multiplies bin k (and its conjugate mirror N-k) by gain g.
+func ScaleMirrorGain(re []f64, im []f64, k usize, g f64) {
+	re[k] = re[k] * g
+	im[k] = im[k] * g
+	if k > 0 && k < FFT128Size/2 {
+		mk := FFT128Size - k
+		re[mk] = re[mk] * g
+		im[mk] = im[mk] * g
+	}
+}
+
+// Energy returns the mean-square energy of a float sample frame.
+func Energy(samples const []f64) f64 {
+	if len(samples) == 0 {
+		return 0.0
+	}
+	var sum f64 = 0.0
+	for i := usize(0); i < len(samples); i++ {
+		v := samples[i]
+		sum += v * v
+	}
+	return sum / f64(len(samples))
+}
+
+// StripDCAndHighPass removes hardware DC bias and applies a 1-pole high-pass filter,
+// converting signed 16-bit PCM to normalized [-1, 1] f64 samples. Returns the AC peak.
+func StripDCAndHighPass(raw const []i16, out []f64, hpAlpha f64) f64 {
+	n := len(raw)
+	if len(out) < n {
+		n = len(out)
+	}
+	if n == 0 {
+		return 0.0
+	}
+	var dcSum f64 = 0.0
+	for i := usize(0); i < n; i++ {
+		dcSum += f64(raw[i])
+	}
+	dcMean := dcSum / f64(n)
+	prevX := (f64(raw[0]) - dcMean) / 32768.0
+	var prevY f64 = 0.0
+	var peak f64 = 0.0
+	for i := usize(0); i < n; i++ {
+		x := (f64(raw[i]) - dcMean) / 32768.0
+		y := hpAlpha * (prevY + x - prevX)
+		prevX = x
+		prevY = y
+		out[i] = y
+		ay := math.Abs(y)
+		if ay > peak {
+			peak = ay
+		}
+	}
+	return peak
+}
+
+// QuantizePCM applies gain, clamps to [-0.98, 0.98], and quantizes to signed 16-bit PCM.
+func QuantizePCM(in const []f64, gain f64, out []i16) {
+	n := len(in)
+	if len(out) < n {
+		n = len(out)
+	}
+	for i := usize(0); i < n; i++ {
+		out[i] = i16(math.Clamp(in[i]*gain, -0.98, 0.98) * 32767.0)
+	}
+}
+
+// SortF64 sorts a slice of f64 in ascending order (Layer-2 Total Ciura Shell sort).
+func SortF64(a []f64) {
+	n := len(a)
+	gaps := [8]usize{701, 301, 132, 57, 23, 10, 4, 1}
+	for gIdx := usize(0); gIdx < 8; gIdx++ {
+		gap := gaps[gIdx]
+		for i := gap; i < n; i++ {
+			key := a[i]
+			j := i
+			for step := usize(0); step < n; step++ {
+				if j < gap || a[j-gap] <= key {
+					break
+				}
+				a[j] = a[j-gap]
+				j -= gap
+			}
+			a[j] = key
+		}
+	}
+}

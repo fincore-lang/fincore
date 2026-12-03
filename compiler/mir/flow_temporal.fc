@@ -1,0 +1,1474 @@
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// First-Class Unified Temporal Tensor-Flow MIR Lowerer (`compiler/mir/flow_temporal.fc`).
+//
+// Regime C of the unified `flow` block — 100% pure, Layer-2 Total, zero-GC, static SRAM:
+//   - Compiles causal discrete-time rules (`hp(t)`, `hp(t - 1)`, `w(t + 1, k)`),
+//     Einstein summation (`+= ... for k in 0..N`), `stop_grad(expr)`, and inline
+//     symbolic reverse-mode `grad(target(t), param(t, k))` into a single tight
+//     Unified MIR loop with power-of-2 ring buffers and straight-line MAC adjoints.
+
+const (
+	MaxMirTFSigs      usize = 24
+	MaxMirTFDim       u32   = 32
+	MaxMirTFBinds     usize = 4
+	MaxMirTFGradCache usize = 12
+	MaxMirTFReadCache usize = 64
+)
+
+type mirTFSig struct {
+	nameStr    u32
+	arity      u32
+	dim        u32
+	maxLag     u32
+	ringCap    u32
+	isInput    bool
+	hasCurDef  bool
+	hasNext    bool
+	hasInit    bool
+	inputNode  u32
+	inputLoc   u16
+	inputKind  u8
+	inputLen   u16
+	paramOff   u32
+	delayOff   u32
+	ringBase   u16
+	paramLocs  [MaxMirTFDim]u16
+	delay1Locs [MaxMirTFDim]u16
+	curLocs    [MaxMirTFDim]u16
+	curEndPC   u32
+	nextLocs   [MaxMirTFDim]u16
+}
+
+type mirTFBind struct {
+	nameStr u32
+	sym     u32
+	lo      i64
+	hi      i64
+}
+
+type mirTFGradEntry struct {
+	targetSig usize
+	paramSig  usize
+	grads     [MaxMirTFDim]u16
+}
+
+type mirTFReadEntry struct {
+	sigIdx usize
+	lag    u32
+	sidx   u32
+	loc    u16
+}
+
+type mirTFCtx struct {
+	weightTy    u32
+	elemSz      u64
+	timeStr     u32
+	sigs        [MaxMirTFSigs]mirTFSig
+	nSigs       usize
+	bodyStartPC u32
+	zeroF       u16
+	oneF        u16
+	ringPosLoc  u16
+	tmpOffLoc   u16
+	tmpIdxLoc   u16
+	tmpAddrLoc  u16
+	gradCache   [MaxMirTFGradCache]mirTFGradEntry
+	nGradCache  usize
+	readCache   [MaxMirTFReadCache]mirTFReadEntry
+	nReadCache  usize
+}
+
+func tfMirPow2Strict(maxLag u32) u32 {
+	p := u32(2)
+	for i := u32(0); i < 12; i++ {
+		if p > maxLag {
+			return p
+		}
+		p = p * 2
+	}
+	return p
+}
+
+func tfMirFindSig(sigs []mirTFSig, nameStr u32) (usize, bool) {
+	for i := usize(0); i < len(sigs); i++ {
+		if sigs[i].nameStr == nameStr {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (l *Lowerer) tfMirEvalTimeExpr(
+	en u32,
+	timeStr u32,
+	bNames []u32,
+	bVals []i64,
+	nBinds usize,
+	depth u32,
+) (bool, i64, bool) decreases(32 - depth) {
+	if en == 0 || depth >= 32 {
+		return false, 0, false
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return false, i64(l.st.U64Pool[n.B]), true
+	}
+	if n.Kind == syntax.NKIdent {
+		if timeStr != 0 && n.A == timeStr {
+			return true, 0, true
+		}
+		for i := usize(0); i < nBinds; i++ {
+			if bNames[i] == n.A {
+				return false, bVals[i], true
+			}
+		}
+		if cv, ok := l.adTryConstIndex(en); ok {
+			return false, i64(cv), true
+		}
+		return false, 0, false
+	}
+	if n.Kind == syntax.NKUnary {
+		ht, dv, ok := l.tfMirEvalTimeExpr(n.A, timeStr, bNames, bVals, nBinds, depth+1)
+		if !ok || ht {
+			return false, 0, false
+		}
+		if n.Op == syntax.TKSub {
+			return false, -dv, true
+		}
+		if n.Op == syntax.TKAdd {
+			return false, dv, true
+		}
+		return false, 0, false
+	}
+	if n.Kind == syntax.NKBinary {
+		htL, vL, okL := l.tfMirEvalTimeExpr(n.A, timeStr, bNames, bVals, nBinds, depth+1)
+		htR, vR, okR := l.tfMirEvalTimeExpr(n.B, timeStr, bNames, bVals, nBinds, depth+1)
+		if !okL || !okR {
+			return false, 0, false
+		}
+		if n.Op == syntax.TKAdd {
+			if htL && htR {
+				return false, 0, false
+			}
+			return htL || htR, vL + vR, true
+		}
+		if n.Op == syntax.TKSub {
+			if htR {
+				return false, 0, false
+			}
+			return htL, vL - vR, true
+		}
+		if n.Op == syntax.TKMul {
+			if htL || htR {
+				return false, 0, false
+			}
+			return false, vL * vR, true
+		}
+	}
+	return false, 0, false
+}
+
+func (l *Lowerer) tfMirParseBinds(headBind u32, binds []mirTFBind) usize {
+	nb := usize(0)
+	cur := headBind
+	for step := usize(0); step < MaxMirTFBinds && cur != 0; step++ {
+		bn := l.st.Nodes[cur]
+		vn := l.st.Nodes[bn.A]
+		packed := l.ts.NodeSelIdx[cur]
+		lo := i64(packed >> 16)
+		hi := i64(packed & 0xFFFF)
+		if hi <= lo {
+			hi = lo + 1
+		}
+		binds[nb] = mirTFBind{
+			nameStr: vn.A,
+			sym:     l.ts.NodeSym[bn.A],
+			lo:      lo,
+			hi:      hi,
+		}
+		nb++
+		cur = bn.D
+	}
+	return nb
+}
+
+func (l *Lowerer) tfMirScanExprMeta(
+	en u32,
+	ctx *mirTFCtx,
+	binds []mirTFBind,
+	nBinds usize,
+	curSig usize,
+	curIsCurStep bool,
+	deps []u32,
+	depth u32,
+) decreases(64 - depth) {
+	if en == 0 || depth >= 64 {
+		return
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKUnary {
+		l.tfMirScanExprMeta(n.A, ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+		return
+	}
+	if n.Kind == syntax.NKBinary {
+		l.tfMirScanExprMeta(n.A, ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+		l.tfMirScanExprMeta(n.B, ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+		return
+	}
+	if n.Kind == syntax.NKCall {
+		sel := l.ts.NodeSelIdx[en]
+		hiSel := sel >> 16
+		loSel := sel & 0xFFFF
+		if hiSel != 0 && loSel != 0 {
+			// `grad(target, param)`
+			tIdx := usize(hiSel - 1)
+			if curIsCurStep && tIdx < ctx.nSigs {
+				deps[curSig] |= u32(1) << u32(tIdx)
+			}
+			l.tfMirScanExprMeta(l.st.ListPool[n.B], ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+			l.tfMirScanExprMeta(l.st.ListPool[n.B+1], ctx, binds, nBinds, curSig, false, deps, depth+1)
+			return
+		}
+		if loSel != 0 && hiSel == 0 {
+			sidx := usize(loSel - 1)
+			if sidx < ctx.nSigs {
+				arg0 := l.st.ListPool[n.B]
+				var arg1 u32 = 0
+				if n.C == 2 {
+					arg1 = l.st.ListPool[n.B+1]
+				}
+				var bNames [MaxMirTFBinds]u32
+				var bVals [MaxMirTFBinds]i64
+				var bCount u32 = 1
+				for i := usize(0); i < nBinds; i++ {
+					bNames[i] = binds[i].nameStr
+					bVals[i] = binds[i].lo
+					span := u32(binds[i].hi - binds[i].lo)
+					if span == 0 {
+						span = 1
+					}
+					bCount = bCount * span
+					if bCount > 1024 {
+						bCount = 1024
+					}
+				}
+				for combo := u32(0); combo < bCount; combo++ {
+					rem := combo
+					for i := usize(0); i < nBinds; i++ {
+						span := u32(binds[i].hi - binds[i].lo)
+						if span == 0 {
+							span = 1
+						}
+						if span != 0 {
+							bVals[i] = binds[i].lo + i64(rem%span)
+							rem = rem / span
+						}
+					}
+					ht, dv, ok := l.tfMirEvalTimeExpr(arg0, ctx.timeStr, bNames[:], bVals[:], nBinds, 0)
+					if ok && ht && dv <= 0 {
+						lag := u32(-dv)
+						if lag == 0 && curIsCurStep && ctx.sigs[sidx].hasCurDef {
+							deps[curSig] |= u32(1) << u32(sidx)
+						}
+						if lag > ctx.sigs[sidx].maxLag {
+							ctx.sigs[sidx].maxLag = lag
+						}
+					}
+					if arg1 != 0 {
+						ht1, iv, ok1 := l.tfMirEvalTimeExpr(arg1, ctx.timeStr, bNames[:], bVals[:], nBinds, 0)
+						if ok1 && !ht1 && iv >= 0 && u32(iv)+1 > ctx.sigs[sidx].dim && u32(iv) < MaxMirTFDim {
+							ctx.sigs[sidx].dim = u32(iv) + 1
+						}
+					}
+				}
+			}
+			return
+		}
+		for ai := u32(0); ai < n.C; ai++ {
+			l.tfMirScanExprMeta(l.st.ListPool[n.B+ai], ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Single-Pass Symbolic Reverse-Mode AD Directly Over Flat Timestep MIR
+//
+// Differentiates `targetLoc` w.r.t. `paramLocs[0..dim-1]` over already-emitted
+// straight-line MIR instructions `[bodyStart .. targetEnd)` with ZERO redundant
+// primal recomputation, `stop_grad` (`Copy SubOp == 1`) cut-off, and `1.0`
+// adjoint elision!
+
+func (l *Lowerer) emitFlowReverseAD(
+	bodyStart u32,
+	targetEnd u32,
+	floatTy u32,
+	zeroF u16,
+	oneF u16,
+	targetLoc u16,
+	paramLocs []u16,
+	outAdj []u16,
+) {
+	dim := len(paramLocs)
+	var isActive [MaxLocals]bool
+	for i := usize(0); i < dim; i++ {
+		if paramLocs[i] != 0 && paramLocs[i] < MaxLocals {
+			isActive[paramLocs[i]] = true
+		}
+	}
+
+	// 1. Forward reachability from `paramLocs` (respecting `stop_grad`!)
+	for pc := bodyStart; pc < targetEnd; pc++ {
+		ins := l.fn.Insts[pc]
+		dst := ins.Dst
+		if dst == 0 || dst >= MaxLocals {
+			continue
+		}
+		op := ins.Op
+		if op == Opcode.Copy {
+			if ins.SubOp == 1 {
+				isActive[dst] = false
+			} else {
+				isActive[dst] = ins.A < MaxLocals && isActive[ins.A]
+			}
+		} else if op == Opcode.Unary {
+			isActive[dst] = ins.A < MaxLocals && isActive[ins.A]
+		} else if op == Opcode.Binary {
+			actA := ins.A < MaxLocals && isActive[ins.A]
+			actB := ins.B < MaxLocals && isActive[ins.B]
+			isActive[dst] = actA || actB
+		} else if op == Opcode.Call && ins.B == 1 {
+			ik := adMatchMathIntrinsic(l.ps, l.ts, ins.Aux)
+			if ik == ADIntrSin || ik == ADIntrCos || ik == ADIntrExp || ik == ADIntrLog {
+				arg0 := l.fn.Args[ins.A]
+				isActive[dst] = arg0 < MaxLocals && isActive[arg0]
+			} else {
+				isActive[dst] = false
+			}
+		} else {
+			isActive[dst] = false
+		}
+	}
+
+	if targetLoc == 0 || targetLoc >= MaxLocals || !isActive[targetLoc] {
+		for i := usize(0); i < dim; i++ {
+			outAdj[i] = zeroF
+		}
+		return
+	}
+
+	// 2. Single backward pass from `targetEnd - 1` down to `bodyStart`
+	var adj [MaxLocals]u16
+	var isOne [MaxLocals]bool
+	adj[targetLoc] = oneF
+	isOne[targetLoc] = true
+
+	for step := u32(0); step < targetEnd-bodyStart; step++ {
+		pc := targetEnd - 1 - step
+		ins := l.fn.Insts[pc]
+		dst := ins.Dst
+		if dst == 0 || dst >= MaxLocals || adj[dst] == 0 {
+			continue
+		}
+		d := adj[dst]
+		dOne := isOne[dst]
+		adj[dst] = 0
+		isOne[dst] = false
+
+		op := ins.Op
+		if op == Opcode.Copy {
+			if ins.SubOp == 0 && ins.A < MaxLocals && isActive[ins.A] {
+				if adj[ins.A] == 0 {
+					adj[ins.A] = d
+					isOne[ins.A] = dOne
+				} else {
+					s := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.A], B: d, TypeID: floatTy})
+					adj[ins.A] = s
+					isOne[ins.A] = false
+				}
+			}
+			continue
+		}
+		if op == Opcode.Unary && ins.SubOp == u8(UnaryOp.Neg) {
+			if ins.A < MaxLocals && isActive[ins.A] {
+				nd := l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: nd, A: d, TypeID: floatTy})
+				if adj[ins.A] == 0 {
+					adj[ins.A] = nd
+					isOne[ins.A] = false
+				} else {
+					s := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.A], B: nd, TypeID: floatTy})
+					adj[ins.A] = s
+					isOne[ins.A] = false
+				}
+			}
+			continue
+		}
+		if op == Opcode.Binary {
+			bo := BinOp(ins.SubOp)
+			actA := ins.A < MaxLocals && isActive[ins.A]
+			actB := ins.B < MaxLocals && isActive[ins.B]
+			if bo == BinOp.Add {
+				if actA {
+					if adj[ins.A] == 0 {
+						adj[ins.A] = d
+						isOne[ins.A] = dOne
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.A], B: d, TypeID: floatTy})
+						adj[ins.A] = s
+						isOne[ins.A] = false
+					}
+				}
+				if actB {
+					if adj[ins.B] == 0 {
+						adj[ins.B] = d
+						isOne[ins.B] = dOne
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.B], B: d, TypeID: floatTy})
+						adj[ins.B] = s
+						isOne[ins.B] = false
+					}
+				}
+			} else if bo == BinOp.Sub {
+				if actA {
+					if adj[ins.A] == 0 {
+						adj[ins.A] = d
+						isOne[ins.A] = dOne
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.A], B: d, TypeID: floatTy})
+						adj[ins.A] = s
+						isOne[ins.A] = false
+					}
+				}
+				if actB {
+					nd := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: nd, A: d, TypeID: floatTy})
+					if adj[ins.B] == 0 {
+						adj[ins.B] = nd
+						isOne[ins.B] = false
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.B], B: nd, TypeID: floatTy})
+						adj[ins.B] = s
+						isOne[ins.B] = false
+					}
+				}
+			} else if bo == BinOp.Mul {
+				if actA {
+					var cA u16 = ins.B
+					if !dOne {
+						cA = l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: cA, A: d, B: ins.B, TypeID: floatTy})
+					}
+					if adj[ins.A] == 0 {
+						adj[ins.A] = cA
+						isOne[ins.A] = false
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.A], B: cA, TypeID: floatTy})
+						adj[ins.A] = s
+						isOne[ins.A] = false
+					}
+				}
+				if actB {
+					var cB u16 = ins.A
+					if !dOne {
+						cB = l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: cB, A: d, B: ins.A, TypeID: floatTy})
+					}
+					if adj[ins.B] == 0 {
+						adj[ins.B] = cB
+						isOne[ins.B] = false
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.B], B: cB, TypeID: floatTy})
+						adj[ins.B] = s
+						isOne[ins.B] = false
+					}
+				}
+			} else if bo == BinOp.Div {
+				if actA {
+					q := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: q, A: d, B: ins.B, TypeID: floatTy})
+					if adj[ins.A] == 0 {
+						adj[ins.A] = q
+						isOne[ins.A] = false
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.A], B: q, TypeID: floatTy})
+						adj[ins.A] = s
+						isOne[ins.A] = false
+					}
+				}
+				if actB {
+					bb := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: bb, A: ins.B, B: ins.B, TypeID: floatTy})
+					var num u16 = ins.A
+					if !dOne {
+						num = l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: num, A: d, B: ins.A, TypeID: floatTy})
+					}
+					q := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: q, A: num, B: bb, TypeID: floatTy})
+					nq := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: nq, A: q, TypeID: floatTy})
+					if adj[ins.B] == 0 {
+						adj[ins.B] = nq
+						isOne[ins.B] = false
+					} else {
+						s := l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[ins.B], B: nq, TypeID: floatTy})
+						adj[ins.B] = s
+						isOne[ins.B] = false
+					}
+				}
+			}
+			continue
+		}
+		if op == Opcode.Call && ins.B == 1 {
+			ik := adMatchMathIntrinsic(l.ps, l.ts, ins.Aux)
+			arg0 := l.fn.Args[ins.A]
+			if arg0 >= MaxLocals || !isActive[arg0] {
+				continue
+			}
+			var contrib u16 = 0
+			if ik == ADIntrExp {
+				if dOne {
+					contrib = dst
+				} else {
+					contrib = l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: contrib, A: d, B: dst, TypeID: floatTy})
+				}
+			} else if ik == ADIntrLog {
+				contrib = l.allocTemp(floatTy)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: contrib, A: d, B: arg0, TypeID: floatTy})
+			} else if ik == ADIntrSin {
+				cosSym := adFindSiblingUnaryFloat(l.ps, l.ts, ins.Aux, "Cos")
+				if cosSym != 0 {
+					var ca [1]u16
+					ca[0] = arg0
+					as, ac := l.fn.PushArgs(ca[:])
+					cv := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Call, Dst: cv, A: as, B: ac, Aux: cosSym, TypeID: floatTy})
+					if dOne {
+						contrib = cv
+					} else {
+						contrib = l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: contrib, A: d, B: cv, TypeID: floatTy})
+					}
+				}
+			} else if ik == ADIntrCos {
+				sinSym := adFindSiblingUnaryFloat(l.ps, l.ts, ins.Aux, "Sin")
+				if sinSym != 0 {
+					var sa [1]u16
+					sa[0] = arg0
+					as, ac := l.fn.PushArgs(sa[:])
+					sv := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Call, Dst: sv, A: as, B: ac, Aux: sinSym, TypeID: floatTy})
+					nsv := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: nsv, A: sv, TypeID: floatTy})
+					if dOne {
+						contrib = nsv
+					} else {
+						contrib = l.allocTemp(floatTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: contrib, A: d, B: nsv, TypeID: floatTy})
+					}
+				}
+			}
+			if contrib != 0 {
+				if adj[arg0] == 0 {
+					adj[arg0] = contrib
+					isOne[arg0] = false
+				} else {
+					s := l.allocTemp(floatTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s, A: adj[arg0], B: contrib, TypeID: floatTy})
+					adj[arg0] = s
+					isOne[arg0] = false
+				}
+			}
+		}
+	}
+
+	for i := usize(0); i < dim; i++ {
+		pl := paramLocs[i]
+		if pl != 0 && pl < MaxLocals && adj[pl] != 0 {
+			outAdj[i] = adj[pl]
+		} else {
+			outAdj[i] = zeroF
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Temporal Expression Lowerer (Signal Reads, Ring Loads, Inline `grad`, `stop_grad`)
+
+func (l *Lowerer) tfReadSignal(ctx *mirTFCtx, sidx usize, lag u32, elemIdx u32) u16 {
+	sig := ctx.sigs[sidx]
+	if elemIdx >= sig.dim {
+		elemIdx = 0
+	}
+	if lag == 0 {
+		if sig.hasCurDef && sig.curLocs[elemIdx] != 0 {
+			return sig.curLocs[elemIdx]
+		}
+		if sig.paramLocs[elemIdx] != 0 {
+			return sig.paramLocs[elemIdx]
+		}
+		return ctx.zeroF
+	}
+	if lag == 1 && sig.maxLag == 1 {
+		return sig.delay1Locs[elemIdx]
+	}
+	// Check per-step ring-read cache (eliminates duplicate loads across e.g. `x(t - j - k)`)
+	for ci := usize(0); ci < ctx.nReadCache; ci++ {
+		rc := ctx.readCache[ci]
+		if rc.sigIdx == sidx && rc.lag == lag && rc.sidx == elemIdx {
+			return rc.loc
+		}
+	}
+	// Ring buffer load at `(ringPos + ringCap - lag) & (ringCap - 1)`
+	rcap := sig.ringCap
+	mask := u64(rcap - 1)
+	offVal := u64(rcap - lag)
+	l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: ctx.tmpOffLoc, TypeID: types.TYUsize, Imm: offVal})
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ctx.tmpIdxLoc, A: ctx.ringPosLoc, B: ctx.tmpOffLoc, TypeID: types.TYUsize})
+	l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: ctx.tmpOffLoc, TypeID: types.TYUsize, Imm: mask})
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: ctx.tmpIdxLoc, A: ctx.tmpIdxLoc, B: ctx.tmpOffLoc, TypeID: types.TYUsize})
+	if sig.dim > 1 {
+		l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: ctx.tmpOffLoc, TypeID: types.TYUsize, Imm: u64(sig.dim)})
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: ctx.tmpIdxLoc, A: ctx.tmpIdxLoc, B: ctx.tmpOffLoc, TypeID: types.TYUsize})
+		if elemIdx > 0 {
+			l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: ctx.tmpOffLoc, TypeID: types.TYUsize, Imm: u64(elemIdx)})
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ctx.tmpIdxLoc, A: ctx.tmpIdxLoc, B: ctx.tmpOffLoc, TypeID: types.TYUsize})
+		}
+	}
+	l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: ctx.tmpAddrLoc, A: sig.ringBase, B: ctx.tmpIdxLoc, TypeID: types.TYUsize, Imm: ctx.elemSz})
+	val := l.allocTemp(ctx.weightTy)
+	l.fn.Emit(Inst{Op: Opcode.Load, Dst: val, A: ctx.tmpAddrLoc, TypeID: ctx.weightTy, Imm: 0})
+	if ctx.nReadCache < MaxMirTFReadCache {
+		ctx.readCache[ctx.nReadCache] = mirTFReadEntry{sigIdx: sidx, lag: lag, sidx: elemIdx, loc: val}
+		ctx.nReadCache++
+	}
+	return val
+}
+
+func (l *Lowerer) tfLowerExpr(
+	en u32,
+	ctx *mirTFCtx,
+	bNames []u32,
+	bVals []i64,
+	nBinds usize,
+	depth u32,
+) u16 decreases(64 - depth) {
+	if en == 0 || depth >= 64 {
+		return ctx.zeroF
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKFloatLit {
+		bits := l.st.U64Pool[n.B]
+		dst := l.allocTemp(ctx.weightTy)
+		l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: bits})
+		return dst
+	}
+	if n.Kind == syntax.NKUnary {
+		av := l.tfLowerExpr(n.A, ctx, bNames, bVals, nBinds, depth+1)
+		if n.Op == syntax.TKSub {
+			dst := l.allocTemp(ctx.weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: dst, A: av, TypeID: ctx.weightTy})
+			return dst
+		}
+		return av
+	}
+	if n.Kind == syntax.NKBinary {
+		lv := l.tfLowerExpr(n.A, ctx, bNames, bVals, nBinds, depth+1)
+		rv := l.tfLowerExpr(n.B, ctx, bNames, bVals, nBinds, depth+1)
+		var bo BinOp = BinOp.Add
+		resTy := ctx.weightTy
+		if n.Op == syntax.TKAdd {
+			bo = BinOp.Add
+		} else if n.Op == syntax.TKSub {
+			bo = BinOp.Sub
+		} else if n.Op == syntax.TKMul {
+			bo = BinOp.Mul
+		} else if n.Op == syntax.TKQuo {
+			bo = BinOp.Div
+		} else if n.Op == syntax.TKEql {
+			bo = BinOp.Eq
+			resTy = types.TYBool
+		} else if n.Op == syntax.TKNeq {
+			bo = BinOp.Neq
+			resTy = types.TYBool
+		} else if n.Op == syntax.TKLss {
+			bo = BinOp.Lt
+			resTy = types.TYBool
+		} else if n.Op == syntax.TKLeq {
+			bo = BinOp.Le
+			resTy = types.TYBool
+		} else if n.Op == syntax.TKGtr {
+			bo = BinOp.Gt
+			resTy = types.TYBool
+		} else if n.Op == syntax.TKGeq {
+			bo = BinOp.Ge
+			resTy = types.TYBool
+		}
+		dst := l.allocTemp(resTy)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(bo), Dst: dst, A: lv, B: rv, TypeID: resTy})
+		return dst
+	}
+	if n.Kind == syntax.NKCall {
+		sel := l.ts.NodeSelIdx[en]
+		hiSel := sel >> 16
+		loSel := sel & 0xFFFF
+		// 1. Inline symbolic `grad(target(t), param(t, k))`
+		if hiSel != 0 && loSel != 0 {
+			tIdx := usize(hiSel - 1)
+			pIdx := usize(loSel - 1)
+			paramCall := l.st.Nodes[l.st.ListPool[n.B+1]]
+			pElem := u32(0)
+			if paramCall.C == 2 {
+				_, iv, ok := l.tfMirEvalTimeExpr(l.st.ListPool[paramCall.B+1], ctx.timeStr, bNames, bVals, nBinds, 0)
+				if ok && iv >= 0 && u32(iv) < ctx.sigs[pIdx].dim {
+					pElem = u32(iv)
+				}
+			}
+			// Lookup cached single-pass reverse AD for `(tIdx, pIdx)`
+			for ci := usize(0); ci < ctx.nGradCache; ci++ {
+				if ctx.gradCache[ci].targetSig == tIdx && ctx.gradCache[ci].paramSig == pIdx {
+					return ctx.gradCache[ci].grads[pElem]
+				}
+			}
+			// Compute reverse-mode gradient ONCE for ALL elements `0..dim-1` of `paramSig`!
+			dim := ctx.sigs[pIdx].dim
+			var pLocs [MaxMirTFDim]u16
+			for k := u32(0); k < dim; k++ {
+				pLocs[k] = l.tfReadSignal(ctx, pIdx, 0, k)
+			}
+			tLoc := ctx.sigs[tIdx].curLocs[0]
+			tEnd := ctx.sigs[tIdx].curEndPC
+			var outG [MaxMirTFDim]u16
+			l.emitFlowReverseAD(ctx.bodyStartPC, tEnd, ctx.weightTy, ctx.zeroF, ctx.oneF, tLoc, pLocs[:usize(dim)], outG[:usize(dim)])
+			if ctx.nGradCache < MaxMirTFGradCache {
+				ci := ctx.nGradCache
+				ctx.gradCache[ci].targetSig = tIdx
+				ctx.gradCache[ci].paramSig = pIdx
+				for k := u32(0); k < dim; k++ {
+					ctx.gradCache[ci].grads[k] = outG[k]
+				}
+				ctx.nGradCache++
+			}
+			return outG[pElem]
+		}
+		// 2. Signal read `sig(t - lag [, k])`
+		if loSel != 0 && hiSel == 0 {
+			sidx := usize(loSel - 1)
+			lag := u32(0)
+			ht, dv, ok := l.tfMirEvalTimeExpr(l.st.ListPool[n.B], ctx.timeStr, bNames, bVals, nBinds, 0)
+			if ok && ht && dv <= 0 {
+				lag = u32(-dv)
+			}
+			elemIdx := u32(0)
+			if n.C == 2 {
+				_, iv, ok1 := l.tfMirEvalTimeExpr(l.st.ListPool[n.B+1], ctx.timeStr, bNames, bVals, nBinds, 0)
+				if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
+					elemIdx = u32(iv)
+				}
+			}
+			return l.tfReadSignal(ctx, sidx, lag, elemIdx)
+		}
+		// 3. `stop_grad(expr)` or pure FinCore function call
+		cid := l.ts.NodeCall[en]
+		if cid != 0 {
+			ci := l.ts.Calls[cid]
+			if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFStopGrad {
+				src := l.tfLowerExpr(l.st.ListPool[n.B], ctx, bNames, bVals, nBinds, depth+1)
+				dst := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.Copy, SubOp: 1, Dst: dst, A: src, TypeID: ctx.weightTy})
+				return dst
+			}
+			if ci.Kind == types.CKFunc {
+				var args [16]u16
+				for ai := u32(0); ai < n.C && ai < 16; ai++ {
+					args[ai] = l.tfLowerExpr(l.st.ListPool[n.B+ai], ctx, bNames, bVals, nBinds, depth+1)
+				}
+				ik := adMatchMathIntrinsic(l.ps, l.ts, ci.CalleeSym)
+				if ik == ADIntrSin || ik == ADIntrCos || ik == ADIntrExp || ik == ADIntrLog {
+					as, ac := l.fn.PushArgs(args[:usize(n.C)])
+					dst := l.allocTemp(ctx.weightTy)
+					l.fn.Emit(Inst{Op: Opcode.Call, Dst: dst, A: as, B: ac, Aux: ci.CalleeSym, TypeID: ctx.weightTy})
+					return dst
+				}
+				if inLoc, inOk := l.lowerPureBodyForADEx(ci.CalleeSym, args[:usize(n.C)], 0, ctx.weightTy, true); inOk {
+					return inLoc
+				}
+				as, ac := l.fn.PushArgs(args[:usize(n.C)])
+				dst := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.Call, Dst: dst, A: as, B: ac, Aux: ci.CalleeSym, TypeID: ctx.weightTy})
+				return dst
+			}
+		}
+	}
+	return l.lowerExprForType(en, ctx.weightTy)
+}
+
+// ---------------------------------------------------------------------------
+// Main Entry Point: `lowerTemporalFlow`
+
+func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 decreases(MaxLowerDepth - l.depth) {
+	n := l.st.Nodes[nid]
+	weightTy := types.TYF64
+	if n.A != 0 && l.ts.NodeType[n.A] != 0 {
+		weightTy = l.subst(l.ts.NodeType[n.A])
+	}
+	esz, eal := l.ts.LayoutOf(weightTy)
+	elemSz := types.AlignUp64Safe(esz, eal)
+
+	var ctx mirTFCtx
+	ctx.weightTy = weightTy
+	ctx.elemSz = elemSz
+
+	// 1. Discover time variable name `t` (exact same order as sema/flow_temporal.fc)
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact && cl.C >= 1 {
+			a0 := l.st.Nodes[l.st.ListPool[cl.B]]
+			if a0.Kind == syntax.NKIdent {
+				ctx.timeStr = a0.A
+				break
+			}
+			if a0.Kind == syntax.NKBinary && a0.Op == syntax.TKAdd && l.st.Nodes[a0.A].Kind == syntax.NKIdent {
+				ctx.timeStr = l.st.Nodes[a0.A].A
+				break
+			}
+		}
+	}
+	if ctx.timeStr == 0 {
+		ctx.timeStr = l.ps.InternStr("t")
+	}
+
+	// 2. Collect signals & dimensions in exact same order as sema
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind != syntax.NKDLFact {
+			continue
+		}
+		sidx, ok := tfMirFindSig(ctx.sigs[:ctx.nSigs], cl.A)
+		if !ok && ctx.nSigs < MaxMirTFSigs {
+			sidx = ctx.nSigs
+			ctx.sigs[sidx] = mirTFSig{nameStr: cl.A, arity: cl.C, dim: 1}
+			ctx.nSigs++
+		}
+		if (cl.Flags & 3) == 2 {
+			ctx.sigs[sidx].isInput = true
+			ctx.sigs[sidx].hasCurDef = true
+			ctx.sigs[sidx].inputNode = cl.E
+		} else if (cl.Flags & 3) == 0 && cl.D != 0 {
+			var binds [MaxMirTFBinds]mirTFBind
+			nb := l.tfMirParseBinds(cl.E, binds[:])
+			var bNames [MaxMirTFBinds]u32
+			var bVals [MaxMirTFBinds]i64
+			for bi := usize(0); bi < nb; bi++ {
+				bNames[bi] = binds[bi].nameStr
+				bVals[bi] = binds[bi].lo
+			}
+			ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+			if okT && ht && dv == 0 {
+				ctx.sigs[sidx].hasCurDef = true
+			} else if okT && ht && dv == 1 {
+				ctx.sigs[sidx].hasNext = true
+			} else if okT && !ht && dv == 0 {
+				ctx.sigs[sidx].hasInit = true
+			}
+			if cl.C == 2 {
+				arg1 := l.st.ListPool[cl.B+1]
+				var bCount u32 = 1
+				for bi := usize(0); bi < nb; bi++ {
+					span := u32(binds[bi].hi - binds[bi].lo)
+					if span == 0 {
+						span = 1
+					}
+					bCount = bCount * span
+				}
+				for combo := u32(0); combo < bCount && combo < 256; combo++ {
+					rem := combo
+					for bi := usize(0); bi < nb; bi++ {
+						span := u32(binds[bi].hi - binds[bi].lo)
+						if span == 0 {
+							span = 1
+						}
+						if span != 0 {
+							bVals[bi] = binds[bi].lo + i64(rem%span)
+							rem = rem / span
+						}
+					}
+					ht1, iv, ok1 := l.tfMirEvalTimeExpr(arg1, ctx.timeStr, bNames[:], bVals[:], nb, 0)
+					if ok1 && !ht1 && iv >= 0 && u32(iv)+1 > ctx.sigs[sidx].dim && u32(iv) < MaxMirTFDim {
+						ctx.sigs[sidx].dim = u32(iv) + 1
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Scan RHS expressions for maxLag & instantaneous dependency graph
+	var deps [MaxMirTFSigs]u32
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact && (cl.Flags&3) == 0 && cl.D != 0 {
+			sidx := usize(l.ts.NodeSelIdx[cn] - 1)
+			var binds [MaxMirTFBinds]mirTFBind
+			nb := l.tfMirParseBinds(cl.E, binds[:])
+			var bNames [MaxMirTFBinds]u32
+			var bVals [MaxMirTFBinds]i64
+			for bi := usize(0); bi < nb; bi++ {
+				bNames[bi] = binds[bi].nameStr
+				bVals[bi] = binds[bi].lo
+			}
+			ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+			curIsCurStep := okT && ht && dv == 0
+			l.tfMirScanExprMeta(cl.D, &ctx, binds[:], nb, sidx, curIsCurStep, deps[:], 0)
+		}
+	}
+
+	// 4. Compute causal topological order of current-step signals
+	var topoOrder [MaxMirTFSigs]usize
+	nTopo := usize(0)
+	var done [MaxMirTFSigs]bool
+	for i := usize(0); i < ctx.nSigs; i++ {
+		if !ctx.sigs[i].hasCurDef {
+			done[i] = true
+		}
+	}
+	for round := usize(0); round < ctx.nSigs; round++ {
+		for i := usize(0); i < ctx.nSigs; i++ {
+			if done[i] {
+				continue
+			}
+			ready := true
+			mask := deps[i]
+			for j := usize(0); j < ctx.nSigs; j++ {
+				if (mask&(u32(1)<<u32(j))) != 0 && !done[j] {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				done[i] = true
+				topoOrder[nTopo] = i
+				nTopo++
+			}
+		}
+	}
+
+	// 5. Compute deterministic state layout (identical to sema/flow_temporal.fc!)
+	hasAnyRing := false
+	hasAnyInit := false
+	maxRingCap := u32(0)
+	for i := usize(0); i < ctx.nSigs; i++ {
+		if ctx.sigs[i].maxLag > 1 {
+			hasAnyRing = true
+			rcap := tfMirPow2Strict(ctx.sigs[i].maxLag)
+			ctx.sigs[i].ringCap = rcap
+			if rcap > maxRingCap {
+				maxRingCap = rcap
+			}
+		}
+		if ctx.sigs[i].hasInit {
+			hasAnyInit = true
+		}
+	}
+	hasUsing := (n.Flags & 1) != 0
+	slotCur := u32(0)
+	var ringPosSlot u32 = 0
+	if hasAnyRing {
+		ringPosSlot = slotCur
+		slotCur++
+	}
+	var initFlagSlot u32 = 0
+	if hasAnyInit && hasUsing {
+		initFlagSlot = slotCur
+		slotCur++
+	}
+	for i := usize(0); i < ctx.nSigs; i++ {
+		if ctx.sigs[i].hasNext || ctx.sigs[i].hasInit {
+			ctx.sigs[i].paramOff = slotCur
+			slotCur += ctx.sigs[i].dim
+		}
+		if ctx.sigs[i].maxLag == 1 {
+			ctx.sigs[i].delayOff = slotCur
+			slotCur += ctx.sigs[i].dim
+		} else if ctx.sigs[i].maxLag > 1 {
+			ctx.sigs[i].delayOff = slotCur
+			slotCur += ctx.sigs[i].ringCap * ctx.sigs[i].dim
+		}
+	}
+	if slotCur < totalSlots {
+		slotCur = totalSlots
+	}
+
+	// Shared float constants
+	ctx.zeroF = l.adConstFloat(weightTy, adFloatZeroBits)
+	ctx.oneF = l.adConstFloat(weightTy, adFloatOneBits)
+	zeroU := l.emitConstInt(types.TYUsize, 0)
+	oneU := l.emitConstInt(types.TYUsize, 1)
+
+	// 6. Obtain `stateBasePtr` (from `using &state` or stack-allocated zeroed array)
+	var stateBasePtr u16 = 0
+	if slotCur > 0 {
+		if hasUsing {
+			uTy := l.typeOf(n.E)
+			uu := l.ts.Under(uTy)
+			if l.ts.Types[uu].Kind == types.TKindPtr {
+				stateBasePtr = l.lowerExpr(n.E)
+			} else {
+				slLoc := l.lowerExpr(n.E)
+				stateBasePtr = l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: stateBasePtr, A: slLoc, B: zeroU, TypeID: types.TYUsize, Imm: elemSz})
+			}
+		} else {
+			arrTy := l.ts.NewType(types.Type{Kind: types.TKindArray, A: weightTy, LenVal: u64(slotCur)})
+			arrLoc := l.allocTemp(arrTy)
+			l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: arrLoc, TypeID: arrTy, Imm: u64(slotCur) * elemSz})
+			stateBasePtr = l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: stateBasePtr, A: arrLoc, TypeID: types.TYUsize, Imm: 0})
+		}
+	}
+
+	// Precompute ring base pointers, scratch usize locals, and load persistent scalars
+	if hasAnyRing {
+		ctx.ringPosLoc = l.allocTemp(types.TYUsize)
+		if hasUsing {
+			pf := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: pf, A: stateBasePtr, TypeID: weightTy, Imm: u64(ringPosSlot) * elemSz})
+			l.fn.Emit(Inst{Op: Opcode.Cast, Dst: ctx.ringPosLoc, A: pf, TypeID: types.TYUsize})
+		} else {
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ctx.ringPosLoc, A: zeroU, TypeID: types.TYUsize})
+		}
+		ctx.tmpOffLoc = l.allocTemp(types.TYUsize)
+		ctx.tmpIdxLoc = l.allocTemp(types.TYUsize)
+		ctx.tmpAddrLoc = l.allocTemp(types.TYUsize)
+	}
+	for i := usize(0); i < ctx.nSigs; i++ {
+		if ctx.sigs[i].hasNext || ctx.sigs[i].hasInit {
+			for k := u32(0); k < ctx.sigs[i].dim; k++ {
+				pl := l.allocTemp(weightTy)
+				if hasUsing {
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: pl, A: stateBasePtr, TypeID: weightTy, Imm: u64(ctx.sigs[i].paramOff+k) * elemSz})
+				} else {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: pl, A: ctx.zeroF, TypeID: weightTy})
+				}
+				ctx.sigs[i].paramLocs[k] = pl
+			}
+		}
+		if ctx.sigs[i].maxLag == 1 {
+			for k := u32(0); k < ctx.sigs[i].dim; k++ {
+				dl := l.allocTemp(weightTy)
+				if hasUsing {
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: dl, A: stateBasePtr, TypeID: weightTy, Imm: u64(ctx.sigs[i].delayOff+k) * elemSz})
+				} else {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: dl, A: ctx.zeroF, TypeID: weightTy})
+				}
+				ctx.sigs[i].delay1Locs[k] = dl
+			}
+		} else if ctx.sigs[i].maxLag > 1 {
+			rb := l.allocTemp(types.TYUsize)
+			offC := l.emitConstInt(types.TYUsize, u64(ctx.sigs[i].delayOff))
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: rb, A: stateBasePtr, B: offC, TypeID: types.TYUsize, Imm: elemSz})
+			ctx.sigs[i].ringBase = rb
+		}
+	}
+
+	// 7. Optional `t = 0` initialization clauses (`sig(0, k) = expr`)
+	if hasAnyInit {
+		if hasUsing {
+			fVal := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: fVal, A: stateBasePtr, TypeID: weightTy, Imm: u64(initFlagSlot) * elemSz})
+			notInited := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: notInited, A: fVal, B: ctx.zeroF, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: notInited})
+			l.ifDepth++
+		}
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := l.st.ListPool[n.C+ci]
+			cl := l.st.Nodes[cn]
+			if cl.Kind != syntax.NKDLFact || (cl.Flags&3) != 0 || cl.D == 0 {
+				continue
+			}
+			sidx := usize(l.ts.NodeSelIdx[cn] - 1)
+			var binds [MaxMirTFBinds]mirTFBind
+			nb := l.tfMirParseBinds(cl.E, binds[:])
+			var bNames [MaxMirTFBinds]u32
+			var bVals [MaxMirTFBinds]i64
+			for bi := usize(0); bi < nb; bi++ {
+				bNames[bi] = binds[bi].nameStr
+				bVals[bi] = binds[bi].lo
+			}
+			ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+			if !(okT && !ht && dv == 0) {
+				continue
+			}
+			var bCount u32 = 1
+			for bi := usize(0); bi < nb; bi++ {
+				span := u32(binds[bi].hi - binds[bi].lo)
+				if span == 0 {
+					span = 1
+				}
+				bCount = bCount * span
+			}
+			for combo := u32(0); combo < bCount; combo++ {
+				rem := combo
+				savedCt := l.nCtInt
+				for bi := usize(0); bi < nb; bi++ {
+					span := u32(binds[bi].hi - binds[bi].lo)
+					if span == 0 {
+						span = 1
+					}
+					if span != 0 {
+						bVals[bi] = binds[bi].lo + i64(rem%span)
+						rem = rem / span
+					}
+					if binds[bi].sym != 0 && l.nCtInt < 8 {
+						l.ctIntSyms[l.nCtInt] = binds[bi].sym
+						l.ctIntVals[l.nCtInt] = u64(bVals[bi])
+						l.nCtInt++
+					}
+				}
+				hIdx := u32(0)
+				if cl.C == 2 {
+					_, iv, ok1 := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B+1], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+					if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
+						hIdx = u32(iv)
+					}
+				}
+				ivLoc := l.tfLowerExpr(cl.D, &ctx, bNames[:], bVals[:], nb, 0)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ctx.sigs[sidx].paramLocs[hIdx], A: ivLoc, TypeID: weightTy})
+				l.nCtInt = savedCt
+			}
+		}
+		if hasUsing {
+			l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.oneF, TypeID: weightTy, Imm: u64(initFlagSlot) * elemSz})
+			l.ifDepth--
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		}
+	}
+
+	// 8. Lower input slices & output emit slices, compute bounded sample count `nSamples`
+	var nSamplesLoc u16 = 0
+	for i := usize(0); i < ctx.nSigs; i++ {
+		if !ctx.sigs[i].isInput {
+			continue
+		}
+		inNode := ctx.sigs[i].inputNode
+		sty := l.typeOf(inNode)
+		su := l.ts.Under(sty)
+		var lenL u16 = 0
+		if l.ts.Types[su].Kind == types.TKindArray {
+			basePtr, _ := l.lowerLValueAddr(inNode)
+			ctx.sigs[i].inputLoc = basePtr
+			ctx.sigs[i].inputKind = IdxArray
+			lenL = l.emitConstInt(types.TYUsize, l.ts.Types[su].LenVal)
+		} else {
+			slLoc := l.lowerExpr(inNode)
+			ctx.sigs[i].inputLoc = slLoc
+			ctx.sigs[i].inputKind = IdxSlice
+			lenL = l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.SliceLen, Dst: lenL, A: slLoc, TypeID: types.TYUsize})
+		}
+		ctx.sigs[i].inputLen = lenL
+		if nSamplesLoc == 0 {
+			nSamplesLoc = l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nSamplesLoc, A: lenL, TypeID: types.TYUsize})
+		} else {
+			lt := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Lt), Dst: lt, A: lenL, B: nSamplesLoc, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: lt})
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nSamplesLoc, A: lenL, TypeID: types.TYUsize})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		}
+	}
+
+	var emitSigs [8]usize
+	var emitSlices [8]u16
+	nEmits := usize(0)
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind == syntax.NKDLEmit && (cl.Flags&1) != 0 && nEmits < 8 {
+			sidx := usize(l.ts.NodeSelIdx[cn] - 1)
+			slLoc := l.lowerExpr(cl.D)
+			emitSigs[nEmits] = sidx
+			emitSlices[nEmits] = slLoc
+			eLen := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.SliceLen, Dst: eLen, A: slLoc, TypeID: types.TYUsize})
+			if nSamplesLoc == 0 {
+				nSamplesLoc = l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nSamplesLoc, A: eLen, TypeID: types.TYUsize})
+			} else {
+				lt := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Lt), Dst: lt, A: eLen, B: nSamplesLoc, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: lt})
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: nSamplesLoc, A: eLen, TypeID: types.TYUsize})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+			}
+			nEmits++
+		}
+	}
+	if nSamplesLoc == 0 {
+		nSamplesLoc = zeroU
+	}
+
+	// 9. Main Causal Timestep Loop: `for t := 0; t < nSamples; t++`
+	tLoc := l.allocTemp(types.TYUsize)
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: tLoc, A: zeroU, TypeID: types.TYUsize})
+	doneCond := l.allocTemp(types.TYBool)
+	var ioAddrLoc u16 = 0
+	if ctx.tmpAddrLoc != 0 {
+		ioAddrLoc = ctx.tmpAddrLoc
+	} else {
+		ioAddrLoc = l.allocTemp(types.TYUsize)
+	}
+
+	l.fn.Emit(Inst{Op: Opcode.Loop})
+	l.loopDepth++
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: doneCond, A: tLoc, B: nSamplesLoc, TypeID: types.TYBool})
+	l.fn.Emit(Inst{Op: Opcode.If, A: doneCond})
+	l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+	l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+	ctx.bodyStartPC = l.fn.NumInsts
+	ctx.nGradCache = 0
+	ctx.nReadCache = 0
+
+	// Evaluate all current-step signals in causal topological order!
+	for ti := usize(0); ti < nTopo; ti++ {
+		sidx := topoOrder[ti]
+		for k := u32(0); k < ctx.sigs[sidx].dim; k++ {
+			ctx.sigs[sidx].curLocs[k] = 0
+		}
+		if ctx.sigs[sidx].isInput {
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: ctx.sigs[sidx].inputKind | IdxFlagBoundsProven, Dst: ioAddrLoc, A: ctx.sigs[sidx].inputLoc, B: tLoc, TypeID: types.TYUsize, Imm: elemSz})
+			v := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: v, A: ioAddrLoc, TypeID: weightTy, Imm: 0})
+			ctx.sigs[sidx].curLocs[0] = v
+		} else {
+			for ci := u32(0); ci < n.D; ci++ {
+				cn := l.st.ListPool[n.C+ci]
+				cl := l.st.Nodes[cn]
+				if cl.Kind != syntax.NKDLFact || (cl.Flags&3) != 0 || cl.D == 0 {
+					continue
+				}
+				if usize(l.ts.NodeSelIdx[cn]-1) != sidx {
+					continue
+				}
+				var binds [MaxMirTFBinds]mirTFBind
+				nb := l.tfMirParseBinds(cl.E, binds[:])
+				var bNames [MaxMirTFBinds]u32
+				var bVals [MaxMirTFBinds]i64
+				for bi := usize(0); bi < nb; bi++ {
+					bNames[bi] = binds[bi].nameStr
+					bVals[bi] = binds[bi].lo
+				}
+				ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+				if !(okT && ht && dv == 0) {
+					continue
+				}
+				isAddEq := (cl.Flags & 4) != 0
+				var bCount u32 = 1
+				for bi := usize(0); bi < nb; bi++ {
+					span := u32(binds[bi].hi - binds[bi].lo)
+					if span == 0 {
+						span = 1
+					}
+					bCount = bCount * span
+				}
+				for combo := u32(0); combo < bCount; combo++ {
+					rem := combo
+					savedCt := l.nCtInt
+					for bi := usize(0); bi < nb; bi++ {
+						span := u32(binds[bi].hi - binds[bi].lo)
+						if span == 0 {
+							span = 1
+						}
+						if span != 0 {
+							bVals[bi] = binds[bi].lo + i64(rem%span)
+							rem = rem / span
+						}
+						if binds[bi].sym != 0 && l.nCtInt < 8 {
+							l.ctIntSyms[l.nCtInt] = binds[bi].sym
+							l.ctIntVals[l.nCtInt] = u64(bVals[bi])
+							l.nCtInt++
+						}
+					}
+					hIdx := u32(0)
+					if cl.C == 2 {
+						_, iv, ok1 := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B+1], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+						if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
+							hIdx = u32(iv)
+						}
+					}
+					termLoc := l.tfLowerExpr(cl.D, &ctx, bNames[:], bVals[:], nb, 0)
+					if isAddEq && ctx.sigs[sidx].curLocs[hIdx] != 0 {
+						acc := l.allocTemp(weightTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: acc, A: ctx.sigs[sidx].curLocs[hIdx], B: termLoc, TypeID: weightTy})
+						ctx.sigs[sidx].curLocs[hIdx] = acc
+					} else {
+						ctx.sigs[sidx].curLocs[hIdx] = termLoc
+					}
+					l.nCtInt = savedCt
+				}
+			}
+			for k := u32(0); k < ctx.sigs[sidx].dim; k++ {
+				if ctx.sigs[sidx].curLocs[k] == 0 {
+					ctx.sigs[sidx].curLocs[k] = ctx.zeroF
+				}
+			}
+		}
+		ctx.sigs[sidx].curEndPC = l.fn.NumInsts
+	}
+
+	// Compute all `t + 1` next-state updates (may read `grad(loss(t), w(t, k))`!)
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind != syntax.NKDLFact || (cl.Flags&3) != 0 || cl.D == 0 {
+			continue
+		}
+		sidx := usize(l.ts.NodeSelIdx[cn] - 1)
+		var binds [MaxMirTFBinds]mirTFBind
+		nb := l.tfMirParseBinds(cl.E, binds[:])
+		var bNames [MaxMirTFBinds]u32
+		var bVals [MaxMirTFBinds]i64
+		for bi := usize(0); bi < nb; bi++ {
+			bNames[bi] = binds[bi].nameStr
+			bVals[bi] = binds[bi].lo
+		}
+		ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+		if !(okT && ht && dv == 1) {
+			continue
+		}
+		var bCount u32 = 1
+		for bi := usize(0); bi < nb; bi++ {
+			span := u32(binds[bi].hi - binds[bi].lo)
+			if span == 0 {
+				span = 1
+			}
+			bCount = bCount * span
+		}
+		for combo := u32(0); combo < bCount; combo++ {
+			rem := combo
+			savedCt := l.nCtInt
+			for bi := usize(0); bi < nb; bi++ {
+				span := u32(binds[bi].hi - binds[bi].lo)
+				if span == 0 {
+					span = 1
+				}
+				if span != 0 {
+					bVals[bi] = binds[bi].lo + i64(rem%span)
+					rem = rem / span
+				}
+				if binds[bi].sym != 0 && l.nCtInt < 8 {
+					l.ctIntSyms[l.nCtInt] = binds[bi].sym
+					l.ctIntVals[l.nCtInt] = u64(bVals[bi])
+					l.nCtInt++
+				}
+			}
+			hIdx := u32(0)
+			if cl.C == 2 {
+				_, iv, ok1 := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B+1], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+				if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
+					hIdx = u32(iv)
+				}
+			}
+			nv := l.tfLowerExpr(cl.D, &ctx, bNames[:], bVals[:], nb, 0)
+			ctx.sigs[sidx].nextLocs[hIdx] = nv
+			l.nCtInt = savedCt
+		}
+	}
+
+	// Emit output signals `emit sig -> outSlice`
+	for ei := usize(0); ei < nEmits; ei++ {
+		val := l.tfReadSignal(&ctx, emitSigs[ei], 0, 0)
+		l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: ioAddrLoc, A: emitSlices[ei], B: tLoc, TypeID: types.TYUsize, Imm: elemSz})
+		l.fn.Emit(Inst{Op: Opcode.Store, A: ioAddrLoc, B: val, TypeID: weightTy, Imm: 0})
+	}
+
+	// Commit ring buffers, `maxLag == 1` delay registers, and `t + 1` parameters
+	for i := usize(0); i < ctx.nSigs; i++ {
+		if ctx.sigs[i].maxLag == 1 {
+			for k := u32(0); k < ctx.sigs[i].dim; k++ {
+				v := l.tfReadSignal(&ctx, i, 0, k)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ctx.sigs[i].delay1Locs[k], A: v, TypeID: weightTy})
+			}
+		} else if ctx.sigs[i].maxLag > 1 {
+			mask := u64(ctx.sigs[i].ringCap - 1)
+			l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: ctx.tmpOffLoc, TypeID: types.TYUsize, Imm: mask})
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: ctx.tmpIdxLoc, A: ctx.ringPosLoc, B: ctx.tmpOffLoc, TypeID: types.TYUsize})
+			if ctx.sigs[i].dim > 1 {
+				l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: ctx.tmpOffLoc, TypeID: types.TYUsize, Imm: u64(ctx.sigs[i].dim)})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: ctx.tmpIdxLoc, A: ctx.tmpIdxLoc, B: ctx.tmpOffLoc, TypeID: types.TYUsize})
+			}
+			for k := u32(0); k < ctx.sigs[i].dim; k++ {
+				v := l.tfReadSignal(&ctx, i, 0, k)
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: ctx.tmpAddrLoc, A: ctx.sigs[i].ringBase, B: ctx.tmpIdxLoc, TypeID: types.TYUsize, Imm: elemSz})
+				l.fn.Emit(Inst{Op: Opcode.Store, A: ctx.tmpAddrLoc, B: v, TypeID: weightTy, Imm: u64(k) * elemSz})
+			}
+		}
+		if ctx.sigs[i].hasNext {
+			for k := u32(0); k < ctx.sigs[i].dim; k++ {
+				if ctx.sigs[i].nextLocs[k] != 0 {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ctx.sigs[i].paramLocs[k], A: ctx.sigs[i].nextLocs[k], TypeID: weightTy})
+				}
+			}
+		}
+	}
+	if hasAnyRing {
+		maxMask := u64(maxRingCap - 1)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ctx.ringPosLoc, A: ctx.ringPosLoc, B: oneU, TypeID: types.TYUsize})
+		l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: ctx.tmpOffLoc, TypeID: types.TYUsize, Imm: maxMask})
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: ctx.ringPosLoc, A: ctx.ringPosLoc, B: ctx.tmpOffLoc, TypeID: types.TYUsize})
+	}
+
+	l.fn.Emit(Inst{Op: Opcode.LoopCont})
+	l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: tLoc, A: tLoc, B: oneU, TypeID: types.TYUsize})
+	l.loopDepth--
+	l.fn.Emit(Inst{Op: Opcode.EndLoop})
+
+	// 10. Write back persistent state scalars & cursor if `using &state`
+	if hasUsing && slotCur > 0 {
+		if hasAnyRing {
+			pf := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Cast, Dst: pf, A: ctx.ringPosLoc, TypeID: weightTy})
+			l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: pf, TypeID: weightTy, Imm: u64(ringPosSlot) * elemSz})
+		}
+		for i := usize(0); i < ctx.nSigs; i++ {
+			if ctx.sigs[i].hasNext || ctx.sigs[i].hasInit {
+				for k := u32(0); k < ctx.sigs[i].dim; k++ {
+					l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.sigs[i].paramLocs[k], TypeID: weightTy, Imm: u64(ctx.sigs[i].paramOff+k) * elemSz})
+				}
+			}
+			if ctx.sigs[i].maxLag == 1 {
+				for k := u32(0); k < ctx.sigs[i].dim; k++ {
+					l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.sigs[i].delay1Locs[k], TypeID: weightTy, Imm: u64(ctx.sigs[i].delayOff+k) * elemSz})
+				}
+			}
+		}
+	}
+
+	if isExpr {
+		return nSamplesLoc
+	}
+	return 0
+}

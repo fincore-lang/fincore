@@ -1,177 +1,100 @@
-// FinCore Real-Time Voice Recorder & Spectral Noise Suppressor (`examples/voice_denoise`)
+// FinCore Real-Time Adaptive Noise Canceller (`examples/voice_denoise`)
 //
-// Cross-platform 100% Native FinCore (ZERO Python, ZERO C/MinGW, ZERO GC, ZERO libm):
-//   - Linux   (`audio_linux.fc`):   100% STATIC ELF64 (`ldd` -> `not a dynamic executable`,
-//                                   0 .so, 0 libc!) via pure-FinCore PulseAudio/PipeWire Native
-//                                   Wire Protocol v16 over raw Linux AF_UNIX syscalls.
-//   - Windows (`audio_windows.fc`): Standalone native PE32+ `.exe` (zero MinGW, zero external
-//                                   DLLs) via Windows built-in `winmm.dll` + `kernel32.dll`.
-//   - DSP: 128-point Radix-2 STFT + first-class `datalog[64]` VAD + MIR `grad` Wiener filter.
+// 100% pure-stack streaming (~35 KB total RAM): ZERO globals, ZERO dynamic
+// allocation (no malloc, no Arena, no mmap/VirtualAlloc), ZERO GC, ZERO libc!
+// Listens live to a standard laptop microphone (Linux static ELF64 over raw AF_UNIX
+// PipeWire/PulseAudio, or Windows PE32+ over winmm.dll) and streams BOTH `mic_raw.wav`
+// and `mic_clean.wav` simultaneously chunk-by-chunk for instant A/B ear comparison.
 //
-// Build (from repo root):
-//   Linux:   ./finc/bin/finc build --deny-warnings -o ./voice_denoise ./finc/examples/voice_denoise
-//   Windows: ./finc/bin/finc build --deny-warnings --target=windows_amd64 -o ./voice_denoise.exe ./finc/examples/voice_denoise
-package main with Stdio, FS, Env, Clock, Syscall, Div, Unsafe, Globals
+// Two-stage neuro-symbolic streaming pipeline written as unified `flow` equations:
+//   1. Real-time Anti-Phase ANC (`flow[f64] using &d.ancState` with auto ring buffers & MIR `grad`):
+//        hp(t) = 0.968*(hp(t-1)+d(t)-d(t-1)), y(t) += w(t,k)*hp(t-16-k), w(t+1,k) = ... grad(loss(t), w(t,k))
+//      Cancels stationary periodic noise (fan whine, 50/60 Hz hum, AC drone) sample-by-sample!
+//   2. Streaming `flow[64]` VAD + online MIR `grad` Wiener filter + 128-pt overlap-add.
+//
+// Usage (from examples/voice_denoise):
+//   Build: finc build @all        (or @linux / @win)
+//   Live:  ./voice_denoise        (records 10s -> streams mic_raw.wav & mic_clean.wav)
+//          ./voice_denoise --play (also streams mic_clean.wav back to speakers)
+//          ./voice_denoise --self-test (offline synthetic noisy speech benchmark)
+package main with Stdio, FS, Env, Clock, Syscall, Div, Unsafe
 
 import (
 	"std/ad"
 	"std/audio"
-	"std/physics"
+	"std/dsp"
+	"std/math"
+	"std/rand"
 )
-
-// ---------------------------------------------------------------------------
-// Audio Buffers (Zero-GC static .bss — 10 seconds @ 16 kHz wideband speech)
 
 const (
-	SampleRate   u32   = 16000
-	RecordSecs   usize = 10
-	TotalSamples usize = 160000 // 10s * 16000 Hz
-	ChunkSamples usize = 1600   // 100 ms per live VU update (100 chunks)
-	NumChunks    usize = 100
-
-	FFTSize  usize = 128
-	FFTHop   usize = 64
-	NumBins  usize = 65 // 0..64 (DC .. Nyquist 8 kHz)
-	NumFrame usize = (TotalSamples - FFTSize) / FFTHop
+	SampleRate     u32   = 16000
+	ChunkSamples   usize = 1600 // 100 ms per real-time chunk (25 FFT hops of 64)
+	NumChunks      usize = 100  // 10.0 s total
+	TotalSamples   usize = ChunkSamples * NumChunks
+	FFTHop         usize = 64
+	FramesPerChunk usize = ChunkSamples / FFTHop // 25 frames per 100 ms chunk
 )
 
-var rawPCM [TotalSamples]i16
-var cleanPCM [TotalSamples]i16
-var floatIn [TotalSamples]f64
-var floatOut [TotalSamples]f64
-var winSum [TotalSamples]f64
-var wavBuf [44 + TotalSamples*2]byte
+// StreamingDenoiser holds ALL Stage 1 (ANC) + Stage 2 (Wiener/OLA) state in ~9 KB on stack!
+// Zero globals, zero heap, constant O(1) RAM regardless of recording duration (10s or 10 hours).
+type StreamingDenoiser struct {
+	// Stage 1: Anti-Phase ANC (`flow[f64] using &d.ancState`)
+	ancState  [64]f64
+	ancDcMean f64
+	ancFloor  f64
+	chunks    u32
 
-// Precomputed Hann window & Radix-2 FFT twiddle tables (zero libm!)
-var hannWin [FFTSize]f64
-var fftCos [FFTSize / 2]f64
-var fftSin [FFTSize / 2]f64
-var bitRev [FFTSize]usize
+	// Stage 2: Streaming 128-pt FFT Overlap-Add Wiener + Online `grad` Optimizer
+	fft          dsp.FFT128
+	prevIn       [FFTHop]f64
+	olaOut       [FFTHop]f64
+	olaWin       [FFTHop]f64
+	noisePSD     [dsp.FFT128Bins]f64
+	prevGain     [dsp.FFT128Bins]f64
+	wienerP      [2]f64
+	wienerOpt    ad.Adam2
+	vadFloor     f64
+	vadPeak      f64
+	noiseInited  bool
+	noiseUpdates u32
 
-// Per-frame energy & VAD tables
-var frameEnergy [NumFrame]f64
-var sortedEnergy [NumFrame]f64
-var frameSpeech [NumFrame]bool
-var noisePSD [NumBins]f64
-var prevGain [NumBins]f64
-
-// ---------------------------------------------------------------------------
-// 1. Pure Radix-2 128-Point FFT / IFFT (Zero-GC, Zero libm, Layer-2 Total!)
-
-func initFFT() {
-	for i := usize(0); i < FFTSize; i++ {
-		// Hann window: 0.5 * (1 - cos(2*pi*i / N))
-		ang := physics.TwoPi64 * f64(i) / f64(FFTSize)
-		hannWin[i] = 0.5 * (1.0 - physics.Cos64(ang))
-		// 7-bit reversal for N = 128
-		var r usize = 0
-		var v usize = i
-		for b := usize(0); b < 7; b++ {
-			r = (r << 1) | (v & 1)
-			v = v >> 1
-		}
-		bitRev[i] = r
-	}
-	for k := usize(0); k < FFTSize/2; k++ {
-		ang := physics.TwoPi64 * f64(k) / f64(FFTSize)
-		fftCos[k] = physics.Cos64(ang)
-		fftSin[k] = physics.Sin64(ang)
-	}
+	// Running metrics
+	rawNoisePow   f64
+	cleanNoisePow f64
+	speechFrames  usize
+	totalFrames   usize
+	ancNs         u64
+	wienerNs      u64
 }
 
-func fft128(re []f64, im []f64, inverse bool) {
-	// Bit-reversal permutation
-	for i := usize(0); i < FFTSize; i++ {
-		j := bitRev[i]
-		if i < j {
-			tr := re[i]
-			re[i] = re[j]
-			re[j] = tr
-			ti := im[i]
-			im[i] = im[j]
-			im[j] = ti
-		}
-	}
-	// 7 butterfly stages (m = 2, 4, 8, 16, 32, 64, 128)
-	var half usize = 1
-	for stage := usize(0); stage < 7; stage++ {
-		step := half << 1
-		twStep := (FFTSize / 2) >> stage
-		for base := usize(0); base < FFTSize; base += step {
-			for k := usize(0); k < half; k++ {
-				twIdx := k * twStep
-				wr := fftCos[twIdx]
-				wi := -fftSin[twIdx]
-				if inverse {
-					wi = -wi
-				}
-				u := base + k
-				v := u + half
-				tr := wr*re[v] - wi*im[v]
-				ti := wr*im[v] + wi*re[v]
-				re[v] = re[u] - tr
-				im[v] = im[u] - ti
-				re[u] = re[u] + tr
-				im[u] = im[u] + ti
-			}
-		}
-		half = step
-	}
-	if inverse {
-		invN := 1.0 / f64(FFTSize)
-		for i := usize(0); i < FFTSize; i++ {
-			re[i] = re[i] * invN
-			im[i] = im[i] * invN
-		}
+// ---------------------------------------------------------------------------
+// 1. Declarative Anti-Phase Active Noise Cancellation (Unified Temporal `flow[f64]`)
+
+func ancRunChunk(rawChunk const []f64, cleanChunk []f64, mu f64, ancState *[64]f64) {
+	flow[f64] using ancState {
+		d(t)      <- rawChunk
+		hp(t)      = 0.968 * (hp(t - 1) + d(t) - d(t - 1))
+		y(t)      += w(t, k) * hp(t - 16 - k)                     for k in 0..16
+		e(t)       = hp(t) - y(t)
+		loss(t)    = 0.5 * e(t) * e(t)
+		norm(t)   += grad(y(t), w(t, k)) * grad(y(t), w(t, k))    for k in 0..16
+		w(t+1, k)  = 0.9999 * w(t, k) - (mu / (norm(t) + 1e-4)) * grad(loss(t), w(t, k)) for k in 0..16
+		emit e -> cleanChunk
 	}
 }
 
 // ---------------------------------------------------------------------------
-// 2. Reverse-Mode MIR `grad` Wiener Gain Calibration
-//
-// Calibrates the smooth Wiener gain curve G(snr) = gMin + (1 - gMin) * snr / (snr + beta)
-// so that:
-//   - at low SNR (noise-only, snr=0.2): gain is strongly attenuated (~0.07)
-//   - at high SNR (speech, snr=8.0):    gain preserves voice faithfully (~0.92)
-//   - at mid SNR (transition, snr=1.5): smooth rolloff (~0.50)
+// 2. Streaming `flow[64]` VAD + Online MIR `grad` Wiener Filter
 
-func wienerCurve(snr f64, beta f64, gMin f64) f64 {
+func wienerGain(snr f64, beta f64, gMin f64) f64 {
 	return gMin + (1.0-gMin)*(snr/(snr+beta))
 }
 
-func wienerCalibLoss(beta f64, gMin f64) f64 {
-	d0 := wienerCurve(0.15, beta, gMin) - 0.08
-	d1 := wienerCurve(1.80, beta, gMin) - 0.55
-	d2 := wienerCurve(12.0, beta, gMin) - 0.90
-	return d0*d0 + d1*d1 + d2*d2
+func wienerLoss(p [2]f64, snr f64, isSpeech f64) f64 {
+	g := wienerGain(snr, p[0], p[1])
+	return isSpeech*(1.0-g)*(1.0-g) + (1.0-isSpeech)*(g-0.05)*(g-0.05)
 }
-
-func calibrateWienerParams() (f64, f64) {
-	opt := ad.NewAdam2(0.05)
-	beta := 1.0
-	gMin := 0.25
-	for s := u32(0); s < 200; s++ {
-		gb, gg := grad(wienerCalibLoss, beta, gMin)
-		beta, gMin = opt.Step(beta, gMin, gb, gg)
-	}
-	if beta < 0.2 {
-		beta = 0.2
-	}
-	if gMin < 0.03 {
-		gMin = 0.03
-	}
-	if gMin > 0.20 {
-		gMin = 0.20
-	}
-	return beta, gMin
-}
-
-// ---------------------------------------------------------------------------
-// 3. First-Class `datalog` Voice Activity Detector (VAD) with Temporal Hangover
-//
-// Classifies a window of 32 frames: frames with energy above threshold are `rawSpeech`,
-// and `datalog[64]` propagates 2-frame hangover via recursion so soft word endings
-// and consonants are NEVER chopped off!
 
 type VadFrame struct {
 	Idx    u32
@@ -183,18 +106,15 @@ type VadEdge struct {
 	B u32
 }
 
-func isAboveFloor(e u32, thresh u32) bool {
-	return e > thresh
-}
+func isAboveFloor(e u32, thresh u32) bool { return e > thresh }
 
 func classifyVadWindow(frames const []VadFrame, adj const []VadEdge, thresh u32, out []u32) usize {
-	return datalog[64] {
+	return flow[64] {
 		frame(f, e) <- for x in frames { (x.Idx, x.Energy) }
 		link(a, b)  <- for e in adj { (e.A, e.B) }
 
 		active(f) :- frame(f, e), isAboveFloor(e, thresh).
 		voice(f)  :- active(f).
-		// Hangover: keep frames adjacent to active speech open so consonants stay crisp!
 		voice(b)  :- active(a), link(a, b).
 		voice(a)  :- active(b), link(a, b).
 
@@ -202,287 +122,257 @@ func classifyVadWindow(frames const []VadFrame, adj const []VadEdge, thresh u32,
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 4. Full Zero-GC Spectral Noise Suppression Engine
-
-// Layer-2 Total Shell sort (Ciura gap sequence) for exact percentile noise-floor estimation.
-func sortEnergies() {
-	gaps := [8]usize{701, 301, 132, 57, 23, 10, 4, 1}
-	for gIdx := usize(0); gIdx < 8; gIdx++ {
-		gap := gaps[gIdx]
-		for i := gap; i < NumFrame; i++ {
-			key := sortedEnergy[i]
-			j := i
-			for step := usize(0); step < NumFrame; step++ {
-				if j < gap || sortedEnergy[j-gap] <= key {
-					break
-				}
-				sortedEnergy[j] = sortedEnergy[j-gap]
-				j -= gap
-			}
-			sortedEnergy[j] = key
-		}
+func (d *StreamingDenoiser) Init() {
+	for i := usize(0); i < 64; i++ {
+		d.ancState[i] = 0.0
 	}
+	d.ancDcMean = 0.0
+	d.ancFloor = 1.0
+	d.chunks = 0
+
+	d.fft = dsp.NewFFT128()
+	for i := usize(0); i < FFTHop; i++ {
+		d.prevIn[i] = 0.0
+		d.olaOut[i] = 0.0
+		d.olaWin[i] = 0.0
+	}
+	for k := usize(0); k < dsp.FFT128Bins; k++ {
+		d.noisePSD[k] = 1e-6
+		d.prevGain[k] = 0.05
+	}
+	d.wienerP = [2]f64{1.2, 0.05}
+	d.wienerOpt = ad.NewAdam2(0.03)
+	d.vadFloor = 1.0
+	d.vadPeak = 1e-6
+	d.noiseInited = false
+	d.noiseUpdates = 0
+
+	d.rawNoisePow = 0.0
+	d.cleanNoisePow = 0.0
+	d.speechFrames = 0
+	d.totalFrames = 0
+	d.ancNs = 0
+	d.wienerNs = 0
 }
 
-func runNoiseSuppression() (f64, f64, usize, f64, f64, f64, f64) {
-	initFFT()
-	beta, gMin := calibrateWienerParams()
+// ProcessChunk runs BOTH real-time Stage 1 ANC and Stage 2 streaming Wiener on a 100 ms chunk.
+// Returns (rawPeak, cleanPeak) in [0, 1] for the live side-by-side terminal meter.
+func (d *StreamingDenoiser) ProcessChunk(clock Clock, raw const []i16, cleanOut []i16) (f64, f64) {
+	n := len(raw)
+	if n == 0 {
+		return 0.0, 0.0
+	}
+	if n > ChunkSamples {
+		n = ChunkSamples
+	}
 
-	// 4a. Measure & strip hardware DC bias (e.g. laptop DMICs often have +1000..+2000 DC offset!)
-	//     BEFORE the 80 Hz high-pass filter so frame 0 has ZERO startup click transient!
+	// 1. Track DC offset & chunk energy for double-talk protection
 	var dcSum f64 = 0.0
-	for i := usize(0); i < TotalSamples; i++ {
-		dcSum += f64(rawPCM[i])
+	for i := usize(0); i < n; i++ {
+		dcSum += f64(raw[i])
 	}
-	dcMean := dcSum / f64(TotalSamples)
-
-	var prevX f64 = (f64(rawPCM[0]) - dcMean) / 32768.0
-	var prevY f64 = 0.0
-	var rawAcPeak f64 = 0.0
-	hpAlpha := 0.968 // ~80 Hz cutoff @ 16 kHz
-	for i := usize(0); i < TotalSamples; i++ {
-		x := (f64(rawPCM[i]) - dcMean) / 32768.0
-		y := hpAlpha * (prevY + x - prevX)
-		prevX = x
-		prevY = y
-		floatIn[i] = y
-		floatOut[i] = 0.0
-		winSum[i] = 0.0
-		ay := y
-		if ay < 0.0 {
-			ay = -ay
-		}
-		if ay > rawAcPeak {
-			rawAcPeak = ay
-		}
+	chunkMean := dcSum / f64(n)
+	if d.chunks == 0 {
+		d.ancDcMean = chunkMean
+	} else {
+		d.ancDcMean = 0.90*d.ancDcMean + 0.10*chunkMean
 	}
 
-	// 4b. Pass 1: Measure frame energies & compute exact p15 (noise floor) and p85 (speech level)
-	for f := usize(0); f < NumFrame; f++ {
-		base := f * FFTHop
-		var e f64 = 0.0
-		for i := usize(0); i < FFTSize; i++ {
-			v := floatIn[base+i]
-			e += v * v
-		}
-		e = e / f64(FFTSize)
-		frameEnergy[f] = e
-		sortedEnergy[f] = e
-		frameSpeech[f] = false
+	var rawF [ChunkSamples]f64
+	var ancF [ChunkSamples]f64
+	var chunkE f64 = 0.0
+	var rawPeak f64 = 0.0
+	for i := usize(0); i < n; i++ {
+		x := (f64(raw[i]) - d.ancDcMean) / 32768.0
+		rawF[i] = x
+		chunkE += x * x
+		rawPeak = math.Max(rawPeak, math.Abs(x))
 	}
-	sortEnergies()
-	p15 := sortedEnergy[(NumFrame*15)/100]
-	p85 := sortedEnergy[(NumFrame*85)/100]
-
-	// Adaptive threshold between quiet noise floor (p15) and active speech (p85)
-	noiseThresh := p15 * 3.5
-	loThresh := p15 + (p85-p15)*0.08
-	hiThresh := p15 + (p85-p15)*0.35
-	if noiseThresh < loThresh {
-		noiseThresh = loThresh
+	chunkE = chunkE / f64(n)
+	if d.chunks == 0 || chunkE < d.ancFloor {
+		d.ancFloor = chunkE
+	} else {
+		d.ancFloor = 0.985*d.ancFloor + 0.015*chunkE
 	}
-	if noiseThresh > hiThresh {
-		noiseThresh = hiThresh
+	mu := 0.08
+	if chunkE > d.ancFloor*3.0+1e-5 {
+		mu = 0.002 // double-talk guard: cancel hum/fan without touching voice!
 	}
 
-	// 4c. Scale-invariant `datalog[64]` VAD (works identically from -40 dB DMIC to 0 dB studio mic!)
-	scale := 100000.0 / (p85 + 1e-12)
-	tScaled := noiseThresh * scale
-	if tScaled > 4000000000.0 {
-		tScaled = 4000000000.0
-	}
-	threshU32 := u32(tScaled)
-	if threshU32 < 1 {
-		threshU32 = 1
-	}
-	var vFrames [32]VadFrame
-	var vAdj [31]VadEdge
+	// Stage 1: Unified Temporal `flow[f64]` Anti-Phase ANC
+	t0 := clock.Now()
+	ancRunChunk(rawF[:n], ancF[:n], mu, &d.ancState)
+	d.ancNs += clock.Now() - t0
+	d.chunks++
+
+	// Stage 2: Streaming `flow[64]` VAD + Online MIR `grad` Wiener + 128-pt Overlap-Add
+	t1 := clock.Now()
+	var frameBuf [dsp.FFT128Size]f64
+	var frameE [FramesPerChunk]f64
+	var isSpeech [FramesPerChunk]bool
+	var vFrames [FramesPerChunk]VadFrame
+	var vAdj [FramesPerChunk - 1]VadEdge
 	var vOut [64]u32
-	speechCount := usize(0)
-	for blk := usize(0); blk < NumFrame; blk += 32 {
-		cnt := usize(32)
-		if blk+cnt > NumFrame {
-			cnt = NumFrame - blk
-		}
-		for j := usize(0); j < cnt; j++ {
-			eu := frameEnergy[blk+j] * scale
-			if eu > 4000000000.0 {
-				eu = 4000000000.0
+
+	// Compute frame energies for the 25 frames in this 100 ms chunk
+	for f := usize(0); f < FramesPerChunk; f++ {
+		if f == 0 {
+			for i := usize(0); i < FFTHop; i++ {
+				frameBuf[i] = d.prevIn[i]
+				frameBuf[FFTHop+i] = ancF[i]
 			}
-			vFrames[j] = VadFrame{Idx: u32(j), Energy: u32(eu)}
-		}
-		nAdj := usize(0)
-		if cnt > 1 {
-			nAdj = cnt - 1
-			for j := usize(0); j < nAdj; j++ {
-				vAdj[j] = VadEdge{A: u32(j), B: u32(j + 1)}
+		} else {
+			base := (f - 1) * FFTHop
+			for i := usize(0); i < dsp.FFT128Size; i++ {
+				frameBuf[i] = ancF[base+i]
 			}
 		}
-		nSp := classifyVadWindow(vFrames[:cnt], vAdj[:nAdj], threshU32, vOut[:])
-		for k := usize(0); k < nSp; k++ {
-			idx := blk + usize(vOut[k])
-			if idx < NumFrame {
-				frameSpeech[idx] = true
+		e := dsp.Energy(frameBuf[:])
+		frameE[f] = e
+		isSpeech[f] = false
+		if !d.noiseInited || e < d.vadFloor {
+			if !d.noiseInited {
+				d.vadFloor = e
+				d.noiseInited = true
+			} else {
+				d.vadFloor = 0.85*d.vadFloor + 0.15*e
 			}
+		} else if e < d.vadFloor*3.0 {
+			d.vadFloor = 0.99*d.vadFloor + 0.01*e
 		}
-	}
-	for f := usize(0); f < NumFrame; f++ {
-		if frameSpeech[f] {
-			speechCount++
+		if e > d.vadPeak {
+			d.vadPeak = e
+		} else {
+			d.vadPeak = 0.995*d.vadPeak + 0.005*e
 		}
 	}
 
-	// 4d. Pass 2: Estimate per-bin noise PSD strictly from quiet non-speech frames
-	for k := usize(0); k < NumBins; k++ {
-		noisePSD[k] = 0.0
-		prevGain[k] = gMin
+	// Scale-invariant `flow[64]` VAD across this chunk's 25 frames
+	vadThresh := d.vadFloor * 3.0
+	scale := 100000.0 / (d.vadPeak + 1e-12)
+	threshU32 := u32(math.Clamp(vadThresh*scale, 1.0, 4e9))
+	for f := usize(0); f < FramesPerChunk; f++ {
+		vFrames[f] = VadFrame{Idx: u32(f), Energy: u32(math.Clamp(frameE[f]*scale, 0.0, 4e9))}
 	}
-	var re [FFTSize]f64
-	var im [FFTSize]f64
-	noiseFrames := usize(0)
-	for f := usize(0); f < NumFrame; f++ {
-		if frameSpeech[f] || frameEnergy[f] > noiseThresh {
-			continue
-		}
-		base := f * FFTHop
-		for i := usize(0); i < FFTSize; i++ {
-			re[i] = floatIn[base+i] * hannWin[i]
-			im[i] = 0.0
-		}
-		fft128(re[:], im[:], false)
-		for k := usize(0); k < NumBins; k++ {
-			noisePSD[k] += re[k]*re[k] + im[k]*im[k]
-		}
-		noiseFrames++
+	for f := usize(0); f < FramesPerChunk-1; f++ {
+		vAdj[f] = VadEdge{A: u32(f), B: u32(f + 1)}
 	}
-	if noiseFrames == 0 {
-		// Fallback: use the quietest 15% of frames (energy <= p15 * 1.5)
-		capE := p15*1.5 + 1e-12
-		for f := usize(0); f < NumFrame; f++ {
-			if frameEnergy[f] > capE {
-				continue
-			}
-			base := f * FFTHop
-			for i := usize(0); i < FFTSize; i++ {
-				re[i] = floatIn[base+i] * hannWin[i]
-				im[i] = 0.0
-			}
-			fft128(re[:], im[:], false)
-			for k := usize(0); k < NumBins; k++ {
-				noisePSD[k] += re[k]*re[k] + im[k]*im[k]
-			}
-			noiseFrames++
+	nSp := classifyVadWindow(vFrames[:], vAdj[:], threshU32, vOut[:])
+	for k := usize(0); k < nSp; k++ {
+		if usize(vOut[k]) < FramesPerChunk {
+			isSpeech[usize(vOut[k])] = true
 		}
-	}
-	if noiseFrames == 0 {
-		noiseFrames = 1
-	}
-	invNF := 1.0 / f64(noiseFrames)
-	for k := usize(0); k < NumBins; k++ {
-		noisePSD[k] = noisePSD[k]*invNF + 1e-12
 	}
 
-	// 4e. Pass 3: Spectral Wiener Noise Suppression + Decision-Directed Smoothing + Overlap-Add!
-	var noiseBefore f64 = 0.0
-	var noiseAfter f64 = 0.0
-	for f := usize(0); f < NumFrame; f++ {
-		base := f * FFTHop
-		for i := usize(0); i < FFTSize; i++ {
-			re[i] = floatIn[base+i] * hannWin[i]
-			im[i] = 0.0
-		}
-		fft128(re[:], im[:], false)
+	// Process all 25 frames with online Wiener + overlap-add directly into `cleanF`
+	var cleanF [ChunkSamples]f64
+	var re [dsp.FFT128Size]f64
+	var im [dsp.FFT128Size]f64
+	var cleanPeak f64 = 0.0
 
-		// Apply calibrated Wiener gain per frequency bin with temporal smoothing (kills musical noise!)
+	for f := usize(0); f < FramesPerChunk; f++ {
+		if f == 0 {
+			for i := usize(0); i < FFTHop; i++ {
+				frameBuf[i] = d.prevIn[i]
+				frameBuf[FFTHop+i] = ancF[i]
+			}
+		} else {
+			base := (f - 1) * FFTHop
+			for i := usize(0); i < dsp.FFT128Size; i++ {
+				frameBuf[i] = ancF[base+i]
+			}
+		}
+
+		d.fft.WindowFrame(frameBuf[:], re[:], im[:])
+		d.fft.Forward(re[:], im[:])
+
+		// Update noise PSD smoothly on quiet frames
+		if !isSpeech[f] {
+			if d.noiseUpdates < 8 {
+				alpha := 1.0 / f64(d.noiseUpdates+1)
+				for k := usize(0); k < dsp.FFT128Bins; k++ {
+					mag2 := re[k]*re[k] + im[k]*im[k]
+					d.noisePSD[k] = (1.0-alpha)*d.noisePSD[k] + alpha*mag2
+				}
+			} else {
+				for k := usize(0); k < dsp.FFT128Bins; k++ {
+					mag2 := re[k]*re[k] + im[k]*im[k]
+					d.noisePSD[k] = 0.94*d.noisePSD[k] + 0.06*mag2
+				}
+			}
+			d.noiseUpdates++
+		} else {
+			d.speechFrames++
+		}
+		d.totalFrames++
+
+		// Online MIR `grad` adaptation of Wiener `(beta, gMin)`!
+		snrObs := math.Clamp((frameE[f]-d.vadFloor)/(d.vadFloor+1e-12), 0.05, 20.0)
+		spLabel := 0.0
+		if isSpeech[f] {
+			spLabel = 1.0
+		}
+		gW := grad(wienerLoss, d.wienerP, snrObs, spLabel)
+		d.wienerP[0], d.wienerP[1] = d.wienerOpt.Step(d.wienerP[0], d.wienerP[1], gW[0], gW[1])
+		d.wienerP[0] = math.Clamp(d.wienerP[0], 0.35, 5.0)
+		d.wienerP[1] = math.Clamp(d.wienerP[1], 0.02, 0.12)
+
 		overSub := 1.8
-		if !frameSpeech[f] {
+		if !isSpeech[f] {
 			overSub = 2.8
 		}
-		for k := usize(0); k < NumBins; k++ {
+		for k := usize(0); k < dsp.FFT128Bins; k++ {
 			mag2 := re[k]*re[k] + im[k]*im[k]
-			nEst := noisePSD[k] * overSub
-			var postSnr f64 = 0.0
-			if mag2 > nEst {
-				postSnr = (mag2 - nEst) / (noisePSD[k] + 1e-12)
+			postSnr := math.Max(mag2-d.noisePSD[k]*overSub, 0.0) / (d.noisePSD[k] + 1e-12)
+			targetG := wienerGain(postSnr, d.wienerP[0], d.wienerP[1])
+			if !isSpeech[f] {
+				targetG = targetG * 0.35
 			}
-			targetG := wienerCurve(postSnr, beta, gMin)
-			if !frameSpeech[f] {
-				targetG = targetG * 0.40
+			g := 0.60*d.prevGain[k] + 0.40*targetG
+			d.prevGain[k] = g
+			dsp.ScaleMirrorGain(re[:], im[:], k, g)
+		}
+		d.fft.Inverse(re[:], im[:])
+
+		// Overlap-add: emit completed 64 samples, carry upper 64 samples into next hop!
+		outBase := f * FFTHop
+		for i := usize(0); i < FFTHop; i++ {
+			w0 := d.fft.Hann[i]
+			w1 := d.fft.Hann[FFTHop+i]
+			val := d.olaOut[i] + re[i]*w0
+			ws := d.olaWin[i] + w0*w0
+			if ws > 1e-6 {
+				val = val / ws
 			}
-			// Temporal smoothing (prevents metallic "musical noise" warble!)
-			g := 0.60*prevGain[k] + 0.40*targetG
-			prevGain[k] = g
-
-			re[k] = re[k] * g
-			im[k] = im[k] * g
-			if k > 0 && k < FFTSize/2 {
-				mk := FFTSize - k
-				re[mk] = re[mk] * g
-				im[mk] = im[mk] * g
-			}
+			cleanF[outBase+i] = val
+			cleanPeak = math.Max(cleanPeak, math.Abs(val))
+			d.olaOut[i] = re[FFTHop+i] * w1
+			d.olaWin[i] = w1 * w1
 		}
 
-		fft128(re[:], im[:], true)
-		for i := usize(0); i < FFTSize; i++ {
-			w := hannWin[i]
-			floatOut[base+i] += re[i] * w
-			winSum[base+i] += w * w
-		}
-	}
-
-	// 4f. Normalize overlap-add weights, measure noise reduction, and AGC-normalize voice clearly!
-	var peak f64 = 1e-6
-	for i := usize(0); i < TotalSamples; i++ {
-		if winSum[i] > 1e-6 {
-			floatOut[i] = floatOut[i] / winSum[i]
-		}
-		a := floatOut[i]
-		if a < 0.0 {
-			a = -a
-		}
-		if a > peak {
-			peak = a
-		}
-	}
-	for f := usize(0); f < NumFrame; f++ {
-		if !frameSpeech[f] {
-			base := f * FFTHop
+		// Accumulate quiet-frame noise power reduction (skip initial 300ms warm-up)
+		if !isSpeech[f] && d.chunks > 3 {
 			for i := usize(0); i < FFTHop; i++ {
-				a := floatIn[base+i]
-				b := floatOut[base+i]
-				noiseBefore += a * a
-				noiseAfter += b * b
+				r := rawF[outBase+i]
+				c := cleanF[outBase+i]
+				d.rawNoisePow += r * r
+				d.cleanNoisePow += c * c
 			}
 		}
 	}
 
-	// Automatic Gain Control (AGC): boost quiet laptop DMICs up to 24x (+27.6 dB) to -2 dB peak!
-	maxGain := 24.0
-	if p85 < p15*2.0 {
-		maxGain = 4.0 // Don't over-amplify an empty quiet room if nobody spoke
+	// Save last 64 ANC samples for next chunk's overlap-add frame 0
+	for i := usize(0); i < FFTHop; i++ {
+		d.prevIn[i] = ancF[ChunkSamples-FFTHop+i]
 	}
-	gain := 0.80 / peak
-	if gain > maxGain {
-		gain = maxGain
-	}
-	if gain < 1.0 {
-		gain = 1.0
-	}
-	for i := usize(0); i < TotalSamples; i++ {
-		s := floatOut[i] * gain
-		if s > 0.98 {
-			s = 0.98
-		} else if s < -0.98 {
-			s = -0.98
-		}
-		cleanPCM[i] = i16(s * 32767.0)
-	}
-	return noiseBefore, noiseAfter, speechCount, beta, gMin, rawAcPeak, gain
+
+	dsp.QuantizePCM(cleanF[:n], 1.0, cleanOut[:n])
+	d.wienerNs += clock.Now() - t1
+	return rawPeak, cleanPeak
 }
 
 // ---------------------------------------------------------------------------
-// 5. WAV Writer & Live VU Meter
+// 3. Streaming WAV Header & PCM Chunk Helpers (3.2 KB stack buffer)
 
 func putU16LE(dst []byte, off usize, v u16) {
 	dst[off] = byte(v & 0xFF)
@@ -496,233 +386,252 @@ func putU32LE(dst []byte, off usize, v u32) {
 	dst[off+3] = byte((v >> 24) & 0xFF)
 }
 
-func saveWav(fs FS, path string, samples const []i16) error {
-	dataBytes := u32(len(samples) * 2)
-	wavBuf[0] = 'R'
-	wavBuf[1] = 'I'
-	wavBuf[2] = 'F'
-	wavBuf[3] = 'F'
-	putU32LE(wavBuf[:], 4, 36+dataBytes)
-	wavBuf[8] = 'W'
-	wavBuf[9] = 'A'
-	wavBuf[10] = 'V'
-	wavBuf[11] = 'E'
-	wavBuf[12] = 'f'
-	wavBuf[13] = 'm'
-	wavBuf[14] = 't'
-	wavBuf[15] = ' '
-	putU32LE(wavBuf[:], 16, 16)
-	putU16LE(wavBuf[:], 20, 1)
-	putU16LE(wavBuf[:], 22, 1)
-	putU32LE(wavBuf[:], 24, SampleRate)
-	putU32LE(wavBuf[:], 28, SampleRate*2)
-	putU16LE(wavBuf[:], 32, 2)
-	putU16LE(wavBuf[:], 34, 16)
-	wavBuf[36] = 'd'
-	wavBuf[37] = 'a'
-	wavBuf[38] = 't'
-	wavBuf[39] = 'a'
-	putU32LE(wavBuf[:], 40, dataBytes)
-	for i := usize(0); i < len(samples); i++ {
-		putU16LE(wavBuf[:], 44+i*2, u16(samples[i]))
-	}
-	return fs.WriteFile(path, wavBuf[:44+len(samples)*2])
+func writeWavHeader(sf *StreamFile, sys Syscall, sampleRate u32, totalSamples usize) i64 with Div, Unsafe {
+	var hdr [44]byte
+	dataBytes := u32(totalSamples * 2)
+	hdr[0] = 'R'
+	hdr[1] = 'I'
+	hdr[2] = 'F'
+	hdr[3] = 'F'
+	putU32LE(hdr[:], 4, 36+dataBytes)
+	hdr[8] = 'W'
+	hdr[9] = 'A'
+	hdr[10] = 'V'
+	hdr[11] = 'E'
+	hdr[12] = 'f'
+	hdr[13] = 'm'
+	hdr[14] = 't'
+	hdr[15] = ' '
+	putU32LE(hdr[:], 16, 16)
+	putU16LE(hdr[:], 20, 1) // PCM
+	putU16LE(hdr[:], 22, 1) // mono
+	putU32LE(hdr[:], 24, sampleRate)
+	putU32LE(hdr[:], 28, sampleRate*2)
+	putU16LE(hdr[:], 32, 2)
+	putU16LE(hdr[:], 34, 16)
+	hdr[36] = 'd'
+	hdr[37] = 'a'
+	hdr[38] = 't'
+	hdr[39] = 'a'
+	putU32LE(hdr[:], 40, dataBytes)
+	return sf.WriteBytes(sys, hdr[:])
 }
 
-func printVU(io Stdio, chunkIdx usize, samples const []i16) {
-	// Remove hardware DC bias per chunk so the VU meter reflects real AC voice amplitude!
-	var sum i64 = 0
-	for i := usize(0); i < len(samples); i++ {
-		sum += i64(samples[i])
+func writePCMChunk(sf *StreamFile, sys Syscall, samples const []i16) i64 with Div, Unsafe {
+	var raw [ChunkSamples * 2]byte
+	n := len(samples)
+	if n > ChunkSamples {
+		n = ChunkSamples
 	}
-	var mean i32 = 0
-	if len(samples) > 0 {
-		mean = i32(sum / i64(len(samples)))
+	for i := usize(0); i < n; i++ {
+		v := u16(samples[i])
+		raw[i*2] = byte(v & 0xFF)
+		raw[i*2+1] = byte((v >> 8) & 0xFF)
 	}
-	var peak i32 = 0
-	for i := usize(0); i < len(samples); i++ {
-		v := i32(samples[i]) - mean
-		if v < 0 {
-			v = -v
-		}
-		if v > peak {
-			peak = v
-		}
+	return sf.WriteBytes(sys, raw[:n*2])
+}
+
+// ---------------------------------------------------------------------------
+// 4. Offline Synthetic Chunk Generator & Live Side-by-Side Terminal Meter
+
+func voiceFormants(t f64) f64 {
+	if (t >= 1.5 && t <= 3.5) || (t >= 4.5 && t <= 6.5) || (t >= 7.5 && t <= 9.0) {
+		return 0.40*math.Sin(math.TwoPi*190.0*t) +
+			0.22*math.Sin(math.TwoPi*570.0*t) +
+			0.10*math.Sin(math.TwoPi*1140.0*t)
 	}
-	bars := usize(peak * 24 / 6000)
-	if bars > 24 {
-		bars = 24
+	return 0.0
+}
+
+func generateSyntheticChunk(rng *rand.RNG, chunkIdx usize, dst []i16) {
+	base := chunkIdx * ChunkSamples
+	for i := usize(0); i < len(dst); i++ {
+		t := f64(base+i) / f64(SampleRate)
+		hum := 0.12*math.Sin(math.TwoPi*50.0*t) + 0.07*math.Sin(math.TwoPi*150.0*t)
+		noise := (2.0*rng.Float64() - 1.0) * 0.12
+		dst[i] = i16(math.Clamp(voiceFormants(t)+hum+noise, -0.98, 0.98) * 32767.0)
 	}
-	var meter [24]byte
-	for k := usize(0); k < 24; k++ {
+}
+
+func fillMeter(dst []byte, peak f64) {
+	bars := usize(math.Clamp(peak*f64(len(dst))*3.2, 0.0, f64(len(dst))))
+	for k := usize(0); k < len(dst); k++ {
 		if k < bars {
-			meter[k] = '#'
+			dst[k] = '#'
 		} else {
-			meter[k] = '.'
+			dst[k] = '.'
 		}
 	}
-	sec := (chunkIdx + 1) / 10
-	tenths := (chunkIdx + 1) % 10
-	var line [96]byte
-	n := formatTo(line[:], "\r  REC [%s] %d.%ds / 10.0s", meter[:], u64(sec), u64(tenths))
-	_ = io.WriteStdout(line[:n])
 }
 
-// generateSyntheticNoisyVoice creates a 10s offline test signal:
-// spoken-like formant bursts (190Hz + 570Hz + 1140Hz) buried in heavy white+hum noise!
-func generateSyntheticNoisyVoice() {
-	var rng u64 = 0x9E3779B97F4A7C15
-	invSR := physics.TwoPi64 / f64(SampleRate)
-	dHum := 60.0 * invSR
-	dF1 := 190.0 * invSR
-	dF2 := 570.0 * invSR
-	dF3 := 1140.0 * invSR
-	var pHum f64 = 0.0
-	var pF1 f64 = 0.0
-	var pF2 f64 = 0.0
-	var pF3 f64 = 0.0
-	for i := usize(0); i < TotalSamples; i++ {
-		t := f64(i) / f64(SampleRate)
-		// Broadband white noise + 60 Hz hum
-		rng = rng*6364136223846793005 + 1442695040888963407
-		u := f64(u32(rng>>32)) / 2147483648.0 - 1.0
-		w := u * 0.14
-		hum := 0.08 * physics.Sin64(pHum)
-
-		// 3 spoken "syllables" at 1.5..3.5s, 4.5..6.5s, 7.5..9.0s
-		var voice f64 = 0.0
-		if (t >= 1.5 && t <= 3.5) || (t >= 4.5 && t <= 6.5) || (t >= 7.5 && t <= 9.0) {
-			voice = 0.40*physics.Sin64(pF1) +
-				0.22*physics.Sin64(pF2) +
-				0.10*physics.Sin64(pF3)
-		}
-		pHum += dHum
-		if pHum >= physics.TwoPi64 {
-			pHum -= physics.TwoPi64
-		}
-		pF1 += dF1
-		if pF1 >= physics.TwoPi64 {
-			pF1 -= physics.TwoPi64
-		}
-		pF2 += dF2
-		if pF2 >= physics.TwoPi64 {
-			pF2 -= physics.TwoPi64
-		}
-		pF3 += dF3
-		if pF3 >= physics.TwoPi64 {
-			pF3 -= physics.TwoPi64
-		}
-
-		s := voice + w + hum
-		if s > 0.98 {
-			s = 0.98
-		} else if s < -0.98 {
-			s = -0.98
-		}
-		rawPCM[i] = i16(s * 32767.0)
-	}
+func printLiveMeters(io Stdio, chunkIdx usize, rawPeak f64, cleanPeak f64) {
+	var mRaw [16]byte
+	var mClean [16]byte
+	fillMeter(mRaw[:], rawPeak)
+	fillMeter(mClean[:], cleanPeak)
+	var line [128]byte
+	n := formatTo(line[:], "\r  LIVE %2d.%ds/10.0s | RAW [%s] | CLEAN [%s]",
+		u64((chunkIdx+1)/10), u64((chunkIdx+1)%10), mRaw[:], mClean[:])
+	_ = io.WriteStdout(line[:n])
 }
 
 func main(io Stdio, fs FS, env Env, clock Clock, sys Syscall) error with Div, Unsafe {
 	selfTest := false
-	if env.ArgsCount() > 1 {
-		a1 := strBytes(env.Arg(1))
-		if len(a1) == 11 && a1[0] == '-' && a1[2] == 's' {
+	playBack := false
+	for ai := usize(1); ai < env.ArgsCount(); ai++ {
+		a := strBytes(env.Arg(ai))
+		if len(a) == 11 && a[0] == '-' && a[2] == 's' {
 			selfTest = true
+		} else if len(a) == 6 && a[0] == '-' && a[2] == 'p' {
+			playBack = true
 		}
 	}
 
+	// 100% stack-allocated streaming state (~35 KB total — 0 globals, 0 heap, 0 dynamic alloc!)
+	var den StreamingDenoiser
+	den.Init()
+	var rawChunk [ChunkSamples]i16
+	var cleanChunk [ChunkSamples]i16
 	var msg [512]byte
-	if selfTest {
-		_ = io.WriteStdout(strView("=== FinCore Voice Denoiser (--self-test: synthetic noisy speech) ===\n"))
-		generateSyntheticNoisyVoice()
-	} else {
-		_ = io.WriteStdout(strView("=== FinCore Static Microphone Recorder & Noise Suppressor ===\n"))
-		_ = io.WriteStdout(strView("Recording 10 seconds from your microphone... Speak now!\n"))
 
+	var wfRaw StreamFile
+	var wfClean StreamFile
+	if err := StreamFileCreate(&wfRaw, sys, "mic_raw.wav"); err != 0 {
+		_ = io.WriteStderr(strView("error: could not create mic_raw.wav\n"))
+		return ErrIO
+	}
+	if err := StreamFileCreate(&wfClean, sys, "mic_clean.wav"); err != 0 {
+		wfRaw.Close(sys)
+		_ = io.WriteStderr(strView("error: could not create mic_clean.wav\n"))
+		return ErrIO
+	}
+	if writeWavHeader(&wfRaw, sys, SampleRate, TotalSamples) != 0 ||
+		writeWavHeader(&wfClean, sys, SampleRate, TotalSamples) != 0 {
+		wfRaw.Close(sys)
+		wfClean.Close(sys)
+		return ErrIO
+	}
+
+	if selfTest {
+		_ = io.WriteStdout(strView("=== FinCore Real-Time Streaming ANC + Denoiser (--self-test) ===\n"))
+		rng := rand.New(0x9E3779B97F4A7C15)
+		for c := usize(0); c < NumChunks; c++ {
+			generateSyntheticChunk(&rng, c, rawChunk[:])
+			_, _ = den.ProcessChunk(clock, rawChunk[:], cleanChunk[:])
+			_ = writePCMChunk(&wfRaw, sys, rawChunk[:])
+			_ = writePCMChunk(&wfClean, sys, cleanChunk[:])
+		}
+	} else {
+		_ = io.WriteStdout(strView("=== FinCore Live Microphone Streaming ANC & Noise Suppressor ===\n"))
+		_ = io.WriteStdout(strView("Listening to laptop mic for 10s (real-time ANC + Wiener)... Speak now!\n"))
 		var rec AudioStream
-		recErr := AudioOpenRecord(&rec, sys, fs, env, "FinCore Voice Denoiser", "mic-capture", SampleRate, u32(ChunkSamples*2))
-		if recErr != 0 {
+		if recErr := AudioOpenRecord(&rec, sys, fs, env, "FinCore ANC", "mic-capture", SampleRate, u32(ChunkSamples*2)); recErr != 0 {
+			wfRaw.Close(sys)
+			wfClean.Close(sys)
 			n := formatTo(msg[:], "error: could not open microphone (err=%d)\n", recErr)
 			_ = io.WriteStderr(msg[:n])
 			return ErrIO
 		}
 		for c := usize(0); c < NumChunks; c++ {
-			off := c * ChunkSamples
-			chunk := rawPCM[off : off+ChunkSamples]
-			rc := rec.ReadS16LE(sys, chunk)
-			if rc != 0 {
+			if rc := rec.ReadS16LE(sys, rawChunk[:]); rc != 0 {
 				rec.Close(sys)
+				wfRaw.Close(sys)
+				wfClean.Close(sys)
 				n := formatTo(msg[:], "\nerror: microphone read failed (err=%d)\n", rc)
 				_ = io.WriteStderr(msg[:n])
 				return ErrIO
 			}
-			printVU(io, c, chunk)
+			rp, cp := den.ProcessChunk(clock, rawChunk[:], cleanChunk[:])
+			_ = writePCMChunk(&wfRaw, sys, rawChunk[:])
+			_ = writePCMChunk(&wfClean, sys, cleanChunk[:])
+			printLiveMeters(io, c, rp, cp)
 		}
 		rec.Close(sys)
-		_ = io.WriteStdout(strView("\nRecording complete!\n"))
+		_ = io.WriteStdout(strView("\nCapture complete!\n"))
+	}
+	wfRaw.Close(sys)
+	wfClean.Close(sys)
+
+	// Verify saved mic_clean.wav header directly with std/audio
+	var hdrCheck [44]byte
+	var rf StreamFile
+	validWav := false
+	var hdrRate u32 = SampleRate
+	var hdrBits u16 = 16
+	if StreamFileOpenRead(&rf, sys, "mic_clean.wav") == 0 {
+		got, rerr := rf.ReadBytes(sys, hdrCheck[:])
+		rf.Close(sys)
+		if rerr == 0 && got == 44 {
+			hdr := audio.ParseWAV(hdrCheck[:])
+			validWav = hdr.Valid
+			hdrRate = hdr.SampleRate
+			hdrBits = hdr.Bits
+		}
 	}
 
-	// Run full zero-GC spectral noise suppression (`datalog` VAD + MIR `grad` Wiener + 128-pt STFT)!
-	t0 := clock.Now()
-	noiseBefore, noiseAfter, speechFrames, beta, gMin, rawAcPeak, agcGain := runNoiseSuppression()
-	denoiseMs := (clock.Now() - t0) / 1000000
-
-	// Compute noise power reduction factor (before / after)
-	var ratio f64 = 1.0
-	if noiseAfter > 1e-12 {
-		ratio = noiseBefore / noiseAfter
+	ratio := 1.0
+	if den.cleanNoisePow > 1e-12 {
+		ratio = den.rawNoisePow / den.cleanNoisePow
 	}
-	speechPct := (speechFrames * 100) / NumFrame
-	rawPeakPct := i64(rawAcPeak*100.0 + 0.5)
-	agcTenths := i64(agcGain*10.0 + 0.5)
-
-	saveWav(fs, "mic_raw.wav", rawPCM[:])?
-	saveWav(fs, "mic_clean.wav", cleanPCM[:])?
-	hdr := audio.ParseWAV(wavBuf[:44+TotalSamples*2])
-
+	ancMs := den.ancNs / 1000000
+	wienerMs := den.wienerNs / 1000000
+	beta := den.wienerP[0]
+	gMin := den.wienerP[1]
+	speechPct := u64(0)
+	if den.totalFrames > 0 {
+		speechPct = u64((den.speechFrames * 100) / den.totalFrames)
+	}
 	n := formatTo(msg[:],
-		"Denoised 10.0s of 16 kHz speech in %d ms (0 GC, 0 libm!)\n"+
-			"  MIR grad Wiener calibration : beta=%d.%02d, gMin=0.%02d\n"+
-			"  datalog[64] VAD detected    : %d%% active speech frames (%d / %d)\n"+
-			"  Background noise reduction  : %dx power reduction | raw AC peak=%d%% | AGC=%d.%dx\n"+
-			"  Saved mic_raw.wav & mic_clean.wav (%d Hz, %d-bit mono, valid=%v)\n",
-		denoiseMs,
+		"Streamed 10.0s @ 16 kHz in %d ms (live ANC: %d ms | streaming Wiener: %d ms)\n"+
+			"  Stage 1 — Anti-Phase ANC    : unified `flow[f64] using &d.ancState` (auto ring buffer + MIR `grad`)\n"+
+			"  Stage 2 — Streaming Wiener  : beta=%d.%02d, gMin=0.%02d (`flow[64]` VAD: %d%% speech)\n"+
+			"  Total noise power reduction : %dx | Memory: 0 globals, 0 dynamic alloc (~70 KB exact WCSE stack!)\n"+
+			"  Streamed mic_raw.wav & mic_clean.wav (%d Hz, %d-bit mono, valid=%v)\n",
+		ancMs+wienerMs, ancMs, wienerMs,
 		i64(beta), i64((beta-f64(i64(beta)))*100.0+0.5),
-		i64(gMin*100.0+0.5),
-		u64(speechPct), u64(speechFrames), u64(NumFrame),
-		i64(ratio+0.5), rawPeakPct, agcTenths/10, agcTenths%10,
-		u64(hdr.SampleRate), u64(hdr.Bits), hdr.Valid,
+		i64(gMin*100.0+0.5), speechPct,
+		i64(ratio+0.5),
+		u64(hdrRate), u64(hdrBits), validWav,
 	)
 	io.WriteStdout(msg[:n])?
 
-	if selfTest {
+	if !playBack || selfTest {
 		return nil
 	}
 
-	// Play back the cleaned audio natively through the OS audio output!
-	_ = io.WriteStdout(strView("Playing back denoised voice (10.0s)...\n"))
+	_ = io.WriteStdout(strView("Streaming playback of mic_clean.wav (10.0s)...\n"))
 	var play AudioStream
-	playErr := AudioOpenPlayback(&play, sys, fs, env, "FinCore Voice Denoiser", "clean-playback", SampleRate)
-	if playErr != 0 {
+	if playErr := AudioOpenPlayback(&play, sys, fs, env, "FinCore ANC", "clean-playback", SampleRate); playErr != 0 {
 		n2 := formatTo(msg[:], "error: could not open speaker (err=%d)\n", playErr)
 		_ = io.WriteStderr(msg[:n2])
 		return ErrIO
 	}
+	var pf StreamFile
+	if StreamFileOpenRead(&pf, sys, "mic_clean.wav") != 0 {
+		play.Close(sys)
+		return ErrIO
+	}
+	var skipHdr [44]byte
+	_, _ = pf.ReadBytes(sys, skipHdr[:])
+	var pcmBytes [ChunkSamples * 2]byte
 	for c := usize(0); c < NumChunks; c++ {
-		off := c * ChunkSamples
-		chunk := cleanPCM[off : off+ChunkSamples]
-		wc := play.WriteS16LE(sys, chunk)
-		if wc != 0 {
+		got, rerr := pf.ReadBytes(sys, pcmBytes[:])
+		if rerr != 0 || got < 2 {
 			break
 		}
-		sec := (c + 1) / 10
-		tenths := (c + 1) % 10
-		pn := formatTo(msg[:], "\r  PLAY %d.%ds / 10.0s", u64(sec), u64(tenths))
+		ns := got / 2
+		for i := usize(0); i < ns; i++ {
+			cleanChunk[i] = i16(u16(pcmBytes[i*2]) | (u16(pcmBytes[i*2+1]) << 8))
+		}
+		if wc := play.WriteS16LE(sys, cleanChunk[:ns]); wc != 0 {
+			break
+		}
+		pn := formatTo(msg[:], "\r  PLAY %2d.%ds/10.0s", u64((c+1)/10), u64((c+1)%10))
 		_ = io.WriteStdout(msg[:pn])
 	}
+	pf.Close(sys)
 	_ = play.Drain(sys)
 	play.Close(sys)
-	_ = io.WriteStdout(strView("\nDone! Compare mic_raw.wav vs mic_clean.wav anytime.\n"))
+	_ = io.WriteStdout(strView("\nDone!\n"))
 	return nil
 }

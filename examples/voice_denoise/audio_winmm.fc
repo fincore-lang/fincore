@@ -1,11 +1,11 @@
-// Pure-FinCore Windows Audio Client (`audio_windows.fc`)
+// Pure-FinCore Windows Audio Client (`audio_winmm.fc`)
 //
 // Zero-MinGW, zero external DLLs, zero C runtime (`msvcrt`/`ucrt`), zero GC!
 // Uses Windows' built-in OS system DLLs (`winmm.dll` WaveIn/WaveOut + `kernel32.dll`
 // kernel Events) directly through FinCore's native PE32+ `.idata` IAT linker.
 // Produces a single standalone `voice_denoise.exe` that runs out-of-the-box on
 // Windows 10 / Windows 11 with zero installations or runtime dependencies!
-package main with Stdio, FS, Env, Clock, Syscall, Div, Unsafe, Globals
+package main on windows with Stdio, FS, Env, Clock, Syscall, Div, Unsafe
 
 const (
 	winWaveMapper    u32 = 0xFFFFFFFF
@@ -33,6 +33,9 @@ type WinWaveHdr struct {
 extern "CreateEventA" func winCreateEventA(sec u64, manualReset i32, initialState i32, name u64) u64
 extern "WaitForSingleObject" func winWaitForSingleObject(hObj u64, ms u32) u32
 extern "CloseHandle" func winCloseHandle(hObj u64) i32
+extern "CreateFileA" func winCreateFileA(name u64, access u32, share u32, sec u64, disp u32, flags u32, tmpl u64) u64
+extern "WriteFile" func winWriteFile(h u64, buf u64, n u32, written *u32, ov u64) i32
+extern "ReadFile" func winReadFile(h u64, buf u64, n u32, got *u32, ov u64) i32
 
 extern "winmm$waveInOpen" func winWaveInOpen(phwi *u64, devID u32, pwfx u64, cb u64, cbInst u64, flags u32) u32
 extern "winmm$waveInPrepareHeader" func winWaveInPrepareHeader(hwi u64, pwh u64, cbwh u32) u32
@@ -49,18 +52,17 @@ extern "winmm$waveOutWrite" func winWaveOutWrite(hwo u64, pwh u64, cbwh u32) u32
 extern "winmm$waveOutReset" func winWaveOutReset(hwo u64) u32
 extern "winmm$waveOutClose" func winWaveOutClose(hwo u64) u32
 
-// Ring buffers live in static .bss (zero heap, tiny stack < 1 KB -> safe with Win64 guard pages!)
-var winAudioBufs [winRingCount][winBufBytes]byte
-var winAudioHdrs [winRingCount]WinWaveHdr
-var winAudioActive [winRingCount]bool
-
-// AudioStream represents an active Windows WinMM capture or playback stream.
+// AudioStream represents an active Windows WinMM capture or playback stream
+// (allocated inside the caller's scoped Arena — zero globals, zero stack bloat!).
 type AudioStream struct {
 	hWave     u64
 	hEvent    u64
 	cur       usize
 	fragBytes usize
 	isRecord  bool
+	bufs      [winRingCount][winBufBytes]byte
+	hdrs      [winRingCount]WinWaveHdr
+	active    [winRingCount]bool
 }
 
 func winPutU16LE(dst []byte, off usize, v u16) {
@@ -140,13 +142,13 @@ func AudioOpenRecord(
 
 	// Prepare and queue all 4 ring buffers for glitch-free continuous mic capture
 	for i := usize(0); i < winRingCount; i++ {
-		winAudioActive[i] = false
+		st.active[i] = false
 		var bufAddr u64 = 0
 		var hdrAddr u64 = 0
 		unsafe {
-			bufAddr = slicePtr(winAudioBufs[i][:])
+			bufAddr = slicePtr(st.bufs[i][:])
 		}
-		winAudioHdrs[i] = WinWaveHdr{
+		st.hdrs[i] = WinWaveHdr{
 			LpData:          bufAddr,
 			DwBufferLength:  u32(fb),
 			DwBytesRecorded: 0,
@@ -157,7 +159,7 @@ func AudioOpenRecord(
 			Reserved:        0,
 		}
 		unsafe {
-			hdrAddr = ptrAddr(&winAudioHdrs[i])
+			hdrAddr = ptrAddr(&st.hdrs[i])
 			mmErr = winWaveInPrepareHeader(hwi, hdrAddr, winHdrSize)
 		}
 		if mmErr != 0 {
@@ -179,7 +181,7 @@ func AudioOpenRecord(
 			}
 			return i64(mmErr)
 		}
-		winAudioActive[i] = true
+		st.active[i] = true
 	}
 
 	unsafe {
@@ -221,7 +223,7 @@ func AudioOpenPlayback(
 	st.isRecord = false
 
 	for i := usize(0); i < winRingCount; i++ {
-		winAudioActive[i] = false
+		st.active[i] = false
 	}
 
 	var hEvent u64 = 0
@@ -264,17 +266,17 @@ func (s *AudioStream) ReadS16LE(sys Syscall, dst []i16) i64 with Div, Unsafe {
 	for pos < len(dst) {
 		idx := s.cur
 		// Wait until Windows audio driver marks this ring buffer WHDR_DONE
-		for (winAudioHdrs[idx].DwFlags & winWhdrDone) == 0 {
+		for (s.hdrs[idx].DwFlags & winWhdrDone) == 0 {
 			var wr u32 = 0
 			unsafe {
 				wr = winWaitForSingleObject(s.hEvent, 5000)
 			}
-			if wr != 0 && (winAudioHdrs[idx].DwFlags&winWhdrDone) == 0 {
+			if wr != 0 && (s.hdrs[idx].DwFlags&winWhdrDone) == 0 {
 				return 110 // ETIMEDOUT
 			}
 		}
 
-		recBytes := usize(winAudioHdrs[idx].DwBytesRecorded)
+		recBytes := usize(s.hdrs[idx].DwBytesRecorded)
 		if recBytes > s.fragBytes {
 			recBytes = s.fragBytes
 		}
@@ -284,8 +286,8 @@ func (s *AudioStream) ReadS16LE(sys Syscall, dst []i16) i64 with Div, Unsafe {
 			nSamples = need
 		}
 		for i := usize(0); i < nSamples; i++ {
-			lo := u16(winAudioBufs[idx][i*2])
-			hi := u16(winAudioBufs[idx][i*2+1])
+			lo := u16(s.bufs[idx][i*2])
+			hi := u16(s.bufs[idx][i*2+1])
 			dst[pos+i] = i16(lo | (hi << 8))
 		}
 		pos += nSamples
@@ -295,11 +297,11 @@ func (s *AudioStream) ReadS16LE(sys Syscall, dst []i16) i64 with Div, Unsafe {
 		var bufAddr u64 = 0
 		var mmErr u32 = 0
 		unsafe {
-			hdrAddr = ptrAddr(&winAudioHdrs[idx])
-			bufAddr = slicePtr(winAudioBufs[idx][:])
+			hdrAddr = ptrAddr(&s.hdrs[idx])
+			bufAddr = slicePtr(s.bufs[idx][:])
 			_ = winWaveInUnprepareHeader(s.hWave, hdrAddr, winHdrSize)
 		}
-		winAudioHdrs[idx] = WinWaveHdr{
+		s.hdrs[idx] = WinWaveHdr{
 			LpData:          bufAddr,
 			DwBufferLength:  u32(s.fragBytes),
 			DwBytesRecorded: 0,
@@ -332,22 +334,22 @@ func (s *AudioStream) WriteS16LE(sys Syscall, src const []i16) i64 with Div, Uns
 	for pos < len(src) {
 		idx := s.cur
 		// If this ring slot is still playing, wait for its WHDR_DONE event
-		if winAudioActive[idx] {
-			for (winAudioHdrs[idx].DwFlags & winWhdrDone) == 0 {
+		if s.active[idx] {
+			for (s.hdrs[idx].DwFlags & winWhdrDone) == 0 {
 				var wr u32 = 0
 				unsafe {
 					wr = winWaitForSingleObject(s.hEvent, 5000)
 				}
-				if wr != 0 && (winAudioHdrs[idx].DwFlags&winWhdrDone) == 0 {
+				if wr != 0 && (s.hdrs[idx].DwFlags&winWhdrDone) == 0 {
 					return 110
 				}
 			}
 			var oldAddr u64 = 0
 			unsafe {
-				oldAddr = ptrAddr(&winAudioHdrs[idx])
+				oldAddr = ptrAddr(&s.hdrs[idx])
 				_ = winWaveOutUnprepareHeader(s.hWave, oldAddr, winHdrSize)
 			}
-			winAudioActive[idx] = false
+			s.active[idx] = false
 		}
 
 		nSamples := len(src) - pos
@@ -356,8 +358,8 @@ func (s *AudioStream) WriteS16LE(sys Syscall, src const []i16) i64 with Div, Uns
 		}
 		for i := usize(0); i < nSamples; i++ {
 			v := u16(src[pos+i])
-			winAudioBufs[idx][i*2] = byte(v & 0xFF)
-			winAudioBufs[idx][i*2+1] = byte((v >> 8) & 0xFF)
+			s.bufs[idx][i*2] = byte(v & 0xFF)
+			s.bufs[idx][i*2+1] = byte((v >> 8) & 0xFF)
 		}
 		pos += nSamples
 
@@ -365,9 +367,9 @@ func (s *AudioStream) WriteS16LE(sys Syscall, src const []i16) i64 with Div, Uns
 		var hdrAddr u64 = 0
 		var mmErr u32 = 0
 		unsafe {
-			bufAddr = slicePtr(winAudioBufs[idx][:])
+			bufAddr = slicePtr(s.bufs[idx][:])
 		}
-		winAudioHdrs[idx] = WinWaveHdr{
+		s.hdrs[idx] = WinWaveHdr{
 			LpData:          bufAddr,
 			DwBufferLength:  u32(nSamples * 2),
 			DwBytesRecorded: 0,
@@ -378,7 +380,7 @@ func (s *AudioStream) WriteS16LE(sys Syscall, src const []i16) i64 with Div, Uns
 			Reserved:        0,
 		}
 		unsafe {
-			hdrAddr = ptrAddr(&winAudioHdrs[idx])
+			hdrAddr = ptrAddr(&s.hdrs[idx])
 			mmErr = winWaveOutPrepareHeader(s.hWave, hdrAddr, winHdrSize)
 			if mmErr == 0 {
 				mmErr = winWaveOutWrite(s.hWave, hdrAddr, winHdrSize)
@@ -387,7 +389,7 @@ func (s *AudioStream) WriteS16LE(sys Syscall, src const []i16) i64 with Div, Uns
 		if mmErr != 0 {
 			return i64(mmErr)
 		}
-		winAudioActive[idx] = true
+		s.active[idx] = true
 		s.cur = (idx + 1) & (winRingCount - 1)
 	}
 	return 0
@@ -399,24 +401,24 @@ func (s *AudioStream) Drain(sys Syscall) i64 with Div, Unsafe {
 		return 0
 	}
 	for i := usize(0); i < winRingCount; i++ {
-		if !winAudioActive[i] {
+		if !s.active[i] {
 			continue
 		}
-		for (winAudioHdrs[i].DwFlags & winWhdrDone) == 0 {
+		for (s.hdrs[i].DwFlags & winWhdrDone) == 0 {
 			var wr u32 = 0
 			unsafe {
 				wr = winWaitForSingleObject(s.hEvent, 5000)
 			}
-			if wr != 0 && (winAudioHdrs[i].DwFlags&winWhdrDone) == 0 {
+			if wr != 0 && (s.hdrs[i].DwFlags&winWhdrDone) == 0 {
 				break
 			}
 		}
 		var hdrAddr u64 = 0
 		unsafe {
-			hdrAddr = ptrAddr(&winAudioHdrs[i])
+			hdrAddr = ptrAddr(&s.hdrs[i])
 			_ = winWaveOutUnprepareHeader(s.hWave, hdrAddr, winHdrSize)
 		}
-		winAudioActive[i] = false
+		s.active[i] = false
 	}
 	return 0
 }
@@ -431,13 +433,13 @@ func (s *AudioStream) Close(sys Syscall) with Unsafe {
 			_ = winWaveInReset(s.hWave)
 		}
 		for i := usize(0); i < winRingCount; i++ {
-			if winAudioActive[i] {
+			if s.active[i] {
 				var hdrAddr u64 = 0
 				unsafe {
-					hdrAddr = ptrAddr(&winAudioHdrs[i])
+					hdrAddr = ptrAddr(&s.hdrs[i])
 					_ = winWaveInUnprepareHeader(s.hWave, hdrAddr, winHdrSize)
 				}
-				winAudioActive[i] = false
+				s.active[i] = false
 			}
 		}
 		unsafe {
@@ -448,13 +450,13 @@ func (s *AudioStream) Close(sys Syscall) with Unsafe {
 			_ = winWaveOutReset(s.hWave)
 		}
 		for i := usize(0); i < winRingCount; i++ {
-			if winAudioActive[i] {
+			if s.active[i] {
 				var hdrAddr u64 = 0
 				unsafe {
-					hdrAddr = ptrAddr(&winAudioHdrs[i])
+					hdrAddr = ptrAddr(&s.hdrs[i])
 					_ = winWaveOutUnprepareHeader(s.hWave, hdrAddr, winHdrSize)
 				}
-				winAudioActive[i] = false
+				s.active[i] = false
 			}
 		}
 		unsafe {
@@ -468,4 +470,123 @@ func (s *AudioStream) Close(sys Syscall) with Unsafe {
 		}
 		s.hEvent = 0
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation streaming file I/O (Windows kernel32.dll CreateFileA/Read/Write)
+
+const (
+	winGenericRead    u32 = 0x80000000
+	winGenericWrite   u32 = 0x40000000
+	winFileShareRead  u32 = 1
+	winCreateAlways   u32 = 2
+	winOpenExisting   u32 = 3
+	winFileAttrNormal u32 = 0x80
+	winInvalidHandle  u64 = 0xFFFFFFFFFFFFFFFF
+)
+
+type StreamFile struct {
+	h u64
+}
+
+func StreamFileCreate(sf *StreamFile, sys Syscall, path string) i64 with Unsafe {
+	_ = sys
+	sf.h = 0
+	var cpath [256]byte
+	pb := strBytes(path)
+	n := len(pb)
+	if n >= 255 {
+		n = 255
+	}
+	for i := usize(0); i < n; i++ {
+		cpath[i] = pb[i]
+	}
+	cpath[n] = 0
+	var h u64 = 0
+	unsafe {
+		h = winCreateFileA(slicePtr(cpath[:]), winGenericWrite, winFileShareRead, 0, winCreateAlways, winFileAttrNormal, 0)
+	}
+	if h == 0 || h == winInvalidHandle {
+		return 5
+	}
+	sf.h = h
+	return 0
+}
+
+func StreamFileOpenRead(sf *StreamFile, sys Syscall, path string) i64 with Unsafe {
+	_ = sys
+	sf.h = 0
+	var cpath [256]byte
+	pb := strBytes(path)
+	n := len(pb)
+	if n >= 255 {
+		n = 255
+	}
+	for i := usize(0); i < n; i++ {
+		cpath[i] = pb[i]
+	}
+	cpath[n] = 0
+	var h u64 = 0
+	unsafe {
+		h = winCreateFileA(slicePtr(cpath[:]), winGenericRead, winFileShareRead, 0, winOpenExisting, winFileAttrNormal, 0)
+	}
+	if h == 0 || h == winInvalidHandle {
+		return 2
+	}
+	sf.h = h
+	return 0
+}
+
+func (sf *StreamFile) WriteBytes(sys Syscall, data const []byte) i64 with Div, Unsafe {
+	_ = sys
+	if sf.h == 0 {
+		return 9
+	}
+	pos := usize(0)
+	for pos < len(data) {
+		var written u32 = 0
+		var ok i32 = 0
+		unsafe {
+			ok = winWriteFile(sf.h, slicePtr(data[pos:]), u32(len(data)-pos), &written, 0)
+		}
+		if ok == 0 || written == 0 {
+			return 5
+		}
+		pos += usize(written)
+	}
+	return 0
+}
+
+func (sf *StreamFile) ReadBytes(sys Syscall, dst []byte) (usize, i64) with Div, Unsafe {
+	_ = sys
+	if sf.h == 0 {
+		return 0, 9
+	}
+	pos := usize(0)
+	for pos < len(dst) {
+		var got u32 = 0
+		var ok i32 = 0
+		unsafe {
+			ok = winReadFile(sf.h, slicePtr(dst[pos:]), u32(len(dst)-pos), &got, 0)
+		}
+		if ok == 0 {
+			return pos, 5
+		}
+		if got == 0 {
+			break
+		}
+		pos += usize(got)
+	}
+	return pos, 0
+}
+
+func (sf *StreamFile) Close(sys Syscall) with Unsafe {
+	_ = sys
+	if sf.h == 0 {
+		return
+	}
+	unsafe {
+		_ = winCloseHandle(sf.h)
+	}
+	sf.h = 0
 }

@@ -1,0 +1,383 @@
+package syntax pure
+
+// Explicit file-level compilation target predicates (`package <name> on <expr>`).
+//
+// Bit positions match `types.TargetArch` (0..7) so target matching is a single
+// bitwise check with zero filename-suffix magic and full boolean algebra
+// (`||`, `&&`, `!`, `(...)`).
+const (
+	TargetBitLinux   u8 = 1 << 0 // TargetX86_64
+	TargetBitRP2040  u8 = 1 << 1 // TargetRP2040
+	TargetBitWindows u8 = 1 << 2 // TargetWin64
+	TargetBitSpirv   u8 = 1 << 3 // TargetSpirv
+	TargetBitWasm32  u8 = 1 << 4 // TargetWasm32
+	TargetBitWGSL    u8 = 1 << 5 // TargetWGSL
+	TargetBitWeb     u8 = 1 << 6 // TargetWeb
+	TargetBitAVR     u8 = 1 << 7 // TargetAVR
+
+	TargetMaskAll u8 = 0xFF
+
+	TargetErrNone      u8 = 0
+	TargetErrUnknown   u8 = 1
+	TargetErrSyntax    u8 = 2
+	TargetErrDuplicate u8 = 3
+)
+
+type TargetHeaderResult struct {
+	Ok        bool
+	HasClause bool
+	Mask      u8
+	ErrKind   u8
+	ErrOff    u32
+	ErrLen    u8
+}
+
+func thEqStr(a const []byte, lit string) bool {
+	b := strView(lit)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TargetNameMask maps a target identifier in `package ... on <expr>` to its bitmask.
+// Returns (0, false) for unknown target names so typos are rejected at compile time.
+func TargetNameMask(name const []byte) (u8, bool) {
+	if thEqStr(name, "linux") || thEqStr(name, "linux_amd64") {
+		return TargetBitLinux, true
+	}
+	if thEqStr(name, "windows") || thEqStr(name, "windows_amd64") || thEqStr(name, "win64") {
+		return TargetBitWindows, true
+	}
+	if thEqStr(name, "rp2040") {
+		return TargetBitRP2040, true
+	}
+	if thEqStr(name, "avr") || thEqStr(name, "atmega32u4") {
+		return TargetBitAVR, true
+	}
+	if thEqStr(name, "wasm32") || thEqStr(name, "wasm") {
+		return TargetBitWasm32, true
+	}
+	if thEqStr(name, "web") || thEqStr(name, "webgpu") {
+		return TargetBitWeb, true
+	}
+	if thEqStr(name, "spirv") || thEqStr(name, "spv") {
+		return TargetBitSpirv, true
+	}
+	if thEqStr(name, "wgsl") {
+		return TargetBitWGSL, true
+	}
+	return 0, false
+}
+
+// TargetMaskMatches reports whether targetArch (types.TargetArch 0..7) is enabled in mask.
+func TargetMaskMatches(mask u8, targetArch u8) bool {
+	if targetArch >= 8 {
+		return false
+	}
+	return (mask & (u8(1) << targetArch)) != 0
+}
+
+func thIsIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func thIsIdentCont(c byte) bool {
+	return thIsIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// thSkipWS skips spaces, tabs, CR, line comments, and block comments.
+// When allowNL is false, stops before any newline (including a block comment containing '\n').
+func thSkipWS(src const []byte, start usize, allowNL bool) usize {
+	n := len(src)
+	i := start
+	for step := usize(0); step < n+1; step++ {
+		if i >= n {
+			break
+		}
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' {
+			i++
+			continue
+		}
+		if c == '\n' {
+			if !allowNL {
+				break
+			}
+			i++
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			i += 2
+			for scan := usize(0); scan < n; scan++ {
+				if i >= n || src[i] == '\n' {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			j := i + 2
+			sawNL := false
+			closed := false
+			for scan := usize(0); scan < n; scan++ {
+				if j >= n {
+					break
+				}
+				if src[j] == '\n' {
+					sawNL = true
+				}
+				if src[j] == '*' && j+1 < n && src[j+1] == '/' {
+					j += 2
+					closed = true
+					break
+				}
+				j++
+			}
+			if !allowNL && sawNL {
+				break
+			}
+			i = j
+			if !closed {
+				break
+			}
+			continue
+		}
+		break
+	}
+	return i
+}
+
+func thScanIdent(src const []byte, start usize) (usize, usize) {
+	n := len(src)
+	if start >= n || !thIsIdentStart(src[start]) {
+		return start, start
+	}
+	i := start + 1
+	for step := usize(0); step < n; step++ {
+		if i >= n || !thIsIdentCont(src[i]) {
+			break
+		}
+		i++
+	}
+	return start, i
+}
+
+func thClampSpan(n usize) u8 {
+	if n == 0 {
+		return 1
+	}
+	if n > 255 {
+		return 255
+	}
+	return u8(n)
+}
+
+type thParser struct {
+	pos        usize
+	parenDepth u8
+	hasErr     bool
+	errKind    u8
+	errOff     u32
+	errLen     u8
+}
+
+func (tp *thParser) fail(kind u8, off usize, spanLen usize) {
+	if !tp.hasErr {
+		tp.hasErr = true
+		tp.errKind = kind
+		tp.errOff = u32(off)
+		tp.errLen = thClampSpan(spanLen)
+	}
+}
+
+func (tp *thParser) parseOr(src const []byte, depth u8) u8 decreases(16 - depth) {
+	if depth >= 16 {
+		tp.fail(TargetErrSyntax, tp.pos, 1)
+		return 0
+	}
+	lhs := tp.parseAnd(src, depth+1)
+	n := len(src)
+	for step := usize(0); step < 64; step++ {
+		if tp.hasErr {
+			break
+		}
+		p := thSkipWS(src, tp.pos, tp.parenDepth > 0)
+		if p+1 < n && src[p] == '|' && src[p+1] == '|' {
+			tp.pos = p + 2
+			rhs := tp.parseAnd(src, depth+1)
+			lhs = lhs | rhs
+		} else {
+			tp.pos = p
+			break
+		}
+	}
+	return lhs
+}
+
+func (tp *thParser) parseAnd(src const []byte, depth u8) u8 decreases(16 - depth) {
+	if depth >= 16 {
+		tp.fail(TargetErrSyntax, tp.pos, 1)
+		return 0
+	}
+	lhs := tp.parseUnary(src, depth+1)
+	n := len(src)
+	for step := usize(0); step < 64; step++ {
+		if tp.hasErr {
+			break
+		}
+		p := thSkipWS(src, tp.pos, tp.parenDepth > 0)
+		if p+1 < n && src[p] == '&' && src[p+1] == '&' {
+			tp.pos = p + 2
+			rhs := tp.parseUnary(src, depth+1)
+			lhs = lhs & rhs
+		} else {
+			tp.pos = p
+			break
+		}
+	}
+	return lhs
+}
+
+func (tp *thParser) parseUnary(src const []byte, depth u8) u8 decreases(16 - depth) {
+	if depth >= 16 {
+		tp.fail(TargetErrSyntax, tp.pos, 1)
+		return 0
+	}
+	n := len(src)
+	tp.pos = thSkipWS(src, tp.pos, true)
+	if tp.pos >= n {
+		tp.fail(TargetErrSyntax, tp.pos, 1)
+		return 0
+	}
+	if src[tp.pos] == '!' {
+		tp.pos++
+		sub := tp.parseUnary(src, depth+1)
+		return TargetMaskAll ^ sub
+	}
+	if src[tp.pos] == '(' {
+		openOff := tp.pos
+		tp.pos++
+		tp.parenDepth++
+		sub := tp.parseOr(src, depth+1)
+		tp.parenDepth--
+		if tp.hasErr {
+			return 0
+		}
+		tp.pos = thSkipWS(src, tp.pos, true)
+		if tp.pos < n && src[tp.pos] == ')' {
+			tp.pos++
+			return sub
+		}
+		tp.fail(TargetErrSyntax, openOff, 1)
+		return 0
+	}
+	idStart, idEnd := thScanIdent(src, tp.pos)
+	if idEnd == idStart {
+		tp.fail(TargetErrSyntax, tp.pos, 1)
+		return 0
+	}
+	tp.pos = idEnd
+	m, ok := TargetNameMask(src[idStart:idEnd])
+	if !ok {
+		tp.fail(TargetErrUnknown, idStart, idEnd-idStart)
+		return 0
+	}
+	return m
+}
+
+// EvalSourceTargetHeader scans only the leading `package` header of a FinCore source
+// file and evaluates its optional `on <target-expr>` clause with zero allocations.
+// Files without an `on` clause match all targets (Mask = TargetMaskAll).
+func EvalSourceTargetHeader(src const []byte) TargetHeaderResult {
+	n := len(src)
+	pos := usize(0)
+	// Skip optional UTF-8 BOM
+	if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+		pos = 3
+	}
+	pos = thSkipWS(src, pos, true)
+	kwStart, kwEnd := thScanIdent(src, pos)
+	if kwEnd == kwStart || !thEqStr(src[kwStart:kwEnd], "package") {
+		return TargetHeaderResult{Ok: true, Mask: TargetMaskAll}
+	}
+	pos = thSkipWS(src, kwEnd, false)
+	nameStart, nameEnd := thScanIdent(src, pos)
+	if nameEnd == nameStart {
+		return TargetHeaderResult{Ok: true, Mask: TargetMaskAll}
+	}
+	pos = nameEnd
+
+	mask := TargetMaskAll
+	hasClause := false
+	hasCeil := false
+
+	for clause := usize(0); clause < 3; clause++ {
+		pos = thSkipWS(src, pos, false)
+		if pos >= n || src[pos] == '\n' || src[pos] == ';' {
+			break
+		}
+		idStart, idEnd := thScanIdent(src, pos)
+		if idEnd == idStart {
+			break
+		}
+		ident := src[idStart:idEnd]
+		if thEqStr(ident, "on") {
+			if hasClause {
+				return TargetHeaderResult{
+					Ok:      false,
+					ErrKind: TargetErrDuplicate,
+					ErrOff:  u32(idStart),
+					ErrLen:  2,
+				}
+			}
+			tp := thParser{pos: idEnd}
+			m := tp.parseOr(src, 0)
+			if tp.hasErr {
+				return TargetHeaderResult{
+					Ok:      false,
+					ErrKind: tp.errKind,
+					ErrOff:  tp.errOff,
+					ErrLen:  tp.errLen,
+				}
+			}
+			mask = m
+			hasClause = true
+			pos = tp.pos
+		} else if !hasCeil && thEqStr(ident, "pure") {
+			hasCeil = true
+			pos = idEnd
+		} else if !hasCeil && thEqStr(ident, "with") {
+			hasCeil = true
+			pos = idEnd
+			for capIdx := usize(0); capIdx < 32; capIdx++ {
+				pos = thSkipWS(src, pos, false)
+				cs, ce := thScanIdent(src, pos)
+				if ce == cs {
+					break
+				}
+				pos = thSkipWS(src, ce, false)
+				if pos < n && src[pos] == ',' {
+					pos++
+					pos = thSkipWS(src, pos, true)
+				} else {
+					break
+				}
+			}
+		} else {
+			break
+		}
+	}
+
+	return TargetHeaderResult{
+		Ok:        true,
+		HasClause: hasClause,
+		Mask:      mask,
+	}
+}

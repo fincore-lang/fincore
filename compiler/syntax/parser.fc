@@ -91,6 +91,73 @@ func (p *Parser) skipSemis() {
 	}
 }
 
+func (p *Parser) parseTargetOr(depth u8) u8 decreases(16 - depth) {
+	if depth >= 16 {
+		p.syntaxErr("target expression nesting limit exceeded")
+		return 0
+	}
+	lhs := p.parseTargetAnd(depth + 1)
+	for step := usize(0); step < 64; step++ {
+		if p.eat(TKLOr) {
+			rhs := p.parseTargetAnd(depth + 1)
+			lhs = lhs | rhs
+		} else {
+			break
+		}
+	}
+	return lhs
+}
+
+func (p *Parser) parseTargetAnd(depth u8) u8 decreases(16 - depth) {
+	if depth >= 16 {
+		p.syntaxErr("target expression nesting limit exceeded")
+		return 0
+	}
+	lhs := p.parseTargetUnary(depth + 1)
+	for step := usize(0); step < 64; step++ {
+		if p.eat(TKLAnd) {
+			rhs := p.parseTargetUnary(depth + 1)
+			lhs = lhs & rhs
+		} else {
+			break
+		}
+	}
+	return lhs
+}
+
+func (p *Parser) parseTargetUnary(depth u8) u8 decreases(16 - depth) {
+	if depth >= 16 {
+		p.syntaxErr("target expression nesting limit exceeded")
+		return 0
+	}
+	if p.eat(TKNot) {
+		return TargetMaskAll ^ p.parseTargetUnary(depth+1)
+	}
+	if p.eat(TKLParen) {
+		sub := p.parseTargetOr(depth + 1)
+		p.expect(TKRParen, "expected ')' in package target expression")
+		return sub
+	}
+	if p.at(TKIdent) {
+		tok := p.next()
+		name := p.ps.StrSlice(tok.StrID)
+		m, ok := TargetNameMask(name)
+		if !ok {
+			var eb [192]byte
+			en := formatTo(eb[:], "unknown target '%s' in 'package ... on' clause (expected linux, windows, web, wasm32, rp2040, avr, spirv, wgsl)", name)
+			sl := u8(len(name))
+			if len(name) > 255 {
+				sl = 255
+			}
+			p.ps.AddDiagSpan(pool.E1001, p.FileID, tok.Off, sl, eb[:en])
+			return 0
+		}
+		return m
+	}
+	p.syntaxErr("expected target name in 'package ... on' clause")
+	return 0
+}
+
 // parseFile parses files[fileID] and returns its NKFile node ID.
 func (st *State) ParseFile(ps *pool.State, fileID u32) u32 {
 	f := ps.Files[fileID]
@@ -108,32 +175,55 @@ func (st *State) ParseFile(ps *pool.State, fileID u32) u32 {
 	p.st.Nodes[fn].Off = pkgKw.Off
 	pkgTok := p.expect(TKIdent, "expected package name")
 	p.st.Nodes[fn].A = pkgTok.StrID
-	// Optional language-level package capability ceiling:
+	// Optional language-level target filter and package capability ceiling (either order):
+	//   `package foo on linux || windows`
+	//   `package foo on linux with FS, Clock, Div`
 	//   `package foo pure`
-	//   `package foo with FS, Clock, Div`
-	if p.at(TKIdent) && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), strBytes("pure")) {
-		p.next()
-		if fileID < pool.MaxFiles {
-			p.st.FilePkgCeilMode[fileID] = 1
-		}
-	} else if p.eat(TKWith) {
-		var allow [32]u32
-		nAllow := usize(0)
-		for step := usize(0); step < 32; step++ {
-			ct := p.expect(TKIdent, "expected capability or effect name in package 'with' ceiling")
-			if nAllow < len(allow) {
-				allow[nAllow] = ct.StrID
-				nAllow++
+	//   `package foo with FS, Clock, Div on !web`
+	if fileID < pool.MaxFiles {
+		p.st.FileTargetMask[fileID] = TargetMaskAll
+	}
+	hasTarget := false
+	hasCeil := false
+	for clause := usize(0); clause < 3; clause++ {
+		if p.at(TKIdent) && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), strBytes("on")) {
+			onTok := p.next()
+			if hasTarget {
+				p.ps.AddDiagSpan(pool.E1001, p.FileID, onTok.Off, 2, strBytes("duplicate 'on' target clause in package header"))
 			}
-			if !p.eat(TKComma) {
-				break
+			mask := p.parseTargetOr(0)
+			if fileID < pool.MaxFiles {
+				p.st.FileTargetMask[fileID] = mask
 			}
-		}
-		aStart, aCnt := p.st.pushList(allow[:nAllow])
-		if fileID < pool.MaxFiles {
-			p.st.FilePkgCeilMode[fileID] = 2
-			p.st.FilePkgAllowStart[fileID] = aStart
-			p.st.FilePkgAllowCount[fileID] = aCnt
+			hasTarget = true
+		} else if !hasCeil && p.at(TKIdent) && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), strBytes("pure")) {
+			p.next()
+			if fileID < pool.MaxFiles {
+				p.st.FilePkgCeilMode[fileID] = 1
+			}
+			hasCeil = true
+		} else if !hasCeil && p.eat(TKWith) {
+			var allow [32]u32
+			nAllow := usize(0)
+			for step := usize(0); step < 32; step++ {
+				ct := p.expect(TKIdent, "expected capability or effect name in package 'with' ceiling")
+				if nAllow < len(allow) {
+					allow[nAllow] = ct.StrID
+					nAllow++
+				}
+				if !p.eat(TKComma) {
+					break
+				}
+			}
+			aStart, aCnt := p.st.pushList(allow[:nAllow])
+			if fileID < pool.MaxFiles {
+				p.st.FilePkgCeilMode[fileID] = 2
+				p.st.FilePkgAllowStart[fileID] = aStart
+				p.st.FilePkgAllowCount[fileID] = aCnt
+			}
+			hasCeil = true
+		} else {
+			break
 		}
 	}
 	p.expectSemi()
@@ -1851,14 +1941,16 @@ func (p *Parser) isDatalogClauseEndDot() bool {
 
 func (p *Parser) isDatalogStart() bool {
 	t := p.cur()
-	if t.Kind != TKIdent || t.StrID != p.st.kw.kwDatalog {
+	if t.Kind != TKIdent || t.StrID != p.st.kw.kwFlow {
 		return false
 	}
+	nextOff := u32(1)
 	if p.peek(1).Kind == TKLBrace {
 		return true
 	}
 	if p.peek(1).Kind == TKLBrack {
 		depth := u32(0)
+		foundEnd := false
 		for off := u32(1); off < 64 && p.pos+off < p.End; off++ {
 			k := p.peek(off).Kind
 			if k == TKLBrack {
@@ -1866,18 +1958,29 @@ func (p *Parser) isDatalogStart() bool {
 			} else if k == TKRBrack {
 				depth--
 				if depth == 0 {
-					return p.peek(off+1).Kind == TKLBrace
+					nextOff = off + 1
+					foundEnd = true
+					break
 				}
 			} else if k == TKEof {
 				return false
 			}
 		}
+		if !foundEnd {
+			return false
+		}
+		if p.peek(nextOff).Kind == TKLBrace {
+			return true
+		}
+	}
+	if p.peek(nextOff).Kind == TKIdent && p.peek(nextOff).StrID == p.st.kw.kwUsing {
+		return true
 	}
 	return false
 }
 
 func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth) {
-	dt := p.next() // consume contextual "datalog"
+	dt := p.next() // consume contextual "flow"
 	var kind u8 = NKDatalogStmt
 	if isExpr {
 		kind = NKDatalogExpr
@@ -1886,9 +1989,10 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 	var weightTyNode u32 = 0
 	var hopsExpr u32 = 0
 	var capExpr u32 = 0
+	var usingExpr u32 = 0
 	if p.eat(TKLBrack) {
 		if p.at(TKInt) && p.peek(1).Kind == TKRBrack {
-			// Shorthand capacity: `datalog[256] { ... }` (default weight = bool)
+			// Shorthand capacity: `flow[256] { ... }` (default weight = bool)
 			capExpr = p.parseExpr(1)
 		} else {
 			weightTyNode = p.parseType()
@@ -1899,9 +2003,16 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 				}
 			}
 		}
-		p.expect(TKRBrack, "expected ']' after datalog parameters")
+		p.expect(TKRBrack, "expected ']' after flow parameters")
 	}
-	p.expect(TKLBrace, "expected '{' to start datalog block")
+	if p.at(TKIdent) && p.cur().StrID == p.st.kw.kwUsing {
+		p.next()
+		savedNoLit := p.noLit
+		p.noLit = true
+		usingExpr = p.parseExpr(1)
+		p.noLit = savedNoLit
+	}
+	p.expect(TKLBrace, "expected '{' to start flow block")
 	savedDL := p.inDatalog
 	p.inDatalog = true
 
@@ -2176,18 +2287,59 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 			continue
 		}
 
-		// Ground / dynamic single Fact: `pred(a, b) [= weightExpr] [.]`
+		// Ground / dynamic single Fact or Temporal Tensor-Flow equation:
+		//   `pred(a, b) [= weightExpr] [.]`
+		//   `sig(t)     = expr [for k in lo..hi, ...]`
+		//   `sig(t)    += expr [for k in lo..hi, ...]`
+		isAddEq := p.eat(TKAddAssign)
+		isEq := !isAddEq && p.eat(TKAssign)
 		var wEx u32 = 0
-		if p.eat(TKAssign) {
+		var idxBindHead u32 = 0
+		if isAddEq || isEq {
 			wEx = p.parseExpr(1)
+			if p.eat(TKFor) {
+				var lastBind u32 = 0
+				for _fi := u32(0); _fi < 8; _fi++ {
+					vt := p.expect(TKIdent, "expected index variable name after 'for'")
+					vn := p.st.newNode(p.ps, NKIdent, p.FileID, vt.Off)
+					p.st.Nodes[vn].A = vt.StrID
+					inTok := p.expect(TKIdent, "expected 'in' after index variable")
+					if !pool.SliceEq(p.ps.StrSlice(inTok.StrID), strBytes("in")) {
+						p.syntaxErr("expected 'in' in flow index domain")
+					}
+					loEx := p.parseExpr(1)
+					p.expect(TKPeriod, "expected '..' in flow index range")
+					p.expect(TKPeriod, "expected '..' in flow index range")
+					hiEx := p.parseExpr(1)
+					bn := p.st.newNode(p.ps, NKForRange, p.FileID, vt.Off)
+					p.st.Nodes[bn].A = vn
+					p.st.Nodes[bn].B = loEx
+					p.st.Nodes[bn].C = hiEx
+					p.st.Nodes[bn].D = 0
+					if idxBindHead == 0 {
+						idxBindHead = bn
+					} else {
+						p.st.Nodes[lastBind].D = bn
+					}
+					lastBind = bn
+					if !p.eat(TKComma) {
+						break
+					}
+				}
+			}
 		}
 		hadDot := p.eat(TKPeriod)
 		fn := p.st.newNode(p.ps, NKDLFact, p.FileID, pt.Off)
-		p.st.Nodes[fn].Flags = 0
+		var fFlags u16 = 0
+		if isAddEq {
+			fFlags |= 4 // bit2 = Einstein `+=` aggregation
+		}
+		p.st.Nodes[fn].Flags = fFlags
 		p.st.Nodes[fn].A = pt.StrID
 		p.st.Nodes[fn].B = has
 		p.st.Nodes[fn].C = hac
 		p.st.Nodes[fn].D = wEx
+		p.st.Nodes[fn].E = idxBindHead
 		if nc < len(clauses) {
 			clauses[nc] = fn
 			nc++
@@ -2199,13 +2351,18 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 		}
 	}
 	p.inDatalog = savedDL
-	p.expect(TKRBrace, "expected '}' to close datalog block")
+	p.expect(TKRBrace, "expected '}' to close flow block")
 	cs, cc := p.st.pushList(clauses[:nc])
 	p.st.Nodes[n].A = weightTyNode
 	p.st.Nodes[n].B = hopsExpr
 	p.st.Nodes[n].C = cs
 	p.st.Nodes[n].D = cc
-	p.st.Nodes[n].E = capExpr
+	if usingExpr != 0 {
+		p.st.Nodes[n].Flags |= 1
+		p.st.Nodes[n].E = usingExpr
+	} else {
+		p.st.Nodes[n].E = capExpr
+	}
 	return n
 }
 

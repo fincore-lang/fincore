@@ -1049,6 +1049,10 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 				if !c.x.T.IsIntType(lt) || !c.x.T.IsNumericOrUntyped(rt) {
 					c.x.P.AddDiagStr(pool.E2002, s.FileID, s.Off, "invalid shift assignment types")
 				}
+			} else if vecElem, _, isVec := c.x.T.FloatVecInfo(lt); isVec && (s.Op == syntax.TKAddAssign || s.Op == syntax.TKSubAssign || s.Op == syntax.TKMulAssign || s.Op == syntax.TKQuoAssign) {
+				if !c.x.T.Assignable(rt, lt) && !c.x.T.Assignable(rt, vecElem) {
+					c.x.emitTypeMismatch(s.FileID, s.Off, "type mismatch in vector compound assignment", rt, lt)
+				}
 			} else if !c.x.T.Assignable(rt, lt) {
 				c.x.emitTypeMismatch(s.FileID, s.Off, "type mismatch in compound assignment", rt, lt)
 			}
@@ -1356,6 +1360,11 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 				if v, ok := c.x.evalConstExpr(c.PkgID, s.C, 0); ok && c.x.Sem.Vals[v].Kind == VKInt {
 					unrollN = c.x.Sem.Vals[v].U64Val
 					hasConstBound = true
+				} else if c.x.S.Nodes[s.C].Kind == syntax.NKIdent && c.x.T.NodeSym[s.C] != 0 &&
+					c.x.T.Syms[c.x.T.NodeSym[s.C]].Kind == types.SymTypeParam {
+					// Generic const parameter `[N usize]` — unroll bound resolved at monomorphization!
+					unrollN = 0
+					hasConstBound = true
 				}
 			} else if arrTy != 0 {
 				unrollN = c.x.T.Types[arrTy].LenVal
@@ -1462,12 +1471,12 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 	if s.Kind == syntax.NKScope {
 		vt := c.checkExpr(s.B, 0)
 		vu := c.x.T.Under(vt)
-		if vt != 0 && vu != types.TYScope && vu != types.TYParScope && vu != types.TYArena {
-			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[s.B].FileID, c.x.S.Nodes[s.B].Off, "scope expression must have type Scope, ParScope, or Arena")
+		if vt != 0 && vu != types.TYScope && vu != types.TYParScope && vu != types.TYSlab {
+			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[s.B].FileID, c.x.S.Nodes[s.B].Off, "scope expression must have type Scope, ParScope, or Slab")
 		}
 		var stTy u32 = types.TYScope
-		if vu == types.TYArena {
-			stTy = types.TYArena
+		if vu == types.TYSlab {
+			stTy = types.TYSlab
 		} else if vu == types.TYParScope {
 			stTy = types.TYParScope
 		}
@@ -1605,7 +1614,7 @@ func (sCtx *Ctx) isUninitForbidden(ty u32) bool {
 		return true
 	}
 	u := sCtx.T.Under(ty)
-	return u == types.TYConn || u == types.TYListener || u == types.TYCancelFunc || u == types.TYScope || u == types.TYParScope || u == types.TYArena || u == types.TYContext || types.IsCapabilityType(u)
+	return u == types.TYConn || u == types.TYListener || u == types.TYCancelFunc || u == types.TYScope || u == types.TYParScope || u == types.TYSlab || u == types.TYContext || types.IsCapabilityType(u)
 }
 
 func (c *Checker) bindShortVar(idNode u32, ty u32, valDepth u32) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
@@ -1997,6 +2006,9 @@ func (c *Checker) checkUnary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x
 		return xt
 	}
 	if n.Op == syntax.TKSub || n.Op == syntax.TKAdd || n.Op == syntax.TKXor {
+		if _, _, isVec := c.x.T.FloatVecInfo(xt); isVec && (n.Op == syntax.TKSub || n.Op == syntax.TKAdd) {
+			return xt
+		}
 		if !c.x.T.IsNumericOrUntyped(xt) || (n.Op == syntax.TKXor && (c.x.T.IsFloatType(xt) || xt == types.TYUntypedFloat)) {
 			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "unary arithmetic/bitwise operator requires numeric/integer operand")
 		}
@@ -2132,6 +2144,29 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.
 			return types.TYUntypedStr
 		}
 		return types.TYString
+	}
+	// First-class fixed float-vector math (`[N]f32` / `[N]f64` elementwise & scalar broadcast)
+	if op == syntax.TKAdd || op == syntax.TKSub || op == syntax.TKMul || op == syntax.TKQuo {
+		le, ln, lVec := c.x.T.FloatVecInfo(lt)
+		re, rn, rVec := c.x.T.FloatVecInfo(rt)
+		if lVec && rVec {
+			if le != re || ln != rn {
+				c.x.emitTypeMismatch(n.FileID, n.Off, "mismatched vector types in arithmetic operation", rt, lt)
+			}
+			return lt
+		}
+		if lVec && c.x.T.Assignable(rt, le) {
+			if types.IsUntyped(rt) {
+				c.x.T.NodeType[n.B] = le
+			}
+			return lt
+		}
+		if rVec && c.x.T.Assignable(lt, re) {
+			if types.IsUntyped(lt) {
+				c.x.T.NodeType[n.A] = re
+			}
+			return rt
+		}
 	}
 	// Arithmetic & bitwise binary operators
 	if !c.x.T.IsNumericOrUntyped(lt) || !c.x.T.IsNumericOrUntyped(rt) {
@@ -3738,6 +3773,63 @@ func (c *Checker) checkCallArgs(en u32, sig types.Type) decreases(MaxCheckDepth 
 	}
 }
 
+func (c *Checker) inferGenericFromPair(want u32, got u32, tpsyms []u32, targs []u32, depth u8) decreases(8 - depth) {
+	if depth >= 8 || want == 0 || got == 0 || got == types.TYInvalid {
+		return
+	}
+	wt := c.x.T.Types[want]
+	if wt.Kind == types.TKindTypeParam && (wt.Flags&1) == 0 {
+		for k := usize(0); k < len(tpsyms); k++ {
+			if tpsyms[k] == wt.A && targs[k] == 0 {
+				targs[k] = got
+				return
+			}
+		}
+		return
+	}
+	wu := c.x.T.Under(want)
+	gu := c.x.T.Under(got)
+	wt = c.x.T.Types[wu]
+	gt := c.x.T.Types[gu]
+	if wt.Kind == types.TKindArray && gt.Kind == types.TKindArray {
+		if wt.B != 0 && wt.B < types.MaxDimExprs {
+			de := c.x.T.DimExprs[wt.B]
+			if de.Kind == types.DimParam {
+				for k := usize(0); k < len(tpsyms); k++ {
+					if tpsyms[k] == de.A && targs[k] == 0 {
+						targs[k] = c.x.T.NewType(types.Type{Kind: types.TKindConstArg, LenVal: gt.LenVal})
+						break
+					}
+				}
+			}
+		}
+		c.inferGenericFromPair(wt.A, gt.A, tpsyms, targs, depth+1)
+		return
+	}
+	if (wt.Kind == types.TKindSlice && gt.Kind == types.TKindSlice) ||
+		(wt.Kind == types.TKindPtr && gt.Kind == types.TKindPtr) {
+		c.inferGenericFromPair(wt.A, gt.A, tpsyms, targs, depth+1)
+		return
+	}
+	if wt.Kind == types.TKindSig && wt.Op == syntax.EffPoly && gt.Kind == types.TKindSig {
+		esym := wt.Origin
+		for k := usize(0); k < len(tpsyms); k++ {
+			if tpsyms[k] == esym {
+				if gt.Op == syntax.EffDriver {
+					targs[k] = types.TYEffDiv
+				} else if gt.Op == syntax.EffPoly {
+					if targs[k] != types.TYEffDiv {
+						targs[k] = c.x.T.Syms[gt.Origin].TypeID
+					}
+				} else if targs[k] == 0 {
+					targs[k] = types.TYEffPure
+				}
+				return
+			}
+		}
+	}
+}
+
 func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
 	n := c.x.S.Nodes[en]
 	dn := c.x.T.Syms[sym].DeclNode
@@ -3745,7 +3837,7 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 	if sigTy == 0 {
 		return types.TYInvalid
 	}
-	// Substitute generic type arguments (and auto-infer omitted trailing `E effect` parameters!)
+	// Substitute generic type arguments (and auto-infer omitted type, const-length `[N]`, and `E effect` params!)
 	argsAlreadyChecked := false
 	if c.x.T.NodeInstCount[dn] > 0 {
 		var tpsyms [16]u32
@@ -3760,19 +3852,11 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 			}
 			targs[i] = c.x.T.TypeList[targStart+i]
 		}
-		needEffInfer := usize(targCount) < ntp
-		if needEffInfer {
-			for k := usize(targCount); k < ntp; k++ {
-				if (c.x.T.Syms[tpsyms[k]].Flags & u8(syntax.TPFlagEffect)) == 0 {
-					needEffInfer = false
-					break
-				}
-			}
-		}
+		needInfer := usize(targCount) < ntp
 		if targCount > 0 {
 			sigTy = c.x.T.SubstType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
 		}
-		if needEffInfer {
+		if needInfer {
 			sigPre := c.x.T.Types[sigTy]
 			if n.C == sigPre.B {
 				var gotTys [32]u32
@@ -3794,37 +3878,29 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 						}
 						ws := c.x.T.Types[wu]
 						hint = c.x.T.NewType(types.Type{Kind: types.TKindSig, Op: hop, Flags: ws.Flags, A: ws.A, B: ws.B, C: ws.C, D: ws.D, Origin: horig})
+					} else if c.x.T.Types[wu].Kind == types.TKindTypeParam || (c.x.T.Types[wu].Kind == types.TKindArray && c.x.T.Types[wu].B != 0) {
+						hint = 0
 					}
 					got := c.checkExpr(arg, hint)
 					gotTys[i] = got
-					if c.x.T.Types[wu].Kind == types.TKindSig && c.x.T.Types[wu].Op == syntax.EffPoly {
-						esym := c.x.T.Types[wu].Origin
-						gu := c.x.T.Under(got)
-						if c.x.T.Types[gu].Kind == types.TKindSig {
-							for k := usize(targCount); k < ntp; k++ {
-								if tpsyms[k] == esym {
-									if c.x.T.Types[gu].Op == syntax.EffDriver {
-										targs[k] = types.TYEffDiv
-									} else if c.x.T.Types[gu].Op == syntax.EffPoly {
-										if targs[k] != types.TYEffDiv {
-											targs[k] = c.x.T.Syms[c.x.T.Types[gu].Origin].TypeID
-										}
-									} else if targs[k] == 0 {
-										targs[k] = types.TYEffPure
-									}
-									break
-								}
-							}
-						}
-					}
+					c.inferGenericFromPair(want, got, tpsyms[:ntp], targs[:ntp], 0)
 				}
 				for k := usize(targCount); k < ntp; k++ {
-					if targs[k] == 0 {
+					if targs[k] == 0 && (c.x.T.Syms[tpsyms[k]].Flags&u8(syntax.TPFlagEffect)) != 0 {
 						targs[k] = types.TYEffPure
 					}
 				}
-				targStart, targCount = c.x.T.PushTypeList(targs[:ntp])
-				sigTy = c.x.T.SubstType(c.x.T.Syms[sym].TypeID, tpsyms[:ntp], targs[:ntp])
+				allInferred := true
+				for k := usize(0); k < ntp; k++ {
+					if targs[k] == 0 {
+						allInferred = false
+						break
+					}
+				}
+				if allInferred {
+					targStart, targCount = c.x.T.PushTypeList(targs[:ntp])
+					sigTy = c.x.T.SubstType(c.x.T.Syms[sym].TypeID, tpsyms[:ntp], targs[:ntp])
+				}
 				sigPost := c.x.T.Types[sigTy]
 				_lim_i := n.C
 				if 32 < _lim_i {
@@ -4263,19 +4339,6 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxC
 			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Cancelled takes no arguments")
 		}
 		retTy = types.TYError
-	} else if bid == types.BFNewArena {
-		if n.C != 1 {
-			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "NewArena requires 1 argument (capacity in bytes)")
-		} else {
-			a0 := c.x.S.ListPool[n.B]
-			_ = c.checkExpr(a0, types.TYUsize)
-			if b0, ok := c.proveStaticUpperBound(a0); ok {
-				c.x.S.NodeBoundCap[a0] = b0
-			} else {
-				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded NewArena capacity (use a constant or guard with 'if cap <= MaxCap')")
-			}
-		}
-		retTy = types.TYArena
 	} else if bid == types.BFStrView {
 		if n.C != 1 {
 			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "strView requires 1 argument (string)")
@@ -4428,6 +4491,13 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxC
 		retTy = types.TYInvalid
 	} else if bid == types.BFJvp || bid == types.BFGrad {
 		return c.checkAutoDiffCall(en, bid)
+	} else if bid == types.BFStopGrad {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "stop_grad requires 1 argument")
+			retTy = types.TYInvalid
+		} else {
+			retTy = c.checkExpr(c.x.S.ListPool[n.B], 0)
+		}
 	} else if bid == types.BFFormatTo {
 		return c.checkFormatToCall(en)
 	} else if (bid >= types.BFCodeBool && bid <= types.BFCodeUniv) || (bid >= types.BFCodeF32 && bid <= types.BFCodeStructAdd) {
@@ -4692,8 +4762,8 @@ func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth
 		return types.TYInvalid
 	}
 	k := sig.B
-	if k < 1 || k > 8 || sig.D != 1 {
-		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must take 1..8 float parameters (or 1 [N]float array) and return 1 float")
+	if k < 1 || k > 14 || sig.D != 1 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must take 1..8 float parameters (or 1 [N]float array), plus optional passive data args, and return 1 float")
 		return types.TYInvalid
 	}
 	floatTy := c.x.T.Under(c.x.T.TypeList[sig.C])
@@ -4701,10 +4771,10 @@ func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth
 		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must return f32 or f64")
 		return types.TYInvalid
 	}
-	// M1: Vector-array mode (`func(p [N]f64) f64` with `1 <= N <= 16`)!
+	// M1+: Vector-array mode (`func(p [N]f64, extra...) f64` with `1 <= N <= 16`, 0..6 passive data args)!
 	var arrTy u32 = 0
 	var arrLen u32 = 0
-	if k == 1 {
+	if k >= 1 {
 		p0Raw := c.x.T.TypeList[sig.A]
 		p0U := c.x.T.Under(p0Raw)
 		if c.x.T.Types[p0U].Kind == types.TKindArray && c.x.T.Under(c.x.T.Types[p0U].A) == floatTy {
@@ -4718,19 +4788,36 @@ func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth
 		}
 	}
 	if arrTy != 0 {
-		wantArgs := u32(2)
+		nExtra := k - 1
+		if nExtra > 6 {
+			c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "vector jvp/grad supports at most 6 trailing passive data arguments")
+			return types.TYInvalid
+		}
+		wantArgs := u32(2) + nExtra
 		if bid == types.BFJvp {
-			wantArgs = 3
+			wantArgs = u32(3) + nExtra
 		}
 		if n.C != wantArgs {
 			c.x.emitArityMismatch(n.FileID, n.Off, "wrong number of arguments to vector jvp/grad", n.C, wantArgs)
 			return types.TYInvalid
 		}
-		for i := u32(1); i < n.C; i++ {
-			arg := c.x.S.ListPool[n.B+i]
+		activeArgCount := u32(1)
+		if bid == types.BFJvp {
+			activeArgCount = 2
+		}
+		for i := u32(0); i < activeArgCount; i++ {
+			arg := c.x.S.ListPool[n.B+1+i]
 			got := c.checkExpr(arg, arrTy)
 			if !c.checkAssignable(arg, got, arrTy) {
 				c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "vector jvp/grad argument type mismatch", got, arrTy)
+			}
+		}
+		for i := u32(0); i < nExtra; i++ {
+			arg := c.x.S.ListPool[n.B+1+activeArgCount+i]
+			pty := c.x.T.TypeList[sig.A+1+i]
+			got := c.checkExpr(arg, pty)
+			if !c.checkAssignable(arg, got, pty) {
+				c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "jvp/grad passive data argument type mismatch", got, pty)
 			}
 		}
 		c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
@@ -4738,8 +4825,10 @@ func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth
 				BuiltinID: bid,
 				CalleeSym: fnSym,
 				RecvType:  arrTy,
+				SigType:   sigTy,
 				VarType:   floatTy,
 				VarIdx:    arrLen,
+				TargCount: nExtra,
 		})
 		if bid == types.BFJvp {
 			var rt [2]u32
@@ -4749,33 +4838,60 @@ func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth
 		}
 		return arrTy
 	}
+	// Scalar mode: leading 1..8 float parameters are differentiated; trailing non-float
+	// (and any subsequent) parameters are passed through as passive constant data!
+	nActive := u32(0)
 	for i := u32(0); i < k; i++ {
-		if c.x.T.Under(c.x.T.TypeList[sig.A+i]) != floatTy {
-			c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "all parameters of jvp/grad target must match its float return type")
-			return types.TYInvalid
+		if c.x.T.Under(c.x.T.TypeList[sig.A+i]) == floatTy {
+			nActive++
+		} else {
+			break
 		}
 	}
-	wantArgs := u32(1) + k
+	if nActive == 0 || nActive > 8 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must take 1..8 leading float parameters (or [N]float)")
+		return types.TYInvalid
+	}
+	nExtra := k - nActive
+	if nExtra > 6 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad supports at most 6 trailing passive data arguments")
+		return types.TYInvalid
+	}
+	wantArgs := u32(1) + nActive + nExtra
 	if bid == types.BFJvp {
-		wantArgs = u32(1) + 2*k
+		wantArgs = u32(1) + 2*nActive + nExtra
 	}
 	if n.C != wantArgs {
 		c.x.emitArityMismatch(n.FileID, n.Off, "wrong number of arguments to jvp/grad", n.C, wantArgs)
 		return types.TYInvalid
 	}
-	for i := u32(1); i < n.C; i++ {
-		arg := c.x.S.ListPool[n.B+i]
+	activeArgCount := nActive
+	if bid == types.BFJvp {
+		activeArgCount = 2 * nActive
+	}
+	for i := u32(0); i < activeArgCount; i++ {
+		arg := c.x.S.ListPool[n.B+1+i]
 		got := c.checkExpr(arg, floatTy)
 		if !c.checkAssignable(arg, got, floatTy) {
 			c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "jvp/grad argument type mismatch", got, floatTy)
+		}
+	}
+	for i := u32(0); i < nExtra; i++ {
+		arg := c.x.S.ListPool[n.B+1+activeArgCount+i]
+		pty := c.x.T.TypeList[sig.A+nActive+i]
+		got := c.checkExpr(arg, pty)
+		if !c.checkAssignable(arg, got, pty) {
+			c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "jvp/grad passive data argument type mismatch", got, pty)
 		}
 	}
 	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
 			Kind:      types.CKBuiltin,
 			BuiltinID: bid,
 			CalleeSym: fnSym,
+			SigType:   sigTy,
 			VarType:   floatTy,
-			VarIdx:    k,
+			VarIdx:    nActive,
+			TargCount: nExtra,
 	})
 	if bid == types.BFJvp {
 		var rt [2]u32
@@ -4783,14 +4899,14 @@ func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth
 		rt[1] = floatTy
 		return c.x.T.MakeTupleType(rt[:])
 	}
-	if k == 1 {
+	if nActive == 1 {
 		return floatTy
 	}
 	var rt [8]u32
-	for i := u32(0); i < k; i++ {
+	for i := u32(0); i < nActive; i++ {
 		rt[i] = floatTy
 	}
-	return c.x.T.MakeTupleType(rt[:usize(k)])
+	return c.x.T.MakeTupleType(rt[:usize(nActive)])
 }
 
 func (c *Checker) checkFormatToCall(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
@@ -5441,20 +5557,29 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 			}
 		}
 		retTy = types.TYI64
-	} else if bm == types.BMArenaAllocBytes {
+	} else if bm == types.BMMemReserve {
 		if n.C != 1 {
-			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Arena.AllocBytes requires 1 argument")
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Mem.Reserve requires 1 argument (capacity in bytes)")
 		} else {
-			_ = c.checkExpr(c.x.S.ListPool[n.B], types.TYUsize)
+			a0 := c.x.S.ListPool[n.B]
+			_ = c.checkExpr(a0, types.TYUsize)
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				c.x.S.NodeBoundCap[a0] = b0
+			} else {
+				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded Mem.Reserve capacity (use a constant or guard with 'if cap <= MaxCap')")
+			}
 		}
-		var rs [2]u32
-		rs[0] = c.x.T.MakeSliceType(types.TYU8)
-		rs[1] = types.TYError
-		retTy = c.x.T.MakeTupleType(rs[:])
-	} else if bm == types.BMArenaUsed || bm == types.BMArenaCap {
+		retTy = types.TYSlab
+	} else if bm == types.BMSlabBytes {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Slab.Bytes takes no arguments")
+		}
+		retTy = c.x.T.MakeSliceType(types.TYU8)
+	} else if bm == types.BMSlabLen {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Slab.Len takes no arguments")
+		}
 		retTy = types.TYUsize
-	} else if bm == types.BMArenaReset {
-		retTy = types.TYInvalid
 	} else if bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS {
 		if c.inParTask {
 			c.x.P.AddDiagStr(pool.E3012, n.FileID, n.Off, "cannot access raw Atomic inside deterministic ParScope (use std/par reducers/LVars)")
