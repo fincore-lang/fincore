@@ -644,6 +644,12 @@ func (l *Lowerer) dlEmitWeightDefault(weightTy u32, isOne bool) u16 {
 	if wu == types.TYBool {
 		return l.emitConstBool(isOne)
 	}
+	if wu == types.TYI32 || wu == types.TYI64 {
+		if isOne {
+			return l.emitConstInt(weightTy, 1)
+		}
+		return l.emitConstInt(weightTy, 0)
+	}
 	if wu == types.TYF32 || wu == types.TYF64 {
 		if isOne {
 			return l.adConstFloat(weightTy, adFloatOneBits)
@@ -673,7 +679,7 @@ func (l *Lowerer) dlEmitWeightDefault(weightTy u32, isOne bool) u16 {
 
 func (l *Lowerer) dlEmitWeightAdd(weightTy u32, a u16, b u16) u16 {
 	wu := l.ts.Under(weightTy)
-	if wu == types.TYF32 || wu == types.TYF64 {
+	if wu == types.TYI32 || wu == types.TYI64 || wu == types.TYF32 || wu == types.TYF64 {
 		dst := l.allocTemp(weightTy)
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: dst, A: a, B: b, TypeID: weightTy})
 		return dst
@@ -693,7 +699,7 @@ func (l *Lowerer) dlEmitWeightAdd(weightTy u32, a u16, b u16) u16 {
 
 func (l *Lowerer) dlEmitWeightMul(weightTy u32, a u16, b u16) u16 {
 	wu := l.ts.Under(weightTy)
-	if wu == types.TYF32 || wu == types.TYF64 {
+	if wu == types.TYI32 || wu == types.TYI64 || wu == types.TYF32 || wu == types.TYF64 {
 		dst := l.allocTemp(weightTy)
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: dst, A: a, B: b, TypeID: weightTy})
 		return dst
@@ -838,6 +844,15 @@ func (l *Lowerer) dlEmitRuleNested(
 					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: eq, A: rv, B: nArgs[c], TypeID: types.TYBool})
 					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: allEq, A: allEq, B: eq, TypeID: types.TYBool})
 				}
+				wuNeg := l.ts.Under(weightTy)
+				if wuNeg == types.TYI32 || wuNeg == types.TYI64 {
+					// In DBSP Z-Set Datalog (`i32`/`i64`), a tuple with weight 0 was retracted!
+					rw := l.dlEmitLoadW(rel, weightTy, idx)
+					zeroW := l.emitConstInt(weightTy, 0)
+					nz := l.allocTemp(types.TYBool)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: nz, A: rw, B: zeroW, TypeID: types.TYBool})
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: allEq, A: allEq, B: nz, TypeID: types.TYBool})
+				}
 				l.fn.Emit(Inst{Op: Opcode.If, A: allEq})
 				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: hit, A: dc.tBool, TypeID: types.TYBool})
 				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
@@ -928,8 +943,17 @@ func (l *Lowerer) dlEmitRuleNested(
 	}
 
 	nextW := accWeight
-	if l.ts.Under(weightTy) != types.TYBool {
+	wuCur := l.ts.Under(weightTy)
+	if wuCur != types.TYBool {
 		rw := l.dlEmitLoadW(rel, weightTy, idx)
+		if wuCur == types.TYI32 || wuCur == types.TYI64 {
+			// Skip retracted Z-Set tuples (`w == 0`) during joins!
+			zeroW := l.emitConstInt(weightTy, 0)
+			nz := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: nz, A: rw, B: zeroW, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: nz})
+			matchIfs++
+		}
 		if posIdx == 0 {
 			nextW = rw
 		} else {
@@ -1303,6 +1327,58 @@ func (l *Lowerer) lowerDatalog(nid u32, isExpr bool) u16 decreases(MaxLowerDepth
 			stride := types.AlignUp64Safe(esz, eal)
 			elemPtrTy := l.ts.MakePtrType(elemTy)
 
+			wuEmit := l.ts.Under(weightTy)
+			isZSetEmit := wuEmit == types.TYI32 || wuEmit == types.TYI64
+			if isZSetEmit {
+				// DBSP Z-Set emit: skip cancelled zero-weight tuples (`w == 0`) while staying bounds-safe!
+				wIdx := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: wIdx, A: dc.zeroU, TypeID: types.TYUsize})
+				zeroW := l.emitConstInt(weightTy, 0)
+				idx := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: dc.zeroU, TypeID: types.TYUsize})
+				cond := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Loop})
+				l.loopDepth++
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: idx, B: rel.lenLoc, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: cond, A: wIdx, B: outLen, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+				rw := l.dlEmitLoadW(rel, weightTy, idx)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: cond, A: rw, B: zeroW, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: cond})
+				dstAddr := l.allocTemp(elemPtrTy)
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: dstAddr, A: outLoc, B: wIdx, TypeID: elemPtrTy, Imm: stride})
+				if rel.arity == 1 {
+					v := l.dlEmitLoadCol(rel, 0, idx)
+					l.fn.Emit(Inst{Op: Opcode.Store, A: dstAddr, B: v, TypeID: elemTy, Imm: 0})
+				} else {
+					eu := l.ts.Under(elemTy)
+					for ai := u32(0); ai < rel.arity && usize(ai) < MaxMirDLArity; ai++ {
+						v := l.dlEmitLoadCol(rel, ai, idx)
+						foff := l.ts.StructFieldOffset(eu, ai)
+						fty := rel.colTypes[ai]
+						fPtrTy := l.ts.MakePtrType(fty)
+						fAddr := l.allocTemp(fPtrTy)
+						l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: fAddr, A: dstAddr, TypeID: fPtrTy, Imm: foff})
+						l.fn.Emit(Inst{Op: Opcode.Store, A: fAddr, B: v, TypeID: fty, Imm: 0})
+					}
+				}
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: wIdx, A: wIdx, B: dc.oneU, TypeID: types.TYUsize})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+
+				l.fn.Emit(Inst{Op: Opcode.LoopCont})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})
+				l.loopDepth--
+				l.fn.Emit(Inst{Op: Opcode.EndLoop})
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: emitCountLoc, A: emitCountLoc, B: wIdx, TypeID: types.TYUsize})
+				continue
+			}
+
 			limLoc := l.allocTemp(types.TYUsize)
 			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: limLoc, A: rel.lenLoc, TypeID: types.TYUsize})
 			gtCond := l.allocTemp(types.TYBool)
@@ -1374,7 +1450,20 @@ func (l *Lowerer) lowerDatalog(nid u32, isExpr bool) u16 decreases(MaxLowerDepth
 			}
 			l.bindLocal(wsym, wv)
 		}
+		wuBlk := l.ts.Under(weightTy)
+		isZSetBlk := wuBlk == types.TYI32 || wuBlk == types.TYI64
+		var zNonZeroCond u16 = 0
+		if isZSetBlk {
+			rwBlk := l.dlEmitLoadW(rel, weightTy, idx)
+			zeroWBlk := l.emitConstInt(weightTy, 0)
+			zNonZeroCond = l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: zNonZeroCond, A: rwBlk, B: zeroWBlk, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: zNonZeroCond})
+		}
 		l.lowerStmt(cl.D)
+		if isZSetBlk {
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		}
 
 		l.fn.Emit(Inst{Op: Opcode.LoopCont})
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idx, A: idx, B: dc.oneU, TypeID: types.TYUsize})

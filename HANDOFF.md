@@ -398,28 +398,63 @@
 ### L2. Екосистемна миграция (`streams`, `tetris`, `protobuf`)
 - **Статус:** `[x] завършено` (`streams/topology/{fraud,fraud_test}.fc`, `tetris/shaders.fc`, `protobuf/schema.fc`) | **Сложност:** `M`
 - **Реализация:**
-  - **`streams`:** `EvaluateHighValueAlerts` използва първокласния `datalog` блок с реална `pure` FinCore функция `isSuspiciousAccount`, `const HighValueMinAmount`, `!whitelisted(acc)` и zero-GC `emit`; `FraudRiskScore` + `CalibrateFraudWeights` обучават теглата на multi-hop fraud риск модел чрез `grad` през `datalog[f64, 4]` + `ad.NewAdam2` за `189 µs`.
+  - **`streams`:** `EvaluateHighValueAlerts` използва първокласния `datalog[256]` блок с реална `pure` FinCore функция `isSuspiciousAccount`, `const HighValueMinAmount`, `!whitelisted(acc)` и zero-GC `emit alert -> out`; `FraudRiskScore` + `CalibrateFraudWeights` обучават теглата на multi-hop fraud риск модел чрез `grad` през `datalog[f64, 4]` + `ad.NewAdam2`.
   - **`tetris`:** `tetris/shaders.fc` (Mode 1 3D фасетирани плочки) замества ръчното осветление с гладък rounded-box SDF (`tileBevelSDF`) + **точни аналитични GPU повърхностни нормали чрез reverse-mode MIR `grad`** (`tileBevelNormalX`/`tileBevelNormalY`), компилиращ се към WGSL, SPIR-V, Web и Win64 (докато `tetris/game` запазва компактния цикъл заради 28 KiB Flash бюджета на `avr_bot`).
   - **`protobuf`:** `schema.fc` (`Message` и `Extension`) вече извиква `compileError(...)` при липсващо съобщение или extension в `.proto` схемата вместо тихо да връща празна структура.
 
 ---
 
-## Резюме на матрицата (50 предложения)
+## Категория M — Векторен `grad` & Втори производни (`HVP`), DBSP Z-Set / Tropical `datalog`, `std/physics`, `std/dsp`, `finc audit` & D3 Check Cache
+
+### M1. Векторен `grad([N]f64)` / `jvp([N]f64, [N]f64)`, точни 2-ри производни (`jvp(grad(f))` = HVP) и `@compute` GPU AD
+- **Статус:** `[x] завършено` (`compiler/sema/check.fc`, `compiler/mir/{lower,ad}.fc`, `std/ad/ad_test.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - `grad(f, p)` и `jvp(f, p, v)` вече поддържат фиксирани масиви `[N]f64` / `[N]f32` (`1 <= N <= 16`) чрез compile-time скаларизация (`adArrParamSym`/`adTryConstIndex` + `comptime for` индексиране), диференцирайки в един обратен пас и връщайки `[N]f64` (`TestVectorGradAndSecondOrderHVP`: 6D оптимизация с `AdamN[6]` до `< 1e-8` градиентна норма).
+  - Композицията `jvp(grad(f))` изчислява точни **второредови Hessian-Vector продукти (`HVP`)** в чист MIR (`HVP_x = 36`, `HVP_y = 244` с точност `< 1e-10`).
+  - Верифицирано `shader(compute)` с reverse-mode `grad` директно към WGSL и SPIR-V + поправка в `compiler/mir/lower.fc` за пакетно-квалифицирани константи (`SymConst` в `NKSelector`).
+
+### M2. Първокласен DBSP Z-Set (`datalog[i64]`) & Tropical Semiring (`datalog[algebra.MinPlus]`) Datalog
+- **Статус:** `[x] завършено` (`compiler/sema/datalog.fc`, `compiler/mir/datalog.fc`, `std/datalog/compile_test.fc`) | **Сложност:** `M`
+- **Реализация:**
+  - `datalog[i64]` / `datalog[i32]` въвежда нативна **DBSP Z-Set алгебра** (умножаване на кратности при join, `-1` ретракции, автоматично анулиране `+1 + (-1) == 0`, retraction-aware anti-join `!pred(...)` и пропускане на нулевите тегла при `emit`).
+  - `datalog[algebra.MinPlus, 8]` изпълнява най-къси пътища чрез Semiring методи (`Zero`/`One`/`Add`/`Mul`) директно в Единния MIR (`TestFirstClassSemiringMinPlusAndZSetRetractions`).
+
+### M3. `std/physics` (Диференцируема физика, 3-звенна роботика IK, траектории, 3D SDF) & `std/dsp` (Диференцируем IIR/FM аудио синтез)
+- **Статус:** `[x] завършено` (`std/physics/{physics,physics_test}.fc`, `std/dsp/{dsp,dsp_test}.fc`, `Makefile`) | **Сложност:** `M`
+- **Реализация:**
+  - `std/physics` (`package physics pure`, 0 `libm`, 0 GC): диференцируема тригонометрия (`Sin64`/`Cos64`/`SinPoly64`/`CosPoly64`), 3-звенна роботизирана ръка с инверсна кинематика чрез векторен `grad([3]f64)` + `AdamN[3]` (`315 µs`), 2D управление на траектория покрай препятствие с `grad([4]f64)` (`410 µs`), и 3D SDF raymarching с аналитични `grad` нормали + инверсно възстановяване на радиус (`8 µs`).
+  - `std/dsp` (`package dsp pure`, 0 `libm`, 0 GC): диференцируем 1-полюсен IIR филтър (възстановява `alpha = 0.35` за `46 µs`) и FM синтезатор (възстановява едновременно `fc = 1.5` и `modIdx = 0.8` за `326 µs` до `< 1e-6` MSE).
+
+### M4. `finc audit` (Междупроцедурен Security & Capability Taint анализатор) & D3 `finc check --cached`
+- **Статус:** `[x] завършено` (`compiler/cmd/audit/{audit_cmd,audit_test}.fc`, `compiler/cmd/check/check_cmd.fc`, `compiler/main.fc`, `.gitignore`) | **Сложност:** `M`
+- **Реализация:**
+  - `compiler/cmd/audit` е запечатан като `package audit with FS, Env, Stdio` (**0 `Globals`, 0 `Div`, 0 `Exec`** — 23/29 компилаторни пакета без `Globals`, 11-ти компилаторен тестов пакет): открива `HIGH` taint пътища (`Net`/`Env`/`FS` -> `Exec`/`Unsafe`), `MEDIUM` транзитивен `Unsafe` и `INFO` незапечатани `pure` пакети (текст + `--json` + `--strict` за CI).
+  - `finc check --cached [--cache-file=...]`: content-addressed SHA-256 кеширане на проверените изходни файлове + таргет + версия за мигновени повторни проверки.
+
+### M5. Differentiable 3D SDF Studio Showcase (`examples/diff_3d_sdf`)
+- **Статус:** `[x] завършено` (`examples/diff_3d_sdf/{shaders,main}.fc`, `Makefile`, `.github/workflows/ci.yml`) | **Сложност:** `S`
+- **Реализация:**
+  - Самодостатъчен FinCore пример, който компилира и вгражда **48 KiB SPIR-V 1.3** и **31 KiB WebGPU WGSL** 3D metaball raymarching шейдъри с точни аналитични `grad` нормали + пуска на живо 3-звенна роботика IK, инверсен 3D рендеринг и FM аудио фитване в един бинари.
+
+---
+
+## Резюме на матрицата (55 предложения)
 
 | Кат. | Брой | Фокус | Ключови "game changers" |
 | :--- | :---: | :--- | :--- |
 | **A** | 4 | Самодостатъчен `finc` | **A1+A2**: край на `FINCROOT`/`FINCORE_ROOT`, 1 binary навсякъде |
 | **B** | 5 | Диагностики & DX | **B1+B2**: богати грешки с имена/типове + `panic` файл/ред/stacktrace |
 | **C** | 8 | Език & типове | **C1**: C-style `enum u8/u32`, **C3**: `` `raw strings` ``, **C4**: `for range` |
-| **D** | 4 | Модули & екосистема | **D1**: `replace` / `finc.work` за 12-репо разработка |
+| **D** | 4 | Модули & екосистема | **D1**: `finc.local` / `--override`, **D3**: `finc check --cached` |
 | **E** | 4 | Тестване & fuzzing | **E1**: `finc test ./... -run -json`, **E4**: детерминиран `finc fuzz` |
 | **F** | 4 | AI агенти & IDE | **F1**: `finc doc --json`, **F3**: LSP quick-fixes, **F4**: `finc explain` |
 | **G** | 4 | Паралелен компилатор | **G1+G2**: паралелен MIR + премахване на `Globals` в `sema`/`codegen` |
 | **H** | 4 | Единен MIR | **H1+H2**: 100% покритие + copy-prop/inline + bounds-check elision навсякъде |
-| **I** | 4 | Стандартна библиотека | **I1**: 46/46 тестове, **I2**: `RingBuf`/`BitSet`/`StrBuf`, **I3**: `const []byte` одит |
+| **I** | 4 | Стандартна библиотека | **I1**: 48/48 тестове, **I2**: `RingBuf`/`BitSet`/`StrBuf`, **I3**: `const []byte` одит |
 | **J** | 3 | Content-Addressed & Effects | **J1**: MIR SHA-256 + `test --cached`, **J2**: `finc query`/`diff`, **J3**: Zero-Cost MIR Effects навсякъде |
 | **K** | 5 | Algebraic Traits, MIR AD & Comptime Datalog | **K1**: `comptime for`/`compileError`, **K2**: Zero-Cost `trait`, **K3**: MIR `jvp`/`grad` (CPU+Wasm+GPU), **K4**: Comptime & Differentiable Datalog, **K5**: `std/ad` |
-| **L** | 2 | First-Class Unified `datalog` & Ecosystem Migration | **L1**: Първокласен `datalog` блок (`pure` гардове, `<- for`, `!neg`, `emit`, `grad` през `datalog[f64, 4]`, `finc query`), **L2**: Миграция на `streams`, `tetris` (GPU AD нормали), `protobuf` (`compileError`) |
+| **L** | 2 | First-Class Unified `datalog` & Ecosystem Migration | **L1**: Първокласен `datalog[N]` блок (`<- slice`, `emit -> out/EffectOp`, `grad` през `datalog[f64, 4]`, `finc query`), **L2**: Миграция на `streams`, `tetris` (GPU AD нормали), `protobuf` (`compileError`) |
+| **M** | 5 | Vector AD/HVP, Z-Set/Semiring Datalog, Physics/DSP & Security Audit | **M1**: Векторен `grad([N]f64)` + 2-ри производни (`HVP`) + `@compute` AD, **M2**: `datalog[i64]` Z-Set & `datalog[MinPlus]`, **M3**: `std/physics` & `std/dsp`, **M4**: `finc audit` + `check --cached`, **M5**: `examples/diff_3d_sdf` |
 
 ---
 

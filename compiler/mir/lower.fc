@@ -81,11 +81,17 @@ scoped type Lowerer struct {
 	inliningSyms    [8]u32
 	nInline         u32
 
-	// MIR Automatic Differentiation (`jvp` / `grad`) inline multi-return handoff
+	// MIR Automatic Differentiation (`jvp` / `grad`) inline multi-return & vector-array scalarization
 	inADPrimal           bool
 	inlineNoLoop         [8]bool
 	lastInlineMultiLocs  [16]u16
 	lastInlineMultiCount u32
+	adArrParamSym        u32
+	adArrElemLocs        [16]u16
+	adArrLen             u32
+	ctIntSyms            [8]u32
+	ctIntVals            [8]u64
+	nCtInt               u32
 }
 
 func (l *Lowerer) subst(ty u32) u32 {
@@ -1466,7 +1472,21 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 			l.depth--
 			return dst
 		}
-		// Package-qualified var/const
+		// Package-qualified var/const (fold scalar numeric/bool constants; leave string consts to rodata prescan)
+		if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymConst {
+			dn := l.ts.Syms[sym].DeclNode
+			if dn != 0 && l.st.Nodes[dn].Kind == syntax.NKConstDecl && l.st.Nodes[dn].C != 0 {
+				cty := ety
+				if cty == 0 || types.IsUntyped(cty) {
+					cty = l.ts.Syms[sym].TypeID
+				}
+				if l.ts.IsIntType(cty) || l.ts.IsFloatType(cty) || l.ts.IsBoolType(cty) {
+					vloc := l.lowerExprForType(l.st.Nodes[dn].C, cty)
+					l.depth--
+					return vloc
+				}
+			}
+		}
 		if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymVar {
 			ptrTy := types.TYUsize
 			addr := l.allocTemp(ptrTy)
@@ -1507,6 +1527,12 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		return dst
 	}
 	if n.Kind == syntax.NKIndex {
+		if l.inADPrimal && l.adArrParamSym != 0 && l.st.Nodes[n.A].Kind == syntax.NKIdent && l.ts.NodeSym[n.A] == l.adArrParamSym {
+			if idxVal, ok := l.adTryConstIndex(l.st.ListPool[n.B]); ok && idxVal < u64(l.adArrLen) {
+				l.depth--
+				return l.adArrElemLocs[usize(idxVal)]
+			}
+		}
 		addr, _ := l.lowerLValueAddr(en)
 		dst := l.allocTemp(ety)
 		l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: ety, Imm: 0})
@@ -1665,6 +1691,23 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 			k := ci.VarIdx
 			floatTy := ci.VarType
 			isGrad := ci.BuiltinID == types.BFGrad
+			if ci.RecvType != 0 {
+				// M1: Vector-array AD (`grad(f, arr)` / `jvp(f, arr, darr)`)!
+				arrTy := ci.RecvType
+				arrLoc := l.lowerExprForType(l.st.ListPool[n.B+1], arrTy)
+				var darrLoc u16 = 0
+				if !isGrad {
+					darrLoc = l.lowerExprForType(l.st.ListPool[n.B+2], arrTy)
+				}
+				resLoc, adOk := l.lowerAutoDiffArrayInline(ci.CalleeSym, isGrad, arrTy, floatTy, k, arrLoc, darrLoc)
+				if !adOk {
+					l.fail(en)
+					l.depth--
+					return 0
+				}
+				l.depth--
+				return resLoc
+			}
 			var xLocs [8]u16
 			var dxLocs [8]u16
 			for i := u32(0); i < k && i < 8; i++ {
@@ -2259,21 +2302,33 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			for si := u32(0); si < savedSymCnt; si++ {
 				savedSymLocs[si] = l.symLocs[si]
 			}
+			isADArrRange := l.inADPrimal && l.adArrParamSym != 0 && idxKind == IdxArray && l.st.Nodes[s.C].Kind == syntax.NKIdent && l.ts.NodeSym[s.C] == l.adArrParamSym
 			for iter := u64(0); iter < unrollN; iter++ {
 				l.scopeSeq++
 				l.curScope = l.scopeSeq
 				kConst := l.emitConstInt(keyTy, iter)
+				savedCt := l.nCtInt
 				if s.A != 0 && l.ts.NodeSym[s.A] != 0 {
 					l.bindLocal(l.ts.NodeSym[s.A], kConst)
+					if l.nCtInt < 8 {
+						l.ctIntSyms[l.nCtInt] = l.ts.NodeSym[s.A]
+						l.ctIntVals[l.nCtInt] = iter
+						l.nCtInt++
+					}
 				}
 				if s.B != 0 && l.ts.NodeSym[s.B] != 0 && elemTy != 0 {
-					eAddr := l.allocTemp(types.TYUsize)
-					l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: idxKind | IdxFlagBoundsProven, Dst: eAddr, A: basePtrLoc, B: kConst, TypeID: types.TYUsize, Imm: elemStride})
-					vLoc := l.fn.AllocLocal(l.ts, l.ts.NodeSym[s.B], elemTy, l.curScope, 0)
-					l.fn.Emit(Inst{Op: Opcode.Load, Dst: vLoc, A: eAddr, TypeID: elemTy, Imm: 0})
-					l.bindLocal(l.ts.NodeSym[s.B], vLoc)
+					if isADArrRange && iter < u64(l.adArrLen) {
+						l.bindLocal(l.ts.NodeSym[s.B], l.adArrElemLocs[usize(iter)])
+					} else {
+						eAddr := l.allocTemp(types.TYUsize)
+						l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: idxKind | IdxFlagBoundsProven, Dst: eAddr, A: basePtrLoc, B: kConst, TypeID: types.TYUsize, Imm: elemStride})
+						vLoc := l.fn.AllocLocal(l.ts, l.ts.NodeSym[s.B], elemTy, l.curScope, 0)
+						l.fn.Emit(Inst{Op: Opcode.Load, Dst: vLoc, A: eAddr, TypeID: elemTy, Imm: 0})
+						l.bindLocal(l.ts.NodeSym[s.B], vLoc)
+					}
 				}
 				l.lowerStmt(s.D)
+				l.nCtInt = savedCt
 			}
 			l.nSymMap = savedSymCnt
 			for si := u32(0); si < savedSymCnt; si++ {

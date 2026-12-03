@@ -2,6 +2,8 @@ package check with FS, Env, Stdio
 
 import (
 	"std/core"
+	"std/crypto/sha256"
+	"std/encoding/hex"
 	"std/flag"
 	"std/strings"
 	"finc/pool"
@@ -9,6 +11,7 @@ import (
 	"finc/types"
 	"finc/sema"
 	"finc/cli"
+	"finc/version"
 )
 
 // Subcommand: `finc check`
@@ -23,6 +26,8 @@ type CheckCliOpts struct {
 	Overrides    [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
 	Ceilings     bool          `flag:"ceilings" usage:"report package capability ceilings and pure candidates"`
 	Unused       bool          `flag:"unused" usage:"report unused capabilities and pure-candidate packages"`
+	Cached       bool          `flag:"cached" usage:"skip re-checking when content-addressed source hash matches cache"`
+	CacheFile    [256]byte     `flag:"cache-file" usage:"path to persistent check cache (default .finc_check_cache)"`
 }
 
 func pkgHasUsedCap(sCtx *sema.Ctx, pid u32, capName const []byte) bool {
@@ -274,7 +279,70 @@ func CheckTarget(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.St
 	return CheckTargetEx(ps, st, ts, sem, io, env, fs, target, pretty, denyWarnings, jsonMode, fuel, arch, false, false)
 }
 
+func computeCheckCacheHash(ps *pool.State, arch const []byte, denyWarnings bool, fuel u64, outHex []byte) usize {
+	h := sha256.New()
+	h.Write(strBytes("finc-check-v1:"))
+	h.Write(strBytes(version.Current))
+	h.Write(strBytes(":"))
+	h.Write(arch)
+	if denyWarnings {
+		h.Write(strBytes(":DW1:"))
+	} else {
+		h.Write(strBytes(":DW0:"))
+	}
+	var fb [8]byte
+	for i := usize(0); i < 8; i++ {
+		fb[i] = byte((fuel >> (i * 8)) & 0xFF)
+	}
+	h.Write(fb[:])
+	var sep [1]byte
+	for fi := u32(0); fi < ps.FileCount; fi++ {
+		f := ps.Files[fi]
+		h.Write(ps.StrSlice(f.PathID))
+		h.Write(sep[:])
+		h.Write(ps.SrcBuf[f.SrcOff : f.SrcOff+f.SrcLen])
+		h.Write(sep[:])
+	}
+	dig := h.Sum()
+	nHex, _ := hex.Encode(outHex, dig[:])
+	return nHex
+}
+
+func checkCacheContains(fs FS, cachePath []byte, keyHex []byte) bool {
+	var buf [32768]byte
+	n, err := fs.ReadFileInto(bytesToStr(cachePath), buf[:])
+	if err != nil || n == 0 {
+		return false
+	}
+	return pool.BytesContains(buf[:n], keyHex)
+}
+
+func checkCacheRecord(fs FS, cachePath []byte, keyHex []byte) {
+	var buf [32768]byte
+	pos := usize(0)
+	if n, err := fs.ReadFileInto(bytesToStr(cachePath), buf[:len(buf)-80]); err == nil && n > 0 {
+		if pool.BytesContains(buf[:n], keyHex) {
+			return
+		}
+		pos = n
+		if pos > 0 && buf[pos-1] != '\n' {
+			buf[pos] = '\n'
+			pos++
+		}
+	}
+	if pos+len(keyHex)+1 <= len(buf) {
+		pos = pool.BufAppend(buf[:], pos, keyHex)
+		buf[pos] = '\n'
+		pos++
+		_ = fs.WriteFile(bytesToStr(cachePath), buf[:pos])
+	}
+}
+
 func CheckTargetEx(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, io Stdio, env Env, fs FS, target []byte, pretty bool, denyWarnings bool, jsonMode bool, fuel u64, arch const []byte, showCeilings bool, showUnused bool) error {
+	return CheckTargetCached(ps, st, ts, sem, io, env, fs, target, pretty, denyWarnings, jsonMode, fuel, arch, showCeilings, showUnused, false, strBytes(""))
+}
+
+func CheckTargetCached(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, io Stdio, env Env, fs FS, target []byte, pretty bool, denyWarnings bool, jsonMode bool, fuel u64, arch const []byte, showCeilings bool, showUnused bool, useCache bool, cacheFile const []byte) error {
 	ps.PoolInit()
 	st.LexerInit(ps)
 	st.AstInit()
@@ -293,6 +361,37 @@ func CheckTargetEx(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.
 		return ErrIO
 	}
 	sCtx.LoadProgram(fs, target)?
+
+	var cachePathBuf [256]byte
+	var cplen usize = 0
+	var hashHex [64]byte
+	var hlen usize = 0
+	if useCache && !showCeilings && !showUnused && !ps.HasErrors() {
+		if len(cacheFile) > 0 {
+			for k := usize(0); k < len(cacheFile) && k < len(cachePathBuf); k++ {
+				cachePathBuf[k] = cacheFile[k]
+				cplen++
+			}
+		} else {
+			cplen = pool.BufAppendStr(cachePathBuf[:], 0, ".finc_check_cache")
+		}
+		hlen = computeCheckCacheHash(ps, arch, denyWarnings, sem.ComptimeFuelBudget, hashHex[:])
+		if checkCacheContains(fs, cachePathBuf[:cplen], hashHex[:hlen]) {
+			if jsonMode {
+				var w cli.GraphWriter
+				w.PutStr(io, "{\"ok\":true,\"cached\":true,\"hash\":")
+				w.PutJSONStr(io, hashHex[:hlen])
+				w.PutStr(io, ",\"errors\":[],\"warnings\":[]}\n")
+				w.Flush(io)
+			} else {
+				var msg [160]byte
+				mn := formatTo(msg[:], "finc check --cached: HIT (%s)\n", hashHex[:16])
+				_ = io.WriteStdout(msg[:mn])
+			}
+			return nil
+		}
+	}
+
 	if !ps.HasErrors() {
 		sCtx.CheckProgram()
 	}
@@ -312,6 +411,9 @@ func CheckTargetEx(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.
 			_ = cli.PrintDiags(ps, io)
 		}
 		return ErrIO
+	}
+	if useCache && hlen > 0 && ps.DiagCount == 0 {
+		checkCacheRecord(fs, cachePathBuf[:cplen], hashHex[:hlen])
 	}
 	if jsonMode {
 		var w cli.GraphWriter
@@ -386,6 +488,6 @@ func CmdCheck(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State
 		targetBuf[k] = pos0[k]
 		tlen++
 	}
-	return CheckTargetEx(ps, st, ts, sem, io, env, fs, targetBuf[:tlen], opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, core.ByteArrayTrimNul(opts.Target[:]), opts.Ceilings, opts.Unused)
+	return CheckTargetCached(ps, st, ts, sem, io, env, fs, targetBuf[:tlen], opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, core.ByteArrayTrimNul(opts.Target[:]), opts.Ceilings, opts.Unused, opts.Cached, core.ByteArrayTrimNul(opts.CacheFile[:]))
 }
 

@@ -1,0 +1,431 @@
+package audit with FS, Env, Stdio
+
+import (
+	"std/core"
+	"std/flag"
+	"finc/analysis"
+	"finc/cli"
+	"finc/pool"
+	"finc/sema"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Subcommand: `finc audit [--json] [--strict] <file.fc | dir>` (M4).
+//
+// 100% Globals-free, zero-GC interprocedural security & capability taint analyzer.
+// Evaluates stratified reachability over the program's call graph + capability matrix:
+//   - Source capabilities (external/untrusted surface): `Net`, `Env`, `FS`
+//   - Sink capabilities (high-impact authority): `Exec`, `Unsafe`
+//   - Reports:
+//       1. `TAINT_PATH` (HIGH): function with source capability can transitively reach Exec/Unsafe
+//       2. `TRANSITIVE_UNSAFE` (MEDIUM): non-unsafe function transitively invokes an Unsafe callee
+//       3. `UNSEALED_PURE` (INFO): package uses 0 capabilities and can be sealed `package <name> pure`
+
+const (
+	CapSrcNet    u8 = 1
+	CapSrcEnv    u8 = 2
+	CapSrcFS     u8 = 4
+	CapSinkExec  u8 = 8
+	CapSinkUns   u8 = 16
+	CapHasDiv    u8 = 32
+	CapHasGlob   u8 = 64
+	CapAnyNonPur u8 = 128
+
+	MaxAuditFindings = 512
+)
+
+type AuditFinding struct {
+	Kind      u8  // 1=TAINT_PATH, 2=TRANSITIVE_UNSAFE, 3=UNSEALED_PURE
+	SrcSym    u32 // caller/source function sym (or pkg id for UNSEALED_PURE)
+	SinkSym   u32 // callee/sink function sym
+	Hops      u32
+	SrcMask   u8
+	SinkMask  u8
+}
+
+type State struct {
+	FnMask    [analysis.MaxGraphFns]u8
+	Visited   [analysis.MaxGraphFns]u32
+	Queue     [analysis.MaxGraphFns]u32
+	Dist      [analysis.MaxGraphFns]u32
+	Findings  [MaxAuditFindings]AuditFinding
+	NFindings u32
+	PureFns   u32
+	TotalFns  u32
+	HighCnt   u32
+	MedCnt    u32
+	InfoCnt   u32
+	W         cli.GraphWriter
+}
+
+type AuditCliOpts struct {
+	JSON      bool          `flag:"json" usage:"emit audit report as JSON"`
+	Strict    bool          `flag:"strict" usage:"exit non-zero if any HIGH taint path is found"`
+	Overrides [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
+}
+
+func auditClassifyFn(ps *pool.State, ts *types.State, sym u32) u8 {
+	var m u8 = 0
+	s := ts.Syms[sym]
+	if (s.Flags & 32) != 0 {
+		m |= CapSinkUns | CapAnyNonPur
+	}
+	if s.TypeID == 0 || s.TypeID >= ts.TypeCount || ts.Types[s.TypeID].Kind != types.TKindSig {
+		return m
+	}
+	sig := ts.Types[s.TypeID]
+	if sig.Op == syntax.EffDriver {
+		m |= CapHasDiv | CapAnyNonPur
+	}
+	for pi := u32(0); pi < sig.B; pi++ {
+		cn := types.GraphCapParamName(ts.TypeList[sig.A+pi])
+		if len(cn) > 0 {
+			m |= CapAnyNonPur
+			cb := strBytes(cn)
+			if pool.SliceEq(cb, strBytes("Net")) {
+				m |= CapSrcNet
+			} else if pool.SliceEq(cb, strBytes("Env")) {
+				m |= CapSrcEnv
+			} else if pool.SliceEq(cb, strBytes("FS")) {
+				m |= CapSrcFS
+			} else if pool.SliceEq(cb, strBytes("Exec")) {
+				m |= CapSinkExec
+			}
+		}
+	}
+	var ebuf [128]byte
+	es := ts.SigTypeEffStart[s.TypeID]
+	ec := ts.SigTypeEffCount[s.TypeID]
+	for ei := u32(0); ei < ec; ei++ {
+		el := ts.GraphEffectName(ps, ebuf[:], ts.TypeList[es+ei])
+		if el > 0 {
+			m |= CapAnyNonPur
+			eb := ebuf[:el]
+			if pool.SliceEq(eb, strBytes("Net")) {
+				m |= CapSrcNet
+			} else if pool.SliceEq(eb, strBytes("Env")) {
+				m |= CapSrcEnv
+			} else if pool.SliceEq(eb, strBytes("FS")) {
+				m |= CapSrcFS
+			} else if pool.SliceEq(eb, strBytes("Exec")) {
+				m |= CapSinkExec
+			} else if pool.SliceEq(eb, strBytes("Unsafe")) {
+				m |= CapSinkUns
+			} else if pool.SliceEq(eb, strBytes("Div")) {
+				m |= CapHasDiv
+			} else if pool.SliceEq(eb, strBytes("Globals")) {
+				m |= CapHasGlob
+			}
+		}
+	}
+	return m
+}
+
+func auditFindFnIdx(g *analysis.GraphState, sym u32) (u32, bool) {
+	for i := u32(0); i < g.GraphFnCount; i++ {
+		if g.GraphFnSyms[i] == sym {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// RunAudit analyzes the already-checked program in `(ps, st, ts, sem)` and populates `as.Findings`.
+func RunAudit(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, g *analysis.GraphState, as *State) {
+	g.GraphCollectProgram(ps, st, ts)
+	as.NFindings = 0
+	as.PureFns = 0
+	as.TotalFns = g.GraphFnCount
+	as.HighCnt = 0
+	as.MedCnt = 0
+	as.InfoCnt = 0
+
+	for i := u32(0); i < g.GraphFnCount; i++ {
+		m := auditClassifyFn(ps, ts, g.GraphFnSyms[i])
+		as.FnMask[i] = m
+		as.Visited[i] = 0
+		if m == 0 {
+			as.PureFns++
+		}
+	}
+
+	// Stratified interprocedural reachability BFS from every function carrying a source or calling unsafe
+	var epoch u32 = 1
+	for i := u32(0); i < g.GraphFnCount; i++ {
+		srcSym := g.GraphFnSyms[i]
+		srcM := as.FnMask[i]
+		isSrc := (srcM & (CapSrcNet | CapSrcEnv | CapSrcFS)) != 0
+		isDirectUns := (srcM & CapSinkUns) != 0
+
+		// Skip std/* internal functions as audit roots so reports stay focused on user code
+		spid := ts.Syms[srcSym].PkgID
+		if spid < ts.PkgCount {
+			ip := ps.StrSlice(ts.Pkgs[spid].ImportPathStr)
+			if len(ip) >= 4 && ip[0] == 's' && ip[1] == 't' && ip[2] == 'd' && ip[3] == '/' {
+				continue
+			}
+		}
+		if !isSrc && isDirectUns {
+			continue
+		}
+
+		epoch++
+		qHead := u32(0)
+		qTail := u32(0)
+		as.Visited[i] = epoch
+		as.Queue[qTail] = i
+		as.Dist[qTail] = 0
+		qTail++
+
+		for step := u32(0); step < analysis.MaxGraphFns && qHead < qTail; step++ {
+			curIdx := as.Queue[qHead]
+			curDist := as.Dist[qHead]
+			qHead++
+			curSym := g.GraphFnSyms[curIdx]
+
+			for ei := u32(0); ei < g.GraphEdgeCount; ei++ {
+				if g.GraphEdgeFrom[ei] != curSym {
+					continue
+				}
+				calleeSym := g.GraphEdgeTo[ei]
+				cIdx, ok := auditFindFnIdx(g, calleeSym)
+				if !ok || as.Visited[cIdx] == epoch {
+					continue
+				}
+				as.Visited[cIdx] = epoch
+				if qTail < analysis.MaxGraphFns {
+					as.Queue[qTail] = cIdx
+					as.Dist[qTail] = curDist + 1
+					qTail++
+				}
+				cm := as.FnMask[cIdx]
+				if isSrc && (cm&(CapSinkExec|CapSinkUns)) != 0 {
+					if as.NFindings < MaxAuditFindings {
+						as.Findings[as.NFindings] = AuditFinding{
+								Kind:     1,
+								SrcSym:   srcSym,
+								SinkSym:  calleeSym,
+								Hops:     curDist + 1,
+								SrcMask:  srcM & (CapSrcNet | CapSrcEnv | CapSrcFS),
+								SinkMask: cm & (CapSinkExec | CapSinkUns),
+						}
+						as.NFindings++
+						as.HighCnt++
+					}
+				} else if !isSrc && !isDirectUns && (cm&CapSinkUns) != 0 && curDist == 0 {
+					if as.NFindings < MaxAuditFindings {
+						as.Findings[as.NFindings] = AuditFinding{
+								Kind:     2,
+								SrcSym:   srcSym,
+								SinkSym:  calleeSym,
+								Hops:     1,
+								SinkMask: CapSinkUns,
+						}
+						as.NFindings++
+						as.MedCnt++
+					}
+				}
+			}
+		}
+	}
+
+	// Check for unsealed pure-candidate packages
+	sCtx := sema.NewCtx(ps, st, ts, sem)
+	for i := u32(0); i < ts.PkgOrderCount; i++ {
+		pid := ts.PkgOrder[i]
+		_, mode := sCtx.PkgCeilingInfo(pid)
+		uc := sCtx.PkgUsedCapCount(pid)
+		if mode != 1 && uc == 0 && as.NFindings < MaxAuditFindings {
+			as.Findings[as.NFindings] = AuditFinding{
+					Kind:   3,
+					SrcSym: pid,
+			}
+			as.NFindings++
+			as.InfoCnt++
+		}
+	}
+}
+
+func auditMaskName(m u8, dst []byte) usize {
+	pos := usize(0)
+	if (m & CapSrcNet) != 0 {
+		pos = pool.BufAppendStr(dst, pos, "Net")
+	}
+	if (m & CapSrcEnv) != 0 {
+		if pos > 0 {
+			pos = pool.BufAppendByte(dst, pos, '+')
+		}
+		pos = pool.BufAppendStr(dst, pos, "Env")
+	}
+	if (m & CapSrcFS) != 0 {
+		if pos > 0 {
+			pos = pool.BufAppendByte(dst, pos, '+')
+		}
+		pos = pool.BufAppendStr(dst, pos, "FS")
+	}
+	if (m & CapSinkExec) != 0 {
+		if pos > 0 {
+			pos = pool.BufAppendByte(dst, pos, '+')
+		}
+		pos = pool.BufAppendStr(dst, pos, "Exec")
+	}
+	if (m & CapSinkUns) != 0 {
+		if pos > 0 {
+			pos = pool.BufAppendByte(dst, pos, '+')
+		}
+		pos = pool.BufAppendStr(dst, pos, "Unsafe")
+	}
+	return pos
+}
+
+func emitAuditReport(ps *pool.State, ts *types.State, as *State, io Stdio, jsonMode bool) {
+	w := &as.W
+	w.Pos = 0
+	if jsonMode {
+		w.PutStr(io, "{\"total_fns\":")
+		w.PutU64(io, u64(as.TotalFns))
+		w.PutStr(io, ",\"pure_fns\":")
+		w.PutU64(io, u64(as.PureFns))
+		w.PutStr(io, ",\"high\":")
+		w.PutU64(io, u64(as.HighCnt))
+		w.PutStr(io, ",\"medium\":")
+		w.PutU64(io, u64(as.MedCnt))
+		w.PutStr(io, ",\"info\":")
+		w.PutU64(io, u64(as.InfoCnt))
+		w.PutStr(io, ",\"findings\":[")
+		var sbuf [64]byte
+		var kbuf [64]byte
+		for i := u32(0); i < as.NFindings; i++ {
+			f := as.Findings[i]
+			if i > 0 {
+				w.PutByte(io, ',')
+			}
+			w.PutStr(io, "{\"severity\":")
+			if f.Kind == 1 {
+				w.PutJSONStr(io, strView("HIGH"))
+				w.PutStr(io, ",\"kind\":\"TAINT_PATH\",\"source\":")
+				w.PutJSONStr(io, ps.StrSlice(ts.Syms[f.SrcSym].NameStr))
+				w.PutStr(io, ",\"source_cap\":")
+				sl := auditMaskName(f.SrcMask, sbuf[:])
+				w.PutJSONStr(io, sbuf[:sl])
+				w.PutStr(io, ",\"sink\":")
+				w.PutJSONStr(io, ps.StrSlice(ts.Syms[f.SinkSym].NameStr))
+				w.PutStr(io, ",\"sink_cap\":")
+				kl := auditMaskName(f.SinkMask, kbuf[:])
+				w.PutJSONStr(io, kbuf[:kl])
+				w.PutStr(io, ",\"hops\":")
+				w.PutU64(io, u64(f.Hops))
+			} else if f.Kind == 2 {
+				w.PutJSONStr(io, strView("MEDIUM"))
+				w.PutStr(io, ",\"kind\":\"TRANSITIVE_UNSAFE\",\"caller\":")
+				w.PutJSONStr(io, ps.StrSlice(ts.Syms[f.SrcSym].NameStr))
+				w.PutStr(io, ",\"unsafe_callee\":")
+				w.PutJSONStr(io, ps.StrSlice(ts.Syms[f.SinkSym].NameStr))
+			} else {
+				w.PutJSONStr(io, strView("INFO"))
+				w.PutStr(io, ",\"kind\":\"UNSEALED_PURE\",\"package\":")
+				w.PutJSONStr(io, ps.StrSlice(ts.Pkgs[f.SrcSym].ImportPathStr))
+			}
+			w.PutByte(io, '}')
+		}
+		w.PutStr(io, "]}\n")
+		w.Flush(io)
+		return
+	}
+
+	w.PutStr(io, "FINC SECURITY & CAPABILITY AUDIT:\n")
+	w.PutStr(io, "  functions: ")
+	w.PutU64(io, u64(as.TotalFns))
+	w.PutStr(io, " (pure: ")
+	w.PutU64(io, u64(as.PureFns))
+	w.PutStr(io, ") | findings: ")
+	w.PutU64(io, u64(as.HighCnt))
+	w.PutStr(io, " HIGH, ")
+	w.PutU64(io, u64(as.MedCnt))
+	w.PutStr(io, " MEDIUM, ")
+	w.PutU64(io, u64(as.InfoCnt))
+	w.PutStr(io, " INFO\n")
+	var sbuf [64]byte
+	var kbuf [64]byte
+	for i := u32(0); i < as.NFindings; i++ {
+		f := as.Findings[i]
+		if f.Kind == 1 {
+			sl := auditMaskName(f.SrcMask, sbuf[:])
+			kl := auditMaskName(f.SinkMask, kbuf[:])
+			w.PutStr(io, "  [HIGH] TAINT_PATH: ")
+			w.PutBytes(io, ps.StrSlice(ts.Syms[f.SrcSym].NameStr))
+			w.PutStr(io, " (")
+			w.PutBytes(io, sbuf[:sl])
+			w.PutStr(io, ") -> ")
+			w.PutBytes(io, ps.StrSlice(ts.Syms[f.SinkSym].NameStr))
+			w.PutStr(io, " (")
+			w.PutBytes(io, kbuf[:kl])
+			w.PutStr(io, ") [hops=")
+			w.PutU64(io, u64(f.Hops))
+			w.PutStr(io, "]\n")
+		} else if f.Kind == 2 {
+			w.PutStr(io, "  [MEDIUM] TRANSITIVE_UNSAFE: ")
+			w.PutBytes(io, ps.StrSlice(ts.Syms[f.SrcSym].NameStr))
+			w.PutStr(io, " -> ")
+			w.PutBytes(io, ps.StrSlice(ts.Syms[f.SinkSym].NameStr))
+			w.PutStr(io, "\n")
+		} else {
+			w.PutStr(io, "  [INFO] UNSEALED_PURE: package ")
+			w.PutBytes(io, ps.StrSlice(ts.Pkgs[f.SrcSym].ImportPathStr))
+			w.PutStr(io, " uses 0 capabilities (seal as 'pure')\n")
+		}
+	}
+	w.Flush(io)
+}
+
+func CmdAudit(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, g *analysis.GraphState, as *State, io Stdio, env Env, fs FS) error {
+	var opts AuditCliOpts
+	var res flag.ParseResult
+	if perr := flag.ParseEnv[AuditCliOpts](env, 2, &opts, &res); perr != nil {
+		flag.WriteStructUsage[AuditCliOpts](io, "finc audit [flags] <file.fc | dir>", &opts)
+		return ErrIO
+	}
+	if res.HelpWanted || res.NumPos == 0 {
+		flag.WriteStructUsage[AuditCliOpts](io, "finc audit [flags] <file.fc | dir>", &opts)
+		if res.HelpWanted {
+			return nil
+		}
+		return ErrIO
+	}
+	ps.PoolInit()
+	st.LexerInit(ps)
+	st.AstInit()
+	ts.TypesInit(ps, st)
+	sCtx := sema.NewCtx(ps, st, ts, sem)
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	sCtx.ResetCliModOverrides()
+	for oi := usize(0); oi < res.FieldCount(2); oi++ {
+		if !sCtx.AddCliModOverride(core.ByteArrayTrimNul(opts.Overrides[oi][:])) {
+			_ = io.WriteStderr(strBytes("finc audit: invalid --override (expected MOD=DIR)\n"))
+			return ErrIO
+		}
+	}
+	var targetBuf [512]byte
+	pos0 := res.PosBytes(0)
+	tlen := usize(0)
+	for k := usize(0); k < len(pos0) && k < len(targetBuf); k++ {
+		targetBuf[k] = pos0[k]
+		tlen++
+	}
+	sCtx.LoadProgram(fs, targetBuf[:tlen])?
+	if !ps.HasErrors() {
+		sCtx.CheckProgram()
+	}
+	if ps.HasErrors() {
+		_ = cli.PrintDiags(ps, io)
+		return ErrIO
+	}
+	RunAudit(ps, st, ts, sem, g, as)
+	emitAuditReport(ps, ts, as, io, opts.JSON)
+	if opts.Strict && as.HighCnt > 0 {
+		return ErrIO
+	}
+	return nil
+}

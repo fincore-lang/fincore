@@ -1,0 +1,91 @@
+package audit
+
+import (
+	"std/testing"
+	"finc/analysis"
+	"finc/pool"
+	"finc/sema"
+	"finc/syntax"
+	"finc/types"
+)
+
+var audTestP pool.State
+var audTestS syntax.State
+var audTestT types.State
+var audTestSem sema.State
+var audTestG analysis.GraphState
+var audTestA State
+
+func auditRunSrc(env Env, src string) bool {
+	audTestP.PoolInit()
+	audTestS.LexerInit(&audTestP)
+	audTestS.AstInit()
+	audTestT.TypesInit(&audTestP, &audTestS)
+	sCtx := sema.NewCtx(&audTestP, &audTestS, &audTestT, &audTestSem)
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+
+	sb := strBytes(src)
+	copy(audTestP.SrcBuf[:len(sb)], sb)
+	audTestP.SrcUsed = u32(len(sb))
+	fid := audTestP.AddSourceFile(strBytes("audit_sample.fc"), 0, u32(len(sb)))
+	audTestS.LexFile(&audTestP, fid)
+	_ = audTestS.ParseFile(&audTestP, fid)
+
+	audTestT.PkgCount = 0
+	audTestT.PkgFileCount = 0
+	audTestT.PkgOrderCount = 0
+	audTestT.MainFuncSym = 0
+	audTestSem.UniSymCount = 0
+	audTestSem.FileImportCount = 0
+	audTestSem.TestMode = false
+	sCtx.InitUniverse()
+
+	pid := audTestT.PkgCount
+	audTestT.PkgCount++
+	audTestT.Pkgs[pid] = types.Pkg{
+			ImportPathStr: audTestP.InternStr("main"),
+			NameStr:       audTestP.InternStr("main"),
+			FileStart:     audTestT.PkgFileCount,
+			FileCount:     1,
+	}
+	audTestT.PkgFiles[audTestT.PkgFileCount] = fid
+	audTestT.PkgFileCount++
+	audTestT.PkgOrder[0] = pid
+	audTestT.PkgOrderCount = 1
+	audTestT.RootPkgID = pid
+
+	if audTestP.DiagCount != 0 {
+		return false
+	}
+	sCtx.RegisterPkgDecls(pid)
+	sCtx.ResolvePkgSignatures(pid)
+	sCtx.CheckProgram()
+	if audTestP.HasErrors() {
+		return false
+	}
+	RunAudit(&audTestP, &audTestS, &audTestT, &audTestSem, &audTestG, &audTestA)
+	return true
+}
+
+func TestAuditDetectsNetToExecTaintPathAndPureSeal(t *testing.T, env Env) {
+	// 1. Multi-hop taint path: handleRequest(Net) -> dispatch(Exec) -> runShell(Exec)
+	taintSrc := "package main\n" +
+		"func pureHelper(x i64) i64 { return x * 2 + 1 }\n" +
+		"func runShell(ex Exec) { _ = ex }\n" +
+		"func dispatch(ex Exec) { runShell(ex) }\n" +
+		"func handleRequest(net Net, ex Exec) { _ = net; _ = pureHelper(5); dispatch(ex) }\n" +
+		"func main(net Net, ex Exec) { handleRequest(net, ex) }\n"
+	t.Assert(auditRunSrc(env, taintSrc), "taint sample parses and audits cleanly")
+	t.Assert(audTestA.HighCnt >= 2, "audit detects HIGH Net -> Exec multi-hop taint paths")
+	t.Assert(audTestA.PureFns >= 1, "audit recognizes pureHelper as pure")
+
+	// 2. Pure sealed package -> 0 HIGH, 0 MEDIUM, 0 INFO!
+	cleanSrc := "package main pure\n" +
+		"func add(a i64, b i64) i64 { return a + b }\n" +
+		"func main() { _ = add(2, 3) }\n"
+	t.Assert(auditRunSrc(env, cleanSrc), "pure sealed sample audits cleanly")
+	t.AssertEqUint(u64(audTestA.HighCnt), 0, "pure package has 0 HIGH findings")
+	t.AssertEqUint(u64(audTestA.MedCnt), 0, "pure package has 0 MEDIUM findings")
+	t.AssertEqUint(u64(audTestA.InfoCnt), 0, "sealed pure package has 0 UNSEALED_PURE info findings")
+}

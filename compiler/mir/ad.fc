@@ -27,7 +27,7 @@ import (
 const (
 	MaxADInsts = 1024
 	MaxADTape  = 1024
-	MaxADIfs   = 32
+	MaxADIfs   = 64
 
 	adFloatZeroBits u64 = 0x0000000000000000 // IEEE-754 f64 0.0
 	adFloatOneBits  u64 = 0x3FF0000000000000 // IEEE-754 f64 1.0
@@ -1140,6 +1140,184 @@ func (l *Lowerer) emitGradReverseRange(seg []ADTapeStep, adjOf []u16, floatTy u3
 // ---------------------------------------------------------------------------
 // 3. Unified Entry Points (used by `mir/lower.fc` AND standalone builders!)
 
+// adTryConstIndex evaluates a constant array index expression inside a vector-AD
+// primal body (supporting integer literals, `comptime for` loop variables, `SymConst`,
+// and simple `+`, `-`, `*` combinations like `2*i + 1`).
+func (l *Lowerer) adTryConstIndex(en u32) (u64, bool) decreases(MaxLowerDepth - l.depth) {
+	if en == 0 || l.depth >= MaxLowerDepth {
+		return 0, false
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return l.st.U64Pool[n.B], true
+	}
+	if n.Kind == syntax.NKIdent {
+		sym := l.ts.NodeSym[en]
+		if sym != 0 {
+			for i := l.nCtInt; i > 0; i-- {
+				if l.ctIntSyms[i-1] == sym {
+					return l.ctIntVals[i-1], true
+				}
+			}
+			s := l.ts.Syms[sym]
+			if s.Kind == types.SymConst && s.DeclNode != 0 && l.st.Nodes[s.DeclNode].Kind == syntax.NKConstDecl {
+				l.depth++
+				v, ok := l.adTryConstIndex(l.st.Nodes[s.DeclNode].C)
+				l.depth--
+				return v, ok
+			}
+		}
+		return 0, false
+	}
+	if n.Kind == syntax.NKBinary {
+		l.depth++
+		a, oka := l.adTryConstIndex(n.A)
+		b, okb := l.adTryConstIndex(n.B)
+		l.depth--
+		if !oka || !okb {
+			return 0, false
+		}
+		if n.Op == syntax.TKAdd {
+			return a + b, true
+		}
+		if n.Op == syntax.TKSub {
+			return a - b, true
+		}
+		if n.Op == syntax.TKMul {
+			return a * b, true
+		}
+	}
+	return 0, false
+}
+
+// lowerAutoDiffArrayInline differentiates `func(p [N]floatTy) floatTy` (`1 <= N <= 16`)
+// by scalar-replacing `p[0..N-1]` with `N` float locals, lowering to flat scalar MIR,
+// running JVP or reverse-mode Grad in a single pass, and packing `[N]floatTy` for `grad`.
+func (l *Lowerer) lowerAutoDiffArrayInline(
+	calleeSym u32,
+	isGrad bool,
+	arrTy u32,
+	floatTy u32,
+	arrLen u32,
+	arrLoc u16,
+	darrLoc u16,
+) (u16, bool) decreases(MaxLowerDepth - l.depth) {
+	if arrLen < 1 || arrLen > 16 || calleeSym == 0 || calleeSym >= l.ts.SymCount {
+		return 0, false
+	}
+	dn := l.ts.Syms[calleeSym].DeclNode
+	if dn == 0 || l.st.Nodes[dn].Kind != syntax.NKFuncDecl || l.st.Nodes[dn].D == 0 {
+		return 0, false
+	}
+	sigNode := l.st.Nodes[l.st.Nodes[dn].C]
+	if sigNode.D != 1 {
+		return 0, false
+	}
+	psym := l.ts.NodeSym[l.st.ListPool[sigNode.C]]
+	elemSz, _ := l.ts.LayoutOf(floatTy)
+	ptrTy := l.ts.MakePtrType(floatTy)
+
+	// Unpack input `[N]floatTy` array into `N` scalar locals `xLocs[0..N-1]`
+	var xLocs [16]u16
+	var dxLocs [16]u16
+	for i := u32(0); i < arrLen; i++ {
+		pAddr := l.allocTemp(ptrTy)
+		l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: pAddr, A: arrLoc, TypeID: ptrTy, Imm: u64(i) * elemSz})
+		xv := l.allocTemp(floatTy)
+		l.fn.Emit(Inst{Op: Opcode.Load, Dst: xv, A: pAddr, TypeID: floatTy, Imm: 0})
+		xLocs[i] = xv
+		if !isGrad {
+			dpAddr := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: dpAddr, A: darrLoc, TypeID: ptrTy, Imm: u64(i) * elemSz})
+			dxv := l.allocTemp(floatTy)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: dxv, A: dpAddr, TypeID: floatTy, Imm: 0})
+			dxLocs[i] = dxv
+		}
+	}
+
+	// Snapshot scalarization state so nested AD calls never interfere
+	savedSym := l.adArrParamSym
+	savedLen := l.adArrLen
+	var savedElems [16]u16
+	for i := u32(0); i < 16; i++ {
+		savedElems[i] = l.adArrElemLocs[i]
+		l.adArrElemLocs[i] = xLocs[i]
+	}
+	l.adArrParamSym = psym
+	l.adArrLen = arrLen
+
+	startInst := l.fn.NumInsts
+	startArgs := l.fn.NumArgs
+	startLocals := l.fn.NumLocals
+	var dummyArg [1]u16
+	dummyArg[0] = arrLoc
+	retLoc, ok := l.lowerPureBodyForAD(calleeSym, dummyArg[:], floatTy)
+
+	// Restore scalarization state immediately after primal lowering
+	l.adArrParamSym = savedSym
+	l.adArrLen = savedLen
+	for i := u32(0); i < 16; i++ {
+		l.adArrElemLocs[i] = savedElems[i]
+	}
+
+	if !ok {
+		return 0, false
+	}
+	endInst := l.fn.NumInsts
+	nInst := endInst - startInst
+	if nInst == 0 || usize(nInst) > MaxADInsts {
+		return 0, false
+	}
+	nArg := l.fn.NumArgs - startArgs
+	if usize(nArg) > 256 {
+		return 0, false
+	}
+	origNumLocals := l.fn.NumLocals
+	var origTypes [MaxLocals]u32
+	for li := u16(1); li < origNumLocals && li < MaxLocals; li++ {
+		origTypes[li] = l.fn.Locals[li].TypeID
+	}
+	var srcInsts [MaxADInsts]Inst
+	for i := u32(0); i < nInst; i++ {
+		ins := l.fn.Insts[startInst+i]
+		if ins.Op == Opcode.Call {
+			ins.A = u16(u32(ins.A) - startArgs)
+		}
+		srcInsts[i] = ins
+	}
+	var srcArgs [256]u16
+	for i := u32(0); i < nArg; i++ {
+		srcArgs[i] = l.fn.Args[startArgs+i]
+	}
+	l.fn.NumInsts = startInst
+	l.fn.NumArgs = startArgs
+
+	if !isGrad {
+		vLoc, dLoc, jok := l.emitJVPFromInsts(srcInsts[:usize(nInst)], srcArgs[:usize(nArg)], floatTy, xLocs[:usize(arrLen)], dxLocs[:usize(arrLen)], retLoc)
+		if !jok {
+			return 0, false
+		}
+		l.lastInlineMultiLocs[0] = vLoc
+		l.lastInlineMultiLocs[1] = dLoc
+		l.lastInlineMultiCount = 2
+		return vLoc, true
+	}
+
+	l.fn.NumLocals = startLocals
+	var gLocs [16]u16
+	if !l.emitGradFromInsts(srcInsts[:usize(nInst)], srcArgs[:usize(nArg)], origTypes[:usize(origNumLocals)], floatTy, xLocs[:usize(arrLen)], retLoc, gLocs[:usize(arrLen)]) {
+		return 0, false
+	}
+	resArr := l.allocTemp(arrTy)
+	for i := u32(0); i < arrLen; i++ {
+		pAddr := l.allocTemp(ptrTy)
+		l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: pAddr, A: resArr, TypeID: ptrTy, Imm: u64(i) * elemSz})
+		l.fn.Emit(Inst{Op: Opcode.Store, A: pAddr, B: gLocs[i], TypeID: floatTy, Imm: 0})
+	}
+	l.lastInlineMultiCount = 0
+	return resArr, true
+}
+
 // lowerAutoDiffInline lowers `jvp(...)` or `grad(...)` inline into `l.fn`.
 // Returns the first result local ID and populates `l.lastInlineMultiLocs[0..cnt-1]`
 // when the call returns multiple values.
@@ -1201,7 +1379,7 @@ func (l *Lowerer) lowerAutoDiffInline(
 	// Reclaim all dead primal temp locals before reverse-mode SSA emission!
 	l.fn.NumLocals = startLocals
 	k := len(xLocs)
-	var gLocs [8]u16
+	var gLocs [16]u16
 	if !l.emitGradFromInsts(srcInsts[:usize(nInst)], srcArgs[:usize(nArg)], origTypes[:usize(origNumLocals)], floatTy, xLocs, retLoc, gLocs[:k]) {
 		return 0, false
 	}
@@ -1209,7 +1387,7 @@ func (l *Lowerer) lowerAutoDiffInline(
 		l.lastInlineMultiCount = 0
 		return gLocs[0], true
 	}
-	for i := usize(0); i < k && i < 8; i++ {
+	for i := usize(0); i < k && i < 16; i++ {
 		l.lastInlineMultiLocs[i] = gLocs[i]
 	}
 	l.lastInlineMultiCount = u32(k)
