@@ -73,7 +73,8 @@ const (
 	TYEffPure      u32 = 42
 	TYSyscall      u32 = 43
 	TYMem          u32 = 44
-	TYFirstDyn     u32 = 45
+	TYSignalOrigin u32 = 45
+	TYFirstDyn     u32 = 46
 )
 
 // Type kinds.
@@ -95,6 +96,7 @@ const (
 	TKindEffect    u8 = 14 // a=effSym, c=targStart, d=targCount, origin=originEffType
 	TKindResume    u8 = 15 // a=opRetType(0=void), b=handleResType(0=void)
 	TKindTrait     u8 = 16 // a=fieldStart, b=fieldCount (each Field: NameStr=methName, TypeID=TKindSig using SelfSymID)
+	TKindDim       u8 = 17 // a=baseFloatType(TYF64/TYF32), lenVal=packedDimExp (8 x i8 exponents)
 )
 
 const SelfSymID u32 = 0xFFFFFFFE
@@ -306,6 +308,8 @@ type State struct {
 	typeDirtyCount u32
 	callDirtyCount u32
 	strDrop        u32
+	BaseDimNames   [8]u32
+	BaseDimCount   u32
 }
 
 func (tState *State) SetTargetArch(arch u8) {
@@ -702,6 +706,11 @@ func (tState *State) TypesInit(ps *pool.State, st *syntax.State) {
 	tState.Types[TYEffPure] = Type{Kind: TKindEffect, A: 0}
 	tState.Types[TYSyscall] = Type{Kind: TKindBuiltin, A: TYSyscall}
 	tState.Types[TYMem] = Type{Kind: TKindBuiltin, A: TYMem}
+	tState.Types[TYSignalOrigin] = Type{Kind: TKindBuiltin, A: TYSignalOrigin}
+	tState.BaseDimCount = 0
+	for i := usize(0); i < 8; i++ {
+		tState.BaseDimNames[i] = 0
+	}
 	// CancelFunc is a linear func()
 	tState.Types[TYCancelFunc] = Type{Kind: TKindBuiltin, A: TYCancelFunc}
 	// ExitStatus is struct { Code int }
@@ -1051,6 +1060,128 @@ func (tState *State) IsAtomicSupportedElem(ty u32) bool {
 	return u == TYU32 || u == TYU64 || u == TYI32 || u == TYI64 || u == TYUsize || u == TYInt || u == TYBool
 }
 
+func (tState *State) MakeSignalType(elem u32) u32 {
+	var a [1]u32
+	a[0] = elem
+	ts, tc := tState.PushTypeList(a[:])
+	return tState.NewType(Type{Kind: TKindNamed, Flags: 3, A: 0, B: TYSignalOrigin, C: ts, D: tc, Origin: TYSignalOrigin})
+}
+
+func (tState const *State) IsSignalType(ty u32) bool {
+	return ty != 0 && ty < tState.TypeCount && tState.Types[ty].Kind == TKindNamed && tState.Types[ty].Flags == 3
+}
+
+func (tState const *State) SignalElemType(ty u32) u32 {
+	if tState.IsSignalType(ty) && tState.Types[ty].D == 1 {
+		return tState.TypeList[tState.Types[ty].C]
+	}
+	return TYInvalid
+}
+
+func (tState const *State) IsSignalFuncSig(sigTy u32) bool {
+	if sigTy == 0 || sigTy >= tState.TypeCount {
+		return false
+	}
+	t := tState.Types[sigTy]
+	if t.Kind != TKindSig {
+		return false
+	}
+	for i := u32(0); i < t.B; i++ {
+		if tState.IsSignalType(tState.TypeList[t.A+i]) {
+			return true
+		}
+	}
+	for i := u32(0); i < t.D; i++ {
+		if tState.IsSignalType(tState.TypeList[t.C+i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Zero-cost dimensional units (8 x i8 exponents packed into u64).
+func (tState *State) AllocBaseDim(nameStr u32) u64 {
+	for i := u32(0); i < tState.BaseDimCount; i++ {
+		if tState.BaseDimNames[i] == nameStr {
+			return u64(1) << (u64(i) * 8)
+		}
+	}
+	if tState.BaseDimCount >= 8 {
+		return 0
+	}
+	slot := tState.BaseDimCount
+	tState.BaseDimNames[slot] = nameStr
+	tState.BaseDimCount++
+	return u64(1) << (u64(slot) * 8)
+}
+
+func UnitDimMul(a u64, b u64) u64 {
+	var res u64 = 0
+	for i := u64(0); i < 8; i++ {
+		sh := i * 8
+		ea := i8(u8((a >> sh) & 0xFF))
+		eb := i8(u8((b >> sh) & 0xFF))
+		ec := ea + eb
+		res |= u64(u8(ec)) << sh
+	}
+	return res
+}
+
+func UnitDimDiv(a u64, b u64) u64 {
+	var res u64 = 0
+	for i := u64(0); i < 8; i++ {
+		sh := i * 8
+		ea := i8(u8((a >> sh) & 0xFF))
+		eb := i8(u8((b >> sh) & 0xFF))
+		ec := ea - eb
+		res |= u64(u8(ec)) << sh
+	}
+	return res
+}
+
+func (tState *State) MakeDimType(baseTy u32, packed u64) u32 {
+	bu := tState.DimBase(baseTy)
+	if bu != TYF32 && bu != TYF64 {
+		bu = TYF64
+	}
+	if packed == 0 {
+		return bu
+	}
+	for i := TYFirstDyn; i < tState.TypeCount; i++ {
+		t := tState.Types[i]
+		if t.Kind == TKindDim && t.A == bu && t.LenVal == packed {
+			return i
+		}
+	}
+	return tState.NewType(Type{Kind: TKindDim, A: bu, LenVal: packed})
+}
+
+func (tState const *State) IsDimType(ty u32) bool {
+	u := tState.Under(ty)
+	return u != 0 && u < tState.TypeCount && tState.Types[u].Kind == TKindDim
+}
+
+func (tState const *State) DimBase(ty u32) u32 {
+	u := tState.Under(ty)
+	if u != 0 && u < tState.TypeCount && tState.Types[u].Kind == TKindDim {
+		return tState.Types[u].A
+	}
+	return u
+}
+
+func (tState const *State) DimExps(ty u32) u64 {
+	u := tState.Under(ty)
+	if u != 0 && u < tState.TypeCount && tState.Types[u].Kind == TKindDim {
+		return tState.Types[u].LenVal
+	}
+	return 0
+}
+
+func (tState const *State) IsFloatOrDimType(ty u32) bool {
+	u := tState.Under(ty)
+	return u == TYF32 || u == TYF64 || (u != 0 && u < tState.TypeCount && tState.Types[u].Kind == TKindDim)
+}
+
 func (tState *State) MakeTupleType(items []u32) u32 {
 	ts, tc := tState.PushTypeList(items)
 	return tState.NewType(Type{Kind: TKindTuple, A: ts, B: tc})
@@ -1126,7 +1257,7 @@ func (tState *State) FindEnumVariantByTag(enumTy u32, tagVal u64) (u32, bool) {
 
 func (tState *State) IsFloatType(ty u32) bool {
 	u := tState.Under(ty)
-	return u == TYF32 || u == TYF64
+	return u == TYF32 || u == TYF64 || (u != 0 && u < tState.TypeCount && tState.Types[u].Kind == TKindDim)
 }
 
 // FloatVecInfo returns (elemFloatTy, length, true) when ty is a fixed float array
@@ -1173,7 +1304,7 @@ func (tState *State) isEqualType(ty u32) bool decreases(MaxTypeRecDepth - tState
 	}
 	u := tState.Under(ty)
 	t := tState.Types[u]
-	if t.Kind == TKindBasic {
+	if t.Kind == TKindBasic || t.Kind == TKindDim {
 		return true
 	}
 	if t.Kind == TKindPtr {
@@ -1214,7 +1345,7 @@ func (tState *State) isOrderedType(ty u32) bool {
 		}
 		return tState.TpConstraint(ty) >= syntax.ConstrOrdered
 	}
-	return tState.IsIntType(ty) || tState.IsFloatType(ty) || tState.IsStringType(ty)
+	return tState.IsIntType(ty) || tState.IsFloatOrDimType(ty) || tState.IsStringType(ty)
 }
 
 func (tState *State) isNumericConstraintType(ty u32) bool {
@@ -1227,7 +1358,7 @@ func (tState *State) isNumericConstraintType(ty u32) bool {
 		}
 		return tState.TpConstraint(ty) >= syntax.ConstrNumeric
 	}
-	return tState.IsIntType(ty) || tState.IsFloatType(ty)
+	return tState.IsIntType(ty) || tState.IsFloatOrDimType(ty)
 }
 
 func (tState *State) SatisfiesConstraint(ty u32, constr u16) bool decreases(MaxTypeRecDepth - tState.typeRecDepth) {
@@ -1454,6 +1585,9 @@ func (tState *State) TypeEqual(a u32, b u32) bool decreases(MaxTypeRecDepth - tS
 	if ta.Kind == TKindCode {
 		return ta.A == tb.A
 	}
+	if ta.Kind == TKindDim {
+		return ta.A == tb.A && ta.LenVal == tb.LenVal
+	}
 	if ta.Kind == TKindSlice || ta.Kind == TKindPtr {
 		return ta.Flags == tb.Flags && tState.TypeEqual(ta.A, tb.A)
 	}
@@ -1464,8 +1598,8 @@ func (tState *State) TypeEqual(a u32, b u32) bool decreases(MaxTypeRecDepth - tS
 		if ta.Flags != tb.Flags {
 			return false
 		}
-		if ta.Flags == 1 || ta.Flags == 2 {
-			// Slot[T] or Atomic[T]
+		if ta.Flags == 1 || ta.Flags == 2 || ta.Flags == 3 {
+			// Slot[T], Atomic[T], or Signal[T]
 			return ta.D == 1 && tb.D == 1 && tState.TypeEqual(tState.TypeList[ta.C], tState.TypeList[tb.C])
 		}
 		if tState.TypeOriginSym(a) != tState.TypeOriginSym(b) {
@@ -1541,10 +1675,10 @@ func (tState *State) Assignable(src u32, dst u32) bool decreases(MaxTypeRecDepth
 	if tState.TypeEqual(src, dst) {
 		return true
 	}
-	if src == TYUntypedInt && (tState.IsIntType(dst) || tState.IsFloatType(dst)) {
+	if src == TYUntypedInt && (tState.IsIntType(dst) || (tState.IsFloatType(dst) && !tState.IsDimType(dst))) {
 		return true
 	}
-	if src == TYUntypedFloat && tState.IsFloatType(dst) {
+	if src == TYUntypedFloat && tState.IsFloatType(dst) && !tState.IsDimType(dst) {
 		return true
 	}
 	if src == TYUntypedBool && tState.IsBoolType(dst) {
@@ -1718,7 +1852,7 @@ func (tState *State) IsScalarType(ty u32) bool {
 		return false
 	}
 	t := tState.Types[u]
-	if t.Kind == TKindPtr || t.Kind == TKindEffect {
+	if t.Kind == TKindPtr || t.Kind == TKindEffect || t.Kind == TKindDim {
 		return true
 	}
 	if t.Kind == TKindBasic {
@@ -2012,6 +2146,14 @@ func (tState *State) SubstType(ty u32, tpSyms []u32, targs []u32) u32 decreases(
 			}
 			return tState.makeAtomicType(el)
 		}
+		if t.Flags == 3 {
+			// Signal[T]
+			el := tState.SubstType(tState.TypeList[t.C], tpSyms, targs)
+			if el == tState.TypeList[t.C] {
+				return ty
+			}
+			return tState.MakeSignalType(el)
+		}
 		if t.D == 0 {
 			return ty
 		}
@@ -2044,6 +2186,9 @@ func (tState *State) InstantiateNamed(orig u32, args []u32) u32 decreases(MaxTyp
 	}
 	if orig == TYAtomicOrigin && len(args) == 1 {
 		return tState.makeAtomicType(args[0])
+	}
+	if orig == TYSignalOrigin && len(args) == 1 {
+		return tState.MakeSignalType(args[0])
 	}
 	t := tState.Types[orig]
 	if t.Kind != TKindNamed {
@@ -2171,8 +2316,14 @@ func (tState *State) layoutOfUncached(ty u32) (u64, u64) decreases(MaxTypeRecDep
 	if tState.IsAtomicType(ty) {
 		return tState.LayoutOf(tState.AtomicElemType(ty))
 	}
+	if tState.IsSignalType(ty) {
+		return tState.LayoutOf(tState.SignalElemType(ty))
+	}
 	u := tState.Under(ty)
 	t := tState.Types[u]
+	if t.Kind == TKindDim {
+		return tState.LayoutOf(t.A)
+	}
 	if t.Kind == TKindBasic {
 		if u == TYBool || u == TYU8 || u == TYI8 || u == TYUntypedBool {
 			return 1, 1
@@ -2969,8 +3120,37 @@ func (tState *State) formatTypeRec(ps *pool.State, ty u32, dst []byte, pos usize
 		pos = pool.BufAppendByte(dst, pos, ']')
 		return tState.formatTypeRec(ps, t.A, dst, pos, depth+1)
 	}
+	if t.Kind == TKindDim {
+		pos = tState.formatTypeRec(ps, t.A, dst, pos, depth+1)
+		pos = pool.BufAppendByte(dst, pos, '[')
+		first := true
+		for i := u64(0); i < 8; i++ {
+			ex := i8(u8((t.LenVal >> (i * 8)) & 0xFF))
+			if ex == 0 {
+				continue
+			}
+			if !first {
+				pos = pool.BufAppendByte(dst, pos, '*')
+			}
+			first = false
+			if i < u64(tState.BaseDimCount) && tState.BaseDimNames[usize(i)] != 0 {
+				pos = pool.BufAppend(dst, pos, ps.StrSlice(tState.BaseDimNames[usize(i)]))
+			} else {
+				pos = pool.BufAppendByte(dst, pos, 'D')
+			}
+			if ex != 1 {
+				pos = pool.BufAppendByte(dst, pos, '^')
+				var nb [16]byte
+				nn := formatTo(nb[:], "%d", i64(ex))
+				pos = pool.BufAppend(dst, pos, nb[:nn])
+			}
+		}
+		return pool.BufAppendByte(dst, pos, ']')
+	}
 	if t.Kind == TKindNamed {
-		if t.A != 0 && t.A < tState.SymCount {
+		if t.Flags == 3 {
+			pos = pool.BufAppendStr(dst, pos, "Signal")
+		} else if t.A != 0 && t.A < tState.SymCount {
 			pos = pool.BufAppend(dst, pos, ps.StrSlice(tState.Syms[t.A].NameStr))
 		} else {
 			pos = pool.BufAppendStr(dst, pos, "<named>")

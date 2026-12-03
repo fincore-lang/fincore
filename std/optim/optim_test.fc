@@ -1,0 +1,138 @@
+package optim_test pure
+
+import (
+	"std/dsp"
+	"std/math"
+	"std/optim"
+	"std/testing"
+	"std/units"
+)
+
+const (
+	Rate16k    = 16.0 * units.KHz
+	Rate48k    = 48.0 * units.KHz
+	VoiceFloor = 80.0 * units.Hz
+	Decorrel   = 1.0 * units.Ms
+	OscRate    = 1000.0 / math.TwoPi
+)
+
+func runDeclarativeANC16k(raw const []f64, clean []f64, st *[64]f64) {
+	flow[f64, rate = Rate16k, solver = tustin] using st {
+		d <- raw
+		hp = dsp.HighPass(d, VoiceFloor)
+		y += w(k) * hp(t - Decorrel - k*dt) for k in 0..16
+		e = hp - y
+		w(t + dt) = optim.Minimize(e, w)
+		emit e -> clean
+	}
+}
+
+func runDeclarativeANC48k(raw const []f64, clean []f64, st *[128]f64) {
+	// Exact same physics & code at 48 kHz — compiler auto-scales HighPass (80 Hz),
+	// Decorrel (1 ms -> 48 samples!), forgetting horizon (1 s), and ring buffer!
+	flow[f64, rate = Rate48k, solver = tustin] using st {
+		d <- raw
+		hp = dsp.HighPass(d, VoiceFloor)
+		y += w(k) * hp(t - Decorrel - k*dt) for k in 0..16
+		e = hp - y
+		w(t + dt) = optim.Minimize(e, w)
+		emit e -> clean
+	}
+}
+
+func runDeclarativeFxLMS(xIn const []f64, eMic const []f64, sHat [4]f64, eOut []f64, st *[64]f64) {
+	// Secondary-path FxLMS emerges automatically from `stop_grad` + `optim.Minimize`!
+	flow[f64, rate = Rate16k] using st {
+		x <- xIn
+		em <- eMic
+		y_qs(t, j) += w(k) * x(t - j - k) for k in 0..8, j in 0..4
+		y_ear += stop_grad(sHat[j]) * y_qs(t, j) for j in 0..4
+		e_surr = stop_grad(em - y_ear) + y_ear
+		w(t + dt) = optim.MinimizeWith(e_surr, w, 10.0*units.Sec, 0.25)
+		emit e_surr -> eOut
+	}
+}
+
+func runBandPass16k(raw const []f64, out []f64, st *[16]f64) {
+	flow[f64, rate = Rate16k, solver = tustin] using st {
+		d <- raw
+		bp = dsp.BandPass(d, 80.0*units.Hz, 3000.0*units.Hz)
+		emit bp -> out
+	}
+}
+
+func runHarmonicRK4(out []f64) {
+	flow[f64, rate = OscRate, solver = rk4] {
+		pos(0) = 1.0
+		vel(0) = 0.0
+		deriv(pos) == vel
+		deriv(vel) == -pos
+		emit pos -> out
+	}
+}
+
+func TestDeclarativeContinuousTimeANCAndSampleRateInvariance(t *testing.T) {
+	// 1. 16 kHz DC + 400 Hz stationary hum -> HighPass strips DC, optim.Minimize cancels hum!
+	var raw16 [1600]f64
+	var cln16 [1600]f64
+	for i := usize(0); i < 1600; i++ {
+		sec := f64(i) / 16000.0
+		raw16[i] = 0.4 + 0.5*math.Sin(math.TwoPi*400.0*sec)
+	}
+	var st16 [64]f64
+	runDeclarativeANC16k(raw16[:], cln16[:], &st16)
+	var pRaw f64 = 0.0
+	var pCln f64 = 0.0
+	for i := usize(1200); i < 1600; i++ {
+		pRaw += raw16[i] * raw16[i]
+		pCln += cln16[i] * cln16[i]
+	}
+	t.Assert(pCln*100.0 < pRaw, "16 kHz declarative HighPass + optim.Minimize achieves >100x power reduction")
+
+	// 2. Exact same equations at 48 kHz (1 ms decorrelation = 48 samples, 80 Hz cutoff auto-scaled!)
+	var raw48 [2400]f64
+	var cln48 [2400]f64
+	for i := usize(0); i < 2400; i++ {
+		sec := f64(i) / 48000.0
+		raw48[i] = 0.4 + 0.5*math.Sin(math.TwoPi*400.0*sec)
+	}
+	var st48 [128]f64
+	runDeclarativeANC48k(raw48[:], cln48[:], &st48)
+	var pRaw48 f64 = 0.0
+	var pCln48 f64 = 0.0
+	for i := usize(1800); i < 2400; i++ {
+		pRaw48 += raw48[i] * raw48[i]
+		pCln48 += cln48[i] * cln48[i]
+	}
+	t.Assert(pCln48*50.0 < pRaw48, "48 kHz sample-rate-invariant HighPass + optim.Minimize achieves >50x power reduction")
+
+	// 3. Cascaded BandPass (`dsp.BandPass` = `LowPass(HighPass(d, 80 Hz), 3 kHz)`) rejects DC!
+	var dcIn [400]f64
+	var bpOut [400]f64
+	for i := usize(0); i < 400; i++ {
+		dcIn[i] = 1.0
+	}
+	var stBp [16]f64
+	runBandPass16k(dcIn[:], bpOut[:], &stBp)
+	t.Assert(bpOut[399] > -0.01 && bpOut[399] < 0.01, "cascaded dsp.BandPass rejects DC")
+
+	// 4. Secondary-path FxLMS via `stop_grad(sHat[j])` + `optim.MinimizeWith`
+	var xFx [64]f64
+	var eFx [64]f64
+	var outFx [64]f64
+	for i := usize(0); i < 64; i++ {
+		xFx[i] = math.Sin(math.TwoPi * 400.0 * f64(i) / 16000.0)
+		eFx[i] = 0.5 * xFx[i]
+	}
+	sHat := [4]f64{0.0, 0.8, 0.2, 0.0}
+	var stFx [64]f64
+	runDeclarativeFxLMS(xFx[:], eFx[:], sHat, outFx[:], &stFx)
+	t.Assert(stFx[2] != 0.0 || stFx[3] != 0.0, "FxLMS through stop_grad + optim.MinimizeWith adapts weights")
+
+	// 5. RK4 coupled 2nd-order physics ODE: pos(2*pi) == cos(2*pi) == 1.0
+	var pos [1000]f64
+	runHarmonicRK4(pos[:])
+	t.Assert(pos[0] > 0.9999 && pos[0] < 1.0001, "RK4 pos(0) == 1.0")
+	t.Assert(pos[250] > -0.001 && pos[250] < 0.001, "RK4 pos(pi/2) == 0.0")
+	t.Assert(pos[999] > 0.9999 && pos[999] < 1.0001, "RK4 pos(2*pi - dt) ~= 1.0")
+}

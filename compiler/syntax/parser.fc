@@ -317,6 +317,8 @@ func (st *State) ParseFile(ps *pool.State, fileID u32) u32 {
 				decls[nDecl] = d
 				nDecl++
 			}
+		} else if k == TKIdent && p.cur().StrID == p.st.kw.kwUnit {
+			nDecl = p.parseUnitDecls(decls[:], nDecl)
 		} else {
 			p.syntaxErr("expected top-level declaration")
 			p.next()
@@ -396,6 +398,44 @@ func (p *Parser) parseConstSpec(iotaVal u32, prevType u32, prevExpr u32) (u32, u
 	p.st.Nodes[n].B = ty
 	p.st.Nodes[n].C = ex
 	return n, ty, ex
+}
+
+func (p *Parser) parseUnitDecls(out []u32, count usize) usize decreases(MaxParseDepth - p.depth) {
+	p.next() // consume contextual "unit"
+	if p.eat(TKLParen) {
+		for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
+			p.skipSemis()
+			if p.at(TKRParen) || p.at(TKEof) {
+				break
+			}
+			d := p.parseUnitSpec()
+			if count < len(out) {
+				out[count] = d
+				count++
+			}
+			p.expectSemi()
+		}
+		p.expect(TKRParen, "expected ')'")
+		p.expectSemi()
+		return count
+	}
+	d := p.parseUnitSpec()
+	if count < len(out) {
+		out[count] = d
+		count++
+	}
+	p.expectSemi()
+	return count
+}
+
+func (p *Parser) parseUnitSpec() u32 decreases(MaxParseDepth - p.depth) {
+	nt := p.expect(TKIdent, "expected unit name")
+	n := p.st.newNode(p.ps, NKUnitDecl, p.FileID, nt.Off)
+	p.st.Nodes[n].A = nt.StrID
+	if p.eat(TKAssign) {
+		p.st.Nodes[n].B = p.parseExpr(1)
+	}
+	return n
 }
 
 func (p *Parser) parseVarDecls(out []u32, count usize) usize decreases(MaxParseDepth - p.depth) {
@@ -1990,15 +2030,38 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 	var hopsExpr u32 = 0
 	var capExpr u32 = 0
 	var usingExpr u32 = 0
+	var flowFlags u16 = 0
 	if p.eat(TKLBrack) {
 		if p.at(TKInt) && p.peek(1).Kind == TKRBrack {
 			// Shorthand capacity: `flow[256] { ... }` (default weight = bool)
 			capExpr = p.parseExpr(1)
 		} else {
 			weightTyNode = p.parseType()
-			if p.eat(TKComma) {
-				hopsExpr = p.parseExpr(1)
-				if p.eat(TKComma) {
+			for _opt := u32(0); _opt < 8 && p.eat(TKComma); _opt++ {
+				if p.at(TKIdent) && p.peek(1).Kind == TKAssign {
+					optTok := p.next()
+					p.next() // '='
+					if pool.SliceEq(p.ps.StrSlice(optTok.StrID), strBytes("rate")) {
+						hopsExpr = p.parseExpr(1)
+						flowFlags |= 8 // bit3 = hasRate (continuous-time flow)
+					} else if pool.SliceEq(p.ps.StrSlice(optTok.StrID), strBytes("solver")) {
+						st := p.expect(TKIdent, "expected solver name (euler, tustin, or rk4)")
+						if pool.SliceEq(p.ps.StrSlice(st.StrID), strBytes("euler")) {
+							flowFlags = (flowFlags & ^u16(6)) | (1 << 1)
+						} else if pool.SliceEq(p.ps.StrSlice(st.StrID), strBytes("tustin")) {
+							flowFlags = (flowFlags & ^u16(6)) | (2 << 1)
+						} else if pool.SliceEq(p.ps.StrSlice(st.StrID), strBytes("rk4")) {
+							flowFlags = (flowFlags & ^u16(6)) | (3 << 1)
+						} else {
+							p.syntaxErr("unknown flow solver (expected euler, tustin, or rk4)")
+						}
+					} else {
+						p.syntaxErr("unknown flow header option (expected rate or solver)")
+						_ = p.parseExpr(1)
+					}
+				} else if hopsExpr == 0 {
+					hopsExpr = p.parseExpr(1)
+				} else {
 					capExpr = p.parseExpr(1)
 				}
 			}
@@ -2085,6 +2148,23 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 				}
 				continue
 			}
+			if !p.at(TKLParen) {
+				// Signal-return emit: `emit sig` (used inside composable `func(...) Signal[T]`)
+				hadDot := p.eat(TKPeriod)
+				en := p.st.newNode(p.ps, NKDLEmit, p.FileID, ct.Off)
+				p.st.Nodes[en].Flags = 2 // bit1=signal-return mode (`emit sig`)
+				p.st.Nodes[en].A = pt.StrID
+				if nc < len(clauses) {
+					clauses[nc] = en
+					nc++
+				}
+				if hadDot {
+					_ = p.eat(TKSemi)
+				} else {
+					p.expectSemi()
+				}
+				continue
+			}
 			p.expect(TKLParen, "expected '(' or '->' after emit predicate name")
 			var binds [8]u32
 			nb := usize(0)
@@ -2123,6 +2203,128 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 				nc++
 			}
 			p.expectSemi()
+			continue
+		}
+		// 2b. Local scalar binding inside flow: `tau := expr`
+		if ct.Kind == TKIdent && p.peek(1).Kind == TKDefine {
+			lt := p.next()
+			p.next() // ':='
+			ln := p.st.newNode(p.ps, NKIdent, p.FileID, lt.Off)
+			p.st.Nodes[ln].A = lt.StrID
+			rhs := p.parseExpr(1)
+			var lhsArr [1]u32
+			var rhsArr [1]u32
+			lhsArr[0] = ln
+			rhsArr[0] = rhs
+			ls, lc := p.st.pushList(lhsArr[:])
+			rs, rc := p.st.pushList(rhsArr[:])
+			sd := p.st.newNode(p.ps, NKShortDecl, p.FileID, lt.Off)
+			p.st.Nodes[sd].A = ls
+			p.st.Nodes[sd].B = lc
+			p.st.Nodes[sd].C = rs
+			p.st.Nodes[sd].D = rc
+			if nc < len(clauses) {
+				clauses[nc] = sd
+				nc++
+			}
+			p.expectSemi()
+			continue
+		}
+		// 2c. Implicit-time signal clause (no `(t)`): `d <- raw`, `e = hp - y`, `y += expr for k in 0..16`
+		if ct.Kind == TKIdent && (p.peek(1).Kind == TKLArrow || p.peek(1).Kind == TKAssign || p.peek(1).Kind == TKAddAssign) {
+			pt := p.next()
+			tArg := p.st.newNode(p.ps, NKIdent, p.FileID, pt.Off)
+			p.st.Nodes[tArg].A = p.ps.InternStr("t")
+			var h1 [1]u32
+			h1[0] = tArg
+			has, hac := p.st.pushList(h1[:])
+			if p.eat(TKLArrow) {
+				sliceEx := p.parseExpr(1)
+				hadDot := p.eat(TKPeriod)
+				fn := p.st.newNode(p.ps, NKDLFact, p.FileID, pt.Off)
+				p.st.Nodes[fn].Flags = 2 // direct slice/array source
+				p.st.Nodes[fn].A = pt.StrID
+				p.st.Nodes[fn].B = has
+				p.st.Nodes[fn].C = hac
+				p.st.Nodes[fn].E = sliceEx
+				if nc < len(clauses) {
+					clauses[nc] = fn
+					nc++
+				}
+				if hadDot {
+					_ = p.eat(TKSemi)
+				} else {
+					p.expectSemi()
+				}
+				continue
+			}
+			isAddEq := p.eat(TKAddAssign)
+			_ = !isAddEq && p.eat(TKAssign)
+			wEx := p.parseExpr(1)
+			idxBindHead := p.parseFlowIndexBinds()
+			hadDot := p.eat(TKPeriod)
+			fn := p.st.newNode(p.ps, NKDLFact, p.FileID, pt.Off)
+			var fFlags u16 = 0
+			if isAddEq {
+				fFlags |= 4
+			}
+			p.st.Nodes[fn].Flags = fFlags
+			p.st.Nodes[fn].A = pt.StrID
+			p.st.Nodes[fn].B = has
+			p.st.Nodes[fn].C = hac
+			p.st.Nodes[fn].D = wEx
+			p.st.Nodes[fn].E = idxBindHead
+			if nc < len(clauses) {
+				clauses[nc] = fn
+				nc++
+			}
+			if hadDot {
+				_ = p.eat(TKSemi)
+			} else {
+				p.expectSemi()
+			}
+			continue
+		}
+		// 2d. Differential-Algebraic Equation (`LHS == RHS [for k in lo..hi]`):
+		// Detect when clause is NOT `ident(...) (:- | <- | = | += | . | ; | })`.
+		isHeadClause := false
+		if ct.Kind == TKIdent && p.peek(1).Kind == TKLParen {
+			pDepth := u32(0)
+			for off := u32(1); off < 64 && p.pos+off < p.End; off++ {
+				k := p.peek(off).Kind
+				if k == TKLParen {
+					pDepth++
+				} else if k == TKRParen {
+					pDepth--
+					if pDepth == 0 {
+						nk := p.peek(off + 1).Kind
+						if nk == TKColon || nk == TKLArrow || nk == TKAssign || nk == TKAddAssign || nk == TKPeriod || nk == TKSemi || nk == TKRBrace {
+							isHeadClause = true
+						}
+						break
+					}
+				} else if k == TKEof {
+					break
+				}
+			}
+		}
+		if !isHeadClause {
+			eqEx := p.parseExpr(1)
+			idxBindHead := p.parseFlowIndexBinds()
+			hadDot := p.eat(TKPeriod)
+			fn := p.st.newNode(p.ps, NKDLFact, p.FileID, ct.Off)
+			p.st.Nodes[fn].Flags = 8 // bit3 = ODE/DAE `LHS == RHS` equation
+			p.st.Nodes[fn].D = eqEx
+			p.st.Nodes[fn].E = idxBindHead
+			if nc < len(clauses) {
+				clauses[nc] = fn
+				nc++
+			}
+			if hadDot {
+				_ = p.eat(TKSemi)
+			} else {
+				p.expectSemi()
+			}
 			continue
 		}
 		// 3. Fact or Rule: `pred(arg0, ...)` followed by `:-`, `<- for`, or `= weight` / `.`
@@ -2297,36 +2499,7 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 		var idxBindHead u32 = 0
 		if isAddEq || isEq {
 			wEx = p.parseExpr(1)
-			if p.eat(TKFor) {
-				var lastBind u32 = 0
-				for _fi := u32(0); _fi < 8; _fi++ {
-					vt := p.expect(TKIdent, "expected index variable name after 'for'")
-					vn := p.st.newNode(p.ps, NKIdent, p.FileID, vt.Off)
-					p.st.Nodes[vn].A = vt.StrID
-					inTok := p.expect(TKIdent, "expected 'in' after index variable")
-					if !pool.SliceEq(p.ps.StrSlice(inTok.StrID), strBytes("in")) {
-						p.syntaxErr("expected 'in' in flow index domain")
-					}
-					loEx := p.parseExpr(1)
-					p.expect(TKPeriod, "expected '..' in flow index range")
-					p.expect(TKPeriod, "expected '..' in flow index range")
-					hiEx := p.parseExpr(1)
-					bn := p.st.newNode(p.ps, NKForRange, p.FileID, vt.Off)
-					p.st.Nodes[bn].A = vn
-					p.st.Nodes[bn].B = loEx
-					p.st.Nodes[bn].C = hiEx
-					p.st.Nodes[bn].D = 0
-					if idxBindHead == 0 {
-						idxBindHead = bn
-					} else {
-						p.st.Nodes[lastBind].D = bn
-					}
-					lastBind = bn
-					if !p.eat(TKComma) {
-						break
-					}
-				}
-			}
+			idxBindHead = p.parseFlowIndexBinds()
 		}
 		hadDot := p.eat(TKPeriod)
 		fn := p.st.newNode(p.ps, NKDLFact, p.FileID, pt.Off)
@@ -2357,6 +2530,7 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 	p.st.Nodes[n].B = hopsExpr
 	p.st.Nodes[n].C = cs
 	p.st.Nodes[n].D = cc
+	p.st.Nodes[n].Flags = flowFlags
 	if usingExpr != 0 {
 		p.st.Nodes[n].Flags |= 1
 		p.st.Nodes[n].E = usingExpr
@@ -2364,6 +2538,41 @@ func (p *Parser) parseDatalog(isExpr bool) u32 decreases(MaxParseDepth - p.depth
 		p.st.Nodes[n].E = capExpr
 	}
 	return n
+}
+
+func (p *Parser) parseFlowIndexBinds() u32 decreases(MaxParseDepth - p.depth) {
+	var idxBindHead u32 = 0
+	if p.eat(TKFor) {
+		var lastBind u32 = 0
+		for _fi := u32(0); _fi < 8; _fi++ {
+			vt := p.expect(TKIdent, "expected index variable name after 'for'")
+			vn := p.st.newNode(p.ps, NKIdent, p.FileID, vt.Off)
+			p.st.Nodes[vn].A = vt.StrID
+			inTok := p.expect(TKIdent, "expected 'in' after index variable")
+			if !pool.SliceEq(p.ps.StrSlice(inTok.StrID), strBytes("in")) {
+				p.syntaxErr("expected 'in' in flow index domain")
+			}
+			loEx := p.parseExpr(1)
+			p.expect(TKPeriod, "expected '..' in flow index range")
+			p.expect(TKPeriod, "expected '..' in flow index range")
+			hiEx := p.parseExpr(1)
+			bn := p.st.newNode(p.ps, NKForRange, p.FileID, vt.Off)
+			p.st.Nodes[bn].A = vn
+			p.st.Nodes[bn].B = loEx
+			p.st.Nodes[bn].C = hiEx
+			p.st.Nodes[bn].D = 0
+			if idxBindHead == 0 {
+				idxBindHead = bn
+			} else {
+				p.st.Nodes[lastBind].D = bn
+			}
+			lastBind = bn
+			if !p.eat(TKComma) {
+				break
+			}
+		}
+	}
+	return idxBindHead
 }
 
 func (p *Parser) parseHandle(isExpr bool) u32 decreases(MaxParseDepth - p.depth) {

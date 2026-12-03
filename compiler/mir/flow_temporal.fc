@@ -67,22 +67,185 @@ type mirTFReadEntry struct {
 }
 
 type mirTFCtx struct {
-	weightTy    u32
-	elemSz      u64
-	timeStr     u32
-	sigs        [MaxMirTFSigs]mirTFSig
-	nSigs       usize
-	bodyStartPC u32
-	zeroF       u16
-	oneF        u16
-	ringPosLoc  u16
-	tmpOffLoc   u16
-	tmpIdxLoc   u16
-	tmpAddrLoc  u16
-	gradCache   [MaxMirTFGradCache]mirTFGradEntry
-	nGradCache  usize
-	readCache   [MaxMirTFReadCache]mirTFReadEntry
-	nReadCache  usize
+	weightTy         u32
+	elemSz           u64
+	timeStr          u32
+	hasRate          bool
+	rateF64          f64
+	dtF64            f64
+	dtStr            u32
+	derivStr         u32
+	solverKind       u8 // 0=none, 1=euler, 2=tustin, 3=rk4
+	rateLoc          u16
+	dtLoc            u16
+	halfLoc          u16
+	odeSolveSig      usize
+	odeSubVal        u16
+	odeUseTustin     bool
+	inDerivArg       bool
+	odeRkActive      bool
+	odeStateOverride [MaxMirTFSigs]u16
+	sigs             [MaxMirTFSigs]mirTFSig
+	nSigs            usize
+	bodyStartPC      u32
+	zeroF            u16
+	oneF             u16
+	ringPosLoc       u16
+	tmpOffLoc        u16
+	tmpIdxLoc        u16
+	tmpAddrLoc       u16
+	gradCache        [MaxMirTFGradCache]mirTFGradEntry
+	nGradCache       usize
+	readCache        [MaxMirTFReadCache]mirTFReadEntry
+	nReadCache       usize
+}
+
+func tfMirRoundToSamples(sec f64, rateF64 f64) i64 {
+	v := sec * rateF64
+	if v >= 0.0 {
+		return i64(v + 0.5)
+	}
+	return -i64(-v + 0.5)
+}
+
+func (l *Lowerer) tfMirEvalOffsetVal(
+	en u32,
+	bNames []u32,
+	bVals []i64,
+	nBinds usize,
+	ctx *mirTFCtx,
+	depth u32,
+) (f64, bool, bool) decreases(32 - depth) {
+	if en == 0 || depth >= 32 {
+		return 0.0, false, false
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return f64(l.st.U64Pool[n.B]), true, true
+	}
+	if n.Kind == syntax.NKFloatLit {
+		return pool.F64FromBits(l.st.U64Pool[n.B]), false, true
+	}
+	if n.Kind == syntax.NKIdent {
+		if ctx.hasRate && n.A == ctx.dtStr {
+			return ctx.dtF64, false, true
+		}
+		for i := usize(0); i < nBinds; i++ {
+			if bNames[i] == n.A {
+				return f64(bVals[i]), true, true
+			}
+		}
+		sym := l.ts.NodeSym[en]
+		if sym != 0 && sym < l.ts.SymCount {
+			s := l.ts.Syms[sym]
+			if s.Kind == types.SymConst && s.DeclNode != 0 {
+				dn := l.st.Nodes[s.DeclNode]
+				if dn.Kind == syntax.NKUnitDecl {
+					return pool.F64FromBits(l.st.U64Pool[dn.C]), false, true
+				}
+				if dn.Kind == syntax.NKConstDecl && dn.C != 0 {
+					return l.tfMirEvalOffsetVal(dn.C, bNames, bVals, nBinds, ctx, depth+1)
+				}
+			}
+		}
+		if cv, ok := l.adTryConstIndex(en); ok {
+			return f64(cv), true, true
+		}
+		return 0.0, false, false
+	}
+	if n.Kind == syntax.NKSelector {
+		sym := l.ts.NodeSym[en]
+		if sym != 0 && sym < l.ts.SymCount {
+			s := l.ts.Syms[sym]
+			if s.Kind == types.SymConst && s.DeclNode != 0 {
+				dn := l.st.Nodes[s.DeclNode]
+				if dn.Kind == syntax.NKUnitDecl {
+					return pool.F64FromBits(l.st.U64Pool[dn.C]), false, true
+				}
+				if dn.Kind == syntax.NKConstDecl && dn.C != 0 {
+					return l.tfMirEvalOffsetVal(dn.C, bNames, bVals, nBinds, ctx, depth+1)
+				}
+			}
+		}
+		return 0.0, false, false
+	}
+	if n.Kind == syntax.NKUnary {
+		fv, isI, ok := l.tfMirEvalOffsetVal(n.A, bNames, bVals, nBinds, ctx, depth+1)
+		if !ok {
+			return 0.0, false, false
+		}
+		if n.Op == syntax.TKSub {
+			return -fv, isI, true
+		}
+		if n.Op == syntax.TKAdd {
+			return fv, isI, true
+		}
+		return 0.0, false, false
+	}
+	if n.Kind == syntax.NKBinary {
+		lv, lI, lOk := l.tfMirEvalOffsetVal(n.A, bNames, bVals, nBinds, ctx, depth+1)
+		rv, rI, rOk := l.tfMirEvalOffsetVal(n.B, bNames, bVals, nBinds, ctx, depth+1)
+		if !lOk || !rOk {
+			return 0.0, false, false
+		}
+		if n.Op == syntax.TKMul {
+			return lv * rv, lI && rI, true
+		}
+		if n.Op == syntax.TKQuo && rv != 0.0 {
+			return lv / rv, false, true
+		}
+		if n.Op == syntax.TKAdd {
+			return lv + rv, lI && rI, true
+		}
+		if n.Op == syntax.TKSub {
+			return lv - rv, lI && rI, true
+		}
+	}
+	return 0.0, false, false
+}
+
+func (l *Lowerer) tfMirEvalTimeExprRate(
+	en u32,
+	ctx *mirTFCtx,
+	bNames []u32,
+	bVals []i64,
+	nBinds usize,
+	depth u32,
+) (bool, i64, bool) decreases(32 - depth) {
+	if en == 0 || depth >= 32 {
+		return false, 0, false
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKIdent && ctx.timeStr != 0 && n.A == ctx.timeStr {
+		return true, 0, true
+	}
+	if n.Kind == syntax.NKBinary && (n.Op == syntax.TKAdd || n.Op == syntax.TKSub) {
+		htL, vL, okL := l.tfMirEvalTimeExprRate(n.A, ctx, bNames, bVals, nBinds, depth+1)
+		htR, vR, okR := l.tfMirEvalTimeExprRate(n.B, ctx, bNames, bVals, nBinds, depth+1)
+		if okL && okR {
+			if n.Op == syntax.TKAdd {
+				if htL && htR {
+					return false, 0, false
+				}
+				return htL || htR, vL + vR, true
+			}
+			if htR {
+				return false, 0, false
+			}
+			return htL, vL - vR, true
+		}
+	}
+	fv, isI, ok := l.tfMirEvalOffsetVal(en, bNames, bVals, nBinds, ctx, 0)
+	if !ok {
+		return false, 0, false
+	}
+	if isI {
+		return false, i64(fv), true
+	}
+	if ctx.hasRate {
+		return false, tfMirRoundToSamples(fv, ctx.rateF64), true
+	}
+	return false, 0, false
 }
 
 func tfMirPow2Strict(maxLag u32) u32 {
@@ -206,6 +369,7 @@ func (l *Lowerer) tfMirScanExprMeta(
 	nBinds usize,
 	curSig usize,
 	curIsCurStep bool,
+	inImplicitODE bool,
 	deps []u32,
 	depth u32,
 ) decreases(64 - depth) {
@@ -213,17 +377,46 @@ func (l *Lowerer) tfMirScanExprMeta(
 		return
 	}
 	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKIdent {
+		sel := l.ts.NodeSelIdx[en]
+		if sel != 0 && (sel>>16) == 0 {
+			sidx := usize(sel - 1)
+			if sidx < ctx.nSigs {
+				if inImplicitODE && ctx.solverKind == 2 && ctx.sigs[sidx].maxLag < 1 {
+					ctx.sigs[sidx].maxLag = 1
+				}
+				if curIsCurStep && ctx.sigs[sidx].hasCurDef && (!inImplicitODE || sidx != curSig) {
+					deps[curSig] |= u32(1) << u32(sidx)
+				}
+			}
+		}
+		return
+	}
 	if n.Kind == syntax.NKUnary {
-		l.tfMirScanExprMeta(n.A, ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+		l.tfMirScanExprMeta(n.A, ctx, binds, nBinds, curSig, curIsCurStep, inImplicitODE, deps, depth+1)
 		return
 	}
 	if n.Kind == syntax.NKBinary {
-		l.tfMirScanExprMeta(n.A, ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
-		l.tfMirScanExprMeta(n.B, ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+		l.tfMirScanExprMeta(n.A, ctx, binds, nBinds, curSig, curIsCurStep, inImplicitODE, deps, depth+1)
+		l.tfMirScanExprMeta(n.B, ctx, binds, nBinds, curSig, curIsCurStep, inImplicitODE, deps, depth+1)
 		return
 	}
 	if n.Kind == syntax.NKCall {
 		sel := l.ts.NodeSelIdx[en]
+		// 0. `deriv(sig)`
+		if (sel & 0x40000000) != 0 {
+			sidx := usize((sel & 0xFFFF) - 1)
+			if sidx < ctx.nSigs {
+				if ctx.sigs[sidx].maxLag < 1 {
+					ctx.sigs[sidx].maxLag = 1
+				}
+				if curIsCurStep && ctx.sigs[sidx].hasCurDef && (!inImplicitODE || sidx != curSig) {
+					deps[curSig] |= u32(1) << u32(sidx)
+				}
+			}
+			l.tfMirScanExprMeta(l.st.ListPool[n.B], ctx, binds, nBinds, curSig, curIsCurStep, inImplicitODE, deps, depth+1)
+			return
+		}
 		hiSel := sel >> 16
 		loSel := sel & 0xFFFF
 		if hiSel != 0 && loSel != 0 {
@@ -232,17 +425,23 @@ func (l *Lowerer) tfMirScanExprMeta(
 			if curIsCurStep && tIdx < ctx.nSigs {
 				deps[curSig] |= u32(1) << u32(tIdx)
 			}
-			l.tfMirScanExprMeta(l.st.ListPool[n.B], ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
-			l.tfMirScanExprMeta(l.st.ListPool[n.B+1], ctx, binds, nBinds, curSig, false, deps, depth+1)
+			l.tfMirScanExprMeta(l.st.ListPool[n.B], ctx, binds, nBinds, curSig, curIsCurStep, false, deps, depth+1)
+			l.tfMirScanExprMeta(l.st.ListPool[n.B+1], ctx, binds, nBinds, curSig, false, false, deps, depth+1)
 			return
 		}
 		if loSel != 0 && hiSel == 0 {
 			sidx := usize(loSel - 1)
 			if sidx < ctx.nSigs {
-				arg0 := l.st.ListPool[n.B]
+				implicitTime := n.C == 1 && ctx.sigs[sidx].arity == 2
+				var arg0 u32 = 0
 				var arg1 u32 = 0
-				if n.C == 2 {
-					arg1 = l.st.ListPool[n.B+1]
+				if implicitTime {
+					arg1 = l.st.ListPool[n.B]
+				} else {
+					arg0 = l.st.ListPool[n.B]
+					if n.C == 2 {
+						arg1 = l.st.ListPool[n.B+1]
+					}
 				}
 				var bNames [MaxMirTFBinds]u32
 				var bVals [MaxMirTFBinds]i64
@@ -271,14 +470,28 @@ func (l *Lowerer) tfMirScanExprMeta(
 							rem = rem / span
 						}
 					}
-					ht, dv, ok := l.tfMirEvalTimeExpr(arg0, ctx.timeStr, bNames[:], bVals[:], nBinds, 0)
-					if ok && ht && dv <= 0 {
-						lag := u32(-dv)
-						if lag == 0 && curIsCurStep && ctx.sigs[sidx].hasCurDef {
+					if implicitTime {
+						if inImplicitODE && ctx.solverKind == 2 && ctx.sigs[sidx].maxLag < 1 {
+							ctx.sigs[sidx].maxLag = 1
+						}
+						if curIsCurStep && ctx.sigs[sidx].hasCurDef && (!inImplicitODE || sidx != curSig) {
 							deps[curSig] |= u32(1) << u32(sidx)
 						}
-						if lag > ctx.sigs[sidx].maxLag {
-							ctx.sigs[sidx].maxLag = lag
+					} else {
+						ht, dv, ok := l.tfMirEvalTimeExprRate(arg0, ctx, bNames[:], bVals[:], nBinds, 0)
+						if ok && ht && dv <= 0 {
+							lag := u32(-dv)
+							if lag == 0 {
+								if inImplicitODE && ctx.solverKind == 2 && ctx.sigs[sidx].maxLag < 1 {
+									ctx.sigs[sidx].maxLag = 1
+								}
+								if curIsCurStep && ctx.sigs[sidx].hasCurDef && (!inImplicitODE || sidx != curSig) {
+									deps[curSig] |= u32(1) << u32(sidx)
+								}
+							}
+							if lag > ctx.sigs[sidx].maxLag {
+								ctx.sigs[sidx].maxLag = lag
+							}
 						}
 					}
 					if arg1 != 0 {
@@ -292,7 +505,7 @@ func (l *Lowerer) tfMirScanExprMeta(
 			return
 		}
 		for ai := u32(0); ai < n.C; ai++ {
-			l.tfMirScanExprMeta(l.st.ListPool[n.B+ai], ctx, binds, nBinds, curSig, curIsCurStep, deps, depth+1)
+			l.tfMirScanExprMeta(l.st.ListPool[n.B+ai], ctx, binds, nBinds, curSig, curIsCurStep, inImplicitODE, deps, depth+1)
 		}
 	}
 }
@@ -614,11 +827,30 @@ func (l *Lowerer) emitFlowReverseAD(
 // Temporal Expression Lowerer (Signal Reads, Ring Loads, Inline `grad`, `stop_grad`)
 
 func (l *Lowerer) tfReadSignal(ctx *mirTFCtx, sidx usize, lag u32, elemIdx u32) u16 {
+	if lag == 0 && ctx.odeUseTustin && !ctx.inDerivArg {
+		curV := l.tfReadSignalRaw(ctx, sidx, 0, elemIdx)
+		prevV := l.tfReadSignalRaw(ctx, sidx, 1, elemIdx)
+		sumV := l.allocTemp(ctx.weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: sumV, A: curV, B: prevV, TypeID: ctx.weightTy})
+		midV := l.allocTemp(ctx.weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: midV, A: ctx.halfLoc, B: sumV, TypeID: ctx.weightTy})
+		return midV
+	}
+	return l.tfReadSignalRaw(ctx, sidx, lag, elemIdx)
+}
+
+func (l *Lowerer) tfReadSignalRaw(ctx *mirTFCtx, sidx usize, lag u32, elemIdx u32) u16 {
 	sig := ctx.sigs[sidx]
 	if elemIdx >= sig.dim {
 		elemIdx = 0
 	}
 	if lag == 0 {
+		if ctx.odeSolveSig == sidx {
+			return ctx.odeSubVal
+		}
+		if ctx.odeRkActive && sidx < MaxMirTFSigs && ctx.odeStateOverride[sidx] != 0 {
+			return ctx.odeStateOverride[sidx]
+		}
 		if sig.hasCurDef && sig.curLocs[elemIdx] != 0 {
 			return sig.curLocs[elemIdx]
 		}
@@ -681,6 +913,18 @@ func (l *Lowerer) tfLowerExpr(
 		l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: bits})
 		return dst
 	}
+	if n.Kind == syntax.NKIdent {
+		if ctx.hasRate && n.A == ctx.dtStr {
+			return ctx.dtLoc
+		}
+		sel := l.ts.NodeSelIdx[en]
+		if sel != 0 && (sel>>16) == 0 {
+			sidx := usize(sel - 1)
+			if sidx < ctx.nSigs {
+				return l.tfReadSignal(ctx, sidx, 0, 0)
+			}
+		}
+	}
 	if n.Kind == syntax.NKUnary {
 		av := l.tfLowerExpr(n.A, ctx, bNames, bVals, nBinds, depth+1)
 		if n.Op == syntax.TKSub {
@@ -728,18 +972,57 @@ func (l *Lowerer) tfLowerExpr(
 	}
 	if n.Kind == syntax.NKCall {
 		sel := l.ts.NodeSelIdx[en]
+		// 0. Continuous-time derivative `deriv(sig)` / `deriv(sig(k))`
+		if (sel & 0x40000000) != 0 {
+			sidx := usize((sel & 0xFFFF) - 1)
+			elemIdx := u32(0)
+			arg := l.st.ListPool[n.B]
+			an := l.st.Nodes[arg]
+			if an.Kind == syntax.NKCall {
+				var idxN u32 = 0
+				if an.C == 1 {
+					idxN = l.st.ListPool[an.B]
+				} else if an.C == 2 {
+					idxN = l.st.ListPool[an.B+1]
+				}
+				if idxN != 0 {
+					_, iv, ok1 := l.tfMirEvalTimeExpr(idxN, ctx.timeStr, bNames, bVals, nBinds, 0)
+					if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
+						elemIdx = u32(iv)
+					}
+				}
+			}
+			savedD := ctx.inDerivArg
+			ctx.inDerivArg = true
+			curV := l.tfReadSignal(ctx, sidx, 0, elemIdx)
+			prevV := l.tfReadSignal(ctx, sidx, 1, elemIdx)
+			ctx.inDerivArg = savedD
+			diff := l.allocTemp(ctx.weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: diff, A: curV, B: prevV, TypeID: ctx.weightTy})
+			res := l.allocTemp(ctx.weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: res, A: diff, B: ctx.rateLoc, TypeID: ctx.weightTy})
+			return res
+		}
 		hiSel := sel >> 16
 		loSel := sel & 0xFFFF
-		// 1. Inline symbolic `grad(target(t), param(t, k))`
+		// 1. Inline symbolic `grad(target, param)`
 		if hiSel != 0 && loSel != 0 {
 			tIdx := usize(hiSel - 1)
 			pIdx := usize(loSel - 1)
 			paramCall := l.st.Nodes[l.st.ListPool[n.B+1]]
 			pElem := u32(0)
-			if paramCall.C == 2 {
-				_, iv, ok := l.tfMirEvalTimeExpr(l.st.ListPool[paramCall.B+1], ctx.timeStr, bNames, bVals, nBinds, 0)
-				if ok && iv >= 0 && u32(iv) < ctx.sigs[pIdx].dim {
-					pElem = u32(iv)
+			if paramCall.Kind == syntax.NKCall {
+				var pIdxNode u32 = 0
+				if paramCall.C == 2 {
+					pIdxNode = l.st.ListPool[paramCall.B+1]
+				} else if paramCall.C == 1 && ctx.sigs[pIdx].arity == 2 {
+					pIdxNode = l.st.ListPool[paramCall.B]
+				}
+				if pIdxNode != 0 {
+					_, iv, ok := l.tfMirEvalTimeExpr(pIdxNode, ctx.timeStr, bNames, bVals, nBinds, 0)
+					if ok && iv >= 0 && u32(iv) < ctx.sigs[pIdx].dim {
+						pElem = u32(iv)
+					}
 				}
 			}
 			// Lookup cached single-pass reverse AD for `(tIdx, pIdx)`
@@ -769,19 +1052,27 @@ func (l *Lowerer) tfLowerExpr(
 			}
 			return outG[pElem]
 		}
-		// 2. Signal read `sig(t - lag [, k])`
+		// 2. Signal read `sig(t - lag [, k])` or `w(k)` shorthand
 		if loSel != 0 && hiSel == 0 {
 			sidx := usize(loSel - 1)
+			implicitTime := n.C == 1 && ctx.sigs[sidx].arity == 2
 			lag := u32(0)
-			ht, dv, ok := l.tfMirEvalTimeExpr(l.st.ListPool[n.B], ctx.timeStr, bNames, bVals, nBinds, 0)
-			if ok && ht && dv <= 0 {
-				lag = u32(-dv)
-			}
 			elemIdx := u32(0)
-			if n.C == 2 {
-				_, iv, ok1 := l.tfMirEvalTimeExpr(l.st.ListPool[n.B+1], ctx.timeStr, bNames, bVals, nBinds, 0)
+			if implicitTime {
+				_, iv, ok1 := l.tfMirEvalTimeExpr(l.st.ListPool[n.B], ctx.timeStr, bNames, bVals, nBinds, 0)
 				if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
 					elemIdx = u32(iv)
+				}
+			} else {
+				ht, dv, ok := l.tfMirEvalTimeExprRate(l.st.ListPool[n.B], ctx, bNames, bVals, nBinds, 0)
+				if ok && ht && dv <= 0 {
+					lag = u32(-dv)
+				}
+				if n.C == 2 {
+					_, iv, ok1 := l.tfMirEvalTimeExpr(l.st.ListPool[n.B+1], ctx.timeStr, bNames, bVals, nBinds, 0)
+					if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
+						elemIdx = u32(iv)
+					}
 				}
 			}
 			return l.tfReadSignal(ctx, sidx, lag, elemIdx)
@@ -822,6 +1113,437 @@ func (l *Lowerer) tfLowerExpr(
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2: Zero-Coloring `Signal[T]` Combinator MIR Stager (`optim.Minimize`, etc.)
+
+type mirSigVal struct {
+	isVec  bool
+	hasSig bool
+	sigIdx usize
+	dim    u32
+	loc    u16
+	locs   [MaxMirTFDim]u16
+}
+
+type mirSigEnv struct {
+	names   [24]u32
+	vals    [24]mirSigVal
+	nVars   usize
+	ctNames [8]u32
+	ctVals  [8]i64
+	nCt     usize
+}
+
+func sigEnvLookup(env *mirSigEnv, name u32) (usize, bool) {
+	for i := env.nVars; i > 0; i-- {
+		if env.names[i-1] == name {
+			return i - 1, true
+		}
+	}
+	return 0, false
+}
+
+func sigEnvBind(env *mirSigEnv, name u32, v mirSigVal) {
+	if idx, ok := sigEnvLookup(env, name); ok {
+		env.vals[idx] = v
+		return
+	}
+	if env.nVars < 24 {
+		env.names[env.nVars] = name
+		env.vals[env.nVars] = v
+		env.nVars++
+	}
+}
+
+func (l *Lowerer) tfSigEvalInt(en u32, env *mirSigEnv) (i64, bool) {
+	if en == 0 {
+		return 0, false
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return i64(l.st.U64Pool[n.B]), true
+	}
+	if n.Kind == syntax.NKIdent {
+		for i := env.nCt; i > 0; i-- {
+			if env.ctNames[i-1] == n.A {
+				return env.ctVals[i-1], true
+			}
+		}
+		if cv, ok := l.adTryConstIndex(en); ok {
+			return i64(cv), true
+		}
+	}
+	return 0, false
+}
+
+func (l *Lowerer) tfSigEvalExpr(en u32, env *mirSigEnv, ctx *mirTFCtx, depth u32) mirSigVal decreases(48 - depth) {
+	if en == 0 || depth >= 48 {
+		return mirSigVal{loc: ctx.zeroF}
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKFloatLit {
+		dst := l.allocTemp(ctx.weightTy)
+		l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: l.st.U64Pool[n.B]})
+		return mirSigVal{loc: dst}
+	}
+	if n.Kind == syntax.NKIntLit {
+		dst := l.allocTemp(ctx.weightTy)
+		l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: pool.IntToF64Bits(l.st.U64Pool[n.B], false)})
+		return mirSigVal{loc: dst}
+	}
+	if n.Kind == syntax.NKIdent {
+		if idx, ok := sigEnvLookup(env, n.A); ok {
+			return env.vals[idx]
+		}
+		for i := env.nCt; i > 0; i-- {
+			if env.ctNames[i-1] == n.A {
+				dst := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: pool.IntToF64Bits(u64(env.ctVals[i-1]), true)})
+				return mirSigVal{loc: dst}
+			}
+		}
+		sym := l.ts.NodeSym[en]
+		if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymConst && l.ts.Syms[sym].DeclNode != 0 {
+			dn := l.st.Nodes[l.ts.Syms[sym].DeclNode]
+			if dn.Kind == syntax.NKUnitDecl {
+				dst := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: l.st.U64Pool[dn.C]})
+				return mirSigVal{loc: dst}
+			}
+			if dn.Kind == syntax.NKConstDecl && (dn.Flags&2) != 0 {
+				dst := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: l.st.U64Pool[dn.E]})
+				return mirSigVal{loc: dst}
+			}
+		}
+		return mirSigVal{loc: l.lowerExprForType(en, ctx.weightTy)}
+	}
+	if n.Kind == syntax.NKSelector {
+		if l.ts.NodeSelIdx[en] == 0x7FFFFFF1 {
+			// `sig.Dt`
+			if ctx.dtLoc != 0 {
+				return mirSigVal{loc: ctx.dtLoc}
+			}
+			return mirSigVal{loc: ctx.oneF}
+		}
+		sym := l.ts.NodeSym[en]
+		if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymConst && l.ts.Syms[sym].DeclNode != 0 {
+			dn := l.st.Nodes[l.ts.Syms[sym].DeclNode]
+			if dn.Kind == syntax.NKUnitDecl {
+				dst := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: l.st.U64Pool[dn.C]})
+				return mirSigVal{loc: dst}
+			}
+			if dn.Kind == syntax.NKConstDecl && (dn.Flags&2) != 0 {
+				dst := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: ctx.weightTy, Imm: l.st.U64Pool[dn.E]})
+				return mirSigVal{loc: dst}
+			}
+		}
+		return mirSigVal{loc: l.lowerExprForType(en, ctx.weightTy)}
+	}
+	if n.Kind == syntax.NKIndex {
+		bv := l.tfSigEvalExpr(n.A, env, ctx, depth+1)
+		idxV, ok := l.tfSigEvalInt(l.st.ListPool[n.B], env)
+		if ok && bv.isVec && idxV >= 0 && u32(idxV) < bv.dim {
+			return mirSigVal{loc: bv.locs[u32(idxV)]}
+		}
+		return mirSigVal{loc: ctx.zeroF}
+	}
+	if n.Kind == syntax.NKUnary {
+		av := l.tfSigEvalExpr(n.A, env, ctx, depth+1)
+		if n.Op != syntax.TKSub {
+			return av
+		}
+		if av.isVec {
+			res := mirSigVal{isVec: true, dim: av.dim}
+			for k := u32(0); k < av.dim; k++ {
+				d := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: d, A: av.locs[k], TypeID: ctx.weightTy})
+				res.locs[k] = d
+			}
+			return res
+		}
+		d := l.allocTemp(ctx.weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: d, A: av.loc, TypeID: ctx.weightTy})
+		return mirSigVal{loc: d}
+	}
+	if n.Kind == syntax.NKBinary {
+		lv := l.tfSigEvalExpr(n.A, env, ctx, depth+1)
+		rv := l.tfSigEvalExpr(n.B, env, ctx, depth+1)
+		var bo BinOp = BinOp.Add
+		if n.Op == syntax.TKSub {
+			bo = BinOp.Sub
+		} else if n.Op == syntax.TKMul {
+			bo = BinOp.Mul
+		} else if n.Op == syntax.TKQuo {
+			bo = BinOp.Div
+		}
+		if lv.isVec || rv.isVec {
+			dim := lv.dim
+			if !lv.isVec {
+				dim = rv.dim
+			}
+			res := mirSigVal{isVec: true, dim: dim}
+			for k := u32(0); k < dim; k++ {
+				la := lv.loc
+				if lv.isVec {
+					la = lv.locs[k]
+				}
+				rb := rv.loc
+				if rv.isVec {
+					rb = rv.locs[k]
+				}
+				d := l.allocTemp(ctx.weightTy)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(bo), Dst: d, A: la, B: rb, TypeID: ctx.weightTy})
+				res.locs[k] = d
+			}
+			return res
+		}
+		d := l.allocTemp(ctx.weightTy)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(bo), Dst: d, A: lv.loc, B: rv.loc, TypeID: ctx.weightTy})
+		return mirSigVal{loc: d}
+	}
+	if n.Kind == syntax.NKCall {
+		// 1. Staged `grad(e, w)`!
+		if l.ts.NodeSelIdx[en] == 0x7FFFFFF2 && n.C == 2 {
+			ev := l.tfSigEvalExpr(l.st.ListPool[n.B], env, ctx, depth+1)
+			wv := l.tfSigEvalExpr(l.st.ListPool[n.B+1], env, ctx, depth+1)
+			if ev.hasSig && wv.hasSig {
+				tIdx := ev.sigIdx
+				pIdx := wv.sigIdx
+				dim := ctx.sigs[pIdx].dim
+				for ci := usize(0); ci < ctx.nGradCache; ci++ {
+					if ctx.gradCache[ci].targetSig == tIdx && ctx.gradCache[ci].paramSig == pIdx {
+						res := mirSigVal{isVec: wv.isVec, dim: dim, loc: ctx.gradCache[ci].grads[0]}
+						for k := u32(0); k < dim; k++ {
+							res.locs[k] = ctx.gradCache[ci].grads[k]
+						}
+						return res
+					}
+				}
+				var pLocs [MaxMirTFDim]u16
+				for k := u32(0); k < dim; k++ {
+					pLocs[k] = l.tfReadSignal(ctx, pIdx, 0, k)
+				}
+				tLoc := ctx.sigs[tIdx].curLocs[0]
+				tEnd := ctx.sigs[tIdx].curEndPC
+				var outG [MaxMirTFDim]u16
+				l.emitFlowReverseAD(ctx.bodyStartPC, tEnd, ctx.weightTy, ctx.zeroF, ctx.oneF, tLoc, pLocs[:usize(dim)], outG[:usize(dim)])
+				if ctx.nGradCache < MaxMirTFGradCache {
+					ci := ctx.nGradCache
+					ctx.gradCache[ci].targetSig = tIdx
+					ctx.gradCache[ci].paramSig = pIdx
+					for k := u32(0); k < dim; k++ {
+						ctx.gradCache[ci].grads[k] = outG[k]
+					}
+					ctx.nGradCache++
+				}
+				res := mirSigVal{isVec: wv.isVec, dim: dim, loc: outG[0]}
+				for k := u32(0); k < dim; k++ {
+					res.locs[k] = outG[k]
+				}
+				return res
+			}
+		}
+		cid := l.ts.NodeCall[en]
+		if cid != 0 {
+			ci := l.ts.Calls[cid]
+			if ci.Kind == types.CKConv && n.C == 1 {
+				return l.tfSigEvalExpr(l.st.ListPool[n.B], env, ctx, depth+1)
+			}
+			if ci.Kind == types.CKFunc && l.ts.IsSignalFuncSig(ci.SigType) {
+				var cArgs [16]mirSigVal
+				for ai := u32(0); ai < n.C && ai < 16; ai++ {
+					cArgs[ai] = l.tfSigEvalExpr(l.st.ListPool[n.B+ai], env, ctx, depth+1)
+				}
+				var cTargs [8]u32
+				nt := usize(ci.TargCount)
+				if nt > 8 {
+					nt = 8
+				}
+				for ti := usize(0); ti < nt; ti++ {
+					ta := l.ts.TypeList[usize(ci.TargStart)+ti]
+					if ta != 0 && l.ts.Types[ta].Kind == types.TKindTypeParam {
+						tpName := l.ts.Syms[l.ts.Types[ta].A].NameStr
+						for ei := env.nCt; ei > 0; ei-- {
+							if env.ctNames[ei-1] == tpName {
+								ta = l.ts.MakeConstArgType(u64(env.ctVals[ei-1]))
+								break
+							}
+						}
+					}
+					cTargs[ti] = ta
+				}
+				return l.tfSigExecFunc(ci.CalleeSym, cTargs[:nt], cArgs[:usize(n.C)], ctx, depth+1)
+			}
+		}
+	}
+	return mirSigVal{loc: ctx.zeroF}
+}
+
+func (l *Lowerer) tfSigExecBlock(blkNode u32, env *mirSigEnv, ctx *mirTFCtx, depth u32) (mirSigVal, bool) decreases(48 - depth) {
+	if blkNode == 0 || depth >= 48 {
+		return mirSigVal{loc: ctx.zeroF}, false
+	}
+	blk := l.st.Nodes[blkNode]
+	for si := u32(0); si < blk.B; si++ {
+		stID := l.st.ListPool[blk.A+si]
+		st := l.st.Nodes[stID]
+		if st.Kind == syntax.NKShortDecl && st.B >= 1 && st.D >= 1 {
+			ln := l.st.Nodes[l.st.ListPool[st.A]]
+			v := l.tfSigEvalExpr(l.st.ListPool[st.C], env, ctx, depth+1)
+			sigEnvBind(env, ln.A, v)
+		} else if st.Kind == syntax.NKDeclStmt && st.A != 0 && l.st.Nodes[st.A].Kind == syntax.NKVarDecl {
+			vd := l.st.Nodes[st.A]
+			v := mirSigVal{loc: ctx.zeroF}
+			if vd.C != 0 {
+				v = l.tfSigEvalExpr(vd.C, env, ctx, depth+1)
+			}
+			sigEnvBind(env, vd.A, v)
+		} else if st.Kind == syntax.NKAssign && st.B >= 1 && st.D >= 1 {
+			ln := l.st.Nodes[l.st.ListPool[st.A]]
+			if ln.Kind == syntax.NKIdent {
+				rv := l.tfSigEvalExpr(l.st.ListPool[st.C], env, ctx, depth+1)
+				if st.Op == syntax.TKAddAssign {
+					if idx, ok := sigEnvLookup(env, ln.A); ok {
+						lv := env.vals[idx]
+						d := l.allocTemp(ctx.weightTy)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: d, A: lv.loc, B: rv.loc, TypeID: ctx.weightTy})
+						env.vals[idx] = mirSigVal{loc: d}
+						continue
+					}
+				}
+				sigEnvBind(env, ln.A, rv)
+			}
+		} else if st.Kind == syntax.NKForRange {
+			// `comptime for k := range N { ... }`
+			lim, okL := l.tfSigEvalInt(st.C, env)
+			if okL && lim > 0 && lim <= i64(MaxMirTFDim) {
+				var kName u32 = 0
+				if st.A != 0 {
+					kName = l.st.Nodes[st.A].A
+				}
+				savedCt := env.nCt
+				if kName != 0 && env.nCt < 8 {
+					env.ctNames[env.nCt] = kName
+					env.nCt++
+				}
+				for kv := i64(0); kv < lim; kv++ {
+					if kName != 0 && savedCt < 8 {
+						env.ctVals[savedCt] = kv
+					}
+					rv, ret := l.tfSigExecBlock(st.D, env, ctx, depth+1)
+					if ret {
+						env.nCt = savedCt
+						return rv, true
+					}
+				}
+				env.nCt = savedCt
+			}
+		} else if st.Kind == syntax.NKReturn && st.B >= 1 {
+			rv := l.tfSigEvalExpr(l.st.ListPool[st.A], env, ctx, depth+1)
+			return rv, true
+		}
+	}
+	return mirSigVal{loc: ctx.zeroF}, false
+}
+
+func (l *Lowerer) tfSigExecFunc(sym u32, targs []u32, args []mirSigVal, ctx *mirTFCtx, depth u32) mirSigVal decreases(48 - depth) {
+	if sym == 0 || sym >= l.ts.SymCount || depth >= 48 {
+		return mirSigVal{loc: ctx.zeroF}
+	}
+	dn := l.ts.Syms[sym].DeclNode
+	if dn == 0 {
+		return mirSigVal{loc: ctx.zeroF}
+	}
+	fnN := l.st.Nodes[dn]
+	sigN := l.st.Nodes[fnN.C]
+	var env mirSigEnv
+	// Bind const type params (e.g. `N usize` -> `16`)
+	ntp := usize(l.ts.NodeInstCount[dn])
+	for ti := usize(0); ti < ntp && ti < len(targs) && env.nCt < 8; ti++ {
+		tpSym := l.ts.TypeList[usize(l.ts.NodeInstStart[dn])+ti]
+		ta := targs[ti]
+		if ta != 0 && l.ts.Types[ta].Kind == types.TKindConstArg {
+			env.ctNames[env.nCt] = l.ts.Syms[tpSym].NameStr
+			env.ctVals[env.nCt] = i64(l.ts.Types[ta].LenVal)
+			env.nCt++
+		}
+	}
+	// Bind formal parameters
+	for pi := u32(0); pi < sigN.D && usize(pi) < len(args); pi++ {
+		pn := l.st.Nodes[l.st.ListPool[sigN.C+pi]]
+		sigEnvBind(&env, pn.A, args[usize(pi)])
+	}
+	rv, _ := l.tfSigExecBlock(fnN.D, &env, ctx, depth+1)
+	return rv
+}
+
+func (l *Lowerer) tfMirPreScanVecSigs(en u32, ctx *mirTFCtx, binds []mirTFBind, nBinds usize, depth u32) decreases(64 - depth) {
+	if en == 0 || depth >= 64 {
+		return
+	}
+	n := l.st.Nodes[en]
+	if n.Kind == syntax.NKUnary {
+		l.tfMirPreScanVecSigs(n.A, ctx, binds, nBinds, depth+1)
+		return
+	}
+	if n.Kind == syntax.NKBinary {
+		l.tfMirPreScanVecSigs(n.A, ctx, binds, nBinds, depth+1)
+		l.tfMirPreScanVecSigs(n.B, ctx, binds, nBinds, depth+1)
+		return
+	}
+	if n.Kind == syntax.NKCall {
+		fn := l.st.Nodes[n.A]
+		if fn.Kind == syntax.NKIdent && n.C == 1 {
+			if sidx, ok := tfMirFindSig(ctx.sigs[:ctx.nSigs], fn.A); ok && ctx.sigs[sidx].hasNext && !ctx.sigs[sidx].hasCurDef {
+				arg := l.st.ListPool[n.B]
+				var bNames [MaxMirTFBinds]u32
+				var bVals [MaxMirTFBinds]i64
+				var bCount u32 = 1
+				for i := usize(0); i < nBinds; i++ {
+					bNames[i] = binds[i].nameStr
+					bVals[i] = binds[i].lo
+					span := u32(binds[i].hi - binds[i].lo)
+					if span == 0 {
+						span = 1
+					}
+					bCount = bCount * span
+				}
+				foundSpatial := false
+				for combo := u32(0); combo < bCount && combo < 256; combo++ {
+					rem := combo
+					for i := usize(0); i < nBinds; i++ {
+						span := u32(binds[i].hi - binds[i].lo)
+						if span == 0 {
+							span = 1
+						}
+						if span != 0 {
+							bVals[i] = binds[i].lo + i64(rem%span)
+							rem = rem / span
+						}
+					}
+					ht, iv, ok1 := l.tfMirEvalTimeExpr(arg, ctx.timeStr, bNames[:], bVals[:], nBinds, 0)
+					if ok1 && !ht && iv >= 0 && u32(iv) < MaxMirTFDim {
+						foundSpatial = true
+						if u32(iv)+1 > ctx.sigs[sidx].dim {
+							ctx.sigs[sidx].dim = u32(iv) + 1
+						}
+					}
+				}
+				if foundSpatial {
+					ctx.sigs[sidx].arity = 2
+				}
+				return
+			}
+		}
+		for ai := u32(0); ai < n.C; ai++ {
+			l.tfMirPreScanVecSigs(l.st.ListPool[n.B+ai], ctx, binds, nBinds, depth+1)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Main Entry Point: `lowerTemporalFlow`
 
 func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 decreases(MaxLowerDepth - l.depth) {
@@ -836,12 +1558,30 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 	var ctx mirTFCtx
 	ctx.weightTy = weightTy
 	ctx.elemSz = elemSz
+	ctx.dtStr = l.ps.InternStr("dt")
+	ctx.derivStr = l.ps.InternStr("deriv")
+	ctx.odeSolveSig = 0xFFFF
+	ctx.solverKind = u8((n.Flags >> 1) & 3)
+	if (n.Flags & 8) != 0 {
+		ctx.hasRate = true
+		if ctx.solverKind == 0 {
+			ctx.solverKind = 2 // default: Tustin bilinear
+		}
+		ctx.rateF64 = pool.F64FromBits(l.st.NodeBoundCap[nid])
+		if ctx.rateF64 <= 0.0 {
+			ctx.rateF64 = 1.0
+		}
+		ctx.dtF64 = 1.0 / ctx.rateF64
+		ctx.rateLoc = l.adConstFloat(weightTy, pool.F64ToBits(ctx.rateF64))
+		ctx.dtLoc = l.adConstFloat(weightTy, pool.F64ToBits(ctx.dtF64))
+		ctx.halfLoc = l.adConstFloat(weightTy, pool.F64ToBits(0.5))
+	}
 
 	// 1. Discover time variable name `t` (exact same order as sema/flow_temporal.fc)
 	for ci := u32(0); ci < n.D; ci++ {
 		cn := l.st.ListPool[n.C+ci]
 		cl := l.st.Nodes[cn]
-		if cl.Kind == syntax.NKDLFact && cl.C >= 1 {
+		if cl.Kind == syntax.NKDLFact && (cl.Flags&8) == 0 && cl.C >= 1 {
 			a0 := l.st.Nodes[l.st.ListPool[cl.B]]
 			if a0.Kind == syntax.NKIdent {
 				ctx.timeStr = a0.A
@@ -857,11 +1597,98 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 		ctx.timeStr = l.ps.InternStr("t")
 	}
 
+	// 1b. Lower local scalar bindings `tau := expr` ONCE before the timestep loop
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind == syntax.NKShortDecl {
+			ln := l.st.ListPool[cl.A]
+			rn := l.st.ListPool[cl.C]
+			lsym := l.ts.NodeSym[ln]
+			vLoc := l.lowerExprForType(rn, weightTy)
+			if lsym != 0 {
+				l.bindLocal(lsym, vLoc)
+			}
+		}
+	}
+
 	// 2. Collect signals & dimensions in exact same order as sema
 	for ci := u32(0); ci < n.D; ci++ {
 		cn := l.st.ListPool[n.C+ci]
 		cl := l.st.Nodes[cn]
 		if cl.Kind != syntax.NKDLFact {
+			continue
+		}
+		if (cl.Flags & 8) != 0 {
+			if l.ts.NodeSelIdx[cn] == 0 {
+				continue
+			}
+			eq := l.st.Nodes[cl.D]
+			isExpl := (cl.Flags & 16) != 0
+			var ar u32 = 1
+			var idxN u32 = 0
+			if isExpl {
+				lhsCall := l.st.Nodes[eq.A]
+				if lhsCall.Kind == syntax.NKCall && lhsCall.C == 1 {
+					arg := l.st.ListPool[lhsCall.B]
+					an := l.st.Nodes[arg]
+					if an.Kind == syntax.NKCall {
+						ar = 2
+						if an.C == 1 {
+							idxN = l.st.ListPool[an.B]
+						} else if an.C == 2 {
+							idxN = l.st.ListPool[an.B+1]
+						}
+					}
+				}
+			}
+			sidx, ok := tfMirFindSig(ctx.sigs[:ctx.nSigs], cl.A)
+			if !ok && ctx.nSigs < MaxMirTFSigs {
+				sidx = ctx.nSigs
+				ctx.sigs[sidx] = mirTFSig{nameStr: cl.A, arity: ar, dim: 1}
+				ctx.nSigs++
+			}
+			if isExpl {
+				ctx.sigs[sidx].hasNext = true
+				if ar == 2 && idxN != 0 {
+					var binds [MaxMirTFBinds]mirTFBind
+					nb := l.tfMirParseBinds(cl.E, binds[:])
+					var bNames [MaxMirTFBinds]u32
+					var bVals [MaxMirTFBinds]i64
+					var bCount u32 = 1
+					for bi := usize(0); bi < nb; bi++ {
+						bNames[bi] = binds[bi].nameStr
+						bVals[bi] = binds[bi].lo
+						span := u32(binds[bi].hi - binds[bi].lo)
+						if span == 0 {
+							span = 1
+						}
+						bCount = bCount * span
+					}
+					for combo := u32(0); combo < bCount && combo < 256; combo++ {
+						rem := combo
+						for bi := usize(0); bi < nb; bi++ {
+							span := u32(binds[bi].hi - binds[bi].lo)
+							if span == 0 {
+								span = 1
+							}
+							if span != 0 {
+								bVals[bi] = binds[bi].lo + i64(rem%span)
+								rem = rem / span
+							}
+						}
+						ht1, iv, ok1 := l.tfMirEvalTimeExpr(idxN, ctx.timeStr, bNames[:], bVals[:], nb, 0)
+						if ok1 && !ht1 && iv >= 0 && u32(iv)+1 > ctx.sigs[sidx].dim && u32(iv) < MaxMirTFDim {
+							ctx.sigs[sidx].dim = u32(iv) + 1
+						}
+					}
+				}
+			} else {
+				ctx.sigs[sidx].hasCurDef = true
+				if ctx.sigs[sidx].maxLag < 1 {
+					ctx.sigs[sidx].maxLag = 1
+				}
+			}
 			continue
 		}
 		sidx, ok := tfMirFindSig(ctx.sigs[:ctx.nSigs], cl.A)
@@ -883,7 +1710,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 				bNames[bi] = binds[bi].nameStr
 				bVals[bi] = binds[bi].lo
 			}
-			ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+			ht, dv, okT := l.tfMirEvalTimeExprRate(l.st.ListPool[cl.B], &ctx, bNames[:], bVals[:], nb, 0)
 			if okT && ht && dv == 0 {
 				ctx.sigs[sidx].hasCurDef = true
 			} else if okT && ht && dv == 1 {
@@ -922,12 +1749,37 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 		}
 	}
 
+	// 2b. Discover vector signals written as `w(k)` on RHS when updated via `w(t + dt) = optim.Minimize(e, w)`
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := l.st.ListPool[n.C+ci]
+		cl := l.st.Nodes[cn]
+		if cl.Kind == syntax.NKDLFact && (cl.Flags&3) == 0 && cl.D != 0 && cl.E != 0 {
+			var binds [MaxMirTFBinds]mirTFBind
+			nb := l.tfMirParseBinds(cl.E, binds[:])
+			l.tfMirPreScanVecSigs(cl.D, &ctx, binds[:], nb, 0)
+		}
+	}
+
 	// 3. Scan RHS expressions for maxLag & instantaneous dependency graph
 	var deps [MaxMirTFSigs]u32
 	for ci := u32(0); ci < n.D; ci++ {
 		cn := l.st.ListPool[n.C+ci]
 		cl := l.st.Nodes[cn]
-		if cl.Kind == syntax.NKDLFact && (cl.Flags&3) == 0 && cl.D != 0 {
+		if cl.Kind == syntax.NKDLFact && (cl.Flags&8) != 0 && cl.D != 0 {
+			if l.ts.NodeSelIdx[cn] == 0 {
+				continue
+			}
+			sidx := usize(l.ts.NodeSelIdx[cn] - 1)
+			var binds [MaxMirTFBinds]mirTFBind
+			nb := l.tfMirParseBinds(cl.E, binds[:])
+			isImpl := (cl.Flags & 32) != 0
+			eq := l.st.Nodes[cl.D]
+			if isImpl {
+				l.tfMirScanExprMeta(cl.D, &ctx, binds[:], nb, sidx, true, true, deps[:], 0)
+			} else {
+				l.tfMirScanExprMeta(eq.B, &ctx, binds[:], nb, sidx, false, false, deps[:], 0)
+			}
+		} else if cl.Kind == syntax.NKDLFact && (cl.Flags&3) == 0 && cl.D != 0 {
 			sidx := usize(l.ts.NodeSelIdx[cn] - 1)
 			var binds [MaxMirTFBinds]mirTFBind
 			nb := l.tfMirParseBinds(cl.E, binds[:])
@@ -937,9 +1789,9 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 				bNames[bi] = binds[bi].nameStr
 				bVals[bi] = binds[bi].lo
 			}
-			ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+			ht, dv, okT := l.tfMirEvalTimeExprRate(l.st.ListPool[cl.B], &ctx, bNames[:], bVals[:], nb, 0)
 			curIsCurStep := okT && ht && dv == 0
-			l.tfMirScanExprMeta(cl.D, &ctx, binds[:], nb, sidx, curIsCurStep, deps[:], 0)
+			l.tfMirScanExprMeta(cl.D, &ctx, binds[:], nb, sidx, curIsCurStep, false, deps[:], 0)
 		}
 	}
 
@@ -1267,10 +2119,45 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 			for ci := u32(0); ci < n.D; ci++ {
 				cn := l.st.ListPool[n.C+ci]
 				cl := l.st.Nodes[cn]
-				if cl.Kind != syntax.NKDLFact || (cl.Flags&3) != 0 || cl.D == 0 {
+				if cl.Kind != syntax.NKDLFact || cl.D == 0 {
 					continue
 				}
-				if usize(l.ts.NodeSelIdx[cn]-1) != sidx {
+				if l.ts.NodeSelIdx[cn] == 0 || usize(l.ts.NodeSelIdx[cn]-1) != sidx {
+					continue
+				}
+				// Implicit DAE / continuous-time filter equation: `LHS == RHS`
+				// Symbolically solve affine equation F(u) = F(0) + A*u = 0 -> u = (-F(0)) / (F(1) - F(0))!
+				if (cl.Flags & 32) != 0 {
+					eq := l.st.Nodes[cl.D]
+					var bNames0 [1]u32
+					var bVals0 [1]i64
+					ctx.odeSolveSig = sidx
+					ctx.odeUseTustin = ctx.solverKind == 2
+					ctx.odeSubVal = ctx.zeroF
+					l0 := l.tfLowerExpr(eq.A, &ctx, bNames0[:], bVals0[:], 0, 0)
+					r0 := l.tfLowerExpr(eq.B, &ctx, bNames0[:], bVals0[:], 0, 0)
+					f0 := l.allocTemp(weightTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: f0, A: l0, B: r0, TypeID: weightTy})
+
+					ctx.odeSubVal = ctx.oneF
+					l1 := l.tfLowerExpr(eq.A, &ctx, bNames0[:], bVals0[:], 0, 0)
+					r1 := l.tfLowerExpr(eq.B, &ctx, bNames0[:], bVals0[:], 0, 0)
+					f1 := l.allocTemp(weightTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: f1, A: l1, B: r1, TypeID: weightTy})
+
+					ctx.odeSolveSig = 0xFFFF
+					ctx.odeUseTustin = false
+
+					aCoeff := l.allocTemp(weightTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: aCoeff, A: f1, B: f0, TypeID: weightTy})
+					negF0 := l.allocTemp(weightTy)
+					l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: negF0, A: f0, TypeID: weightTy})
+					sol := l.allocTemp(weightTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Div), Dst: sol, A: negF0, B: aCoeff, TypeID: weightTy})
+					ctx.sigs[sidx].curLocs[0] = sol
+					continue
+				}
+				if (cl.Flags&3) != 0 || (cl.Flags&8) != 0 {
 					continue
 				}
 				var binds [MaxMirTFBinds]mirTFBind
@@ -1281,7 +2168,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 					bNames[bi] = binds[bi].nameStr
 					bVals[bi] = binds[bi].lo
 				}
-				ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+				ht, dv, okT := l.tfMirEvalTimeExprRate(l.st.ListPool[cl.B], &ctx, bNames[:], bVals[:], nb, 0)
 				if !(okT && ht && dv == 0) {
 					continue
 				}
@@ -1339,14 +2226,178 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 		ctx.sigs[sidx].curEndPC = l.fn.NumInsts
 	}
 
-	// Compute all `t + 1` next-state updates (may read `grad(loss(t), w(t, k))`!)
+	// Compute all `t + 1` / `t + dt` next-state updates AND explicit ODEs (`deriv(x) == rhs`)!
+	// First check if we have coupled scalar explicit ODEs under `solver = rk4`
+	var rkSigs [MaxMirTFSigs]usize
+	var rkRhs [MaxMirTFSigs]u32
+	nRk := usize(0)
+	if ctx.solverKind == 3 {
+		for ci := u32(0); ci < n.D; ci++ {
+			cn := l.st.ListPool[n.C+ci]
+			cl := l.st.Nodes[cn]
+			if cl.Kind == syntax.NKDLFact && (cl.Flags&16) != 0 && cl.D != 0 && cl.E == 0 && l.ts.NodeSelIdx[cn] != 0 {
+				si := usize(l.ts.NodeSelIdx[cn] - 1)
+				if ctx.sigs[si].arity == 1 && nRk < MaxMirTFSigs {
+					rkSigs[nRk] = si
+					rkRhs[nRk] = l.st.Nodes[cl.D].B
+					nRk++
+				}
+			}
+		}
+	}
+	if nRk > 0 {
+		var bNames0 [1]u32
+		var bVals0 [1]i64
+		var k1 [MaxMirTFSigs]u16
+		var k2 [MaxMirTFSigs]u16
+		var k3 [MaxMirTFSigs]u16
+		var k4 [MaxMirTFSigs]u16
+		halfDt := l.adConstFloat(weightTy, pool.F64ToBits(0.5*ctx.dtF64))
+		sixthDt := l.adConstFloat(weightTy, pool.F64ToBits(ctx.dtF64/6.0))
+		twoF := l.adConstFloat(weightTy, pool.F64ToBits(2.0))
+		// Stage 1: k1 = f(x)
+		for ri := usize(0); ri < nRk; ri++ {
+			k1[ri] = l.tfLowerExpr(rkRhs[ri], &ctx, bNames0[:], bVals0[:], 0, 0)
+		}
+		// Stage 2: x + 0.5*dt*k1 -> k2
+		ctx.odeRkActive = true
+		for ri := usize(0); ri < nRk; ri++ {
+			si := rkSigs[ri]
+			step := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: step, A: halfDt, B: k1[ri], TypeID: weightTy})
+			ov := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ov, A: ctx.sigs[si].paramLocs[0], B: step, TypeID: weightTy})
+			ctx.odeStateOverride[si] = ov
+		}
+		for ri := usize(0); ri < nRk; ri++ {
+			k2[ri] = l.tfLowerExpr(rkRhs[ri], &ctx, bNames0[:], bVals0[:], 0, 0)
+		}
+		// Stage 3: x + 0.5*dt*k2 -> k3
+		for ri := usize(0); ri < nRk; ri++ {
+			si := rkSigs[ri]
+			step := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: step, A: halfDt, B: k2[ri], TypeID: weightTy})
+			ov := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ov, A: ctx.sigs[si].paramLocs[0], B: step, TypeID: weightTy})
+			ctx.odeStateOverride[si] = ov
+		}
+		for ri := usize(0); ri < nRk; ri++ {
+			k3[ri] = l.tfLowerExpr(rkRhs[ri], &ctx, bNames0[:], bVals0[:], 0, 0)
+		}
+		// Stage 4: x + dt*k3 -> k4
+		for ri := usize(0); ri < nRk; ri++ {
+			si := rkSigs[ri]
+			step := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: step, A: ctx.dtLoc, B: k3[ri], TypeID: weightTy})
+			ov := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ov, A: ctx.sigs[si].paramLocs[0], B: step, TypeID: weightTy})
+			ctx.odeStateOverride[si] = ov
+		}
+		for ri := usize(0); ri < nRk; ri++ {
+			k4[ri] = l.tfLowerExpr(rkRhs[ri], &ctx, bNames0[:], bVals0[:], 0, 0)
+		}
+		ctx.odeRkActive = false
+		for ri := usize(0); ri < nRk; ri++ {
+			si := rkSigs[ri]
+			ctx.odeStateOverride[si] = 0
+			t2 := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: t2, A: twoF, B: k2[ri], TypeID: weightTy})
+			t3 := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: t3, A: twoF, B: k3[ri], TypeID: weightTy})
+			s1 := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s1, A: k1[ri], B: t2, TypeID: weightTy})
+			s2 := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s2, A: s1, B: t3, TypeID: weightTy})
+			s3 := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: s3, A: s2, B: k4[ri], TypeID: weightTy})
+			inc := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: inc, A: sixthDt, B: s3, TypeID: weightTy})
+			nx := l.allocTemp(weightTy)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: nx, A: ctx.sigs[si].paramLocs[0], B: inc, TypeID: weightTy})
+			ctx.sigs[si].nextLocs[0] = nx
+		}
+	}
+
 	for ci := u32(0); ci < n.D; ci++ {
 		cn := l.st.ListPool[n.C+ci]
 		cl := l.st.Nodes[cn]
-		if cl.Kind != syntax.NKDLFact || (cl.Flags&3) != 0 || cl.D == 0 {
+		if cl.Kind != syntax.NKDLFact || cl.D == 0 {
+			continue
+		}
+		if l.ts.NodeSelIdx[cn] == 0 {
 			continue
 		}
 		sidx := usize(l.ts.NodeSelIdx[cn] - 1)
+		// Explicit ODE `deriv(u) == rhs` / `deriv(u(k)) == rhs for k in lo..hi` (when not handled by RK4 above)
+		if (cl.Flags & 16) != 0 {
+			if nRk > 0 && ctx.sigs[sidx].arity == 1 && cl.E == 0 {
+				continue
+			}
+			eq := l.st.Nodes[cl.D]
+			var binds [MaxMirTFBinds]mirTFBind
+			nb := l.tfMirParseBinds(cl.E, binds[:])
+			var bNames [MaxMirTFBinds]u32
+			var bVals [MaxMirTFBinds]i64
+			var bCount u32 = 1
+			for bi := usize(0); bi < nb; bi++ {
+				bNames[bi] = binds[bi].nameStr
+				bVals[bi] = binds[bi].lo
+				span := u32(binds[bi].hi - binds[bi].lo)
+				if span == 0 {
+					span = 1
+				}
+				bCount = bCount * span
+			}
+			var idxNode u32 = 0
+			lhsCall := l.st.Nodes[eq.A]
+			if lhsCall.Kind == syntax.NKCall && lhsCall.C == 1 {
+				an := l.st.Nodes[l.st.ListPool[lhsCall.B]]
+				if an.Kind == syntax.NKCall {
+					if an.C == 1 {
+						idxNode = l.st.ListPool[an.B]
+					} else if an.C == 2 {
+						idxNode = l.st.ListPool[an.B+1]
+					}
+				}
+			}
+			for combo := u32(0); combo < bCount; combo++ {
+				rem := combo
+				savedCt := l.nCtInt
+				for bi := usize(0); bi < nb; bi++ {
+					span := u32(binds[bi].hi - binds[bi].lo)
+					if span == 0 {
+						span = 1
+					}
+					if span != 0 {
+						bVals[bi] = binds[bi].lo + i64(rem%span)
+						rem = rem / span
+					}
+					if binds[bi].sym != 0 && l.nCtInt < 8 {
+						l.ctIntSyms[l.nCtInt] = binds[bi].sym
+						l.ctIntVals[l.nCtInt] = u64(bVals[bi])
+						l.nCtInt++
+					}
+				}
+				hIdx := u32(0)
+				if idxNode != 0 {
+					_, iv, ok1 := l.tfMirEvalTimeExpr(idxNode, ctx.timeStr, bNames[:], bVals[:], nb, 0)
+					if ok1 && iv >= 0 && u32(iv) < ctx.sigs[sidx].dim {
+						hIdx = u32(iv)
+					}
+				}
+				rateV := l.tfLowerExpr(eq.B, &ctx, bNames[:], bVals[:], nb, 0)
+				step := l.allocTemp(weightTy)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: step, A: ctx.dtLoc, B: rateV, TypeID: weightTy})
+				nv := l.allocTemp(weightTy)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: nv, A: ctx.sigs[sidx].paramLocs[hIdx], B: step, TypeID: weightTy})
+				ctx.sigs[sidx].nextLocs[hIdx] = nv
+				l.nCtInt = savedCt
+			}
+			continue
+		}
+		if (cl.Flags&3) != 0 || (cl.Flags&8) != 0 {
+			continue
+		}
 		var binds [MaxMirTFBinds]mirTFBind
 		nb := l.tfMirParseBinds(cl.E, binds[:])
 		var bNames [MaxMirTFBinds]u32
@@ -1355,9 +2406,52 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 			bNames[bi] = binds[bi].nameStr
 			bVals[bi] = binds[bi].lo
 		}
-		ht, dv, okT := l.tfMirEvalTimeExpr(l.st.ListPool[cl.B], ctx.timeStr, bNames[:], bVals[:], nb, 0)
+		ht, dv, okT := l.tfMirEvalTimeExprRate(l.st.ListPool[cl.B], &ctx, bNames[:], bVals[:], nb, 0)
 		if !(okT && ht && dv == 1) {
 			continue
+		}
+		// Whole-vector Signal combinator call: `w(t + dt) = optim.Minimize(e, w)`!
+		if cl.C == 1 && ctx.sigs[sidx].arity == 2 && l.st.Nodes[cl.D].Kind == syntax.NKCall && l.ts.NodeCall[cl.D] != 0 {
+			callN := l.st.Nodes[cl.D]
+			cinfo := l.ts.Calls[l.ts.NodeCall[cl.D]]
+			if cinfo.Kind == types.CKFunc && l.ts.IsSignalFuncSig(cinfo.SigType) {
+				var cArgs [16]mirSigVal
+				for ai := u32(0); ai < callN.C && ai < 16; ai++ {
+					argID := l.st.ListPool[callN.B+ai]
+					an := l.st.Nodes[argID]
+					if an.Kind == syntax.NKIdent && l.ts.NodeSelIdx[argID] != 0 && (l.ts.NodeSelIdx[argID]>>16) == 0 {
+						asIdx := usize(l.ts.NodeSelIdx[argID] - 1)
+						if ctx.sigs[asIdx].arity == 2 {
+							sv := mirSigVal{isVec: true, hasSig: true, sigIdx: asIdx, dim: ctx.sigs[asIdx].dim}
+							for k := u32(0); k < ctx.sigs[asIdx].dim; k++ {
+								sv.locs[k] = l.tfReadSignal(&ctx, asIdx, 0, k)
+							}
+							cArgs[ai] = sv
+						} else {
+							cArgs[ai] = mirSigVal{isVec: false, hasSig: true, sigIdx: asIdx, dim: 1, loc: l.tfReadSignal(&ctx, asIdx, 0, 0)}
+						}
+					} else {
+						cArgs[ai] = mirSigVal{loc: l.tfLowerExpr(argID, &ctx, bNames[:], bVals[:], nb, 0)}
+					}
+				}
+				var cTargs [8]u32
+				nt := usize(cinfo.TargCount)
+				if nt > 8 {
+					nt = 8
+				}
+				for ti := usize(0); ti < nt; ti++ {
+					cTargs[ti] = l.ts.TypeList[usize(cinfo.TargStart)+ti]
+				}
+				rv := l.tfSigExecFunc(cinfo.CalleeSym, cTargs[:nt], cArgs[:usize(callN.C)], &ctx, 0)
+				for k := u32(0); k < ctx.sigs[sidx].dim; k++ {
+					if rv.isVec {
+						ctx.sigs[sidx].nextLocs[k] = rv.locs[k]
+					} else {
+						ctx.sigs[sidx].nextLocs[k] = rv.loc
+					}
+				}
+				continue
+			}
 		}
 		var bCount u32 = 1
 		for bi := usize(0); bi < nb; bi++ {

@@ -2006,6 +2006,9 @@ func (c *Checker) checkUnary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x
 		return xt
 	}
 	if n.Op == syntax.TKSub || n.Op == syntax.TKAdd || n.Op == syntax.TKXor {
+		if c.x.T.IsSignalType(xt) && (n.Op == syntax.TKSub || n.Op == syntax.TKAdd) {
+			return xt
+		}
 		if _, _, isVec := c.x.T.FloatVecInfo(xt); isVec && (n.Op == syntax.TKSub || n.Op == syntax.TKAdd) {
 			return xt
 		}
@@ -2119,7 +2122,9 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.
 			}
 			return types.TYBool
 		}
-		if (!c.x.T.IsNumericOrUntyped(lt) && !c.x.T.IsStringType(lt) && !c.x.T.IsTypedIntEnum(lt)) || !c.x.T.TypeEqual(lt, rt) {
+		if (c.x.T.IsDimType(lt) || c.x.T.IsDimType(rt)) && !c.x.T.TypeEqual(lt, rt) {
+			c.x.emitTypeMismatch(n.FileID, n.Off, "incompatible dimensional units in comparison", rt, lt)
+		} else if (!c.x.T.IsNumericOrUntyped(lt) && !c.x.T.IsStringType(lt) && !c.x.T.IsTypedIntEnum(lt)) || !c.x.T.TypeEqual(lt, rt) {
 			if !(c.x.T.IsNumericOrUntyped(lt) && c.x.T.IsNumericOrUntyped(rt)) {
 				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "invalid types for ordered comparison")
 			}
@@ -2145,6 +2150,37 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.
 		}
 		return types.TYString
 	}
+	// First-class staged `Signal[T]` arithmetic (scalar, vector, and scalar-vector broadcast)
+	if (c.x.T.IsSignalType(lt) || c.x.T.IsSignalType(rt)) && (op == syntax.TKAdd || op == syntax.TKSub || op == syntax.TKMul || op == syntax.TKQuo) {
+		lSig := c.x.T.IsSignalType(lt)
+		rSig := c.x.T.IsSignalType(rt)
+		if lSig && rSig {
+			if c.x.T.TypeEqual(lt, rt) {
+				return lt
+			}
+			le := c.x.T.Under(c.x.T.SignalElemType(lt))
+			re := c.x.T.Under(c.x.T.SignalElemType(rt))
+			// Broadcast `Signal[f64]` with `Signal[[N]f64]`
+			if c.x.T.Types[le].Kind == types.TKindArray && c.x.T.IsFloatType(re) {
+				return lt
+			}
+			if c.x.T.Types[re].Kind == types.TKindArray && c.x.T.IsFloatType(le) {
+				return rt
+			}
+			c.x.emitTypeMismatch(n.FileID, n.Off, "mismatched Signal types in arithmetic", rt, lt)
+			return lt
+		}
+		if lSig {
+			if types.IsUntyped(rt) {
+				c.x.T.NodeType[n.B] = types.TYF64
+			}
+			return lt
+		}
+		if types.IsUntyped(lt) {
+			c.x.T.NodeType[n.A] = types.TYF64
+		}
+		return rt
+	}
 	// First-class fixed float-vector math (`[N]f32` / `[N]f64` elementwise & scalar broadcast)
 	if op == syntax.TKAdd || op == syntax.TKSub || op == syntax.TKMul || op == syntax.TKQuo {
 		le, ln, lVec := c.x.T.FloatVecInfo(lt)
@@ -2167,6 +2203,56 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.
 			}
 			return rt
 		}
+	}
+	// Zero-cost dimensional float algebra (`f64[dim]` / `f32[dim]`)
+	if (c.x.T.IsDimType(lt) || c.x.T.IsDimType(rt)) && (op == syntax.TKAdd || op == syntax.TKSub || op == syntax.TKMul || op == syntax.TKQuo) {
+		lDim := c.x.T.DimExps(lt)
+		rDim := c.x.T.DimExps(rt)
+		baseTy := c.x.T.DimBase(lt)
+		if !c.x.T.IsFloatType(baseTy) {
+			baseTy = c.x.T.DimBase(rt)
+		}
+		if baseTy != types.TYF32 && baseTy != types.TYF64 {
+			baseTy = types.TYF64
+		}
+		if op == syntax.TKAdd || op == syntax.TKSub {
+			if !c.x.T.TypeEqual(lt, rt) {
+				c.x.emitTypeMismatch(n.FileID, n.Off, "incompatible dimensional units in addition/subtraction", rt, lt)
+				return lt
+			}
+			if c.x.T.NodeVal[n.A] != 0 && c.x.T.NodeVal[n.B] != 0 {
+				c.x.T.NodeType[en] = lt
+				if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
+					c.x.T.NodeVal[en] = v
+				}
+			}
+			return lt
+		}
+		// Multiplication / Division: allow untyped int/float or matching base float
+		if types.IsUntyped(lt) {
+			c.x.T.NodeType[n.A] = baseTy
+		} else if !c.x.T.IsFloatType(lt) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "dimensional multiplication/division requires floating-point operands")
+		}
+		if types.IsUntyped(rt) {
+			c.x.T.NodeType[n.B] = baseTy
+		} else if !c.x.T.IsFloatType(rt) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "dimensional multiplication/division requires floating-point operands")
+		}
+		var outDim u64 = 0
+		if op == syntax.TKMul {
+			outDim = types.UnitDimMul(lDim, rDim)
+		} else {
+			outDim = types.UnitDimDiv(lDim, rDim)
+		}
+		resDim := c.x.T.MakeDimType(baseTy, outDim)
+		if c.x.T.NodeVal[n.A] != 0 && c.x.T.NodeVal[n.B] != 0 {
+			c.x.T.NodeType[en] = resDim
+			if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
+				c.x.T.NodeVal[en] = v
+			}
+		}
+		return resDim
 	}
 	// Arithmetic & bitwise binary operators
 	if !c.x.T.IsNumericOrUntyped(lt) || !c.x.T.IsNumericOrUntyped(rt) {
@@ -2208,7 +2294,7 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.
 			c.x.P.AddDiagStr(pool.E4005, n.FileID, n.Off, "cannot prove integer divisor is non-zero in total function (guard with if d != 0 or where d != 0)")
 		}
 	}
-	if c.x.T.NodeVal[n.A] != 0 && c.x.T.NodeVal[n.B] != 0 && !c.x.T.IsFloatType(res) && res != types.TYUntypedFloat {
+	if c.x.T.NodeVal[n.A] != 0 && c.x.T.NodeVal[n.B] != 0 {
 		c.x.T.NodeType[en] = res
 		if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
 			c.x.T.NodeVal[en] = v
@@ -2282,6 +2368,14 @@ func (c *Checker) checkSelector(en u32, hint u32) u32 decreases(MaxCheckDepth - 
 	// 3. Struct field selection `x.field` (with auto-deref through `*T`)
 	xt := c.checkExpr(n.A, 0)
 	if xt == 0 {
+		return types.TYInvalid
+	}
+	if c.x.T.IsSignalType(xt) {
+		if pool.SliceEq(c.x.P.StrSlice(n.B), strBytes("Dt")) {
+			c.x.T.NodeSelIdx[en] = 0x7FFFFFF1
+			return types.TYF64
+		}
+		c.x.P.AddDiagStr(pool.E2001, n.FileID, n.Off, "unknown property on Signal (supported: .Dt)")
 		return types.TYInvalid
 	}
 	base := xt
@@ -2359,6 +2453,14 @@ func (c *Checker) checkIndex(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x
 		c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[idxExpr].FileID, c.x.S.Nodes[idxExpr].Off, "index must be integer")
 	}
 	u := c.x.T.Under(xt)
+	if c.x.T.IsSignalType(xt) {
+		el := c.x.T.Under(c.x.T.SignalElemType(xt))
+		if c.x.T.Types[el].Kind == types.TKindArray {
+			return c.x.T.MakeSignalType(c.x.T.Types[el].A)
+		}
+		c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot index scalar Signal")
+		return types.TYInvalid
+	}
 	if u == types.TYString || u == types.TYUntypedStr {
 		return types.TYU8
 	}
@@ -3811,6 +3913,10 @@ func (c *Checker) inferGenericFromPair(want u32, got u32, tpsyms []u32, targs []
 		c.inferGenericFromPair(wt.A, gt.A, tpsyms, targs, depth+1)
 		return
 	}
+	if c.x.T.IsSignalType(want) && c.x.T.IsSignalType(got) {
+		c.inferGenericFromPair(c.x.T.SignalElemType(want), c.x.T.SignalElemType(got), tpsyms, targs, depth+1)
+		return
+	}
 	if wt.Kind == types.TKindSig && wt.Op == syntax.EffPoly && gt.Kind == types.TKindSig {
 		esym := wt.Origin
 		for k := usize(0); k < len(tpsyms); k++ {
@@ -4725,6 +4831,30 @@ func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth
 	}
 	fnArg := c.x.S.ListPool[n.B]
 	fnNode := c.x.S.Nodes[fnArg]
+	// Staged `grad(e, w)` inside ordinary `func` operating on `Signal[T]`!
+	if bid == types.BFGrad && n.C == 2 {
+		isSignalArg := false
+		if fnNode.Kind == syntax.NKIdent {
+			if _, okL := c.lookupLocal(fnNode.A); okL {
+				isSignalArg = true
+			}
+		} else if fnNode.Kind != syntax.NKSelector {
+			isSignalArg = true
+		}
+		if isSignalArg {
+			t0 := c.checkExpr(fnArg, 0)
+			if c.x.T.IsSignalType(t0) {
+				t1 := c.checkExpr(c.x.S.ListPool[n.B+1], 0)
+				if !c.x.T.IsSignalType(t1) {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "grad(signal, param) expects a Signal parameter")
+					return types.TYInvalid
+				}
+				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKBuiltin, BuiltinID: types.BFGrad})
+				c.x.T.NodeSelIdx[en] = 0x7FFFFFF2
+				return t1
+			}
+		}
+	}
 	var fnSym u32 = 0
 	if fnNode.Kind == syntax.NKIdent {
 		fnSym = c.x.lookupPkgOrUniverse(c.PkgID, fnNode.A)

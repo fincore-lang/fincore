@@ -7,9 +7,9 @@
 // and `mic_clean.wav` simultaneously chunk-by-chunk for instant A/B ear comparison.
 //
 // Two-stage neuro-symbolic streaming pipeline written as unified `flow` equations:
-//   1. Real-time Anti-Phase ANC (`flow[f64] using &d.ancState` with auto ring buffers & MIR `grad`):
-//        hp(t) = 0.968*(hp(t-1)+d(t)-d(t-1)), y(t) += w(t,k)*hp(t-16-k), w(t+1,k) = ... grad(loss(t), w(t,k))
-//      Cancels stationary periodic noise (fan whine, 50/60 Hz hum, AC drone) sample-by-sample!
+//   1. Real-time Anti-Phase ANC (`flow[f64, rate = 16 kHz, solver = tustin] using &d.ancState`):
+//        hp = dsp.HighPass(d, 80 Hz), y += w(k)*hp(t - 1 ms - k*dt), w(t+dt) = optim.MinimizeWith(e, w, 1 s, mu)
+//      Zero magic numbers (`0.968`, `0.9999`, `16` are derived symbolically by the compiler!).
 //   2. Streaming `flow[64]` VAD + online MIR `grad` Wiener filter + 128-pt overlap-add.
 //
 // Usage (from examples/voice_denoise):
@@ -24,13 +24,19 @@ import (
 	"std/audio"
 	"std/dsp"
 	"std/math"
+	"std/optim"
 	"std/rand"
+	"std/units"
 )
 
 const (
 	SampleRate     u32   = 16000
-	ChunkSamples   usize = 1600 // 100 ms per real-time chunk (25 FFT hops of 64)
-	NumChunks      usize = 100  // 10.0 s total
+	AudioRate            = 16.0 * units.KHz
+	VoiceFloor           = 80.0 * units.Hz // below lowest adult male vocal fundamental (~85 Hz)
+	DecorrelDelay        = 1.0 * units.Ms  // speech decorrelation horizon
+	ForgetHorizon        = 1.0 * units.Sec // weight decay time constant in silence
+	ChunkSamples   usize = 1600            // 100 ms per real-time chunk (25 FFT hops of 64)
+	NumChunks      usize = 100             // 10.0 s total
 	TotalSamples   usize = ChunkSamples * NumChunks
 	FFTHop         usize = 64
 	FramesPerChunk usize = ChunkSamples / FFTHop // 25 frames per 100 ms chunk
@@ -72,15 +78,13 @@ type StreamingDenoiser struct {
 // 1. Declarative Anti-Phase Active Noise Cancellation (Unified Temporal `flow[f64]`)
 
 func ancRunChunk(rawChunk const []f64, cleanChunk []f64, mu f64, ancState *[64]f64) {
-	flow[f64] using ancState {
-		d(t)      <- rawChunk
-		hp(t)      = 0.968 * (hp(t - 1) + d(t) - d(t - 1))
-		y(t)      += w(t, k) * hp(t - 16 - k)                     for k in 0..16
-		e(t)       = hp(t) - y(t)
-		loss(t)    = 0.5 * e(t) * e(t)
-		norm(t)   += grad(y(t), w(t, k)) * grad(y(t), w(t, k))    for k in 0..16
-		w(t+1, k)  = 0.9999 * w(t, k) - (mu / (norm(t) + 1e-4)) * grad(loss(t), w(t, k)) for k in 0..16
-		emit e -> cleanChunk
+	flow[f64, rate = AudioRate, solver = tustin] using ancState {
+		d        <- rawChunk
+		hp        = dsp.HighPass(d, VoiceFloor)
+		y        += w(k) * hp(t - DecorrelDelay - k*dt) for k in 0..16
+		e         = hp - y
+		w(t + dt) = optim.MinimizeWith(e, w, ForgetHorizon, mu)
+		emit e   -> cleanChunk
 	}
 }
 
