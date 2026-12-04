@@ -807,6 +807,15 @@ func (f *FnGen) x64EmitMirFragment(mf const *mir.Func, paramOffs []i64, retDsts 
 // auto-diff MIR fragments inside legacy functions (`emitAutoDiffBuiltin`).
 func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, doneLbl u32, errNode u32) {
 	cCtx := f.x
+	prevAbortLbl := f.abortLbl
+	curAbortLbl := doneLbl
+	for si := u32(0); si < mf.NumInsts; si++ {
+		if mf.Insts[si].Op == mir.Opcode.Call && mf.Insts[si].SubOp == mir.CallBuiltin && mf.Insts[si].Aux == 910 {
+			curAbortLbl = cCtx.freshLabel()
+			break
+		}
+	}
+	f.abortLbl = curAbortLbl
 	var ifElseLbl [64]u32
 	var ifEndLbl [64]u32
 	var ifHasElse [64]bool
@@ -863,13 +872,29 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 			sid := ins.Aux
 			if ins.SubOp == 1 {
 				vid := cCtx.T.NodeVal[ins.Aux]
-				sid = cCtx.Sem.Vals[vid].A
+				v := cCtx.Sem.Vals[vid]
+				if v.Kind == sema.VKEmbed && v.A > 0 && v.A <= cCtx.Sem.EmbedCount {
+					eid := v.A
+					emLen := i64(cCtx.Sem.EmbedEntries[eid-1].Length)
+					cCtx.emitEmbedRodata(eid)
+					cCtx.miLeaSym(MSymEmb, eid, MRax)
+					cCtx.miMovRF(8, MRax, doff)
+					cCtx.miMovIF(8, emLen, doff+8)
+					if mf.Locals[ins.Dst].Size >= 24 {
+						cCtx.miMovIF(8, emLen, doff+16)
+					}
+					continue
+				}
+				sid = v.A
 			}
 			rid := cCtx.internRodataStrID(sid)
 			slen := len(cCtx.P.StrSlice(sid))
 			cCtx.miLeaSym(MSymRodStr, rid, MRax)
 			cCtx.miMovRF(8, MRax, doff)
 			cCtx.miMovIF(8, i64(slen), doff+8)
+			if mf.Locals[ins.Dst].Size >= 24 {
+				cCtx.miMovIF(8, i64(slen), doff+16)
+			}
 			continue
 		}
 		if op == mir.Opcode.ZeroInit {
@@ -1816,6 +1841,16 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 						cCtx.miMovIR(8, i64(sl), MRax)
 						cCtx.miMovRF(8, MRax, dOff+8)
 					}
+				} else if v.Kind == sema.VKEmbed && v.A > 0 && v.A <= cCtx.Sem.EmbedCount {
+					eid := v.A
+					emLen := i64(cCtx.Sem.EmbedEntries[eid-1].Length)
+					cCtx.emitEmbedRodata(eid)
+					cCtx.miLeaSym(MSymEmb, eid, MRax)
+					cCtx.miMovRF(8, MRax, dOff)
+					cCtx.miMovIF(8, emLen, dOff+8)
+					if mf.Locals[ins.Dst].Size >= 24 {
+						cCtx.miMovIF(8, emLen, dOff+16)
+					}
 				} else if v.Kind == sema.VKEnum && cCtx.T.IsTypedIntEnum(dty) {
 					cCtx.miMovIR(8, i64(cCtx.T.EnumTagValue(dty, v.A)), MRax)
 					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
@@ -1875,6 +1910,10 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 				cCtx.miMovRM(8, MRcx, MRax, 0)
 				continue
 			}
+			if bid == 910 {
+				cCtx.miLbl(curAbortLbl)
+				continue
+			}
 			if bid == 909 && ins.B >= 1 {
 				savePtrOff := locOff[mf.Args[usize(ins.A)]]
 				skip := cCtx.freshLabel()
@@ -1887,6 +1926,78 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 				cCtx.miLeaM(MRax, 8, MRdi)
 				cCtx.miCallRt("_fc_rt_ambient_pop")
 				cCtx.miLbl(skip)
+				continue
+			}
+			if bid == types.BFFormatUint && ins.B >= 2 {
+				valLoc := mf.Args[usize(ins.A)]
+				dstLoc := mf.Args[usize(ins.A)+1]
+				var dst0 i64 = 0
+				var dst1 i64 = 0
+				if ins.Dst != 0 {
+					dst0 = locOff[ins.Dst]
+				}
+				for mrStep := u32(0); mrStep < 8; mrStep++ {
+					if idx+1 >= mf.NumInsts {
+						break
+					}
+					nxt := mf.Insts[idx+1]
+					if nxt.Op == mir.Opcode.Nop {
+						idx++
+						continue
+					}
+					if nxt.Op != mir.Opcode.MultiRetGet {
+						break
+					}
+					idx++
+					if nxt.Imm == 1 && nxt.Dst != 0 {
+						dst1 = locOff[nxt.Dst]
+					}
+				}
+				cCtx.x64MirLoadLoc(mf, locOff, valLoc, MRdi)
+				cCtx.miMovFR(8, locOff[dstLoc], MRsi)
+				cCtx.miMovFR(8, locOff[dstLoc]+8, MRdx)
+				cCtx.miCallRt("_fc_rt_format_uint")
+				if dst0 != 0 {
+					cCtx.miMovRF(8, MRax, dst0)
+				}
+				if dst1 != 0 {
+					cCtx.miMovRF(8, MRdx, dst1)
+				}
+				continue
+			}
+			if bid == types.BFParseUint && ins.B >= 1 {
+				srcLoc := mf.Args[usize(ins.A)]
+				var dst0 i64 = 0
+				var dst1 i64 = 0
+				if ins.Dst != 0 {
+					dst0 = locOff[ins.Dst]
+				}
+				for mrStep := u32(0); mrStep < 8; mrStep++ {
+					if idx+1 >= mf.NumInsts {
+						break
+					}
+					nxt := mf.Insts[idx+1]
+					if nxt.Op == mir.Opcode.Nop {
+						idx++
+						continue
+					}
+					if nxt.Op != mir.Opcode.MultiRetGet {
+						break
+					}
+					idx++
+					if nxt.Imm == 1 && nxt.Dst != 0 {
+						dst1 = locOff[nxt.Dst]
+					}
+				}
+				cCtx.miMovFR(8, locOff[srcLoc], MRdi)
+				cCtx.miMovFR(8, locOff[srcLoc]+8, MRsi)
+				cCtx.miCallRt("_fc_rt_parse_uint")
+				if dst0 != 0 {
+					cCtx.miMovRF(8, MRax, dst0)
+				}
+				if dst1 != 0 {
+					cCtx.miMovRF(8, MRdx, dst1)
+				}
 				continue
 			}
 			if bid == types.BFNewContext {
@@ -2348,7 +2459,7 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 					cCtx.miTestRR(8, MRcx, MRcx)
 					cCtx.miJcc(MCCE, okLbl)
 					cCtx.miAluIM(7, 8, 3, MRcx, 16)
-					cCtx.miJcc(MCCE, doneLbl)
+					cCtx.miJcc(MCCE, curAbortLbl)
 					cCtx.miLbl(okLbl)
 				}
 			}
@@ -2374,7 +2485,9 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 		if errNode != 0 {
 			en := cCtx.S.Nodes[errNode]
 			cCtx.P.AddDiagStr(pool.E4001, en.FileID, en.Off, "unsupported MIR opcode in x86_64 MIR emitter")
+			f.abortLbl = prevAbortLbl
 			return
 		}
 	}
+	f.abortLbl = prevAbortLbl
 }
