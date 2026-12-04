@@ -140,7 +140,36 @@ func lspWriteMessage(io Stdio, body const []byte) error {
 	return io.WriteStdout(body)
 }
 
-func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) {
+func lspIsTestFile(path []byte) bool {
+	if len(path) < 8 {
+		return false
+	}
+	return strings.EqualStr(path[len(path)-8:], "_test.fc")
+}
+
+func lspParentDir(path []byte) []byte {
+	for i := len(path); i > 0; i-- {
+		if path[i-1] == '/' {
+			if i == 1 {
+				return path[:1]
+			}
+			return path[:i-1]
+		}
+	}
+	return path[:0]
+}
+
+func (srv *Server) lspFindExactFileID(path []byte) (u32, bool) {
+	fc := srv.P.FileCount
+	for i := u32(0); i < fc; i++ {
+		if pool.SliceEq(srv.P.StrSlice(srv.P.Files[i].PathID), path) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (srv *Server) lspRunTarget(fs FS, env Env, target []byte) bool {
 	srv.P.PoolInit()
 	srv.S.LexerInit(srv.P)
 	srv.S.AstInit()
@@ -149,22 +178,34 @@ func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) {
 	sCtx.ValsInit()
 	sCtx.ResolveInit(env)
 	srv.Sem.ComptimeFuelBudget = 1_000_000
-	if err := sCtx.LoadProgram(fs, path); err != nil {
-		return
+	if err := sCtx.LoadProgram(fs, target); err != nil {
+		return false
 	}
 	if srv.P.DiagCount == 0 {
 		sCtx.CheckProgram()
 	}
+	return true
+}
+
+func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) {
+	// Prefer loading the enclosing package directory so multi-file packages
+	// (e.g. main.fc + editor.fc) resolve sibling files and cross-package imports.
+	dir := lspParentDir(path)
+	if len(dir) > 0 && !lspIsTestFile(path) && !strings.EqualStr(dir, "/tmp") {
+		if srv.lspRunTarget(fs, env, dir) {
+			if _, ok := srv.lspFindExactFileID(path); ok {
+				return
+			}
+		}
+	}
+	_ = srv.lspRunTarget(fs, env, path)
 }
 
 func (srv *Server) lspFindFileID(path []byte) (u32, bool) {
-	fc := srv.P.FileCount
-	for i := u32(0); i < fc; i++ {
-		if pool.SliceEq(srv.P.StrSlice(srv.P.Files[i].PathID), path) {
-			return i, true
-		}
+	if fid, ok := srv.lspFindExactFileID(path); ok {
+		return fid, true
 	}
-	if fc > 0 {
+	if srv.P.FileCount > 0 {
 		return 0, true
 	}
 	return 0, false
@@ -190,17 +231,35 @@ func (srv *Server) lspFindNodeAt(fid u32, off u32) (u32, u32) {
 	}
 	f := srv.P.Files[fid]
 	tokOff := off
+	tokIdx := u32(0)
 	foundTok := false
 	for i := u32(0); i < f.TokCount; i++ {
 		tk := srv.S.Toks[f.TokStart+i]
-		if tk.Off <= off && off <= tk.End {
+		if tk.Off <= off && off < tk.End {
 			tokOff = tk.Off
+			tokIdx = i
 			foundTok = true
 			break
+		}
+		if !foundTok && tk.Kind == syntax.TKIdent && off == tk.End {
+			tokOff = tk.Off
+			tokIdx = i
+			foundTok = true
 		}
 	}
 	if !foundTok {
 		return 0, 0
+	}
+	// Support qualified type names `pkg.TypeName` where NKTypeName.Off is `pkg`
+	hasPrevPkg := false
+	var prevPkgOff u32 = 0
+	if tokIdx >= 2 {
+		tPrev := srv.S.Toks[f.TokStart+tokIdx-1]
+		tPkg := srv.S.Toks[f.TokStart+tokIdx-2]
+		if tPrev.Kind == syntax.TKPeriod && tPkg.Kind == syntax.TKIdent {
+			hasPrevPkg = true
+			prevPkgOff = tPkg.Off
+		}
 	}
 	var bestNode u32 = 0
 	var bestSym u32 = 0
@@ -219,6 +278,15 @@ func (srv *Server) lspFindNodeAt(fid u32, off u32) (u32, u32) {
 				}
 			}
 		}
+		if n.Kind == syntax.NKTypeName && (n.Off == tokOff || (hasPrevPkg && n.A != 0 && n.Off == prevPkgOff)) {
+			if srv.T.NodeSym[id] != 0 {
+				return id, srv.T.NodeSym[id]
+			}
+			ty := srv.T.NodeType[id]
+			if ty != 0 && srv.T.Types[ty].Kind == types.TKindNamed && srv.T.Types[ty].A != 0 {
+				return id, srv.T.Types[ty].A
+			}
+		}
 		if n.Off != tokOff {
 			continue
 		}
@@ -230,6 +298,12 @@ func (srv *Server) lspFindNodeAt(fid u32, off u32) (u32, u32) {
 			}
 		} else if bestNode == 0 && srv.T.NodeType[id] != 0 {
 			bestNode = id
+		}
+	}
+	if bestNode != 0 && bestSym == 0 {
+		ty := srv.T.NodeType[bestNode]
+		if ty != 0 && srv.T.Types[ty].Kind == types.TKindNamed && srv.T.Types[ty].A != 0 {
+			bestSym = srv.T.Types[ty].A
 		}
 	}
 	return bestNode, bestSym
