@@ -1,4 +1,4 @@
-package lsp with Stdio, Env, FS, Div
+package lsp with Stdio, Env, FS, Div, Unsafe
 
 import (
 	"std/json"
@@ -9,6 +9,8 @@ import (
 	"finc/types"
 	"finc/sema"
 )
+
+extern "_fc_rt_str_arena_reset" func rtLspStrArenaReset()
 
 // FinCore Language Server Protocol (LSP) server (`finc lsp`).
 // Communicates over stdio using JSON-RPC 2.0 Content-Length framing and
@@ -21,11 +23,14 @@ const (
 )
 
 type State struct {
-	inBuf   [MaxLspBuf]byte
-	inLen   usize
-	msgBuf  [MaxLspBuf]byte
-	textBuf [pool.MaxOverlayDocSize]byte
-	jsonBuf json.Builder[65536]
+	inBuf           [MaxLspBuf]byte
+	inLen           usize
+	msgBuf          [MaxLspBuf]byte
+	textBuf         [pool.MaxOverlayDocSize]byte
+	jsonBuf         json.Builder[65536]
+	analyzedPath    [512]byte
+	analyzedPathLen usize
+	analysisValid   bool
 }
 
 scoped type Server struct {
@@ -169,7 +174,10 @@ func (srv *Server) lspFindExactFileID(path []byte) (u32, bool) {
 	return 0, false
 }
 
-func (srv *Server) lspRunTarget(fs FS, env Env, target []byte) bool {
+func (srv *Server) lspRunTarget(fs FS, env Env, target []byte) bool with Div {
+	unsafe {
+		rtLspStrArenaReset()
+	}
 	srv.P.PoolInit()
 	srv.S.LexerInit(srv.P)
 	srv.S.AstInit()
@@ -187,18 +195,35 @@ func (srv *Server) lspRunTarget(fs FS, env Env, target []byte) bool {
 	return true
 }
 
-func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) {
+func (srv *Server) lspRecordAnalyzed(path []byte) {
+	n := len(path)
+	if n > len(srv.LS.analyzedPath) {
+		n = len(srv.LS.analyzedPath)
+	}
+	for i := usize(0); i < n; i++ {
+		srv.LS.analyzedPath[i] = path[i]
+	}
+	srv.LS.analyzedPathLen = n
+	srv.LS.analysisValid = true
+}
+
+func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) with Div {
+	if srv.LS.analysisValid && pool.SliceEq(srv.LS.analyzedPath[:srv.LS.analyzedPathLen], path) {
+		return
+	}
 	// Prefer loading the enclosing package directory so multi-file packages
 	// (e.g. main.fc + editor.fc) resolve sibling files and cross-package imports.
 	dir := lspParentDir(path)
 	if len(dir) > 0 && !lspIsTestFile(path) && !strings.EqualStr(dir, "/tmp") {
 		if srv.lspRunTarget(fs, env, dir) {
 			if _, ok := srv.lspFindExactFileID(path); ok {
+				srv.lspRecordAnalyzed(path)
 				return
 			}
 		}
 	}
 	_ = srv.lspRunTarget(fs, env, path)
+	srv.lspRecordAnalyzed(path)
 }
 
 func (srv *Server) lspFindFileID(path []byte) (u32, bool) {
@@ -327,13 +352,70 @@ func (srv *Server) lspFindNodeAt(fid u32, off u32) (u32, u32) {
 			bestNode = id
 		}
 	}
-	if bestNode != 0 && bestSym == 0 {
+	if bestNode != 0 && bestSym == 0 && srv.S.Nodes[bestNode].Kind != syntax.NKSelector {
 		ty := srv.T.NodeType[bestNode]
 		if ty != 0 && srv.T.Types[ty].Kind == types.TKindNamed && srv.T.Types[ty].A != 0 {
 			bestSym = srv.T.Types[ty].A
 		}
 	}
 	return bestNode, bestSym
+}
+
+// lspResolveStructField resolves a struct field selector (e.g. `ed.ScrollCol`)
+// to its declaring `NKField` AST node and enclosing struct symbol.
+func (srv *Server) lspResolveStructField(hitNode u32) (u32, u32, bool) {
+	if hitNode == 0 || hitNode >= srv.S.NodeCount {
+		return 0, 0, false
+	}
+	n := srv.S.Nodes[hitNode]
+	if n.Kind != syntax.NKSelector || n.A == 0 || n.B == 0 {
+		return 0, 0, false
+	}
+	recvTy := srv.T.NodeType[n.A]
+	if recvTy == 0 || recvTy >= srv.T.TypeCount {
+		return 0, 0, false
+	}
+	if srv.T.Types[recvTy].Kind == types.TKindPtr {
+		recvTy = srv.T.Types[recvTy].A
+	}
+	if recvTy == 0 || recvTy >= srv.T.TypeCount {
+		return 0, 0, false
+	}
+	var structSym u32 = 0
+	if srv.T.Types[recvTy].Kind == types.TKindNamed {
+		structSym = srv.T.Types[recvTy].A
+		if (structSym == 0 || srv.T.Syms[structSym].DeclNode == 0) && srv.T.Types[recvTy].Origin != 0 {
+			orig := srv.T.Types[recvTy].Origin
+			if orig < srv.T.TypeCount && srv.T.Types[orig].Kind == types.TKindNamed {
+				structSym = srv.T.Types[orig].A
+			}
+		}
+	}
+	if structSym == 0 || structSym >= srv.T.SymCount {
+		return 0, 0, false
+	}
+	declNode := srv.T.Syms[structSym].DeclNode
+	if declNode == 0 || declNode >= srv.S.NodeCount {
+		return 0, 0, false
+	}
+	td := srv.S.Nodes[declNode]
+	if td.Kind != syntax.NKTypeDecl || td.D == 0 || td.D >= srv.S.NodeCount {
+		return 0, 0, false
+	}
+	st := srv.S.Nodes[td.D]
+	if st.Kind != syntax.NKTypeStruct {
+		return 0, 0, false
+	}
+	for i := u32(0); i < st.B; i++ {
+		fnID := srv.S.ListPool[st.A+i]
+		if fnID != 0 && fnID < srv.S.NodeCount {
+			fn := srv.S.Nodes[fnID]
+			if fn.Kind == syntax.NKField && fn.A == n.B {
+				return fnID, structSym, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 func (srv *Server) lspPublishDiagnostics(io Stdio, uri const []byte, fid u32) error {
@@ -413,6 +495,8 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 	srv := Server{P: ps, S: st, T: ts, Sem: sem, LS: ls}
 	srv.P.ResetOverlays()
 	srv.LS.inLen = 0
+	srv.LS.analyzedPathLen = 0
+	srv.LS.analysisValid = false
 	shutdownReq := false
 	var pathBuf [512]byte
 	var uriBuf [512]byte
@@ -491,6 +575,7 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 						tl := json.UnescapeInto(srv.LS.textBuf[:], rawText)
 						srv.P.StoreOverlay(pathBuf[:pl], srv.LS.textBuf[:tl])
 					}
+					srv.LS.analysisValid = false
 					srv.lspAnalyzePath(fs, env, pathBuf[:pl])
 					if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 						srv.lspPublishDiagnostics(io, uriBuf[:ul], fid)?
@@ -523,6 +608,7 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 							}
 						}
 					}
+					srv.LS.analysisValid = false
 					srv.lspAnalyzePath(fs, env, pathBuf[:pl])
 					if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 						srv.lspPublishDiagnostics(io, uriBuf[:ul], fid)?
@@ -537,6 +623,7 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 				if rawUri, uok := json.GetString(td, "uri"); uok {
 					ul := json.UnescapeInto(uriBuf[:], rawUri)
 					pl := lspUriToPath(uriBuf[:ul], pathBuf[:])
+					srv.LS.analysisValid = false
 					srv.lspAnalyzePath(fs, env, pathBuf[:pl])
 					if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 						srv.lspPublishDiagnostics(io, uriBuf[:ul], fid)?
@@ -607,10 +694,28 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
 							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
-								_, hitSym := srv.lspFindNodeAt(fid, off)
+								hitNode, hitSym := srv.lspFindNodeAt(fid, off)
+								defFound := false
+								var defFileID u32 = 0
+								var defOff u32 = 0
+								var nameLen u64 = 1
 								if hitSym != 0 && srv.T.Syms[hitSym].FileID < srv.P.FileCount {
 									s := srv.T.Syms[hitSym]
-									dln, dcol := srv.P.OffsetToLineCol(s.FileID, s.Off)
+									defFileID = s.FileID
+									defOff = s.Off
+									nameLen = u64(len(srv.P.StrSlice(s.NameStr)))
+									defFound = true
+								} else if fieldNode, _, fok2 := srv.lspResolveStructField(hitNode); fok2 {
+									fn := srv.S.Nodes[fieldNode]
+									if fn.FileID < srv.P.FileCount {
+										defFileID = fn.FileID
+										defOff = fn.Off
+										nameLen = u64(len(srv.P.StrSlice(fn.A)))
+										defFound = true
+									}
+								}
+								if defFound {
+									dln, dcol := srv.P.OffsetToLineCol(defFileID, defOff)
 									dl0 := u64(0)
 									dc0 := u64(0)
 									if dln > 0 {
@@ -621,8 +726,7 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 									}
 									var defUri [600]byte
 									du := pool.BufAppendStr(defUri[:], 0, "file://")
-									du = pool.BufAppend(defUri[:], du, srv.P.StrSlice(srv.P.Files[s.FileID].PathID))
-									nameLen := u64(len(srv.P.StrSlice(s.NameStr)))
+									du = pool.BufAppend(defUri[:], du, srv.P.StrSlice(srv.P.Files[defFileID].PathID))
 									if nameLen == 0 {
 										nameLen = 1
 									}
