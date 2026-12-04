@@ -1,0 +1,307 @@
+package mir
+
+import (
+	"finc/types"
+	"std/testing"
+)
+
+var (
+	mirPropUnoptMod Module
+	mirPropOptMod   Module
+	mirPropUnoptFn  Func
+	mirPropOptFn    Func
+	mirPropVM1      EvalVM
+	mirPropVM2      EvalVM
+	mirPropSrcBuf   [4096]byte
+)
+
+// TestMIRVerifyFuncTypedRejectsBrokenMIR proves that the strict MIR type & memory
+// verifier catches the exact classes of lowering bugs that previously slipped through:
+//   1. Opcode.SliceLen on a TKindPtr (*[8]f64)
+//   2. Opcode.IndexAddr[IdxSlice] on a TKindPtr
+//   3. Opcode.IndexAddr[IdxSlice] on a string with stride 0
+//   4. Opcode.Cast widening 16B string into 24B []byte
+func TestMIRVerifyFuncTypedRejectsBrokenMIR(t *testing.T, env Env) {
+	src := "package main\n" +
+		"func Dummy(p *[8]f64, s string, b []byte) usize {\n" +
+		"  _ = p; _ = b\n" +
+		"  return len(s)\n" +
+		"}\n" +
+		"func main() {}\n"
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "dummy fixture typechecks")
+	if !ok {
+		return
+	}
+	sym := mirTestFindFn("Dummy")
+	t.Assert(sym != 0, "found Dummy")
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, sym, empty[:], empty[:], cfg, &mirTestFn), "Dummy lowers cleanly")
+	vok, _ := VerifyFuncTyped(&mirTestT, &mirTestFn)
+	t.Assert(vok, "valid lowered Dummy passes VerifyFuncTyped")
+
+	// Locals in Dummy: 1 = p (*[8]f64), 2 = s (string), 3 = b ([]byte)
+	var bad Func
+
+	// 1. SliceLen on TKindPtr (*[8]f64) -> MUST FAIL
+	bad = mirTestFn
+	dstU := bad.AllocLocal(&mirTestT, 0, types.TYUsize, 1, LocTemp)
+	bad.NumInsts = 0
+	bad.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: dstU, A: 1, TypeID: types.TYUsize})
+	bad.Emit(Inst{Op: Opcode.Return, A: dstU, B: 1})
+	ok1, _ := VerifyFuncTyped(&mirTestT, &bad)
+	t.Assert(!ok1, "VerifyFuncTyped rejects Opcode.SliceLen on *[8]f64 pointer")
+
+	// 2. IndexAddr[IdxSlice] on TKindPtr -> MUST FAIL
+	bad = mirTestFn
+	idx0 := bad.AllocLocal(&mirTestT, 0, types.TYUsize, 1, LocTemp)
+	ptr0 := bad.AllocLocal(&mirTestT, 0, types.TYUsize, 1, LocTemp)
+	bad.NumInsts = 0
+	bad.Emit(Inst{Op: Opcode.ConstInt, Dst: idx0, TypeID: types.TYUsize, Imm: 0})
+	bad.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice, Dst: ptr0, A: 1, B: idx0, TypeID: types.TYUsize, Imm: 8})
+	bad.Emit(Inst{Op: Opcode.Return, A: idx0, B: 1})
+	ok2, _ := VerifyFuncTyped(&mirTestT, &bad)
+	t.Assert(!ok2, "VerifyFuncTyped rejects Opcode.IndexAddr[IdxSlice] on *[8]f64 pointer")
+
+	// 3. IndexAddr[IdxSlice] on string with stride 0 -> MUST FAIL
+	bad = mirTestFn
+	idx1 := bad.AllocLocal(&mirTestT, 0, types.TYUsize, 1, LocTemp)
+	ptr1 := bad.AllocLocal(&mirTestT, 0, types.TYUsize, 1, LocTemp)
+	bad.NumInsts = 0
+	bad.Emit(Inst{Op: Opcode.ConstInt, Dst: idx1, TypeID: types.TYUsize, Imm: 2})
+	bad.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice, Dst: ptr1, A: 2, B: idx1, TypeID: types.TYUsize, Imm: 0})
+	bad.Emit(Inst{Op: Opcode.Return, A: idx1, B: 1})
+	ok3, _ := VerifyFuncTyped(&mirTestT, &bad)
+	t.Assert(!ok3, "VerifyFuncTyped rejects string IndexAddr[IdxSlice] with Imm == 0")
+
+	// 4. Opcode.Cast from string (16B) to []byte (24B) -> MUST FAIL
+	bad = mirTestFn
+	dstB := bad.AllocLocal(&mirTestT, 0, mirTestFn.Locals[3].TypeID, 1, LocTemp)
+	bad.NumInsts = 0
+	bad.Emit(Inst{Op: Opcode.Cast, Dst: dstB, A: 2, TypeID: mirTestFn.Locals[3].TypeID})
+	bad.Emit(Inst{Op: Opcode.Return, A: 1, B: 0})
+	ok4, _ := VerifyFuncTyped(&mirTestT, &bad)
+	t.Assert(!ok4, "VerifyFuncTyped rejects widening Opcode.Cast from string to []byte")
+}
+
+// PropMIROptPreservesSemantics generates randomized well-typed FinCore programs
+// combining arithmetic, branches, loops, [6]i64 arrays, (*[6]i64)[lo:hi], len(*[6]i64),
+// string[lo:hi], structs, enum match, defer, and side-effecting slice calls, and asserts:
+//   - VerifyFuncTyped passes before AND after OptimizeFunc
+//   - EvalVM(unoptimized MIR) == EvalVM(optimized MIR) bit-for-bit!
+func PropMIROptPreservesSemantics(t *testing.T, g *testing.Gen, env Env) {
+	a0 := g.I64Range(-50, 50)
+	a1 := g.I64Range(-50, 50)
+	a2 := g.I64Range(-50, 50)
+	pLo := g.U64Range(0, 5)
+	pHi := g.U64Range(pLo, 6)
+	sLo := g.U64Range(0, 7)
+	sHi := g.U64Range(sLo, 8)
+	tagChoice := g.U64Range(0, 2)
+	loopLim := g.U64Range(1, 6)
+	cLo := g.U64Range(0, 3)
+	arithKind := g.OneOf(3)
+
+	opStr := "+"
+	if arithKind == 1 {
+		opStr = "-"
+	} else if arithKind == 2 {
+		opStr = "^"
+	}
+
+	n := formatTo(mirPropSrcBuf[:],
+		"package main\n"+
+			"type Kind enum { KZero; KOne(i64); KTwo(i64) }\n"+
+			"type Pair struct { x i64; y i64 }\n"+
+			"func bump(p *i64, d i64) { *p = *p + d }\n"+
+			"func sumPtr(p *[6]i64) i64 {\n"+
+			"  sl := p[%d:%d]\n"+
+			"  var acc i64 = i64(len(p))\n"+
+			"  for i := usize(0); i < len(sl); i++ { acc = acc + sl[i] }\n"+
+			"  return acc\n"+
+			"}\n"+
+			"func passSlice(xs []i64, calls *i64) []i64 {\n"+
+			"  *calls = *calls + 1\n"+
+			"  return xs\n"+
+			"}\n"+
+			"func subLen(s string) i64 {\n"+
+			"  sub := s[%d:%d]\n"+
+			"  return i64(len(sub))\n"+
+			"}\n"+
+			"func RunProp(seed i64) i64 {\n"+
+			"  var arr [6]i64\n"+
+			"  arr[0] = seed %s (%d)\n"+
+			"  arr[1] = (%d) + arr[0]\n"+
+			"  arr[2] = (%d) - seed\n"+
+			"  arr[3] = arr[0] ^ arr[1]\n"+
+			"  arr[4] = arr[2] + 7\n"+
+			"  arr[5] = arr[1] - arr[2]\n"+
+			"  var pr Pair = Pair{x: arr[0], y: arr[1]}\n"+
+			"  var acc i64 = sumPtr(&arr)\n"+
+			"  var calls i64 = 0\n"+
+			"  sub := passSlice(arr[:], &calls)[%d:]\n"+
+			"  acc = acc + i64(len(sub)) + calls*100\n"+
+			"  acc = acc + subLen(\"abcdefgh\")\n"+
+			"  var k Kind = Kind.KZero\n"+
+			"  if %d == 1 { k = Kind.KOne(pr.x) } else if %d == 2 { k = Kind.KTwo(pr.y) }\n"+
+			"  acc = acc + match k { Kind.KZero -> 11; Kind.KOne(v) -> v + 3; Kind.KTwo(v) -> v - 5 }\n"+
+			"  u := u64(seed & 1023)\n"+
+			"  sr := i64((u * 8) + (u / 4) + (u %% 16) + (u * 2))\n"+
+			"  cse := (seed + pr.x) + (pr.x + seed)\n"+
+			"  acc = acc + sr + cse\n"+
+			"  for i := u64(0); i < %d; i++ {\n"+
+			"    inv := (pr.x + 3) * 4\n"+
+			"    if (i & 1) == 0 { acc = acc + inv } else { acc = acc - pr.y }\n"+
+			"  }\n"+
+			"  var dOut i64 = 0\n"+
+			"  { defer bump(&dOut, 17); dOut = dOut + 5 }\n"+
+			"  return acc + dOut\n"+
+			"}\n"+
+			"func main() { _ = RunProp(9) }\n",
+		pLo, pHi, sLo, sHi, opStr, a0, a1, a2, cLo, tagChoice, tagChoice, loopLim)
+
+	ok := mirTestCheckSrc(env, bytesToStr(mirPropSrcBuf[:n]))
+	t.Assert(ok, "generated PropMIROptPreservesSemantics program typechecks")
+	if !ok {
+		return
+	}
+
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+	mirPropUnoptMod.Reset()
+	mirPropOptMod.Reset()
+	runSym := mirTestFindFn("RunProp")
+	t.Assert(runSym != 0, "found RunProp")
+
+	for sym := u32(1); sym < mirTestT.SymCount; sym++ {
+		s := mirTestT.Syms[sym]
+		if (s.Kind == types.SymFunc || s.Kind == types.SymMethod) && s.DeclNode != 0 && mirTestS.Nodes[s.DeclNode].D != 0 {
+			if LowerFuncRaw(&mirTestP, &mirTestS, &mirTestT, sym, empty[:], empty[:], cfg, &mirPropUnoptFn) {
+				mirPropUnoptFn.LayoutFrame(cfg)
+				v1, _ := VerifyFuncTyped(&mirTestT, &mirPropUnoptFn)
+				t.Assert(v1, "unoptimized MIR passes VerifyFuncTyped")
+				_, _ = mirPropUnoptMod.AddFunc(&mirPropUnoptFn)
+
+				mirPropOptFn = mirPropUnoptFn
+				OptimizeFunc(&mirTestT, &mirPropOptFn, cfg)
+				v2, _ := VerifyFuncTyped(&mirTestT, &mirPropOptFn)
+				t.Assert(v2, "optimized MIR passes VerifyFuncTyped")
+				_, _ = mirPropOptMod.AddFunc(&mirPropOptFn)
+			}
+		}
+	}
+
+	fi1, ok1 := mirPropUnoptMod.FindFunc(runSym)
+	fi2, ok2 := mirPropOptMod.FindFunc(runSym)
+	t.Assert(ok1 && ok2, "RunProp lowered in both unopt and opt MIR modules")
+	if !ok1 || !ok2 {
+		return
+	}
+
+	var args [1]u64
+	args[0] = u64(g.I64Range(-100, 100))
+	mirPropVM1.Reset()
+	mirPropVM2.Reset()
+	r1, e1 := mirPropVM1.EvalFunc(&mirTestT, &mirPropUnoptMod, fi1, args[:])
+	r2, e2 := mirPropVM2.EvalFunc(&mirTestT, &mirPropOptMod, fi2, args[:])
+	t.Assert(e1 && e2, "EvalVM executes both unopt and opt MIR")
+	t.AssertEqUint(r2, r1, "optimized MIR result == unoptimized MIR result")
+}
+
+func TestMIRNewOptPassesFloatStrengthLICMCSEBCE(t *testing.T, env Env) {
+	src := "package main\n" +
+		"func FloatFold(x f64) f64 {\n" +
+		"  c := f64(2.5 + 1.5) * 3.0\n" +
+		"  return (x * 1.0) + c\n" +
+		"}\n" +
+		"func StrengthAndCSE(a u64, b u64) u64 {\n" +
+		"  p := (a + b) + (b + a)\n" +
+		"  return (a * 8) + (a / 4) + (a % 16) + p\n" +
+		"}\n" +
+		"func LicmAndBCE(s []u64, k u64) u64 {\n" +
+		"  var acc u64 = 0\n" +
+		"  for i := usize(0); i < len(s); i++ {\n" +
+		"    inv := k + 7\n" +
+		"    acc = acc + s[i] + inv\n" +
+		"  }\n" +
+		"  return acc\n" +
+		"}\n" +
+		"func main() {}\n"
+
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "TestMIRNewOptPassesFloatStrengthLICMCSEBCE typechecks")
+	if !ok {
+		return
+	}
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+
+	// 1. Float constant folding + x * 1.0 identity -> 12.0 folded, zero Mul remaining
+	ffSym := mirTestFindFn("FloatFold")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, ffSym, empty[:], empty[:], cfg, &mirPropOptFn), "lower FloatFold")
+	OptimizeFunc(&mirTestT, &mirPropOptFn, cfg)
+	hasFloatMul := false
+	hasFolded12 := false
+	for i := u32(0); i < mirPropOptFn.NumInsts; i++ {
+		ins := mirPropOptFn.Insts[i]
+		if ins.Op == Opcode.Binary && BinOp(ins.SubOp) == BinOp.Mul {
+			hasFloatMul = true
+		}
+		if ins.Op == Opcode.ConstFloat && ins.Imm == 0x4028000000000000 { // 12.0
+			hasFolded12 = true
+		}
+	}
+	t.Assert(!hasFloatMul, "FloatFold eliminates x * 1.0 and folds (2.5+1.5)*3.0")
+	t.Assert(hasFolded12, "FloatFold folds (2.5 + 1.5) * 3.0 to IEEE-754 12.0")
+
+	// 2. Strength reduction: *8 -> <<3, /4 -> >>2, %16 -> &15 (zero Mul/Div/Rem remaining!)
+	srSym := mirTestFindFn("StrengthAndCSE")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, srSym, empty[:], empty[:], cfg, &mirPropOptFn), "lower StrengthAndCSE")
+	OptimizeFunc(&mirTestT, &mirPropOptFn, cfg)
+	hasMulDivRem := false
+	hasShl := false
+	hasShr := false
+	hasAnd := false
+	for i := u32(0); i < mirPropOptFn.NumInsts; i++ {
+		ins := mirPropOptFn.Insts[i]
+		if ins.Op == Opcode.Binary {
+			bop := BinOp(ins.SubOp)
+			if bop == BinOp.Mul || bop == BinOp.Div || bop == BinOp.Rem {
+				hasMulDivRem = true
+			}
+			if bop == BinOp.Shl {
+				hasShl = true
+			}
+			if bop == BinOp.Shr {
+				hasShr = true
+			}
+			if bop == BinOp.And {
+				hasAnd = true
+			}
+		}
+	}
+	t.Assert(!hasMulDivRem && hasShl && hasShr && hasAnd, "StrengthAndCSE lowers *8, /4, %16 to Shl/Shr/And")
+
+	// 3. LICM + BCE: SliceLen(s) hoisted before Loop AND s[i] marked IdxFlagBoundsProven!
+	lbSym := mirTestFindFn("LicmAndBCE")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, lbSym, empty[:], empty[:], cfg, &mirPropOptFn), "lower LicmAndBCE")
+	OptimizeFunc(&mirTestT, &mirPropOptFn, cfg)
+	loopPos := u32(999999)
+	sliceLenPos := u32(999999)
+	sawProvenSliceIdx := false
+	for i := u32(0); i < mirPropOptFn.NumInsts; i++ {
+		ins := mirPropOptFn.Insts[i]
+		if ins.Op == Opcode.Loop && loopPos == 999999 {
+			loopPos = i
+		}
+		if ins.Op == Opcode.SliceLen && sliceLenPos == 999999 {
+			sliceLenPos = i
+		}
+		if ins.Op == Opcode.IndexAddr && (ins.SubOp&IdxKindMask) == IdxSlice && (ins.SubOp&IdxFlagBoundsProven) != 0 {
+			sawProvenSliceIdx = true
+		}
+	}
+	t.Assert(sliceLenPos < loopPos, "LICM hoists SliceLen(s) before Opcode.Loop")
+	t.Assert(sawProvenSliceIdx, "BCE proves IdxFlagBoundsProven on canonical slice loop s[i]")
+}

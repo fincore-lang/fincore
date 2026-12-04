@@ -318,7 +318,7 @@ func (l *Lowerer) emitJVPFromInsts(
 	for i := usize(0); i < len(src); i++ {
 		ins := src[i]
 		op := ins.Op
-		if op == Opcode.Nop {
+		if op == Opcode.Nop || op == Opcode.Loc {
 			continue
 		}
 		if op == Opcode.If || op == Opcode.Else || op == Opcode.EndIf ||
@@ -702,7 +702,7 @@ func (l *Lowerer) emitGradFromInsts(
 	for i := startIdx; i < endIdx; i++ {
 		ins := src[i]
 		op := ins.Op
-		if op == Opcode.Nop {
+		if op == Opcode.Nop || op == Opcode.Loc {
 			continue
 		}
 		if op == Opcode.Break {
@@ -1689,23 +1689,41 @@ func (l *Lowerer) lowerAutoDiffInline(
 }
 
 // BuildAutoDiffFunc synthesizes a standalone optimized & verified `mir.Func`
-// computing `jvp(calleeSym, x..., dx...)` (`isGrad == false`) or
-// `grad(calleeSym, x...)` (`isGrad == true`).
+// computing `jvp(calleeSym, x..., dx..., data...)` (`isGrad == false`) or
+// `grad(calleeSym, x..., data...)` (`isGrad == true`), supporting both scalar
+// parameters (`arrTy == 0`) and vector-array parameters (`arrTy != 0`) as well
+// as passive extra data parameters (`extraTypes`).
 func BuildAutoDiffFunc(
 	ps *pool.State,
 	st *syntax.State,
 	ts *types.State,
 	calleeSym u32,
 	isGrad bool,
+	arrTy u32,
 	floatTy u32,
 	k u32,
+	extraTypes []u32,
 	cfg TargetConfig,
 	out *Func,
 ) bool {
-	if k < 1 || k > 8 {
+	if len(extraTypes) > 6 || calleeSym == 0 || calleeSym >= ts.SymCount {
 		return false
 	}
-	out.Reset(calleeSym, 0, floatTy)
+	if arrTy != 0 {
+		if k < 1 || k > 16 {
+			return false
+		}
+	} else {
+		if k < 1 || k > 8 {
+			return false
+		}
+	}
+	retTy := floatTy
+	if arrTy != 0 && isGrad {
+		retTy = arrTy
+	}
+	dn := ts.Syms[calleeSym].DeclNode
+	out.Reset(calleeSym, dn, retTy)
 	out.LowerOK = true
 
 	l := Lowerer{
@@ -1718,22 +1736,43 @@ func BuildAutoDiffFunc(
 			scopeSeq: 1,
 	}
 
-	var xLocs [8]u16
-	var dxLocs [8]u16
-	for i := u32(0); i < k; i++ {
-		xLocs[i] = out.AllocLocal(ts, 0, floatTy, 1, LocParam)
-	}
-	if !isGrad {
-		for i := u32(0); i < k; i++ {
-			dxLocs[i] = out.AllocLocal(ts, 0, floatTy, 1, LocParam)
+	var extraLocs [6]u16
+	var firstLoc u16 = 0
+	ok := false
+	if arrTy != 0 {
+		arrLoc := out.AllocLocal(ts, 0, arrTy, 1, LocParam)
+		var darrLoc u16 = 0
+		nParams := u32(1)
+		if !isGrad {
+			darrLoc = out.AllocLocal(ts, 0, arrTy, 1, LocParam)
+			nParams = 2
 		}
-		out.NumParams = u16(2 * k)
+		for i := usize(0); i < len(extraTypes); i++ {
+			extraLocs[i] = out.AllocLocal(ts, 0, extraTypes[i], 1, LocParam)
+			nParams++
+		}
+		out.NumParams = u16(nParams)
+		firstLoc, ok = l.lowerAutoDiffArrayInline(calleeSym, isGrad, arrTy, floatTy, k, arrLoc, darrLoc, extraLocs[:len(extraTypes)])
 	} else {
-		out.NumParams = u16(k)
+		var xLocs [8]u16
+		var dxLocs [8]u16
+		for i := u32(0); i < k; i++ {
+			xLocs[i] = out.AllocLocal(ts, 0, floatTy, 1, LocParam)
+		}
+		nParams := k
+		if !isGrad {
+			for i := u32(0); i < k; i++ {
+				dxLocs[i] = out.AllocLocal(ts, 0, floatTy, 1, LocParam)
+			}
+			nParams = 2 * k
+		}
+		for i := usize(0); i < len(extraTypes); i++ {
+			extraLocs[i] = out.AllocLocal(ts, 0, extraTypes[i], 1, LocParam)
+			nParams++
+		}
+		out.NumParams = u16(nParams)
+		firstLoc, ok = l.lowerAutoDiffInline(calleeSym, isGrad, floatTy, xLocs[:usize(k)], dxLocs[:usize(k)], extraLocs[:len(extraTypes)])
 	}
-
-	var noExtra [1]u16
-	firstLoc, ok := l.lowerAutoDiffInline(calleeSym, isGrad, floatTy, xLocs[:usize(k)], dxLocs[:usize(k)], noExtra[:0])
 	if !ok {
 		out.LowerOK = false
 		return false
@@ -1747,9 +1786,9 @@ func BuildAutoDiffFunc(
 		rl[1] = l.lastInlineMultiLocs[1]
 		as, ac := out.PushArgs(rl[:])
 		out.Emit(Inst{Op: Opcode.Return, A: as, B: ac})
-	} else if k == 1 {
+	} else if arrTy != 0 || k == 1 {
 		out.NumRets = 1
-		out.RetType = floatTy
+		out.RetType = retTy
 		out.Emit(Inst{Op: Opcode.Return, A: firstLoc, B: 1})
 	} else {
 		out.NumRets = u16(k)
@@ -1759,7 +1798,7 @@ func BuildAutoDiffFunc(
 	}
 
 	OptimizeFunc(ts, out, cfg)
-	vok, _ := VerifyFunc(out)
+	vok, _ := VerifyFuncTyped(ts, out)
 	out.LowerOK = vok
 	return vok
 }

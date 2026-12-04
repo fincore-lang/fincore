@@ -17,7 +17,7 @@ import (
 // Parallel MIR Lower/Optimize/Verify batch pool (G2).
 // Runs `mir.LowerFunc -> mir.OptimizeFunc -> mir.VerifyFunc` concurrently across
 // CPU cores via deterministic `NewParScope`, after `types.State.PrewarmLayouts()`.
-const MirParBatch usize = 32
+const MirParBatch usize = 16
 
 type MirParJob struct {
 	monoIdx  u32
@@ -26,6 +26,7 @@ type MirParJob struct {
 	eligible bool
 	ok       bool
 	fn       mir.Func
+	scratch  mir.OptScratch
 }
 
 
@@ -45,43 +46,68 @@ func (cCtx *Ctx) mirIsEligibleMono(mi u32) (u32, bool) {
 		return 0, false
 	}
 	it := cCtx.Cg.Asm.MonoItems[mi]
-	if it.LitNode != 0 || it.FuncSym == 0 || it.FuncSym >= cCtx.T.SymCount {
-		return 0, false
-	}
 	// Allow both plain functions and generic monomorphizations (TpCount == TaCount).
 	if it.TpCount != it.TaCount {
+		return 0, false
+	}
+	if it.LitNode != 0 {
+		if cCtx.T.TargetArch != types.TargetX86_64 && cCtx.T.TargetArch != types.TargetWin64 {
+			return 0, false
+		}
+		if it.LitNode >= cCtx.S.NodeCount || cCtx.S.Nodes[it.LitNode].Kind != syntax.NKFuncLit || cCtx.S.Nodes[it.LitNode].B == 0 {
+			return 0, false
+		}
+		return 0, true
+	}
+	if it.FuncSym == 0 || it.FuncSym >= cCtx.T.SymCount {
 		return 0, false
 	}
 	dn := cCtx.T.Syms[it.FuncSym].DeclNode
 	if dn == 0 || cCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl || cCtx.S.Nodes[dn].D == 0 {
 		return 0, false
 	}
-	if (cCtx.S.Nodes[dn].Flags&1) != 0 || cCtx.S.FnIsExportC[dn] != 0 {
+	if (cCtx.S.Nodes[dn].Flags&1) != 0 {
 		return 0, false
 	}
-	if cCtx.T.FnEvCount[dn] > 0 {
+	if cCtx.S.FnIsExportC[dn] != 0 && cCtx.T.TargetArch != types.TargetX86_64 && cCtx.T.TargetArch != types.TargetWin64 {
+		return 0, false
+	}
+	if cCtx.T.FnEvCount[dn] > 0 && cCtx.T.TargetArch != types.TargetX86_64 && cCtx.T.TargetArch != types.TargetWin64 {
 		return 0, false
 	}
 	return it.FuncSym, true
 }
 
-func (cCtx *Ctx) mirLowerOneInto(mi u32, arch u8, out *mir.Func) bool {
+func (cCtx *Ctx) mirLowerRawMonoInto(mi u32, arch u8, out *mir.Func) bool {
 	it := cCtx.Cg.Asm.MonoItems[mi]
 	cfg := mir.ConfigForArch(arch)
+	cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
 	var empty [0]u32
-	var ok bool = false
+	if it.LitNode != 0 {
+		capByVal := cCtx.isNodeGoLitGlobal(it.LitNode)
+		if it.TpCount > 0 {
+			tpSyms := cCtx.T.TypeList[it.TpStart : it.TpStart+it.TpCount]
+			targs := cCtx.T.TypeList[it.TaStart : it.TaStart+it.TaCount]
+			return mir.LowerLitRaw(cCtx.P, cCtx.S, cCtx.T, it.LitNode, capByVal, tpSyms, targs, cfg, out)
+		}
+		return mir.LowerLitRaw(cCtx.P, cCtx.S, cCtx.T, it.LitNode, capByVal, empty[:], empty[:], cfg, out)
+	}
 	if it.TpCount > 0 {
 		tpSyms := cCtx.T.TypeList[it.TpStart : it.TpStart+it.TpCount]
 		targs := cCtx.T.TypeList[it.TaStart : it.TaStart+it.TaCount]
-		ok = mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, it.FuncSym, tpSyms, targs, cfg, out)
-	} else {
-		ok = mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, it.FuncSym, empty[:], empty[:], cfg, out)
+		return mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, it.FuncSym, tpSyms, targs, cfg, out)
 	}
-	if !ok {
+	return mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, it.FuncSym, empty[:], empty[:], cfg, out)
+}
+
+func (cCtx *Ctx) mirLowerOneInto(mi u32, arch u8, out *mir.Func) bool {
+	if !cCtx.mirLowerRawMonoInto(mi, arch, out) {
 		return false
 	}
+	cfg := mir.ConfigForArch(arch)
+	cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
 	mir.OptimizeFunc(cCtx.T, out, cfg)
-	vok, _ := mir.VerifyFunc(out)
+	vok, _ := mir.VerifyFuncTyped(cCtx.T, out)
 	return vok
 }
 
@@ -103,8 +129,8 @@ func mirParOptVerifyJob(ts const *types.State, job *MirParJob) {
 		return
 	}
 	cfg := mir.ConfigForArch(job.arch)
-	mir.OptimizeFunc(ts, &job.fn, cfg)
-	vok, _ := mir.VerifyFunc(&job.fn)
+	mir.OptimizeFuncWithScratch(ts, &job.fn, cfg, &job.scratch)
+	vok, _ := mir.VerifyFuncTyped(ts, &job.fn)
 	job.ok = vok
 }
 
@@ -127,8 +153,6 @@ func (cCtx *Ctx) mirParPrepareBatch(startMi u32, count u32, arch u8) usize {
 	if nb > MirParBatch {
 		nb = MirParBatch
 	}
-	cfg := mir.ConfigForArch(arch)
-	var empty [0]u32
 	loweredCnt := usize(0)
 	for k := usize(0); k < nb; k++ {
 		mi := startMi + u32(k)
@@ -139,16 +163,7 @@ func (cCtx *Ctx) mirParPrepareBatch(startMi u32, count u32, arch u8) usize {
 		cCtx.Cg.Asm.mirParJobs[k].eligible = ok
 		cCtx.Cg.Asm.mirParJobs[k].ok = false
 		if ok {
-			it := cCtx.Cg.Asm.MonoItems[mi]
-			lowered := false
-			if it.TpCount > 0 {
-				tpSyms := cCtx.T.TypeList[it.TpStart : it.TpStart+it.TpCount]
-				targs := cCtx.T.TypeList[it.TaStart : it.TaStart+it.TaCount]
-				lowered = mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, fnSym, tpSyms, targs, cfg, &cCtx.Cg.Asm.mirParJobs[k].fn)
-			} else {
-				lowered = mir.LowerFuncRaw(cCtx.P, cCtx.S, cCtx.T, fnSym, empty[:], empty[:], cfg, &cCtx.Cg.Asm.mirParJobs[k].fn)
-			}
-			if lowered {
+			if cCtx.mirLowerRawMonoInto(mi, arch, &cCtx.Cg.Asm.mirParJobs[k].fn) {
 				cCtx.Cg.Asm.mirParJobs[k].ok = true
 				loweredCnt++
 			}
@@ -195,8 +210,19 @@ func (cCtx *Ctx) mirTryLowerSym(fnSym u32, arch u8) bool {
 		return false
 	}
 	mir.OptimizeFunc(cCtx.T, &cCtx.Cg.Asm.mirCurFunc, cfg)
-	ok, _ := mir.VerifyFunc(&cCtx.Cg.Asm.mirCurFunc)
+	ok, _ := mir.VerifyFuncTyped(cCtx.T, &cCtx.Cg.Asm.mirCurFunc)
 	return ok
+}
+
+func mirIsX64RtBuiltin(bid u16) bool {
+	return bid == types.BFStrBytes || bid == types.BFBytesToStr ||
+		bid == types.BFCopy || bid == types.BFBytesEqual || bid == types.BFPanic ||
+		bid == types.BFFormatTo || bid == types.BFEmbed || bid == types.BFEmbedBytes ||
+		bid == types.BFSpirvBytes || bid == types.BFWgslSource || bid == types.BFCFuncPtr ||
+		bid == types.BFFiberYield || bid == types.BFNewContext || bid == types.BFNewScope ||
+		bid == types.BFNewFiberScope || bid == types.BFNewParScope || bid == types.BFCancelled ||
+		bid == 900 || bid == 901 || bid == 902 || bid == 903 || bid == 904 || bid == 905 || bid == 906 || bid == 907 || bid == 908 || bid == 909 ||
+		(bid >= types.BFFieldGetBool && bid <= types.BFFieldSetElemF64 && bid != types.BFFieldElemLen)
 }
 
 // mirCheckSupport verifies that every instruction and local in `f` belongs to
@@ -211,21 +237,49 @@ func (cCtx *Ctx) mirCheckSupport(
 	allowCalls bool,
 	allowMultiRet bool,
 ) bool {
+	return cCtx.mirCheckSupportEx(f, maxScalarBytes, allowFloat, allowStr, allowSlice, allowGlobals, allowCalls, allowMultiRet, false)
+}
+
+func (cCtx *Ctx) mirCheckSupportEx(
+	f const *mir.Func,
+	maxScalarBytes u32,
+	allowFloat bool,
+	allowStr bool,
+	allowSlice bool,
+	allowGlobals bool,
+	allowCalls bool,
+	allowMultiRet bool,
+	allowRtBuiltins bool,
+) bool {
 	if !f.LowerOK {
 		return false
 	}
 	if !allowMultiRet && f.NumRets > 1 {
 		return false
 	}
-	if f.HasHandle {
+	if f.HasHandle && !allowRtBuiltins {
+		return false
+	}
+	if f.EnvLoc != 0 && !allowRtBuiltins {
 		return false
 	}
 	for i := u16(1); i < f.NumLocals; i++ {
 		loc := f.Locals[i]
 		u := cCtx.T.Under(loc.TypeID)
 		k := cCtx.T.Types[u].Kind
-		if k == types.TKindTuple || k == types.TKindSig || k == types.TKindEffect || k == types.TKindBuiltin {
+		if k == types.TKindTuple || k == types.TKindEffect {
 			return false
+		}
+		if k == types.TKindSig && !allowRtBuiltins {
+			return false
+		}
+		if k == types.TKindBuiltin {
+			if !allowRtBuiltins {
+				return false
+			}
+			if loc.Size != 0 && u != types.TYConn && u != types.TYListener && u != types.TYCancelFunc && u != types.TYContext && u != types.TYScope && u != types.TYParScope && u != types.TYSlab {
+				return false
+			}
 		}
 		if cCtx.T.IsFloatType(u) && !allowFloat {
 			return false
@@ -243,38 +297,95 @@ func (cCtx *Ctx) mirCheckSupport(
 	for i := u32(0); i < f.NumInsts; i++ {
 		ins := f.Insts[i]
 		op := ins.Op
-		if op == mir.Opcode.HandleBegin || op == mir.Opcode.HandleEnd || op == mir.Opcode.Perform || op == mir.Opcode.Resume {
+		if op == mir.Opcode.HandleEnd || op == mir.Opcode.Resume {
+			return false
+		}
+		if (op == mir.Opcode.HandleBegin || op == mir.Opcode.Perform) && !allowRtBuiltins {
 			return false
 		}
 		if op == mir.Opcode.ConstFloat && !allowFloat {
 			return false
 		}
-		if op == mir.Opcode.ConstStr && !allowStr {
-			return false
+		if op == mir.Opcode.ConstStr {
+			if !allowStr {
+				return false
+			}
+			if ins.SubOp == 1 && !allowRtBuiltins {
+				return false
+			}
 		}
 		if (op == mir.Opcode.SliceMake || op == mir.Opcode.SliceLen) && !allowSlice {
 			return false
 		}
-		if op == mir.Opcode.AddrGlobal && !allowGlobals {
-			return false
+		if op == mir.Opcode.AddrGlobal {
+			if !allowGlobals {
+				return false
+			}
+			if !allowRtBuiltins && ins.Aux != 0 && ins.Aux < cCtx.T.SymCount && cCtx.T.Syms[ins.Aux].Kind == types.SymConst {
+				return false
+			}
 		}
 		if op == mir.Opcode.MultiRetGet && !allowMultiRet {
 			return false
 		}
 		if op == mir.Opcode.Call {
-			if !allowCalls || ins.SubOp != mir.CallDirect {
+			if !allowCalls {
 				return false
 			}
-			// Ensure callee is a normal defined FinCore function (not extern/generic/effectful)
+			if ins.SubOp == mir.CallBuiltin {
+				if allowRtBuiltins && mirIsX64RtBuiltin(u16(ins.Aux)) {
+					continue
+				}
+				return false
+			}
+			if ins.SubOp == mir.CallIndirect {
+				if allowRtBuiltins {
+					continue
+				}
+				return false
+			}
+			if ins.SubOp == mir.CallBuiltinMeth {
+				if allowRtBuiltins {
+					continue
+				}
+				return false
+			}
+			if ins.SubOp == mir.CallMono {
+				if !allowRtBuiltins {
+					return false
+				}
+				csym := ins.Aux
+				if csym == 0 || csym >= cCtx.T.SymCount {
+					return false
+				}
+				cdn := cCtx.T.Syms[csym].DeclNode
+				if cdn == 0 || cCtx.S.Nodes[cdn].Kind != syntax.NKFuncDecl || (cCtx.S.Nodes[cdn].Flags&1) != 0 {
+					return false
+				}
+				if cCtx.S.Nodes[cdn].D == 0 || (!allowRtBuiltins && cCtx.T.FnEvCount[cdn] > 0) {
+					return false
+				}
+				continue
+			}
+			if ins.SubOp != mir.CallDirect {
+				return false
+			}
+			// Ensure callee is a normal defined FinCore function (or x86_64 extern when allowRtBuiltins)
 			csym := ins.Aux
 			if csym == 0 || csym >= cCtx.T.SymCount {
 				return false
 			}
 			cdn := cCtx.T.Syms[csym].DeclNode
-			if cdn == 0 || cCtx.S.Nodes[cdn].Kind != syntax.NKFuncDecl || (cCtx.S.Nodes[cdn].Flags&1) != 0 {
+			if cdn == 0 || cCtx.S.Nodes[cdn].Kind != syntax.NKFuncDecl {
 				return false
 			}
-			if cCtx.S.Nodes[cdn].D == 0 || cCtx.T.Syms[csym].Extra2 > 0 || cCtx.T.FnEvCount[cdn] > 0 {
+			if (cCtx.S.Nodes[cdn].Flags & 1) != 0 {
+				if allowRtBuiltins && cCtx.T.Syms[csym].Extra2 == 0 {
+					continue
+				}
+				return false
+			}
+			if cCtx.S.Nodes[cdn].D == 0 || cCtx.T.Syms[csym].Extra2 > 0 || (!allowRtBuiltins && cCtx.T.FnEvCount[cdn] > 0) {
 				return false
 			}
 			// Check callee doesn't take/return unsupported types
@@ -288,4 +399,239 @@ func (cCtx *Ctx) mirCheckSupport(
 		}
 	}
 	return true
+}
+
+// FormatMIRFallbackReport categorizes every compiled MonoItem on x86_64 into
+// MIR-emitted vs specific legacy-AST fallback reasons (used by `FINC_MIR_STATS=1`).
+func (cCtx *Ctx) FormatMIRFallbackReport(dst []byte) usize {
+	var nMir u32 = 0
+	var nLit u32 = 0
+	var nMain u32 = 0
+	var nExtern u32 = 0
+	var nEv u32 = 0
+	var nOSHandle u32 = 0
+	var nMaxLocals u32 = 0
+	var nMaxInsts u32 = 0
+	var nVerify u32 = 0
+	var nSupport u32 = 0
+	var nLowerOther u32 = 0
+	var failByKind [128]u32
+	var failByCallKind [16]u32
+	var failByBuiltin [96]u32
+	var supReasons [12]u32 // 0=handle 1=locKind 2=effOp 3=callSub 4=callExtern 5=callGeneric 6=callEv 7=other
+	var supCallBuiltins [96]u32
+	var supLocKinds [32]u32
+	var methFailGeneric u32 = 0
+	var methFailEv u32 = 0
+	var methFailOther u32 = 0
+	var remSyms [48]u32
+	var remTags [48]u32 // high16=reason, low16=detail
+	var nRem usize = 0
+
+	mc := cCtx.Cg.Asm.MonoCount
+	mf := &cCtx.Cg.Asm.mirCurFunc
+	for mi := u32(0); mi < mc; mi++ {
+		it := cCtx.Cg.Asm.MonoItems[mi]
+		if it.LitNode == 0 {
+			if it.FuncSym == 0 || it.FuncSym >= cCtx.T.SymCount {
+				nLit++
+				continue
+			}
+			dn := cCtx.T.Syms[it.FuncSym].DeclNode
+			if dn == 0 || cCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl || cCtx.S.Nodes[dn].D == 0 || (cCtx.S.Nodes[dn].Flags&1) != 0 || cCtx.S.FnIsExportC[dn] != 0 {
+				nExtern++
+				continue
+			}
+		}
+		cfg := mir.ConfigForArch(cCtx.T.TargetArch)
+		cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
+		ok := cCtx.mirLowerRawMonoInto(mi, cCtx.T.TargetArch, mf)
+		if !ok {
+			if mf.NumLocals >= mir.MaxLocals {
+				nMaxLocals++
+				if nRem < len(remSyms) {
+					remSyms[nRem] = it.FuncSym
+					remTags[nRem] = (1 << 16) | u32(mf.NumLocals)
+					nRem++
+				}
+			} else if mf.NumInsts >= mir.MaxInsts {
+				nMaxInsts++
+			} else {
+				nLowerOther++
+				fn := mf.FailNode
+				var fnk u32 = 0
+				if fn != 0 && fn < cCtx.S.NodeCount {
+					nk := cCtx.S.Nodes[fn].Kind
+					fnk = u32(nk)
+					if usize(nk) < len(failByKind) {
+						failByKind[nk]++
+					}
+					if nk == syntax.NKCall {
+						cid := cCtx.T.NodeCall[fn]
+						if cid > 0 && cid < cCtx.T.CallCount {
+							ci := cCtx.T.Calls[cid]
+							if usize(ci.Kind) < len(failByCallKind) {
+								failByCallKind[ci.Kind]++
+							}
+							if ci.Kind == types.CKBuiltin && usize(ci.BuiltinID) < len(failByBuiltin) {
+								failByBuiltin[ci.BuiltinID]++
+							}
+							if ci.Kind == types.CKMethod {
+								if ci.TargCount > 0 || cCtx.T.NodeInstCount[fn] > 0 {
+									methFailGeneric++
+								} else if cCtx.T.CallEvCount[cid] > 0 {
+									methFailEv++
+								} else {
+									methFailOther++
+								}
+							}
+						}
+					}
+				}
+				if nRem < len(remSyms) {
+					remSyms[nRem] = it.FuncSym
+					remTags[nRem] = (2 << 16) | fnk
+					nRem++
+				}
+			}
+			continue
+		}
+		mir.OptimizeFunc(cCtx.T, mf, cfg)
+		vok, _ := mir.VerifyFuncTyped(cCtx.T, mf)
+		if !vok {
+			nVerify++
+			continue
+		}
+		if !cCtx.mirCheckSupportEx(mf, 8, true, true, true, true, true, true, true) {
+			nSupport++
+			r := usize(7)
+			if mf.HasHandle {
+				r = 0
+			} else {
+				for li := u16(1); li < mf.NumLocals; li++ {
+					loc := mf.Locals[li]
+					u := cCtx.T.Under(loc.TypeID)
+					k := cCtx.T.Types[u].Kind
+					if k == types.TKindTuple || k == types.TKindEffect || (k == types.TKindBuiltin && loc.Size != 0 && u != types.TYConn && u != types.TYListener && u != types.TYCancelFunc && u != types.TYContext && u != types.TYScope && u != types.TYParScope && u != types.TYSlab) {
+						r = 1
+						if usize(k) < len(supLocKinds) {
+							supLocKinds[k]++
+						}
+						break
+					}
+				}
+				if r == 7 {
+					for ii := u32(0); ii < mf.NumInsts; ii++ {
+						ins := mf.Insts[ii]
+						if ins.Op == mir.Opcode.HandleBegin || ins.Op == mir.Opcode.HandleEnd || ins.Op == mir.Opcode.Perform || ins.Op == mir.Opcode.Resume {
+							r = 2
+							break
+						}
+						if ins.Op == mir.Opcode.Call {
+							if ins.SubOp == mir.CallBuiltin && mirIsX64RtBuiltin(u16(ins.Aux)) {
+								continue
+							}
+							if ins.SubOp == mir.CallIndirect || ins.SubOp == mir.CallBuiltinMeth {
+								continue
+							}
+							if ins.SubOp == mir.CallMono {
+								csym := ins.Aux
+								cdn := cCtx.T.Syms[csym].DeclNode
+								if cdn == 0 || (cCtx.S.Nodes[cdn].Flags&1) != 0 {
+									r = 4
+									break
+								}
+								if cCtx.T.FnEvCount[cdn] > 0 {
+									r = 6
+									break
+								}
+								continue
+							}
+							if ins.SubOp != mir.CallDirect {
+								r = 3
+								if ins.SubOp == mir.CallBuiltin && usize(ins.Aux) < len(supCallBuiltins) {
+									supCallBuiltins[ins.Aux]++
+								}
+								break
+							}
+							csym := ins.Aux
+							cdn := cCtx.T.Syms[csym].DeclNode
+							if cdn == 0 {
+								r = 4
+								break
+							}
+							if (cCtx.S.Nodes[cdn].Flags & 1) != 0 {
+								if cCtx.T.Syms[csym].Extra2 == 0 {
+									continue
+								}
+								r = 4
+								break
+							}
+							if cCtx.T.Syms[csym].Extra2 > 0 {
+								r = 5
+								break
+							}
+							if cCtx.T.FnEvCount[cdn] > 0 {
+								r = 6
+								break
+							}
+						}
+					}
+				}
+			}
+			supReasons[r]++
+			if nRem < len(remSyms) {
+				remSyms[nRem] = it.FuncSym
+				remTags[nRem] = (4 << 16) | u32(r)
+				nRem++
+			}
+			continue
+		}
+		nMir++
+	}
+
+	var pct u32 = 0
+	if mc > 0 {
+		pct = (nMir * 100) / mc
+	}
+	pos := formatTo(dst, "finc mir stats: total=%d mir=%d (%d%%) legacy=%d\n", mc, nMir, pct, mc-nMir)
+	pos += formatTo(dst[pos:], "  fallbacks: lit=%d main=%d extern=%d evidence=%d os_handle=%d max_locals=%d max_insts=%d verify=%d support=%d lower_node=%d\n",
+		nLit, nMain, nExtern, nEv, nOSHandle, nMaxLocals, nMaxInsts, nVerify, nSupport, nLowerOther)
+	pos += formatTo(dst[pos:], "  support reasons: handle=%d locKind=%d effOp=%d callSub=%d callExtern=%d callGeneric=%d callEv=%d other=%d\n",
+		supReasons[0], supReasons[1], supReasons[2], supReasons[3], supReasons[4], supReasons[5], supReasons[6], supReasons[7])
+	pos += formatTo(dst[pos:], "  support CallBuiltin IDs:")
+	for k := usize(0); k < len(supCallBuiltins); k++ {
+		if supCallBuiltins[k] > 0 {
+			pos += formatTo(dst[pos:], " bf%d=%d", k, supCallBuiltins[k])
+		}
+	}
+	pos += formatTo(dst[pos:], "\n  support locKinds:")
+	for k := usize(0); k < len(supLocKinds); k++ {
+		if supLocKinds[k] > 0 {
+			pos += formatTo(dst[pos:], " tk%d=%d", k, supLocKinds[k])
+		}
+	}
+	pos += formatTo(dst[pos:], "\n  lower fail NodeKinds:")
+	for k := usize(0); k < len(failByKind); k++ {
+		if failByKind[k] > 0 {
+			pos += formatTo(dst[pos:], " k%d=%d", k, failByKind[k])
+		}
+	}
+	pos += formatTo(dst[pos:], "\n  lower fail NKCall CallKinds:")
+	for k := usize(0); k < len(failByCallKind); k++ {
+		if failByCallKind[k] > 0 {
+			pos += formatTo(dst[pos:], " ck%d=%d", k, failByCallKind[k])
+		}
+	}
+	pos += formatTo(dst[pos:], " (CKMethod: generic=%d ev=%d other=%d)\n", methFailGeneric, methFailEv, methFailOther)
+	if nRem > 0 && pos+512 < len(dst) {
+		pos += formatTo(dst[pos:], "  remaining samples:")
+		for ri := usize(0); ri < nRem && pos+64 < len(dst); ri++ {
+			pos += formatTo(dst[pos:], " %s(r%d:%d)",
+				bytesToStr(cCtx.P.StrSlice(cCtx.T.Syms[remSyms[ri]].NameStr)),
+				remTags[ri]>>16, remTags[ri]&0xFFFF)
+		}
+		pos += formatTo(dst[pos:], "\n")
+	}
+	return pos
 }

@@ -15,7 +15,7 @@ import (
 
 const (
 	MaxLowerDefers = 32
-	MaxSymMap      = 512
+	MaxSymMap      = 1024
 )
 
 type DeferEntry struct {
@@ -100,6 +100,57 @@ scoped type Lowerer struct {
 	ctAddrSrc            [4]u16
 	ctAddrPtr            [4]u16
 	ctAddrCnt            u32
+	lastDbgFile          u32
+	lastDbgLine          u32
+
+	// Closure capture environment (for `LowerLitRaw`)
+	envLoc   u16
+	capSyms  [64]u32
+	capOffs  [64]u64
+	capByVal [64]bool
+	nCaps    u32
+
+	// Handle helper fragment mode (for Tier-1/2/3 `handle` bodies & arms on x86_64)
+	allowParentSym bool
+	handleMode     u8 // 0=normal, 1=HHKArm, 2=HHKBody/Tier1Body, 3=HHKDisp arm
+	dispRetTypes   [16]u32
+	nDispRets      u16
+}
+
+func (l *Lowerer) isParentSym(sym u32) bool {
+	if !l.allowParentSym || sym == 0 || sym >= l.ts.SymCount {
+		return false
+	}
+	k := l.ts.Syms[sym].Kind
+	return k == types.SymLocal || k == types.SymParam
+}
+
+func (l *Lowerer) lookupCap(sym u32) (u64, bool, bool) {
+	if l.envLoc == 0 || sym == 0 {
+		return 0, false, false
+	}
+	for i := u32(0); i < l.nCaps; i++ {
+		if l.capSyms[i] == sym {
+			return l.capOffs[i], l.capByVal[i], true
+		}
+	}
+	return 0, false, false
+}
+
+func (l *Lowerer) emitLocForNode(nid u32) {
+	if !l.cfg.EmitLoc || nid == 0 {
+		return
+	}
+	n := l.st.Nodes[nid]
+	if n.Kind == syntax.NKBlock || n.FileID >= l.ps.FileCount {
+		return
+	}
+	ln, col := l.ps.OffsetToLineCol(n.FileID, n.Off)
+	if l.lastDbgFile != n.FileID+1 || l.lastDbgLine != ln {
+		l.lastDbgFile = n.FileID + 1
+		l.lastDbgLine = ln
+		l.fn.Emit(Inst{Op: Opcode.Loc, Aux: n.FileID + 1, Imm: (u64(ln) << 32) | u64(col)})
+	}
 }
 
 func (l *Lowerer) lookupConstTP(sym u32) (u64, bool) {
@@ -171,23 +222,52 @@ func (l *Lowerer) allocTemp(ty u32) u16 {
 	return l.fn.AllocLocal(l.ts, 0, ty, l.curScope, LocTemp)
 }
 
-func (l *Lowerer) emitConstInt(ty u32, v u64) u16 {
-	dst := l.allocTemp(ty)
-	l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: dst, TypeID: ty, Imm: v})
-	return dst
-}
-
-func mirBytesEqStr(a []byte, s string) bool {
-	b := strBytes(s)
-	if len(a) != len(b) {
+func mirBytesEqStr(b const []byte, s string) bool {
+	sv := strView(s)
+	if len(b) != len(sv) {
 		return false
 	}
-	for i := usize(0); i < len(a); i++ {
-		if a[i] != b[i] {
+	for i := usize(0); i < len(sv); i++ {
+		if b[i] != sv[i] {
 			return false
 		}
 	}
 	return true
+}
+
+func lookupBuiltinDuration(ps *pool.State, nameStr u32) (u64, bool) {
+	b := ps.StrSlice(nameStr)
+	if mirBytesEqStr(b, "Nanosecond") {
+		return 1, true
+	}
+	if mirBytesEqStr(b, "Microsecond") {
+		return 1000, true
+	}
+	if mirBytesEqStr(b, "Millisecond") {
+		return 1000000, true
+	}
+	if mirBytesEqStr(b, "Second") {
+		return 1000000000, true
+	}
+	if mirBytesEqStr(b, "Minute") {
+		return 60000000000, true
+	}
+	if mirBytesEqStr(b, "Hour") {
+		return 3600000000000, true
+	}
+	if mirBytesEqStr(b, "SIGINT") {
+		return 2, true
+	}
+	if mirBytesEqStr(b, "SIGTERM") {
+		return 15, true
+	}
+	return 0, false
+}
+
+func (l *Lowerer) emitConstInt(ty u32, v u64) u16 {
+	dst := l.allocTemp(ty)
+	l.fn.Emit(Inst{Op: Opcode.ConstInt, Dst: dst, TypeID: ty, Imm: v})
+	return dst
 }
 
 func lookupBuiltinErrID(ps *pool.State, nameStr u32) (u64, bool) {
@@ -284,11 +364,59 @@ func (l *Lowerer) lowerExprForType(en u32, targetTy u32) u16 decreases(MaxLowerD
 	if l.st.Nodes[en].Kind == syntax.NKIntLit && l.ts.IsIntType(targetTy) {
 		return l.emitConstInt(targetTy, l.st.U64Pool[l.st.Nodes[en].B])
 	}
+	if l.st.Nodes[en].Kind == syntax.NKCharLit && l.ts.IsIntType(targetTy) {
+		return l.emitConstInt(targetTy, u64(l.st.Nodes[en].A))
+	}
+	if l.st.Nodes[en].Kind == syntax.NKBoolLit && l.ts.IsBoolType(targetTy) {
+		return l.emitConstBool(l.st.Nodes[en].A != 0)
+	}
+	if l.st.Nodes[en].Kind == syntax.NKStrLit && l.ts.IsStringType(targetTy) {
+		dst := l.allocTemp(types.TYString)
+		l.fn.Emit(Inst{Op: Opcode.ConstStr, Dst: dst, TypeID: types.TYString, Aux: l.st.Nodes[en].A, Imm: u64(len(l.ps.StrSlice(l.st.Nodes[en].A)))})
+		return dst
+	}
 	if l.st.Nodes[en].Kind == syntax.NKFloatLit && l.ts.IsFloatType(targetTy) {
 		bits := l.st.U64Pool[l.st.Nodes[en].B]
 		dst := l.allocTemp(targetTy)
 		l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: targetTy, Imm: bits})
 		return dst
+	}
+	// Constant declarations (`const MinI64 i64 = -9223372036854775807 - 1`, `const N = 4 * 1024`)
+	// may not have per-subexpression `NodeType` entries; propagate `targetTy` cleanly.
+	if l.typeOf(en) == 0 && (l.ts.IsIntType(targetTy) || l.ts.IsFloatType(targetTy)) {
+		nd := l.st.Nodes[en]
+		if nd.Kind == syntax.NKUnary {
+			l.depth++
+			v := l.lowerExprForType(nd.A, targetTy)
+			l.depth--
+			if nd.Op == syntax.TKAdd {
+				return v
+			}
+			uop := UnaryOp.None
+			if nd.Op == syntax.TKSub {
+				uop = UnaryOp.Neg
+			} else if nd.Op == syntax.TKXor {
+				uop = UnaryOp.BitNot
+			}
+			if uop != UnaryOp.None && v != 0 {
+				dst := l.allocTemp(targetTy)
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(uop), Dst: dst, A: v, TypeID: targetTy})
+				return dst
+			}
+		} else if nd.Kind == syntax.NKBinary {
+			bop := tokToBinOp(nd.Op)
+			if bop != BinOp.None && bop < BinOp.Eq {
+				l.depth++
+				lv := l.lowerExprForType(nd.A, targetTy)
+				rv := l.lowerExprForType(nd.B, targetTy)
+				l.depth--
+				if lv != 0 && rv != 0 {
+					dst := l.allocTemp(targetTy)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(bop), Dst: dst, A: lv, B: rv, TypeID: targetTy})
+					return dst
+				}
+			}
+		}
 	}
 	v := l.lowerExpr(en)
 	return l.coerceLoc(v, targetTy)
@@ -365,12 +493,19 @@ func (l *Lowerer) emitDefersLIFOFrom(base u32) {
 			nA++
 		}
 		as, ac := l.fn.PushArgs(args[:nA])
+		var callImm u64 = 0
+		if de.CallSubOp == CallBuiltinMeth && de.RecvLoc != 0 {
+			callImm = 1
+		} else if de.CallSubOp == CallIndirect {
+			callImm = u64(de.CallNode)
+		}
 		l.fn.Emit(Inst{
 			Op:    Opcode.Call,
 			SubOp: de.CallSubOp,
 			A:     as,
 			B:     ac,
 			Aux:   de.CalleeSym,
+			Imm:   callImm,
 		})
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
 	}
@@ -410,51 +545,99 @@ func (l *Lowerer) lowerHandle(hn u32, isExpr bool) u16 decreases(MaxLowerDepth -
 		return 0
 	}
 	hi := l.ts.Handles[hid]
-	if !hi.IsTailResump {
-		l.fn.HasHandle = true
-		l.fail(hn)
-		return 0
-	}
-	if l.nEvMap >= 32 {
-		l.fn.HasHandle = true
-		l.fail(hn)
-		return 0
-	}
-	n := l.st.Nodes[hn]
-	savedEv := l.nEvMap
-	l.evSyms[l.nEvMap] = hi.EvLocalSym
-	l.evHandles[l.nEvMap] = hn
-	l.nEvMap++
-
-	var resLoc u16 = 0
+	resTy := u32(0)
 	if isExpr {
-		resTy := l.subst(hi.ResType)
+		resTy = l.subst(hi.ResType)
 		if resTy == 0 {
 			resTy = l.typeOf(hn)
 		}
-		if resTy != 0 {
-			resLoc = l.allocTemp(resTy)
-			rsz, _ := l.ts.LayoutOf(resTy)
-			l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: resLoc, TypeID: resTy, Imm: rsz})
-		}
-		if (n.Flags & 1) != 0 && l.st.Nodes[n.A].Kind == syntax.NKBlock {
-			l.lowerBlockExpr(n.A, resLoc)
+	}
+	// Try Tier-1 zero-cost pure MIR inlining first when handler is tail-resumptive.
+	// On x86_64 (`PtrSize == 8`), if Tier-1 inlining cannot apply (Tier-2/3 abortive/deep
+	// handler, generic callee inside handle, etc.), rewind cleanly and emit `Opcode.HandleBegin`
+	// so the x86_64 MIR backend runs the runtime handler while still keeping the enclosing
+	// function 100% on MIR!
+	canTryTier1 := hi.IsTailResump && l.nEvMap < 32
+	if canTryTier1 {
+		savedInsts := l.fn.NumInsts
+		savedLocals := l.fn.NumLocals
+		savedArgs := l.fn.NumArgs
+		savedOK := l.fn.LowerOK
+		savedFail := l.fn.FailNode
+		savedHasHandle := l.fn.HasHandle
+		savedSymMap := l.nSymMap
+		savedEv := l.nEvMap
+		savedResume := l.nResume
+		savedInline := l.nInline
+		savedDefers := l.nDefers
+		savedLoopDepth := l.loopDepth
+
+		n := l.st.Nodes[hn]
+		l.evSyms[l.nEvMap] = hi.EvLocalSym
+		l.evHandles[l.nEvMap] = hn
+		l.nEvMap++
+
+		var resLoc u16 = 0
+		if isExpr {
+			if resTy != 0 {
+				resLoc = l.allocTemp(resTy)
+				rsz, _ := l.ts.LayoutOf(resTy)
+				l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: resLoc, TypeID: resTy, Imm: rsz})
+			}
+			if (n.Flags & 1) != 0 && l.st.Nodes[n.A].Kind == syntax.NKBlock {
+				l.lowerBlockExpr(n.A, resLoc)
+			} else {
+				v := l.lowerExprForType(n.A, resTy)
+				if resLoc != 0 && v != 0 {
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: resLoc, A: v, TypeID: resTy})
+				}
+			}
 		} else {
-			v := l.lowerExprForType(n.A, resTy)
-			if resLoc != 0 && v != 0 {
-				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: resLoc, A: v, TypeID: resTy})
+			if (n.Flags & 1) != 0 && l.st.Nodes[n.A].Kind == syntax.NKBlock {
+				l.lowerStmt(n.A)
+			} else {
+				_ = l.lowerExpr(n.A)
 			}
 		}
-	} else {
-		if (n.Flags & 1) != 0 && l.st.Nodes[n.A].Kind == syntax.NKBlock {
-			l.lowerStmt(n.A)
-		} else {
-			_ = l.lowerExpr(n.A)
+		l.lowerNodeDrops(hn)
+		l.nEvMap = savedEv
+		if l.fn.LowerOK || l.cfg.PtrSize < 8 {
+			return resLoc
+		}
+		// Rewind failed Tier-1 inline attempt on x86_64 and fall through to Opcode.HandleBegin!
+		l.fn.NumInsts = savedInsts
+		l.fn.NumLocals = savedLocals
+		l.fn.NumArgs = savedArgs
+		l.fn.LowerOK = savedOK
+		l.fn.FailNode = savedFail
+		l.fn.HasHandle = savedHasHandle
+		l.nSymMap = savedSymMap
+		l.nEvMap = savedEv
+		l.nResume = savedResume
+		l.nInline = savedInline
+		l.nDefers = savedDefers
+		l.loopDepth = savedLoopDepth
+	}
+	if l.cfg.PtrSize < 8 {
+		l.fn.HasHandle = true
+		l.fail(hn)
+		return 0
+	}
+	l.fn.HasHandle = true
+	if hi.EvLocalSym != 0 {
+		evLoc := l.fn.AllocLocal(l.ts, hi.EvLocalSym, types.TYU64, l.curScope, LocAddrTaken)
+		l.bindLocal(hi.EvLocalSym, evLoc)
+	}
+	var dst u16 = 0
+	var isExprImm u64 = 0
+	if isExpr {
+		isExprImm = 1
+		if resTy != 0 {
+			dst = l.allocTemp(resTy)
 		}
 	}
-	l.lowerNodeDrops(hn)
-	l.nEvMap = savedEv
-	return resLoc
+	l.fn.Emit(Inst{Op: Opcode.HandleBegin, Dst: dst, TypeID: resTy, Aux: hn, Imm: isExprImm})
+	return dst
 }
 
 // lowerEffectOpInline expands a Tier-1 tail-resumptive effect operation (`CKEffectOp`)
@@ -480,7 +663,42 @@ func (l *Lowerer) lowerEffectOpInline(en u32, ci types.CallInfo, ety u32) u16 de
 
 func (l *Lowerer) lowerEffectOpInlineArgs(en u32, ci types.CallInfo, argLocs []u16, ety u32) u16 decreases(MaxLowerDepth - l.depth) {
 	hn, ok := l.lookupEvHandle(ci.CalleeSym)
-	if !ok || l.nResume >= 16 {
+	if !ok {
+		evLoc, hasEv := l.lookupLocal(ci.CalleeSym)
+		if !hasEv && l.isParentSym(ci.CalleeSym) {
+			pAddr := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: pAddr, Aux: 905, TypeID: types.TYUsize, Imm: u64(ci.CalleeSym)})
+			evLoc = l.allocTemp(types.TYU64)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: evLoc, A: pAddr, TypeID: types.TYU64, Imm: 0})
+			hasEv = true
+		}
+		if hasEv {
+			var allArgs [17]u16
+			allArgs[0] = evLoc
+			nA := usize(1)
+			for k := usize(0); k < len(argLocs) && nA < 17; k++ {
+				allArgs[nA] = argLocs[k]
+				nA++
+			}
+			as, ac := l.fn.PushArgs(allArgs[:nA])
+			var dst u16 = 0
+			if ety != 0 {
+				eu := l.ts.Under(ety)
+				if l.ts.Types[eu].Kind == types.TKindTuple && l.ts.Types[eu].B > 0 {
+					r0 := l.subst(l.ts.TypeList[l.ts.Types[eu].A])
+					dst = l.allocTemp(r0)
+				} else {
+					dst = l.allocTemp(ety)
+				}
+			}
+			l.fn.Emit(Inst{Op: Opcode.Perform, Dst: dst, A: as, B: ac, TypeID: ety, Aux: en})
+			return dst
+		}
+		l.fn.HasHandle = true
+		l.fail(en)
+		return 0
+	}
+	if l.nResume >= 16 {
 		l.fn.HasHandle = true
 		l.fail(en)
 		return 0
@@ -702,7 +920,13 @@ func (l *Lowerer) isAddressable(en u32) bool {
 			if _, ok := l.lookupLocal(sym); ok {
 				return true
 			}
-			return sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymVar
+			if _, _, ok := l.lookupCap(sym); ok {
+				return true
+			}
+			if l.isParentSym(sym) {
+				return true
+			}
+			return sym != 0 && sym < l.ts.SymCount && (l.ts.Syms[sym].Kind == types.SymVar || (l.ts.Syms[sym].Kind == types.SymConst && l.ts.Syms[sym].ValID != 0))
 		}
 		if n.Kind == syntax.NKUnary && n.Op == syntax.TKMul {
 			return true
@@ -712,7 +936,7 @@ func (l *Lowerer) isAddressable(en u32) bool {
 		}
 		if n.Kind == syntax.NKSelector {
 			sym := l.ts.NodeSym[cur]
-			if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymVar {
+			if sym != 0 && sym < l.ts.SymCount && (l.ts.Syms[sym].Kind == types.SymVar || (l.ts.Syms[sym].Kind == types.SymConst && l.ts.Syms[sym].ValID != 0)) {
 				return true
 			}
 			baseTy := l.typeOf(n.A)
@@ -748,7 +972,25 @@ func (l *Lowerer) lowerLValueAddr(en u32) (u16, u32) decreases(MaxLowerDepth - l
 			l.depth--
 			return dst, ety
 		}
-		if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymVar {
+		if off, byVal, ok := l.lookupCap(sym); ok {
+			slotPtr := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: slotPtr, A: l.envLoc, TypeID: ptrTy, Imm: off})
+			if byVal {
+				l.depth--
+				return slotPtr, ety
+			}
+			ptr := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: ptr, A: slotPtr, TypeID: ptrTy, Imm: 0})
+			l.depth--
+			return ptr, ety
+		}
+		if l.isParentSym(sym) {
+			dst := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: dst, Aux: 905, TypeID: ptrTy, Imm: u64(sym)})
+			l.depth--
+			return dst, ety
+		}
+		if sym != 0 && sym < l.ts.SymCount && (l.ts.Syms[sym].Kind == types.SymVar || (l.ts.Syms[sym].Kind == types.SymConst && l.ts.Syms[sym].ValID != 0)) {
 			dst := l.allocTemp(ptrTy)
 			l.fn.Emit(Inst{Op: Opcode.AddrGlobal, Dst: dst, TypeID: ptrTy, Aux: sym, Imm: 0})
 			l.depth--
@@ -765,7 +1007,7 @@ func (l *Lowerer) lowerLValueAddr(en u32) (u16, u32) decreases(MaxLowerDepth - l
 	}
 	if n.Kind == syntax.NKSelector {
 		sym := l.ts.NodeSym[en]
-		if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymVar {
+		if sym != 0 && sym < l.ts.SymCount && (l.ts.Syms[sym].Kind == types.SymVar || (l.ts.Syms[sym].Kind == types.SymConst && l.ts.Syms[sym].ValID != 0)) {
 			dst := l.allocTemp(ptrTy)
 			l.fn.Emit(Inst{Op: Opcode.AddrGlobal, Dst: dst, TypeID: ptrTy, Aux: sym, Imm: 0})
 			l.depth--
@@ -800,13 +1042,23 @@ func (l *Lowerer) lowerLValueAddr(en u32) (u16, u32) decreases(MaxLowerDepth - l
 			provenFlag = IdxFlagBoundsProven
 		}
 		if l.ts.Types[bu].Kind == types.TKindArray {
-			basePtr, _ := l.lowerLValueAddr(n.A)
+			var basePtr u16 = 0
+			if l.isAddressable(n.A) {
+				basePtr, _ = l.lowerLValueAddr(n.A)
+			} else {
+				arrLoc := l.lowerExpr(n.A)
+				basePtr = l.allocTemp(ptrTy)
+				l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: basePtr, A: arrLoc, TypeID: ptrTy, Imm: 0})
+			}
 			dst := l.allocTemp(ptrTy)
 			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | provenFlag, Dst: dst, A: basePtr, B: idxLoc, TypeID: ptrTy, Aux: u32(l.ts.Types[bu].LenVal), Imm: elemSz})
 			l.depth--
 			return dst, ety
 		}
-		if l.ts.Types[bu].Kind == types.TKindSlice {
+		if l.ts.Types[bu].Kind == types.TKindSlice || l.ts.IsStringType(bu) {
+			if l.ts.IsStringType(bu) {
+				elemSz = 1
+			}
 			sliceLoc := l.lowerExpr(n.A)
 			dst := l.allocTemp(ptrTy)
 			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | provenFlag, Dst: dst, A: sliceLoc, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
@@ -816,7 +1068,12 @@ func (l *Lowerer) lowerLValueAddr(en u32) (u16, u32) decreases(MaxLowerDepth - l
 		if l.ts.Types[bu].Kind == types.TKindPtr {
 			ptrLoc := l.lowerExpr(n.A)
 			dst := l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxPtr | provenFlag, Dst: dst, A: ptrLoc, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
+			elemU := l.ts.Under(l.ts.Types[bu].A)
+			if l.ts.Types[elemU].Kind == types.TKindArray {
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | provenFlag, Dst: dst, A: ptrLoc, B: idxLoc, TypeID: ptrTy, Aux: u32(l.ts.Types[elemU].LenVal), Imm: elemSz})
+			} else {
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxPtr | provenFlag, Dst: dst, A: ptrLoc, B: idxLoc, TypeID: ptrTy, Imm: elemSz})
+			}
 			l.depth--
 			return dst, ety
 		}
@@ -984,7 +1241,8 @@ func (l *Lowerer) lowerMatch(nid u32, isExpr bool) u16 decreases(MaxLowerDepth -
 				}
 			}
 		} else {
-			if l.st.Nodes[arm.B].Kind == syntax.NKBlock {
+			bk := l.st.Nodes[arm.B].Kind
+			if (bk >= syntax.NKBlock && bk < syntax.NKPatWild) || bk == syntax.NKDatalogStmt {
 				l.lowerStmt(arm.B)
 			} else {
 				_ = l.lowerExpr(arm.B)
@@ -1037,15 +1295,18 @@ func (l *Lowerer) lowerTry(nid u32) u16 decreases(MaxLowerDepth - l.depth) {
 	innerTy := l.typeOf(n.A)
 	iu := l.ts.Under(innerTy)
 
-	// Case 1: `(T, error)` tuple (or multi-result call ending in `error`)
-	if l.ts.Types[iu].Kind == types.TKindTuple && l.ts.Types[iu].B >= 2 {
+	// Case 1: `(T..., error)` tuple (single or multi-value `?` unwrap!)
+	if l.ts.Types[iu].Kind == types.TKindTuple && l.ts.Types[iu].B >= 2 && l.ts.Types[iu].B <= 16 {
 		cnt := l.ts.Types[iu].B
-		if cnt > 2 {
-			// Multi-value `?` unwrap (`a, b := f()?`) needs caller-level multi-ret binding
-			l.fail(nid)
-			return 0
-		}
 		valLoc := l.lowerExpr(n.A)
+		var mLocs [16]u16
+		mLocs[0] = valLoc
+		for ri := u32(1); ri+1 < cnt; ri++ {
+			rty := l.subst(l.ts.TypeList[l.ts.Types[iu].A+ri])
+			rl := l.allocTemp(rty)
+			l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: rl, TypeID: rty, Imm: u64(ri)})
+			mLocs[ri] = rl
+		}
 		errTy := l.subst(l.ts.TypeList[l.ts.Types[iu].A+cnt-1])
 		errLoc := l.allocTemp(errTy)
 		l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: errLoc, TypeID: errTy, Imm: u64(cnt - 1)})
@@ -1071,6 +1332,12 @@ func (l *Lowerer) lowerTry(nid u32) u16 decreases(MaxLowerDepth - l.depth) {
 			l.fn.Emit(Inst{Op: Opcode.Return, A: as, B: ac})
 		}
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
+		if cnt > 2 {
+			for ri := u32(0); ri+1 < cnt; ri++ {
+				l.lastInlineMultiLocs[ri] = mLocs[ri]
+			}
+			l.lastInlineMultiCount = cnt - 1
+		}
 		return valLoc
 	}
 
@@ -1195,52 +1462,45 @@ func (l *Lowerer) lowerSelect(nid u32) decreases(MaxLowerDepth - l.depth) {
 	l.fn.HasSelect = true
 	n := l.st.Nodes[nid]
 	hasDefault := (n.Flags & 1) != 0
-	doneLoc := l.emitConstBool(false)
-
-	l.fn.Emit(Inst{Op: Opcode.Loop})
-	l.loopDepth++
+	var chanArms [32]u32
+	nChan := u32(0)
 	var defArm u32 = 0
+	var canArm u32 = 0
 	for ai := u32(0); ai < n.B; ai++ {
 		an := l.st.ListPool[n.A+ai]
 		arm := l.st.Nodes[an]
 		if arm.Op == syntax.SelDefault {
 			defArm = an
-			continue
+		} else if arm.Op == syntax.SelCancelled {
+			if l.cfg.PtrSize < 8 {
+				l.fail(an)
+				return
+			}
+			canArm = an
+		} else if nChan < 32 {
+			chanArms[nChan] = an
+			nChan++
 		}
-		if arm.Op == syntax.SelCancelled {
-			// Skip unsupported cancellation arm unless handled by OS runtime
-			l.fail(an)
-			return
-		}
-		notDone := l.allocTemp(types.TYBool)
-		l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notDone, A: doneLoc, TypeID: types.TYBool})
-		l.fn.Emit(Inst{Op: Opcode.If, A: notDone})
+	}
 
-		// arm.A is the lowered TryRecv() / TrySend(val) call expression
-		firstLoc := l.lowerExpr(arm.A)
-		callTy := l.typeOf(arm.A)
-		cu := l.ts.Under(callTy)
-		var mLocs [8]u16
-		mLocs[0] = firstLoc
-		var readyLoc u16 = firstLoc
-		if l.ts.Types[cu].Kind == types.TKindTuple && l.ts.Types[cu].B >= 2 {
-			cnt := l.ts.Types[cu].B
-			for ri := u32(1); ri < cnt && ri < 8; ri++ {
-				rty := l.subst(l.ts.TypeList[l.ts.Types[cu].A+ri])
-				rl := l.allocTemp(rty)
-				l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: rl, TypeID: rty, Imm: u64(ri)})
-				mLocs[ri] = rl
-			}
-			// TryRecv -> (val, ok, open) where ready is slot 1 (`ok`)
-			// TrySend -> (ok, err) where ready is slot 0 (`ok`)
-			if arm.Op == syntax.SelRecv {
-				readyLoc = mLocs[1]
+	doneLoc := l.emitConstBool(false)
+	chosenLoc := l.emitConstInt(types.TYUsize, 999)
+	var canErrLoc u16 = 0
+	if canArm != 0 {
+		carm := l.st.Nodes[canArm]
+		if carm.C >= 1 {
+			bn := l.st.ListPool[carm.B]
+			if l.st.Nodes[bn].Kind == syntax.NKIdent && l.st.Nodes[bn].A != l.st.KwBlank {
+				bsym := l.ts.NodeSym[bn]
+				if bsym != 0 {
+					canErrLoc = l.fn.AllocLocal(l.ts, bsym, types.TYError, l.curScope, 0)
+					l.bindLocal(bsym, canErrLoc)
+				}
 			}
 		}
-		l.fn.Emit(Inst{Op: Opcode.If, A: readyLoc})
-		one := l.emitConstBool(true)
-		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: doneLoc, A: one, TypeID: types.TYBool})
-		// Bind arm variables (e.g. `v, ok := <-ch`)
+	}
+	for ai := u32(0); ai < nChan; ai++ {
+		arm := l.st.Nodes[chanArms[ai]]
 		for bi := u32(0); bi < arm.C && bi < 8; bi++ {
 			bn := l.st.ListPool[arm.B+bi]
 			if l.st.Nodes[bn].Kind == syntax.NKIdent && l.st.Nodes[bn].A != l.st.KwBlank {
@@ -1249,30 +1509,215 @@ func (l *Lowerer) lowerSelect(nid u32) decreases(MaxLowerDepth - l.depth) {
 				if bsym != 0 {
 					bloc := l.fn.AllocLocal(l.ts, bsym, bty, l.curScope, 0)
 					l.bindLocal(bsym, bloc)
-					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: bloc, A: mLocs[bi], TypeID: bty})
 				}
 			}
 		}
-		l.lowerStmt(arm.D)
-		l.lowerNodeDrops(an)
+	}
+	var startLoc u16 = 0
+	useFairRR := nChan >= 2 && l.cfg.PtrSize == 8
+	if useFairRR {
+		startLoc = l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{
+			Op:     Opcode.Call,
+			SubOp:  CallBuiltin,
+			Dst:    startLoc,
+			A:      0,
+			B:      0,
+			TypeID: types.TYUsize,
+			Aux:    900, // x86_64 internal: _fc_rt_select_rr(nChan)
+			Imm:    u64(nChan),
+		})
+	}
+
+	l.fn.Emit(Inst{Op: Opcode.Loop})
+	l.loopDepth++
+	var stepLoc u16 = 0
+	var nChanLoc u16 = 0
+	var oneLoc u16 = 0
+	if useFairRR {
+		stepLoc = l.emitConstInt(types.TYUsize, 0)
+		nChanLoc = l.emitConstInt(types.TYUsize, u64(nChan))
+		oneLoc = l.emitConstInt(types.TYUsize, 1)
+		l.fn.Emit(Inst{Op: Opcode.Loop})
+		l.loopDepth++
+		stepCond := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Lt), Dst: stepCond, A: stepLoc, B: nChanLoc, TypeID: types.TYBool})
+		notDoneInner := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notDoneInner, A: doneLoc, TypeID: types.TYBool})
+		keepGoing := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.And), Dst: keepGoing, A: stepCond, B: notDoneInner, TypeID: types.TYBool})
+		stopInner := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: stopInner, A: keepGoing, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: stopInner})
+		l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+		l.fn.Emit(Inst{Op: Opcode.EndIf})
+		idxLoc := l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: idxLoc, A: startLoc, B: stepLoc, TypeID: types.TYUsize})
+		wrapCond := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Ge), Dst: wrapCond, A: idxLoc, B: nChanLoc, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: wrapCond})
+		wrapped := l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: wrapped, A: idxLoc, B: nChanLoc, TypeID: types.TYUsize})
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idxLoc, A: wrapped, TypeID: types.TYUsize})
+		l.fn.Emit(Inst{Op: Opcode.EndIf})
+		for ai := u32(0); ai < nChan; ai++ {
+			an := chanArms[ai]
+			arm := l.st.Nodes[an]
+			aiConst := l.emitConstInt(types.TYUsize, u64(ai))
+			isArm := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: isArm, A: idxLoc, B: aiConst, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: isArm})
+			l.lowerSelectArmTry(arm, doneLoc, chosenLoc, ai)
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		}
+		nextStep := l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: nextStep, A: stepLoc, B: oneLoc, TypeID: types.TYUsize})
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: stepLoc, A: nextStep, TypeID: types.TYUsize})
+		l.fn.Emit(Inst{Op: Opcode.EndLoop})
+		l.loopDepth--
+	} else {
+		for ai := u32(0); ai < nChan; ai++ {
+			an := chanArms[ai]
+			arm := l.st.Nodes[an]
+			notDone := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notDone, A: doneLoc, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: notDone})
+			l.lowerSelectArmTry(arm, doneLoc, chosenLoc, ai)
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+		}
+	}
+	if canArm != 0 {
+		notDoneC := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notDoneC, A: doneLoc, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: notDoneC})
+		errLoc := l.allocTemp(types.TYError)
+		l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: errLoc, TypeID: types.TYError, Aux: u32(types.BFCancelled)})
+		zeroE := l.emitConstInt(types.TYError, 0)
+		isCan := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: isCan, A: errLoc, B: zeroE, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: isCan})
+		if canErrLoc != 0 {
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: canErrLoc, A: errLoc, TypeID: types.TYError})
+		}
+		oneC := l.emitConstBool(true)
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: doneLoc, A: oneC, TypeID: types.TYBool})
+		c998 := l.emitConstInt(types.TYUsize, 998)
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: chosenLoc, A: c998, TypeID: types.TYUsize})
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
 	}
 	if hasDefault && defArm != 0 {
-		notDone := l.allocTemp(types.TYBool)
-		l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notDone, A: doneLoc, TypeID: types.TYBool})
-		l.fn.Emit(Inst{Op: Opcode.If, A: notDone})
-		l.lowerStmt(l.st.Nodes[defArm].D)
-		l.lowerNodeDrops(defArm)
-		l.fn.Emit(Inst{Op: Opcode.EndIf})
 		l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
 	} else {
 		l.fn.Emit(Inst{Op: Opcode.If, A: doneLoc})
 		l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
+		if l.cfg.PtrSize == 8 {
+			if canArm == 0 {
+				errLoc := l.allocTemp(types.TYError)
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: errLoc, TypeID: types.TYError, Aux: u32(types.BFCancelled)})
+				zeroE := l.emitConstInt(types.TYError, 0)
+				isCan := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: isCan, A: errLoc, B: zeroE, TypeID: types.TYBool})
+				l.fn.Emit(Inst{Op: Opcode.If, A: isCan})
+				l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+			}
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Aux: u32(types.BFFiberYield)})
+		}
 	}
 	l.fn.Emit(Inst{Op: Opcode.EndLoop})
 	l.loopDepth--
+
+	// Dispatch the selected arm body OUTSIDE the internal select loop so `break`
+	// and `continue` inside `case` arms target the user's enclosing `for` loop!
+	for ai := u32(0); ai < nChan; ai++ {
+		an := chanArms[ai]
+		arm := l.st.Nodes[an]
+		aiConst := l.emitConstInt(types.TYUsize, u64(ai))
+		isChosen := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: isChosen, A: chosenLoc, B: aiConst, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: isChosen})
+		l.lowerStmt(arm.D)
+		l.lowerNodeDrops(an)
+		l.fn.Emit(Inst{Op: Opcode.EndIf})
+	}
+	if canArm != 0 {
+		canConst := l.emitConstInt(types.TYUsize, 998)
+		isCanChosen := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: isCanChosen, A: chosenLoc, B: canConst, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: isCanChosen})
+		l.lowerStmt(l.st.Nodes[canArm].D)
+		l.lowerNodeDrops(canArm)
+		l.fn.Emit(Inst{Op: Opcode.EndIf})
+	}
+	if hasDefault && defArm != 0 {
+		defConst := l.emitConstInt(types.TYUsize, 999)
+		isDef := l.allocTemp(types.TYBool)
+		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: isDef, A: chosenLoc, B: defConst, TypeID: types.TYBool})
+		l.fn.Emit(Inst{Op: Opcode.If, A: isDef})
+		l.lowerStmt(l.st.Nodes[defArm].D)
+		l.lowerNodeDrops(defArm)
+		l.fn.Emit(Inst{Op: Opcode.EndIf})
+	}
+}
+
+func (l *Lowerer) lowerSelectArmTry(arm syntax.Node, doneLoc u16, chosenLoc u16, armIdx u32) decreases(MaxLowerDepth - l.depth) {
+	firstLoc := l.lowerExpr(arm.A)
+	callTy := l.typeOf(arm.A)
+	cu := l.ts.Under(callTy)
+	var mLocs [8]u16
+	mLocs[0] = firstLoc
+	var readyLoc u16 = firstLoc
+	if l.ts.Types[cu].Kind == types.TKindTuple && l.ts.Types[cu].B >= 2 {
+		cnt := l.ts.Types[cu].B
+		for ri := u32(1); ri < cnt && ri < 8; ri++ {
+			rty := l.subst(l.ts.TypeList[l.ts.Types[cu].A+ri])
+			rl := l.allocTemp(rty)
+			l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: rl, TypeID: rty, Imm: u64(ri)})
+			mLocs[ri] = rl
+		}
+		if arm.Op == syntax.SelRecv {
+			readyLoc = mLocs[1]
+			// If 2-value receive `v, ok := <-ch` and channel is closed (`!open`), arm is ready!
+			if arm.C >= 2 && cnt >= 3 {
+				notOpen := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notOpen, A: mLocs[2], TypeID: types.TYBool})
+				either := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Or), Dst: either, A: readyLoc, B: notOpen, TypeID: types.TYBool})
+				readyLoc = either
+			}
+		} else if arm.Op == syntax.SelSend && arm.C >= 1 && cnt >= 2 {
+			zeroErr := l.emitConstInt(l.fn.Locals[mLocs[1]].TypeID, 0)
+			hasErr := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: hasErr, A: mLocs[1], B: zeroErr, TypeID: types.TYBool})
+			either := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Or), Dst: either, A: readyLoc, B: hasErr, TypeID: types.TYBool})
+			readyLoc = either
+		}
+	}
+	l.fn.Emit(Inst{Op: Opcode.If, A: readyLoc})
+	one := l.emitConstBool(true)
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: doneLoc, A: one, TypeID: types.TYBool})
+	ci := l.emitConstInt(types.TYUsize, u64(armIdx))
+	l.fn.Emit(Inst{Op: Opcode.Copy, Dst: chosenLoc, A: ci, TypeID: types.TYUsize})
+	for bi := u32(0); bi < arm.C && bi < 8; bi++ {
+		bn := l.st.ListPool[arm.B+bi]
+		if l.st.Nodes[bn].Kind == syntax.NKIdent && l.st.Nodes[bn].A != l.st.KwBlank {
+			bsym := l.ts.NodeSym[bn]
+			bty := l.typeOf(bn)
+			if bsym != 0 {
+				if bloc, ok := l.lookupLocal(bsym); ok {
+					srcIdx := bi
+					if arm.Op == syntax.SelSend && bi == 0 {
+						srcIdx = 1 // `err := ch <- val` binds error slot 1
+					}
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: bloc, A: mLocs[srcIdx], TypeID: bty})
+				}
+			}
+		}
+	}
+	l.fn.Emit(Inst{Op: Opcode.EndIf})
 }
 
 func (l *Lowerer) isActiveADArrNode(exprNode u32) bool {
@@ -1394,6 +1839,13 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		l.depth--
 		return dst
 	}
+	// Compile-time folded string constants (`const S = "..."`, `"a" + "b"`, `--define` overrides)
+	if l.ts.NodeVal[en] != 0 && l.ts.IsStringType(ety) && (n.Kind == syntax.NKIdent || n.Kind == syntax.NKSelector || n.Kind == syntax.NKBinary) {
+		dst := l.allocTemp(types.TYString)
+		l.fn.Emit(Inst{Op: Opcode.ConstStr, SubOp: 1, Dst: dst, TypeID: types.TYString, Aux: en})
+		l.depth--
+		return dst
+	}
 	if n.Kind == syntax.NKIdent {
 		sym := l.ts.NodeSym[en]
 		for ci := l.nCtInt; ci > 0; ci-- {
@@ -1403,9 +1855,28 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				return vloc
 			}
 		}
+		if cv, ok := l.lookupConstTP(sym); ok {
+			vloc := l.emitConstInt(ety, cv)
+			l.depth--
+			return vloc
+		}
 		if loc, ok := l.lookupLocal(sym); ok {
 			l.depth--
 			return loc
+		}
+		if off, byVal, ok := l.lookupCap(sym); ok {
+			ptrTy := types.TYUsize
+			slotPtr := l.allocTemp(ptrTy)
+			l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: slotPtr, A: l.envLoc, TypeID: ptrTy, Imm: off})
+			var addr u16 = slotPtr
+			if !byVal {
+				addr = l.allocTemp(ptrTy)
+				l.fn.Emit(Inst{Op: Opcode.Load, Dst: addr, A: slotPtr, TypeID: ptrTy, Imm: 0})
+			}
+			dst := l.allocTemp(ety)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: ety, Imm: 0})
+			l.depth--
+			return dst
 		}
 		if sym != 0 && sym < l.ts.SymCount {
 			s := l.ts.Syms[sym]
@@ -1413,6 +1884,17 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				if s.TypeID == types.TYError && s.DeclNode == 0 {
 					if eid, ok := lookupBuiltinErrID(l.ps, s.NameStr); ok {
 						vloc := l.emitConstInt(types.TYError, eid)
+						l.depth--
+						return vloc
+					}
+				}
+				if s.DeclNode == 0 {
+					if dval, ok := lookupBuiltinDuration(l.ps, s.NameStr); ok {
+						cty := l.subst(ety)
+						if cty == 0 || types.IsUntyped(cty) {
+							cty = types.TYU64
+						}
+						vloc := l.emitConstInt(cty, dval)
 						l.depth--
 						return vloc
 					}
@@ -1434,9 +1916,25 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 					if cty == 0 || types.IsUntyped(cty) {
 						cty = l.subst(s.TypeID)
 					}
+					if s.ValID != 0 && !l.ts.IsIntType(cty) && !l.ts.IsFloatType(cty) && !l.ts.IsBoolType(cty) && !l.ts.IsStringType(cty) {
+						ptrTy := types.TYUsize
+						addr := l.allocTemp(ptrTy)
+						l.fn.Emit(Inst{Op: Opcode.AddrGlobal, Dst: addr, TypeID: ptrTy, Aux: sym, Imm: 0})
+						dst := l.allocTemp(cty)
+						l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: cty, Imm: 0})
+						l.depth--
+						return dst
+					}
 					if (l.st.Nodes[dn].Flags & 2) != 0 && l.ts.IsFloatType(cty) {
 						dst := l.allocTemp(cty)
 						l.fn.Emit(Inst{Op: Opcode.ConstFloat, Dst: dst, TypeID: cty, Imm: l.st.U64Pool[l.st.Nodes[dn].E]})
+						l.depth--
+						return dst
+					}
+					rk := l.st.Nodes[l.st.Nodes[dn].C].Kind
+					if l.cfg.PtrSize == 8 && s.ValID != 0 && rk != syntax.NKIntLit && rk != syntax.NKBoolLit && rk != syntax.NKCharLit && rk != syntax.NKFloatLit && rk != syntax.NKStrLit {
+						dst := l.allocTemp(cty)
+						l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: dst, Aux: 904, TypeID: cty, Imm: u64(s.ValID)})
 						l.depth--
 						return dst
 					}
@@ -1444,6 +1942,21 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 					l.depth--
 					return vloc
 				}
+			}
+			if s.Kind == types.SymFunc {
+				dst := l.allocTemp(ety)
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: dst, Aux: 901, TypeID: ety, Imm: u64(en)})
+				l.depth--
+				return dst
+			}
+			if l.isParentSym(sym) {
+				ptrTy := types.TYUsize
+				addr := l.allocTemp(ptrTy)
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: addr, Aux: 905, TypeID: ptrTy, Imm: u64(sym)})
+				dst := l.allocTemp(ety)
+				l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: ety, Imm: 0})
+				l.depth--
+				return dst
 			}
 			if s.Kind == types.SymVar {
 				ptrTy := types.TYUsize
@@ -1604,6 +2117,57 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				rhs = l.lowerExpr(n.B)
 			}
 		}
+		if (bop == BinOp.Eq || bop == BinOp.Neq) && lhs != 0 && rhs != 0 &&
+			l.ts.IsStringType(l.fn.Locals[lhs].TypeID) && l.ts.IsStringType(l.fn.Locals[rhs].TypeID) {
+			res := l.emitConstBool(false)
+			la := l.allocTemp(types.TYUsize)
+			lb := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: la, A: lhs, TypeID: types.TYUsize})
+			l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: lb, A: rhs, TypeID: types.TYUsize})
+			sameLen := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: sameLen, A: la, B: lb, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: sameLen})
+			tVal := l.emitConstBool(true)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: res, A: tVal, TypeID: types.TYBool})
+			idx := l.emitConstInt(types.TYUsize, 0)
+			one := l.emitConstInt(types.TYUsize, 1)
+			pByteTy := l.ts.MakePtrType(types.TYU8)
+			l.fn.Emit(Inst{Op: Opcode.Loop})
+			cond := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Lt), Dst: cond, A: idx, B: la, TypeID: types.TYBool})
+			notCond := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notCond, A: cond, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: notCond})
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+			pa := l.allocTemp(pByteTy)
+			pb := l.allocTemp(pByteTy)
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: pa, A: lhs, B: idx, TypeID: pByteTy, Imm: 1})
+			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: pb, A: rhs, B: idx, TypeID: pByteTy, Imm: 1})
+			ba := l.allocTemp(types.TYU8)
+			bb := l.allocTemp(types.TYU8)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: ba, A: pa, TypeID: types.TYU8, Imm: 0})
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: bb, A: pb, TypeID: types.TYU8, Imm: 0})
+			diff := l.allocTemp(types.TYBool)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Neq), Dst: diff, A: ba, B: bb, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.If, A: diff})
+			fVal := l.emitConstBool(false)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: res, A: fVal, TypeID: types.TYBool})
+			l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+			nextIdx := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: nextIdx, A: idx, B: one, TypeID: types.TYUsize})
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: idx, A: nextIdx, TypeID: types.TYUsize})
+			l.fn.Emit(Inst{Op: Opcode.EndLoop})
+			l.fn.Emit(Inst{Op: Opcode.EndIf})
+			if bop == BinOp.Neq {
+				inv := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: inv, A: res, TypeID: types.TYBool})
+				res = inv
+			}
+			l.depth--
+			return res
+		}
 		if lhs == 0 || rhs == 0 || !l.ts.IsScalarType(l.fn.Locals[lhs].TypeID) || !l.ts.IsScalarType(l.fn.Locals[rhs].TypeID) {
 			l.fail(en)
 			l.depth--
@@ -1670,9 +2234,25 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 					return dst
 				}
 				if l.ts.IsIntType(cty) || l.ts.IsFloatType(cty) || l.ts.IsBoolType(cty) {
+					rk := l.st.Nodes[l.st.Nodes[dn].C].Kind
+					if l.cfg.PtrSize == 8 && l.ts.Syms[sym].ValID != 0 && rk != syntax.NKIntLit && rk != syntax.NKBoolLit && rk != syntax.NKCharLit && rk != syntax.NKFloatLit && rk != syntax.NKStrLit {
+						dst := l.allocTemp(cty)
+						l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: dst, Aux: 904, TypeID: cty, Imm: u64(l.ts.Syms[sym].ValID)})
+						l.depth--
+						return dst
+					}
 					vloc := l.lowerExprForType(l.st.Nodes[dn].C, cty)
 					l.depth--
 					return vloc
+				}
+				if l.ts.Syms[sym].ValID != 0 && !l.ts.IsStringType(cty) {
+					ptrTy := types.TYUsize
+					addr := l.allocTemp(ptrTy)
+					l.fn.Emit(Inst{Op: Opcode.AddrGlobal, Dst: addr, TypeID: ptrTy, Aux: sym, Imm: 0})
+					dst := l.allocTemp(cty)
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: cty, Imm: 0})
+					l.depth--
+					return dst
 				}
 			}
 		}
@@ -1764,8 +2344,31 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		return dst
 	}
 	if n.Kind == syntax.NKSlice {
+		if n.D != 0 {
+			// 3-index slice `a[lo:hi:max]` uses legacy slice emitter for explicit cap & bounds checks.
+			l.fail(en)
+			l.depth--
+			return 0
+		}
 		baseTy := l.typeOf(n.A)
-		bu := l.ts.Under(baseTy)
+		baseKind, arrLen, elemTy := l.ts.ClassifyIndexable(baseTy)
+		if baseKind == types.IndexableKind.None {
+			l.fail(en)
+			l.depth--
+			return 0
+		}
+		// Evaluate base expression ONCE (exhaustive over IndexableKind — no silent fallthroughs!)
+		var arrAddr u16 = 0
+		var bLoc u16 = 0
+		match baseKind {
+			types.IndexableKind.Array -> {
+				arrAddr, _ = l.lowerLValueAddr(n.A)
+			}
+			types.IndexableKind.PtrArray | types.IndexableKind.Slice | types.IndexableKind.String -> {
+				bLoc = l.lowerExpr(n.A)
+			}
+			types.IndexableKind.None -> {}
+		}
 		var loLoc u16 = 0
 		if n.B != 0 {
 			loLoc = l.coerceLoc(l.lowerExpr(n.B), types.TYUsize)
@@ -1775,26 +2378,36 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		var hiLoc u16 = 0
 		if n.C != 0 {
 			hiLoc = l.coerceLoc(l.lowerExpr(n.C), types.TYUsize)
-		} else if l.ts.Types[bu].Kind == types.TKindArray {
-			hiLoc = l.emitConstInt(types.TYUsize, l.ts.Types[bu].LenVal)
 		} else {
-			bLoc := l.lowerExpr(n.A)
-			hiLoc = l.allocTemp(types.TYUsize)
-			l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: hiLoc, A: bLoc, TypeID: types.TYUsize})
+			match baseKind {
+				types.IndexableKind.Array | types.IndexableKind.PtrArray -> {
+					hiLoc = l.emitConstInt(types.TYUsize, arrLen)
+				}
+				types.IndexableKind.Slice | types.IndexableKind.String -> {
+					hiLoc = l.allocTemp(types.TYUsize)
+					l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: hiLoc, A: bLoc, TypeID: types.TYUsize})
+				}
+				types.IndexableKind.None -> {}
+			}
 		}
-		elemTy := l.ts.Types[eu].A
-		es, ea := l.ts.LayoutOf(elemTy)
-		elemSz := types.AlignUp64Safe(es, ea)
+		var elemSz u64 = 1
+		if baseKind != types.IndexableKind.String {
+			es, ea := l.ts.LayoutOf(elemTy)
+			elemSz = types.AlignUp64Safe(es, ea)
+		}
 		ptrTy := types.TYUsize
-		var basePtr u16 = 0
-		if l.ts.Types[bu].Kind == types.TKindArray {
-			arrAddr, _ := l.lowerLValueAddr(n.A)
-			basePtr = l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: basePtr, A: arrAddr, B: loLoc, TypeID: ptrTy, Imm: elemSz})
-		} else {
-			bLoc := l.lowerExpr(n.A)
-			basePtr = l.allocTemp(ptrTy)
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: basePtr, A: bLoc, B: loLoc, TypeID: ptrTy, Imm: elemSz})
+		basePtr := l.allocTemp(ptrTy)
+		match baseKind {
+			types.IndexableKind.Array -> {
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: basePtr, A: arrAddr, B: loLoc, TypeID: ptrTy, Imm: elemSz})
+			}
+			types.IndexableKind.PtrArray -> {
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxPtr | IdxFlagBoundsProven, Dst: basePtr, A: bLoc, B: loLoc, TypeID: ptrTy, Imm: elemSz})
+			}
+			types.IndexableKind.Slice | types.IndexableKind.String -> {
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxSlice | IdxFlagBoundsProven, Dst: basePtr, A: bLoc, B: loLoc, TypeID: ptrTy, Imm: elemSz})
+			}
+			types.IndexableKind.None -> {}
 		}
 		newLen := l.allocTemp(types.TYUsize)
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: newLen, A: hiLoc, B: loLoc, TypeID: types.TYUsize})
@@ -1842,6 +2455,25 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		l.depth--
 		return dst
 	}
+	if n.Kind == syntax.NKFuncLit {
+		var capArgs [32]u16
+		nCap := usize(0)
+		cs := l.ts.LitCapStart[en]
+		cc := l.ts.LitCapCount[en]
+		for ci := u32(0); ci < cc && nCap < 32; ci++ {
+			capSym := l.ts.CapPool[cs+ci]
+			if cloc, cok := l.lookupLocal(capSym); cok {
+				l.fn.Locals[cloc].Flags |= LocAddrTaken
+				capArgs[nCap] = cloc
+				nCap++
+			}
+		}
+		as, ac := l.fn.PushArgs(capArgs[:nCap])
+		dst := l.allocTemp(ety)
+		l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: dst, A: as, B: ac, Aux: 901, TypeID: ety, Imm: u64(en)})
+		l.depth--
+		return dst
+	}
 	if n.Kind == syntax.NKMatchExpr {
 		res := l.lowerMatch(en, true)
 		l.depth--
@@ -1865,6 +2497,12 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 	if n.Kind == syntax.NKCall {
 		cid := l.ts.NodeCall[en]
 		if cid == 0 || cid >= l.ts.CallCount {
+			if l.ts.NodeVal[en] != 0 {
+				dst := l.allocTemp(ety)
+				l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: dst, Aux: 904, TypeID: ety, Imm: u64(l.ts.NodeVal[en])})
+				l.depth--
+				return dst
+			}
 			l.fail(en)
 			l.depth--
 			return 0
@@ -1973,25 +2611,137 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 			l.depth--
 			return firstLoc
 		}
-		// Builtin `len(x)`
+		// Builtin `cap(x)` (exhaustive over types.IndexableKind)
+		if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFCap && n.C == 1 {
+			ae := l.st.ListPool[n.B]
+			kind, arrLen, _ := l.ts.ClassifyIndexable(l.typeOf(ae))
+			match kind {
+				types.IndexableKind.Array | types.IndexableKind.PtrArray -> {
+					loc := l.emitConstInt(types.TYUsize, arrLen)
+					l.depth--
+					return loc
+				}
+				types.IndexableKind.String -> {
+					av := l.lowerExpr(ae)
+					dst := l.allocTemp(types.TYUsize)
+					l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: dst, A: av, TypeID: types.TYUsize})
+					l.depth--
+					return dst
+				}
+				types.IndexableKind.Slice -> {
+					av := l.lowerExpr(ae)
+					pUsize := l.ts.MakePtrType(types.TYUsize)
+					addr := l.allocTemp(pUsize)
+					l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: addr, A: av, TypeID: pUsize, Imm: u64(2 * l.cfg.PtrSize)})
+					dst := l.allocTemp(types.TYUsize)
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: types.TYUsize, Imm: 0})
+					l.depth--
+					return dst
+				}
+				types.IndexableKind.None -> {}
+			}
+			l.fail(en)
+			l.depth--
+			return 0
+		}
+		// Builtin `strView(s)` -> zero-alloc `const []byte` view of `string` (ptr, len, cap=len)
+		if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFStrView && n.C == 1 {
+			sv := l.lowerExprForType(l.st.ListPool[n.B], types.TYString)
+			pByteTy := l.ts.MakePtrType(types.TYU8)
+			addr := l.allocTemp(pByteTy)
+			l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: addr, A: sv, TypeID: pByteTy, Imm: 0})
+			ptr := l.allocTemp(pByteTy)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: ptr, A: addr, TypeID: pByteTy, Imm: 0})
+			ln := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: ln, A: sv, TypeID: types.TYUsize})
+			dst := l.allocTemp(ety)
+			l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: dst, A: ptr, B: ln, TypeID: ety})
+			l.depth--
+			return dst
+		}
+		// Builtins `cstr(s)` and `slicePtr(s)` -> load data pointer at offset 0
+		if ci.Kind == types.CKBuiltin && (ci.BuiltinID == types.BFCstr || ci.BuiltinID == types.BFSlicePtr) && n.C == 1 {
+			sv := l.lowerExpr(l.st.ListPool[n.B])
+			addr := l.allocTemp(ety)
+			l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: addr, A: sv, TypeID: ety, Imm: 0})
+			dst := l.allocTemp(ety)
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: ety, Imm: 0})
+			l.depth--
+			return dst
+		}
+		// Builtin `ptrAddr(p)` -> pointer cast to usize
+		if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFPtrAddr && n.C == 1 {
+			pv := l.lowerExpr(l.st.ListPool[n.B])
+			dst := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Cast, Dst: dst, A: pv, TypeID: types.TYUsize})
+			l.depth--
+			return dst
+		}
+		// Builtin `len(x)` (exhaustive over types.IndexableKind)
 		if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFLen && n.C == 1 {
 			ae := l.st.ListPool[n.B]
-			aty := l.typeOf(ae)
-			au := l.ts.Under(aty)
-			if l.ts.Types[au].Kind == types.TKindArray {
-				loc := l.emitConstInt(types.TYUsize, l.ts.Types[au].LenVal)
-				l.depth--
-				return loc
+			kind, arrLen, _ := l.ts.ClassifyIndexable(l.typeOf(ae))
+			match kind {
+				types.IndexableKind.Array | types.IndexableKind.PtrArray -> {
+					loc := l.emitConstInt(types.TYUsize, arrLen)
+					l.depth--
+					return loc
+				}
+				types.IndexableKind.Slice | types.IndexableKind.String -> {
+					av := l.lowerExpr(ae)
+					dst := l.allocTemp(types.TYUsize)
+					l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: dst, A: av, TypeID: types.TYUsize})
+					l.depth--
+					return dst
+				}
+				types.IndexableKind.None -> {
+					l.fail(en)
+					l.depth--
+					return 0
+				}
 			}
-			av := l.lowerExpr(ae)
-			dst := l.allocTemp(types.TYUsize)
-			l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: dst, A: av, TypeID: types.TYUsize})
+		}
+		// Indirect call through function value / closure (`CKValue`)
+		if ci.Kind == types.CKValue {
+			sigTy := l.subst(ci.SigType)
+			sig := l.ts.Types[sigTy]
+			var args [33]u16
+			args[0] = l.lowerExprForType(n.A, sigTy)
+			nA := usize(1)
+			for i := u32(0); i < n.C && nA < 33; i++ {
+				var pty u32 = 0
+				if sig.Kind == types.TKindSig && i < sig.B {
+					pty = l.subst(l.ts.TypeList[sig.A+i])
+				}
+				args[nA] = l.lowerExprForType(l.st.ListPool[n.B+i], pty)
+				nA++
+			}
+			as, ac := l.fn.PushArgs(args[:nA])
+			var dst u16 = 0
+			if ety != 0 {
+				if l.ts.Types[eu].Kind == types.TKindTuple && l.ts.Types[eu].B > 0 {
+					r0 := l.subst(l.ts.TypeList[l.ts.Types[eu].A])
+					dst = l.allocTemp(r0)
+				} else {
+					dst = l.allocTemp(ety)
+				}
+			}
+			l.fn.Emit(Inst{
+				Op:     Opcode.Call,
+				SubOp:  CallIndirect,
+				Dst:    dst,
+				A:      as,
+				B:      ac,
+				TypeID: ety,
+				Imm:    u64(en),
+			})
 			l.depth--
 			return dst
 		}
 		// Direct function, method, or monomorphized trait method call
 		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKTraitMethod {
 			isTraitStatic := false
+			isGenericTrait := false
 			if ci.Kind == types.CKTraitMethod {
 				baseTy := l.subst(ci.VarType)
 				mSym, ok := l.ts.FindUserMethodForType(baseTy, ci.CalleeSym)
@@ -2006,85 +2756,88 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 					isTraitStatic = true
 				}
 				if baseTy != 0 && l.ts.Types[baseTy].Kind == types.TKindNamed && l.ts.Types[baseTy].D > 0 {
-					l.fail(en)
-					l.depth--
-					return 0
+					isGenericTrait = true
 				}
 			}
-			isGenericCall := ci.TargCount > 0 || l.ts.NodeInstCount[en] > 0
+			isGenericCall := isGenericTrait || ci.TargCount > 0 || l.ts.NodeInstCount[en] > 0
 			csigTy := l.ts.Syms[ci.CalleeSym].TypeID
 			csig := l.ts.Types[csigTy]
-			if isGenericCall {
-				// Universal MIR specialization: inline pure total generic functions (e.g. `math.Dot[N]`,
-				// `math.Sum[N]`, user-defined `Conv[M, L]`) both inside and outside AD!
+			if isGenericCall && !isGenericTrait {
+				// Universal MIR specialization: inline pure total generic functions inside AD
+				// (`grad`/`jvp`) and on targets without `CallMono` (AVR/Thumb/Wasm/GPU).
+				// On x86_64 outside AD, prefer monomorphized `CallMono` so nested generic calls
+				// always resolve `tpSyms/targs` cleanly without bloating caller frames!
 				dn := l.ts.Syms[ci.CalleeSym].DeclNode
-				if ci.Kind != types.CKFunc || dn == 0 || csig.Kind != types.TKindSig ||
-					csig.Op != syntax.EffTotal || csig.D != 1 || l.ts.SigTypeEffCount[csigTy] > 0 ||
-					(l.ts.Syms[ci.CalleeSym].Flags&32) != 0 {
-					l.fail(en)
-					l.depth--
-					return 0
-				}
-				tStart := ci.TargStart
-				tCount := ci.TargCount
-				if tCount == 0 {
-					tStart = l.ts.NodeInstStart[en]
-					tCount = l.ts.NodeInstCount[en]
-				}
-				tpStart := l.ts.NodeInstStart[dn]
-				tpCount := l.ts.NodeInstCount[dn]
-				if tpCount == 0 || tpCount != tCount || tpCount > 16 {
-					l.fail(en)
-					l.depth--
-					return 0
-				}
-				var newTPSyms [16]u32
-				var newTArgs [16]u32
-				for ti := u32(0); ti < tpCount; ti++ {
-					newTPSyms[ti] = l.ts.TypeList[tpStart+ti]
-					newTArgs[ti] = l.subst(l.ts.TypeList[tStart+ti])
-				}
-				var args [32]u16
-				var activeMask u32 = 0
-				for i := u32(0); i < n.C && i < 32; i++ {
-					an := l.st.ListPool[n.B+i]
-					if l.isActiveADArrNode(an) {
-						activeMask |= u32(1) << i
-						args[i] = 0
-					} else {
-						var pty u32 = 0
-						if i < csig.B {
-							pty = l.ts.SubstType(l.ts.TypeList[csig.A+i], newTPSyms[:usize(tpCount)], newTArgs[:usize(tpCount)])
+				canTryInline := (l.inADPrimal || l.cfg.PtrSize < 8) && ci.Kind == types.CKFunc && dn != 0 && csig.Kind == types.TKindSig &&
+					csig.Op == syntax.EffTotal && csig.D == 1 && l.ts.SigTypeEffCount[csigTy] == 0 &&
+					(l.ts.Syms[ci.CalleeSym].Flags&32) == 0
+				if canTryInline {
+					tStart := ci.TargStart
+					tCount := ci.TargCount
+					if tCount == 0 {
+						tStart = l.ts.NodeInstStart[en]
+						tCount = l.ts.NodeInstCount[en]
+					}
+					tpStart := l.ts.NodeInstStart[dn]
+					tpCount := l.ts.NodeInstCount[dn]
+					if tpCount > 0 && tpCount == tCount && tpCount <= 16 {
+						var newTPSyms [16]u32
+						var newTArgs [16]u32
+						for ti := u32(0); ti < tpCount; ti++ {
+							newTPSyms[ti] = l.ts.TypeList[tpStart+ti]
+							newTArgs[ti] = l.subst(l.ts.TypeList[tStart+ti])
 						}
-						args[i] = l.lowerExprForType(an, pty)
+						var args [32]u16
+						var activeMask u32 = 0
+						for i := u32(0); i < n.C && i < 32; i++ {
+							an := l.st.ListPool[n.B+i]
+							if l.isActiveADArrNode(an) {
+								activeMask |= u32(1) << i
+								args[i] = 0
+							} else {
+								var pty u32 = 0
+								if i < csig.B {
+									pty = l.ts.SubstType(l.ts.TypeList[csig.A+i], newTPSyms[:usize(tpCount)], newTArgs[:usize(tpCount)])
+								}
+								args[i] = l.lowerExprForType(an, pty)
+							}
+						}
+						savedNTP := l.nTP
+						var savedTPSyms [16]u32
+						var savedTArgs [16]u32
+						for ti := u32(0); ti < savedNTP && ti < 16; ti++ {
+							savedTPSyms[ti] = l.tpSyms[ti]
+							savedTArgs[ti] = l.targs[ti]
+						}
+						l.nTP = tpCount
+						for ti := u32(0); ti < tpCount; ti++ {
+							l.tpSyms[ti] = newTPSyms[ti]
+							l.targs[ti] = newTArgs[ti]
+						}
+						inLoc, inOk := l.lowerPureBodyForADEx(ci.CalleeSym, args[:usize(n.C)], activeMask, ety, l.inADPrimal)
+						l.nTP = savedNTP
+						for ti := u32(0); ti < savedNTP && ti < 16; ti++ {
+							l.tpSyms[ti] = savedTPSyms[ti]
+							l.targs[ti] = savedTArgs[ti]
+						}
+						if inOk {
+							l.depth--
+							return inLoc
+						}
+						if l.inADPrimal {
+							l.fail(en)
+							l.depth--
+							return 0
+						}
 					}
 				}
-				savedNTP := l.nTP
-				var savedTPSyms [16]u32
-				var savedTArgs [16]u32
-				for ti := u32(0); ti < savedNTP && ti < 16; ti++ {
-					savedTPSyms[ti] = l.tpSyms[ti]
-					savedTArgs[ti] = l.targs[ti]
-				}
-				l.nTP = tpCount
-				for ti := u32(0); ti < tpCount; ti++ {
-					l.tpSyms[ti] = newTPSyms[ti]
-					l.targs[ti] = newTArgs[ti]
-				}
-				inLoc, inOk := l.lowerPureBodyForADEx(ci.CalleeSym, args[:usize(n.C)], activeMask, ety, l.inADPrimal)
-				l.nTP = savedNTP
-				for ti := u32(0); ti < savedNTP && ti < 16; ti++ {
-					l.tpSyms[ti] = savedTPSyms[ti]
-					l.targs[ti] = savedTArgs[ti]
-				}
-				if !inOk {
-					l.fail(en)
-					l.depth--
-					return 0
-				}
-				l.depth--
-				return inLoc
 			}
+			// For monomorphized calls (generic functions/methods), use the already-instantiated `ci.SigType`!
+			callSigTy := csigTy
+			if isGenericCall && ci.SigType != 0 {
+				callSigTy = l.subst(ci.SigType)
+			}
+			callSig := l.ts.Types[callSigTy]
 			var args [32]u16
 			var activeMask u32 = 0
 			nA := usize(0)
@@ -2119,16 +2872,34 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				}
 				nA++
 			}
-			canADInline := l.inADPrimal && ci.Kind == types.CKFunc && adMatchMathIntrinsic(l.ps, l.ts, ci.CalleeSym) == ADIntrNone
+			canADInline := l.inADPrimal && !isGenericCall && ci.Kind == types.CKFunc && adMatchMathIntrinsic(l.ps, l.ts, ci.CalleeSym) == ADIntrNone
 			for i := u32(0); i < n.C && nA < 32; i++ {
 				an := l.st.ListPool[n.B+i]
 				if canADInline && l.isActiveADArrNode(an) {
 					activeMask |= u32(1) << i
 					args[nA] = 0
+				} else if (l.ts.NodeFlags[an] & types.NFImplicitBytes) != 0 {
+					byteSliceTy := l.ts.MakeSliceType(types.TYU8)
+					at := l.typeOf(an)
+					if l.ts.IsStringType(at) {
+						sv := l.lowerExprForType(an, types.TYString)
+						pByteTy := l.ts.MakePtrType(types.TYU8)
+						addr := l.allocTemp(pByteTy)
+						l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: addr, A: sv, TypeID: pByteTy, Imm: 0})
+						ptr := l.allocTemp(pByteTy)
+						l.fn.Emit(Inst{Op: Opcode.Load, Dst: ptr, A: addr, TypeID: pByteTy, Imm: 0})
+						ln := l.allocTemp(types.TYUsize)
+						l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: ln, A: sv, TypeID: types.TYUsize})
+						bs := l.allocTemp(byteSliceTy)
+						l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: bs, A: ptr, B: ln, TypeID: byteSliceTy})
+						args[nA] = bs
+					} else {
+						args[nA] = l.lowerExprForType(an, byteSliceTy)
+					}
 				} else {
 					var pty u32 = 0
-					if csigTy != 0 && csig.Kind == types.TKindSig && i < csig.B {
-						pty = l.ts.TypeList[csig.A+i]
+					if callSigTy != 0 && callSig.Kind == types.TKindSig && i < callSig.B {
+						pty = l.subst(l.ts.TypeList[callSig.A+i])
 					}
 					args[nA] = l.lowerExprForType(an, pty)
 				}
@@ -2141,16 +2912,41 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 					return inLoc
 				}
 			}
-			// Effectful callee (`with E`): specialize & inline directly under active Tier-1 handlers!
+			// Effectful callee (`with E`): specialize & inline directly under active Tier-1 handlers,
+			// or forward lexical evidence parameters on x86_64 MIR!
 			if l.ts.CallEvCount[cid] > 0 {
-				if inRes, inOk := l.lowerInlinedEffectfulCall(en, cid, ci, ety, args[:nA]); inOk {
-					l.depth--
-					return inRes
+				if !isGenericCall {
+					if inRes, inOk := l.lowerInlinedEffectfulCall(en, cid, ci, ety, args[:nA]); inOk {
+						l.depth--
+						return inRes
+					}
 				}
-				l.fn.HasHandle = true
-				l.fail(en)
-				l.depth--
-				return 0
+				evCnt := l.ts.CallEvCount[cid]
+				evStart := l.ts.CallEvStart[cid]
+				allEvLocal := true
+				for ei := u32(0); ei < evCnt; ei++ {
+					esym := l.ts.CallEvSyms[evStart+ei]
+					if evLoc, hasEv := l.lookupLocal(esym); hasEv && nA < 32 {
+						args[nA] = evLoc
+						nA++
+					} else if l.isParentSym(esym) && nA < 32 {
+						pAddr := l.allocTemp(types.TYUsize)
+						l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: pAddr, Aux: 905, TypeID: types.TYUsize, Imm: u64(esym)})
+						evLoc2 := l.allocTemp(types.TYU64)
+						l.fn.Emit(Inst{Op: Opcode.Load, Dst: evLoc2, A: pAddr, TypeID: types.TYU64, Imm: 0})
+						args[nA] = evLoc2
+						nA++
+					} else {
+						allEvLocal = false
+						break
+					}
+				}
+				if !allEvLocal {
+					l.fn.HasHandle = true
+					l.fail(en)
+					l.depth--
+					return 0
+				}
 			}
 			as, ac := l.fn.PushArgs(args[:nA])
 			var dst u16 = 0
@@ -2162,14 +2958,26 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 					dst = l.allocTemp(ety)
 				}
 			}
+			callSub := CallDirect
+			var callImm u64 = 0
+			if isGenericCall {
+				if l.nInline > 0 {
+					l.fail(en)
+					l.depth--
+					return 0
+				}
+				callSub = CallMono
+				callImm = u64(en)
+			}
 			l.fn.Emit(Inst{
 				Op:     Opcode.Call,
-				SubOp:  CallDirect,
+				SubOp:  callSub,
 				Dst:    dst,
 				A:      as,
 				B:      ac,
 				TypeID: ety,
 				Aux:    ci.CalleeSym,
+				Imm:    callImm,
 			})
 			l.depth--
 			return dst
@@ -2183,6 +2991,37 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		// Resume inside handler (`CKResume`)
 		if ci.Kind == types.CKResume {
 			if l.nResume == 0 {
+				if l.handleMode == 1 {
+					// Tier-1 arm thunk (`_fc_harm_*`): `resume(v)` returns `v` from the arm thunk!
+					opRetTy := l.subst(ci.SigType)
+					if opRetTy != 0 && n.C >= 1 {
+						vLoc := l.lowerExprForType(l.st.ListPool[n.B], opRetTy)
+						l.fn.Emit(Inst{Op: Opcode.Return, A: vLoc, B: 1, TypeID: opRetTy})
+					} else {
+						l.fn.Emit(Inst{Op: Opcode.Return, B: 0})
+					}
+					l.depth--
+					return 0
+				}
+				if l.handleMode == 3 {
+					// Tier-2/3 dispatcher (`_fc_hdisp_*`): `resume(v)` resumes continuation & dispatches!
+					opRetTy := l.subst(ci.SigType)
+					hResTy := l.subst(ci.ConvType)
+					var rArgs [1]u16
+					nRA := usize(0)
+					if opRetTy != 0 && n.C >= 1 {
+						rArgs[0] = l.lowerExprForType(l.st.ListPool[n.B], opRetTy)
+						nRA = 1
+					}
+					as, ac := l.fn.PushArgs(rArgs[:nRA])
+					var dst u16 = 0
+					if hResTy != 0 {
+						dst = l.allocTemp(hResTy)
+					}
+					l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: dst, A: as, B: ac, TypeID: hResTy, Aux: 906, Imm: u64(en)})
+					l.depth--
+					return dst
+				}
 				l.fn.HasHandle = true
 				l.fail(en)
 				l.depth--
@@ -2203,13 +3042,357 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 			l.depth--
 			return 0
 		}
-		// Builtin call (`min`, `max`, etc.)
-		if ci.Kind == types.CKBuiltin {
-			var args [16]u16
-			nA := usize(0)
-			for i := u32(0); i < n.C && nA < 16; i++ {
-				args[nA] = l.lowerExpr(l.st.ListPool[n.B+i])
+		// Builtin capability / resource method (`io.WriteStdout`, `fs.ReadFile`, `env.GetEnv`, `mem.*`, `Atomic.*`, `sig.*`, etc.)
+		if ci.Kind == types.CKBuiltinMeth {
+			bm := ci.BuiltinID
+			if bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS {
+				var args [4]u16
+				nA := usize(0)
+				rty := l.subst(ci.RecvType)
+				var ptrLoc u16 = 0
+				if ci.AutoAddr != 0 {
+					ptrLoc, _ = l.lowerLValueAddr(ci.RecvExpr)
+				} else {
+					ptrLoc = l.lowerExprForType(ci.RecvExpr, rty)
+				}
+				args[nA] = ptrLoc
 				nA++
+				elemTy := l.subst(l.ts.TypeList[ci.TargStart])
+				for i := u32(0); i < n.C && nA < 4; i++ {
+					args[nA] = l.lowerExprForType(l.st.ListPool[n.B+i], elemTy)
+					nA++
+				}
+				as, ac := l.fn.PushArgs(args[:nA])
+				var dst u16 = 0
+				if ety != 0 {
+					dst = l.allocTemp(ety)
+				}
+				l.fn.Emit(Inst{
+					Op:     Opcode.Call,
+					SubOp:  CallBuiltinMeth,
+					Dst:    dst,
+					A:      as,
+					B:      ac,
+					TypeID: ety,
+					Aux:    u32(bm),
+					Imm:    1 | (u64(elemTy) << 1),
+				})
+				l.depth--
+				return dst
+			}
+			if bm == types.BMParScopeForEachMut && n.C >= 2 {
+				var args [3]u16
+				args[0] = l.lowerExprForType(ci.RecvExpr, l.subst(ci.RecvType))
+				dstArg := l.st.ListPool[n.B]
+				dstTy := l.typeOf(dstArg)
+				elemTy := l.ts.Types[l.ts.Under(dstTy)].A
+				elemSz, _ := l.ts.LayoutOf(elemTy)
+				args[1] = l.lowerExprForType(dstArg, dstTy)
+				args[2] = l.lowerExpr(l.st.ListPool[n.B+1])
+				as, ac := l.fn.PushArgs(args[:])
+				l.fn.Emit(Inst{
+					Op:    Opcode.Call,
+					SubOp: CallBuiltinMeth,
+					Dst:   0,
+					A:     as,
+					B:     ac,
+					Aux:   u32(bm),
+					Imm:   1 | (elemSz << 1),
+				})
+				l.depth--
+				return 0
+			}
+			if bm == types.BMScopeAcquireSlot || bm == types.BMParScopeGo || bm == types.BMScopeGo || bm == types.BMScopeSpawn {
+				var args [4]u16
+				nA := usize(0)
+				rty := l.subst(ci.RecvType)
+				args[nA] = l.lowerExprForType(ci.RecvExpr, rty)
+				nA++
+				for i := u32(0); i < n.C && nA < 4; i++ {
+					an := l.st.ListPool[n.B+i]
+					if bm == types.BMScopeAcquireSlot && i == 0 {
+						args[nA] = l.lowerExprForType(an, types.TYContext)
+					} else if bm == types.BMScopeSpawn && n.C == 2 && i == 0 {
+						args[nA] = l.lowerExprForType(an, types.TYContext)
+					} else {
+						at := l.typeOf(an)
+						if types.IsUntyped(at) {
+							at = types.DefaultType(at)
+						}
+						args[nA] = l.lowerExprForType(an, at)
+					}
+					nA++
+				}
+				as, ac := l.fn.PushArgs(args[:nA])
+				var dst u16 = 0
+				if ety != 0 {
+					if l.ts.Types[eu].Kind == types.TKindTuple && l.ts.Types[eu].B > 0 {
+						r0 := l.subst(l.ts.TypeList[l.ts.Types[eu].A])
+						dst = l.allocTemp(r0)
+					} else {
+						dst = l.allocTemp(ety)
+					}
+				}
+				l.fn.Emit(Inst{
+					Op:     Opcode.Call,
+					SubOp:  CallBuiltinMeth,
+					Dst:    dst,
+					A:      as,
+					B:      ac,
+					TypeID: ety,
+					Aux:    u32(bm),
+					Imm:    1 | (u64(en) << 1),
+				})
+				l.depth--
+				return dst
+			}
+			isSpecialBM := false
+			if !isSpecialBM {
+				var args [17]u16
+				nA := usize(0)
+				var hasRecvImm u64 = 0
+				rty := l.subst(ci.RecvType)
+				rsz, _ := l.ts.LayoutOf(rty)
+				if rsz > 0 && ci.RecvExpr != 0 {
+					args[nA] = l.lowerExprForType(ci.RecvExpr, rty)
+					nA++
+					hasRecvImm = 1
+				}
+				for i := u32(0); i < n.C && nA < 17; i++ {
+					an := l.st.ListPool[n.B+i]
+					at := l.typeOf(an)
+					if bm == types.BMSignalsNotifyCtx || (bm == types.BMSignalsCancelOn && i > 0) {
+						args[nA] = l.lowerExprForType(an, types.TYU64)
+					} else if bm == types.BMSignalsCancelOn && i == 0 {
+						args[nA] = l.lowerExprForType(an, types.TYScope)
+					} else if (l.ts.NodeFlags[an] & types.NFImplicitBytes) != 0 {
+						byteSliceTy := l.ts.MakeSliceType(types.TYU8)
+						if l.ts.IsStringType(at) {
+							sv := l.lowerExprForType(an, types.TYString)
+							pByteTy := l.ts.MakePtrType(types.TYU8)
+							addr := l.allocTemp(pByteTy)
+							l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: addr, A: sv, TypeID: pByteTy, Imm: 0})
+							ptr := l.allocTemp(pByteTy)
+							l.fn.Emit(Inst{Op: Opcode.Load, Dst: ptr, A: addr, TypeID: pByteTy, Imm: 0})
+							ln := l.allocTemp(types.TYUsize)
+							l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: ln, A: sv, TypeID: types.TYUsize})
+							bs := l.allocTemp(byteSliceTy)
+							l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: bs, A: ptr, B: ln, TypeID: byteSliceTy})
+							args[nA] = bs
+						} else {
+							args[nA] = l.lowerExprForType(an, byteSliceTy)
+						}
+					} else {
+						if types.IsUntyped(at) {
+							at = types.DefaultType(at)
+						}
+						args[nA] = l.lowerExprForType(an, at)
+					}
+					nA++
+				}
+				as, ac := l.fn.PushArgs(args[:nA])
+				var dst u16 = 0
+				if ety != 0 {
+					if l.ts.Types[eu].Kind == types.TKindTuple && l.ts.Types[eu].B > 0 {
+						r0 := l.subst(l.ts.TypeList[l.ts.Types[eu].A])
+						dst = l.allocTemp(r0)
+					} else {
+						dst = l.allocTemp(ety)
+					}
+				}
+				l.fn.Emit(Inst{
+					Op:     Opcode.Call,
+					SubOp:  CallBuiltinMeth,
+					Dst:    dst,
+					A:      as,
+					B:      ac,
+					TypeID: ety,
+					Aux:    u32(bm),
+					Imm:    hasRecvImm,
+				})
+				l.depth--
+				return dst
+			}
+		}
+		// Reflection introspection builtins (`FieldCount`, `FieldName`, `FieldTag`, `FieldOffset`,
+		// `FieldKind`, `FieldLen`, `FieldElemKind`, `FieldElemLen`) -> pure MIR!
+		if ci.Kind == types.CKBuiltin && (ci.BuiltinID >= types.BFFieldCount && ci.BuiltinID <= types.BFFieldElemKind || ci.BuiltinID == types.BFFieldElemLen) && n.C >= 1 {
+			bid := ci.BuiltinID
+			pt := l.ts.Under(l.typeOf(l.st.ListPool[n.B]))
+			var st u32 = types.TYInvalid
+			if l.ts.Types[pt].Kind == types.TKindPtr {
+				st = l.ts.Under(l.ts.Types[pt].A)
+			}
+			var nf u32 = 0
+			var fstart u32 = 0
+			if st != types.TYInvalid && l.ts.Types[st].Kind == types.TKindStruct {
+				fstart = l.ts.Types[st].A
+				nf = l.ts.Types[st].B
+			}
+			if bid == types.BFFieldCount {
+				res := l.emitConstInt(types.TYUsize, u64(nf))
+				l.depth--
+				return res
+			}
+			if n.C >= 2 {
+				idxLoc := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+1]), types.TYUsize)
+				isStr := bid == types.BFFieldName || bid == types.BFFieldTag
+				res := l.allocTemp(ety)
+				if isStr {
+					l.fn.Emit(Inst{Op: Opcode.ZeroInit, Dst: res, TypeID: ety, Imm: u64(2 * l.cfg.PtrSize)})
+				} else {
+					z := l.emitConstInt(ety, 0)
+					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: res, A: z, TypeID: ety})
+				}
+				for fi := u32(0); fi < nf; fi++ {
+					ciLoc := l.emitConstInt(types.TYUsize, u64(fi))
+					eq := l.allocTemp(types.TYBool)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: eq, A: idxLoc, B: ciLoc, TypeID: types.TYBool})
+					l.fn.Emit(Inst{Op: Opcode.If, A: eq})
+					fld := l.ts.Fields[fstart+fi]
+					if isStr {
+						var sid u32 = fld.NameStr
+						if bid == types.BFFieldTag {
+							sid = fld.TagStr
+						}
+						sb := l.ps.StrSlice(sid)
+						if len(sb) > 0 {
+							sv := l.allocTemp(types.TYString)
+							l.fn.Emit(Inst{Op: Opcode.ConstStr, Dst: sv, TypeID: types.TYString, Aux: sid, Imm: u64(len(sb))})
+							l.fn.Emit(Inst{Op: Opcode.Copy, Dst: res, A: sv, TypeID: ety})
+						}
+					} else {
+						var val u64 = 0
+						if bid == types.BFFieldOffset {
+							val = l.ts.StructFieldOffset(st, fi)
+						} else if bid == types.BFFieldKind {
+							val = u64(l.ts.StructFieldKindCode(fld.TypeID))
+						} else if bid == types.BFFieldElemKind {
+							fu := l.ts.Under(fld.TypeID)
+							fk := l.ts.Types[fu].Kind
+							if fk == types.TKindArray || fk == types.TKindSlice {
+								val = u64(l.ts.StructFieldKindCode(l.ts.Types[fu].A))
+							}
+						} else if bid == types.BFFieldLen {
+							fu := l.ts.Under(fld.TypeID)
+							if l.ts.Types[fu].Kind == types.TKindArray {
+								val = l.ts.Types[fu].LenVal
+							} else {
+								sz, _ := l.ts.LayoutOf(fld.TypeID)
+								val = sz
+							}
+						} else if bid == types.BFFieldElemLen {
+							fu := l.ts.Under(fld.TypeID)
+							if l.ts.Types[fu].Kind == types.TKindArray || l.ts.Types[fu].Kind == types.TKindSlice {
+								eu2 := l.ts.Under(l.ts.Types[fu].A)
+								if l.ts.Types[eu2].Kind == types.TKindArray {
+									val = l.ts.Types[eu2].LenVal
+								} else {
+									sz, _ := l.ts.LayoutOf(l.ts.Types[fu].A)
+									val = sz
+								}
+							}
+						}
+						vv := l.emitConstInt(ety, val)
+						l.fn.Emit(Inst{Op: Opcode.Copy, Dst: res, A: vv, TypeID: ety})
+					}
+					l.fn.Emit(Inst{Op: Opcode.EndIf})
+				}
+				l.depth--
+				return res
+			}
+		}
+		// Raw memory builtins (`memReadU8`, `memWriteU8`, `memReadU64`, `memWriteU64`, `memViewBytes`)
+		if ci.Kind == types.CKBuiltin && ci.BuiltinID >= types.BFMemReadU8 && ci.BuiltinID <= types.BFMemViewBytes {
+			bid := ci.BuiltinID
+			if bid == types.BFMemReadU8 && n.C == 1 {
+				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
+				dst := l.allocTemp(types.TYU8)
+				l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: types.TYU8, Imm: 0})
+				l.depth--
+				return dst
+			}
+			if bid == types.BFMemReadU64 && n.C == 1 {
+				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
+				dst := l.allocTemp(types.TYU64)
+				l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: types.TYU64, Imm: 0})
+				l.depth--
+				return dst
+			}
+			if bid == types.BFMemWriteU8 && n.C == 2 {
+				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
+				val := l.lowerExprForType(l.st.ListPool[n.B+1], types.TYU8)
+				l.fn.Emit(Inst{Op: Opcode.Store, A: addr, B: val, TypeID: types.TYU8, Imm: 0})
+				l.depth--
+				return 0
+			}
+			if bid == types.BFMemWriteU64 && n.C == 2 {
+				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
+				val := l.lowerExprForType(l.st.ListPool[n.B+1], types.TYU64)
+				l.fn.Emit(Inst{Op: Opcode.Store, A: addr, B: val, TypeID: types.TYU64, Imm: 0})
+				l.depth--
+				return 0
+			}
+			if bid == types.BFMemViewBytes && n.C == 2 {
+				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
+				ln := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+1]), types.TYUsize)
+				dst := l.allocTemp(ety)
+				l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: dst, A: addr, B: ln, TypeID: ety})
+				l.depth--
+				return dst
+			}
+		}
+		// Reflection field get/set builtins (`FieldGetBool..FieldSetElemF64`)
+		if ci.Kind == types.CKBuiltin && ci.BuiltinID >= types.BFFieldGetBool && ci.BuiltinID <= types.BFFieldSetElemF64 && ci.BuiltinID != types.BFFieldElemLen && n.C >= 2 {
+			bid := ci.BuiltinID
+			pt := l.ts.Under(l.typeOf(l.st.ListPool[n.B]))
+			var st u32 = types.TYInvalid
+			if l.ts.Types[pt].Kind == types.TKindPtr {
+				st = l.ts.Under(l.ts.Types[pt].A)
+			}
+			var args [4]u16
+			args[0] = l.lowerExpr(l.st.ListPool[n.B])
+			args[1] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+1]), types.TYUsize)
+			nA := usize(2)
+			if bid == types.BFFieldSetBool || bid == types.BFFieldSetI64 || bid == types.BFFieldSetU64 || bid == types.BFFieldSetF64 {
+				if n.C >= 3 {
+					if bid == types.BFFieldSetBool {
+						args[2] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+2]), types.TYU64)
+					} else if bid == types.BFFieldSetI64 {
+						args[2] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+2]), types.TYI64)
+					} else if bid == types.BFFieldSetU64 {
+						args[2] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+2]), types.TYU64)
+					} else {
+						args[2] = l.lowerExprForType(l.st.ListPool[n.B+2], types.TYF64)
+					}
+					nA = 3
+				}
+			} else if bid == types.BFFieldReadBytes || bid == types.BFFieldWriteBytes {
+				if n.C >= 3 {
+					args[2] = l.lowerExprForType(l.st.ListPool[n.B+2], l.ts.MakeSliceType(types.TYU8))
+					nA = 3
+				}
+			} else if bid == types.BFFieldGetElemU64 || bid == types.BFFieldGetElemF64 {
+				if n.C >= 3 {
+					args[2] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+2]), types.TYUsize)
+					nA = 3
+				}
+			} else if bid == types.BFFieldSetElemU64 || bid == types.BFFieldSetElemF64 {
+				if n.C >= 4 {
+					args[2] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+2]), types.TYUsize)
+					if bid == types.BFFieldSetElemF64 {
+						args[3] = l.lowerExprForType(l.st.ListPool[n.B+3], types.TYF64)
+					} else {
+						args[3] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+3]), types.TYU64)
+					}
+					nA = 4
+				}
+			} else if bid == types.BFFieldReadElemBytes || bid == types.BFFieldWriteElemBytes {
+				if n.C >= 4 {
+					args[2] = l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+2]), types.TYUsize)
+					args[3] = l.lowerExprForType(l.st.ListPool[n.B+3], l.ts.MakeSliceType(types.TYU8))
+					nA = 4
+				}
 			}
 			as, ac := l.fn.PushArgs(args[:nA])
 			var dst u16 = 0
@@ -2223,7 +3406,108 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				A:      as,
 				B:      ac,
 				TypeID: ety,
+				Aux:    u32(bid),
+				Imm:    u64(st),
+			})
+			l.depth--
+			return dst
+		}
+		// Builtin `formatTo(dst, fmt, args...)`
+		if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFFormatTo && n.C >= 2 {
+			var args [33]u16
+			args[0] = l.lowerExprForType(l.st.ListPool[n.B], l.ts.MakeSliceType(types.TYU8))
+			nA := usize(1)
+			for i := u32(2); i < n.C && nA < 33; i++ {
+				an := l.st.ListPool[n.B+i]
+				at := l.typeOf(an)
+				if types.IsUntyped(at) {
+					at = types.DefaultType(at)
+				}
+				args[nA] = l.lowerExprForType(an, at)
+				nA++
+			}
+			as, ac := l.fn.PushArgs(args[:nA])
+			dst := l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{
+				Op:     Opcode.Call,
+				SubOp:  CallBuiltin,
+				Dst:    dst,
+				A:      as,
+				B:      ac,
+				TypeID: types.TYUsize,
+				Aux:    u32(types.BFFormatTo),
+				Imm:    u64(cid),
+			})
+			l.depth--
+			return dst
+		}
+		// Builtins `embed(path)` / `embedBytes(path)` / `spirvBytes(fn)` / `wgslSource(fn)` / `cFuncPtr(fn)`
+		if ci.Kind == types.CKBuiltin && (ci.BuiltinID == types.BFEmbed || ci.BuiltinID == types.BFEmbedBytes ||
+			ci.BuiltinID == types.BFSpirvBytes || ci.BuiltinID == types.BFWgslSource || ci.BuiltinID == types.BFCFuncPtr) {
+			dst := l.allocTemp(ety)
+			l.fn.Emit(Inst{
+				Op:     Opcode.Call,
+				SubOp:  CallBuiltin,
+				Dst:    dst,
+				A:      0,
+				B:      0,
+				TypeID: ety,
 				Aux:    u32(ci.BuiltinID),
+				Imm:    u64(en),
+			})
+			l.depth--
+			return dst
+		}
+		// Builtin call (`min`, `max`, `NewContext`, `NewScope`, `NewFiberScope`, `NewParScope`, `Cancelled`, etc.)
+		if ci.Kind == types.CKBuiltin {
+			bid := ci.BuiltinID
+			var args [16]u16
+			nA := usize(0)
+			for i := u32(0); i < n.C && nA < 16; i++ {
+				an := l.st.ListPool[n.B+i]
+				if bid == types.BFNewScope || bid == types.BFNewFiberScope || bid == types.BFNewParScope {
+					args[nA] = l.coerceLoc(l.lowerExpr(an), types.TYUsize)
+				} else if (l.ts.NodeFlags[an] & types.NFImplicitBytes) != 0 {
+					byteSliceTy := l.ts.MakeSliceType(types.TYU8)
+					at := l.typeOf(an)
+					if l.ts.IsStringType(at) {
+						sv := l.lowerExprForType(an, types.TYString)
+						pByteTy := l.ts.MakePtrType(types.TYU8)
+						addr := l.allocTemp(pByteTy)
+						l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: addr, A: sv, TypeID: pByteTy, Imm: 0})
+						ptr := l.allocTemp(pByteTy)
+						l.fn.Emit(Inst{Op: Opcode.Load, Dst: ptr, A: addr, TypeID: pByteTy, Imm: 0})
+						ln := l.allocTemp(types.TYUsize)
+						l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: ln, A: sv, TypeID: types.TYUsize})
+						bs := l.allocTemp(byteSliceTy)
+						l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: bs, A: ptr, B: ln, TypeID: byteSliceTy})
+						args[nA] = bs
+					} else {
+						args[nA] = l.lowerExprForType(an, byteSliceTy)
+					}
+				} else {
+					args[nA] = l.lowerExpr(an)
+				}
+				nA++
+			}
+			as, ac := l.fn.PushArgs(args[:nA])
+			var dst u16 = 0
+			if ety != 0 {
+				if l.ts.Types[eu].Kind == types.TKindTuple && l.ts.Types[eu].B > 0 {
+					r0 := l.subst(l.ts.TypeList[l.ts.Types[eu].A])
+					dst = l.allocTemp(r0)
+				} else {
+					dst = l.allocTemp(ety)
+				}
+			}
+			l.fn.Emit(Inst{
+				Op:     Opcode.Call,
+				SubOp:  CallBuiltin,
+				Dst:    dst,
+				A:      as,
+				B:      ac,
+				TypeID: ety,
+				Aux:    u32(bid),
 			})
 			l.depth--
 			return dst
@@ -2251,8 +3535,12 @@ func (l *Lowerer) lowerNodeDrops(nodeID u32) {
 		ty := l.fn.Locals[locID].TypeID
 		u := l.ts.Under(ty)
 		if u == types.TYConn || u == types.TYListener || u == types.TYCancelFunc {
-			l.fail(nodeID)
-			return
+			var a1 [1]u16
+			a1[0] = locID
+			as, ac := l.fn.PushArgs(a1[:])
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: 0, A: as, B: ac, Aux: 902, Imm: u64(u)})
+			l.fn.HasDefers = true
+			continue
 		}
 		if msym, hasDrop := l.ts.LookupDropMethod(ty); hasDrop {
 			dn := l.ts.Syms[msym].DeclNode
@@ -2282,6 +3570,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 	}
 	l.depth++
 	s := l.st.Nodes[sn]
+	l.emitLocForNode(sn)
 
 	if s.Kind == syntax.NKBlock {
 		oldScope := l.curScope
@@ -2796,6 +4085,84 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		l.depth--
 		return
 	}
+	if s.Kind == syntax.NKConstDecl {
+		l.depth--
+		return
+	}
+	if s.Kind == syntax.NKCancelScope {
+		saveLoc := l.fn.AllocLocal(l.ts, 0, types.TYContext, l.curScope, LocAddrTaken)
+		savePtr := l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: savePtr, A: saveLoc, TypeID: types.TYUsize})
+		durLoc := l.lowerExprForType(s.A, types.TYU64)
+		var pargs [2]u16
+		pargs[0] = savePtr
+		pargs[1] = durLoc
+		as, ac := l.fn.PushArgs(pargs[:])
+		l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: 0, A: as, B: ac, Aux: 908, Imm: u64(s.Op)})
+		l.fn.HasDefers = true
+		savedDefers := l.nDefers
+		if l.nDefers < MaxLowerDefers {
+			activeLoc := l.fn.AllocLocal(l.ts, 0, types.TYBool, 0, LocTemp)
+			one := l.emitConstBool(true)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: activeLoc, A: one, TypeID: types.TYBool})
+			var de DeferEntry
+			de.CallNode = sn
+			de.ActiveLoc = activeLoc
+			de.CallSubOp = CallBuiltin
+			de.CalleeSym = 909
+			de.RecvLoc = savePtr
+			de.NumArgs = 0
+			l.defers[l.nDefers] = de
+			l.nDefers++
+		}
+		l.lowerStmt(s.B)
+		l.lowerNodeDrops(sn)
+		l.emitDefersLIFOFrom(savedDefers)
+		if l.nDefers > savedDefers {
+			z := l.emitConstBool(false)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: l.defers[savedDefers].ActiveLoc, A: z, TypeID: types.TYBool})
+			l.nDefers = savedDefers
+		}
+		l.depth--
+		return
+	}
+	if s.Kind == syntax.NKScope {
+		sym := l.ts.NodeSym[sn]
+		st := l.subst(l.ts.NodeType[sn])
+		if st == 0 {
+			st = types.TYScope
+		}
+		loc := l.fn.AllocLocal(l.ts, sym, st, l.curScope, 0)
+		l.bindLocal(sym, loc)
+		val := l.lowerExprForType(s.B, st)
+		l.fn.Emit(Inst{Op: Opcode.Copy, Dst: loc, A: val, TypeID: st})
+		l.fn.HasDefers = true
+		savedDefers := l.nDefers
+		if l.nDefers < MaxLowerDefers {
+			activeLoc := l.fn.AllocLocal(l.ts, 0, types.TYBool, 0, LocTemp)
+			one := l.emitConstBool(true)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: activeLoc, A: one, TypeID: types.TYBool})
+			var de DeferEntry
+			de.CallNode = sn
+			de.ActiveLoc = activeLoc
+			de.CallSubOp = CallBuiltin
+			de.CalleeSym = 903
+			de.RecvLoc = loc
+			de.NumArgs = 0
+			l.defers[l.nDefers] = de
+			l.nDefers++
+		}
+		l.lowerStmt(s.C)
+		l.lowerNodeDrops(sn)
+		l.emitDefersLIFOFrom(savedDefers)
+		if l.nDefers > savedDefers {
+			z := l.emitConstBool(false)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: l.defers[savedDefers].ActiveLoc, A: z, TypeID: types.TYBool})
+			l.nDefers = savedDefers
+		}
+		l.depth--
+		return
+	}
 	if s.Kind == syntax.NKDefer {
 		l.fn.HasDefers = true
 		cn := s.A
@@ -2824,11 +4191,32 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		if ci.Kind == types.CKBuiltin {
 			de.CallSubOp = CallBuiltin
 			de.CalleeSym = u32(ci.BuiltinID)
+		} else if ci.Kind == types.CKBuiltinMeth {
+			de.CallSubOp = CallBuiltinMeth
+			de.CalleeSym = u32(ci.BuiltinID)
+			rty := l.subst(ci.RecvType)
+			rsz, _ := l.ts.LayoutOf(rty)
+			if rsz > 0 && ci.RecvExpr != 0 {
+				rv := l.lowerExprForType(ci.RecvExpr, rty)
+				rl := l.allocTemp(rty)
+				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: rl, A: rv, TypeID: rty})
+				de.RecvLoc = rl
+			}
+		} else if ci.Kind == types.CKValue {
+			de.CallSubOp = CallIndirect
+			de.CalleeSym = 0
+			fv := l.lowerExpr(cnode.A)
+			fty := l.fn.Locals[fv].TypeID
+			fl := l.allocTemp(fty)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: fl, A: fv, TypeID: fty})
+			de.RecvLoc = fl
 		}
 		// Eagerly evaluate receiver & arguments at the `defer` statement!
 		csigTy := u32(0)
 		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
 			csigTy = l.ts.Syms[ci.CalleeSym].TypeID
+		} else if ci.Kind == types.CKValue {
+			csigTy = l.subst(ci.SigType)
 		}
 		if ci.Kind == types.CKMethod && ci.RecvExpr != 0 {
 			rty := l.typeOf(ci.RecvExpr)
@@ -2868,6 +4256,33 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		return
 	}
 	if s.Kind == syntax.NKReturn {
+		// Tier-2/3 handler dispatcher early return -> copy return values to enclosing real func & abort cont!
+		if l.nInline == 0 && l.handleMode == 3 {
+			var retLocs [16]u16
+			var nRet u16 = 0
+			if s.B == 1 && l.nDispRets > 1 {
+				re := l.st.ListPool[s.A]
+				firstLoc := l.lowerExpr(re)
+				retLocs[0] = firstLoc
+				for ri := u16(1); ri < l.nDispRets && ri < 16; ri++ {
+					rl := l.allocTemp(l.dispRetTypes[ri])
+					l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: rl, TypeID: l.dispRetTypes[ri], Imm: u64(ri)})
+					retLocs[ri] = rl
+				}
+				nRet = l.nDispRets
+			} else {
+				for ri := u32(0); ri < s.B && ri < u32(l.nDispRets) && ri < 16; ri++ {
+					retLocs[ri] = l.lowerExprForType(l.st.ListPool[s.A+ri], l.dispRetTypes[ri])
+					nRet++
+				}
+			}
+			l.lowerNodeDrops(sn)
+			l.emitDefersLIFO()
+			as, ac := l.fn.PushArgs(retLocs[:usize(nRet)])
+			l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: 0, A: as, B: ac, Aux: 907})
+			l.depth--
+			return
+		}
 		// Inlined effectful callee return -> copy into inlineRetLoc + break out of callee wrapper loop
 		if l.nInline > 0 {
 			top := l.nInline - 1
@@ -3078,9 +4493,20 @@ func LowerFuncRaw(
 			out.NumParams++
 		}
 	}
+	// 2b. Bind hidden effect capability evidence parameters (`with E1, E2`)
+	evCount := ts.FnEvCount[dn]
+	for i := u32(0); i < evCount; i++ {
+		evSym := ts.CallEvSyms[ts.FnEvStart[dn]+i]
+		evLoc := out.AllocLocal(ts, evSym, types.TYU64, 0, LocParam)
+		if evSym != 0 && evSym < ts.SymCount {
+			l.bindLocal(evSym, evLoc)
+		}
+		out.NumParams++
+	}
 
 	// Reserve prologue zero-init slot for defer active flags if needed (we patch them at top!)
 	bodyStartInst := out.NumInsts
+	l.emitLocForNode(dn)
 	l.lowerStmt(fnode.D)
 	l.lowerNodeDrops(sym.DeclNode)
 
@@ -3110,6 +4536,319 @@ func LowerFuncRaw(
 		out.NumInsts += shift
 	}
 
+	return out.LowerOK
+}
+
+// LowerLitRaw lowers a closure literal (`NKFuncLit`) into `out` (without running
+// OptimizeFunc/LayoutFrame) so closure bodies share the exact same MIR pipeline.
+func LowerLitRaw(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	litNode u32,
+	capByValue bool,
+	tpSyms []u32,
+	targs []u32,
+	cfg TargetConfig,
+	out *Func,
+) bool {
+	if litNode == 0 || litNode >= st.NodeCount || st.Nodes[litNode].Kind != syntax.NKFuncLit {
+		out.Reset(0, litNode, 0)
+		out.LowerOK = false
+		return false
+	}
+	ln := st.Nodes[litNode]
+	sigNode := ln.A
+	bodyNode := ln.B
+	rawSigTy := ts.NodeType[litNode]
+	if bodyNode == 0 || rawSigTy == 0 {
+		out.Reset(0, litNode, 0)
+		out.LowerOK = false
+		return false
+	}
+
+	l := Lowerer{
+		ps:       ps,
+		st:       st,
+		ts:       ts,
+		fn:       out,
+		cfg:      cfg,
+		depth:    0,
+		scopeSeq: 1,
+		curScope: 1,
+	}
+	for i := usize(0); i < len(tpSyms) && i < len(targs) && i < 16; i++ {
+		l.tpSyms[i] = tpSyms[i]
+		l.targs[i] = targs[i]
+		l.nTP++
+	}
+	sigTy := l.subst(rawSigTy)
+	var retTy u32 = 0
+	var retTypes [16]u32
+	var nRets u16 = 0
+	if sigTy != 0 && ts.Types[sigTy].Kind == types.TKindSig {
+		rc := ts.Types[sigTy].D
+		rs := ts.Types[sigTy].C
+		if rc == 1 {
+			retTy = l.subst(ts.TypeList[rs])
+			retTypes[0] = retTy
+			nRets = 1
+		} else if rc > 1 {
+			for i := u32(0); i < rc && i < 16; i++ {
+				retTypes[i] = l.subst(ts.TypeList[rs+i])
+				nRets++
+			}
+			retTy = retTypes[0]
+		}
+	}
+
+	out.Reset(0, litNode, retTy)
+	out.NumRets = nRets
+	l.nRets = nRets
+	for i := u16(0); i < nRets; i++ {
+		l.retTypes[i] = retTypes[i]
+	}
+
+	// Bind closure parameters
+	if sigTy != 0 && ts.Types[sigTy].Kind == types.TKindSig {
+		psig := ts.Types[sigTy]
+		hasSigNode := sigNode != 0 && st.Nodes[sigNode].Kind == syntax.NKFuncSig
+		sn := st.Nodes[sigNode]
+		for i := u32(0); i < psig.B; i++ {
+			var psym u32 = 0
+			if hasSigNode && i < sn.D {
+				pn := st.ListPool[sn.C+i]
+				psym = ts.NodeSym[pn]
+			}
+			pty := l.subst(ts.TypeList[psig.A+i])
+			if psym != 0 && psym < ts.SymCount {
+				pty = l.subst(ts.Syms[psym].TypeID)
+			}
+			ploc := out.AllocLocal(ts, psym, pty, 0, LocParam)
+			if psym != 0 && psym < ts.SymCount {
+				l.bindLocal(psym, ploc)
+			}
+			out.NumParams++
+		}
+	}
+
+	// Setup closure capture environment (`%r12` saved in `out.EnvLoc`)
+	cc := ts.LitCapCount[litNode]
+	if cc > 0 {
+		envLoc := out.AllocLocal(ts, 0, types.TYUsize, 0, LocAddrTaken)
+		out.EnvLoc = envLoc
+		l.envLoc = envLoc
+		cs := ts.LitCapStart[litNode]
+		var off u64 = 0
+		for i := u32(0); i < cc && i < 64; i++ {
+			csym := ts.CapPool[cs+i]
+			cty := l.subst(ts.Syms[csym].TypeID)
+			var sz u64 = 8
+			var al u64 = 8
+			isByVal := false
+			if capByValue && !ts.IsCaptureByPtr(ps, cty) {
+				sz, al = ts.LayoutOf(cty)
+				isByVal = true
+			}
+			off = types.AlignUp64Safe(off, al)
+			l.capSyms[l.nCaps] = csym
+			l.capOffs[l.nCaps] = off
+			l.capByVal[l.nCaps] = isByVal
+			l.nCaps++
+			off += sz
+		}
+	}
+
+	bodyStartInst := out.NumInsts
+	l.emitLocForNode(litNode)
+	isExprBody := (ln.Flags & 2) != 0
+	if isExprBody {
+		if nRets == 1 {
+			rv := l.lowerExprForType(bodyNode, l.retTypes[0])
+			l.lowerNodeDrops(litNode)
+			l.emitDefersLIFO()
+			out.Emit(Inst{Op: Opcode.Return, A: rv, B: 1, TypeID: l.retTypes[0]})
+		} else {
+			_ = l.lowerExpr(bodyNode)
+			l.lowerNodeDrops(litNode)
+			l.emitDefersLIFO()
+			out.Emit(Inst{Op: Opcode.Return, B: 0})
+		}
+	} else {
+		l.lowerStmt(bodyNode)
+		l.lowerNodeDrops(litNode)
+		if out.NumInsts == 0 || out.Insts[out.NumInsts-1].Op != Opcode.Return {
+			l.emitDefersLIFO()
+			if nRets == 0 {
+				out.Emit(Inst{Op: Opcode.Return, B: 0})
+			}
+		}
+	}
+
+	if l.nDefers > 0 && out.NumInsts+l.nDefers <= MaxInsts {
+		shift := l.nDefers
+		for k := out.NumInsts; k > bodyStartInst; k-- {
+			out.Insts[k-1+shift] = out.Insts[k-1]
+		}
+		for di := u32(0); di < l.nDefers; di++ {
+			out.Insts[bodyStartInst+di] = Inst{
+				Op:     Opcode.ZeroInit,
+				Dst:    l.defers[di].ActiveLoc,
+				TypeID: types.TYBool,
+				Imm:    1,
+			}
+		}
+		out.NumInsts += shift
+	}
+
+	return out.LowerOK
+}
+
+// LowerHandleFragRaw lowers a Tier-1/2/3 `handle` body or arm fragment into `out`
+// so `codegen_effect.fc` executes 100% through `x64MirEmitBody` (zero legacy AST codegen!).
+//   mode == 1: HHKArm (Tier-1 tail-resumptive arm thunk; `resume(v)` -> `Return v`)
+//   mode == 2: HHKBody / Tier-1 inline handled body (`isExpr` returns result via `Return`)
+//   mode == 3: HHKDisp arm (`resume(v)` -> builtin 906, `return` -> builtin 907)
+func LowerHandleFragRaw(
+	ps *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	mode u8,
+	bodyNode u32,
+	dropNode u32,
+	isBlockBody bool,
+	isExpr bool,
+	resTy u32,
+	paramSyms []u32,
+	paramTypes []u32,
+	dispRetTypes []u32,
+	tpSyms []u32,
+	targs []u32,
+	cfg TargetConfig,
+	out *Func,
+) bool {
+	if bodyNode == 0 {
+		out.Reset(0, 0, 0)
+		out.LowerOK = false
+		return false
+	}
+	var retTy u32 = 0
+	var nRets u16 = 0
+	if resTy != 0 && (mode == 1 || isExpr) {
+		retTy = resTy
+		nRets = 1
+	}
+	out.Reset(0, bodyNode, retTy)
+	out.NumRets = nRets
+
+	l := Lowerer{
+		ps:             ps,
+		st:             st,
+		ts:             ts,
+		fn:             out,
+		cfg:            cfg,
+		depth:          0,
+		scopeSeq:       1,
+		curScope:       1,
+		nRets:          nRets,
+		allowParentSym: true,
+		handleMode:     mode,
+	}
+	for i := usize(0); i < len(tpSyms) && i < len(targs) && i < 16; i++ {
+		l.tpSyms[i] = tpSyms[i]
+		l.targs[i] = targs[i]
+		l.nTP++
+	}
+	if nRets == 1 {
+		l.retTypes[0] = l.subst(retTy)
+		out.RetType = l.retTypes[0]
+	}
+	for i := usize(0); i < len(dispRetTypes) && i < 16; i++ {
+		l.dispRetTypes[i] = l.subst(dispRetTypes[i])
+		l.nDispRets++
+	}
+	// Bind fragment parameters (e.g., op arm parameters) as LocParam slots 1..N
+	for i := usize(0); i < len(paramSyms) && i < len(paramTypes); i++ {
+		psym := paramSyms[i]
+		pty := l.subst(paramTypes[i])
+		ploc := out.AllocLocal(ts, psym, pty, 0, LocParam)
+		if psym != 0 && psym < ts.SymCount {
+			l.bindLocal(psym, ploc)
+		}
+		out.NumParams++
+	}
+
+	bodyStartInst := out.NumInsts
+	l.emitLocForNode(bodyNode)
+	if isBlockBody && st.Nodes[bodyNode].Kind == syntax.NKBlock {
+		b := st.Nodes[bodyNode]
+		if isExpr && b.B > 0 {
+			for i := u32(0); i < b.B-1; i++ {
+				l.lowerStmt(st.ListPool[b.A+i])
+			}
+			last := st.ListPool[b.A+b.B-1]
+			if st.Nodes[last].Kind == syntax.NKExprStmt && nRets == 1 {
+				rv := l.lowerExprForType(st.Nodes[last].A, l.retTypes[0])
+				l.lowerNodeDrops(bodyNode)
+				if dropNode != 0 {
+					l.lowerNodeDrops(dropNode)
+				}
+				l.emitDefersLIFO()
+				out.Emit(Inst{Op: Opcode.Return, A: rv, B: 1, TypeID: l.retTypes[0]})
+			} else {
+				l.lowerStmt(last)
+				l.lowerNodeDrops(bodyNode)
+				if dropNode != 0 {
+					l.lowerNodeDrops(dropNode)
+				}
+			}
+		} else {
+			l.lowerStmt(bodyNode)
+			if dropNode != 0 {
+				l.lowerNodeDrops(dropNode)
+			}
+		}
+	} else if isExpr && nRets == 1 {
+		rv := l.lowerExprForType(bodyNode, l.retTypes[0])
+		if dropNode != 0 {
+			l.lowerNodeDrops(dropNode)
+		}
+		l.emitDefersLIFO()
+		out.Emit(Inst{Op: Opcode.Return, A: rv, B: 1, TypeID: l.retTypes[0]})
+	} else {
+		bk := st.Nodes[bodyNode].Kind
+		if (bk >= syntax.NKBlock && bk <= syntax.NKSelect) || bk == syntax.NKForRange || bk == syntax.NKDatalogStmt {
+			l.lowerStmt(bodyNode)
+		} else {
+			_ = l.lowerExpr(bodyNode)
+		}
+		if dropNode != 0 {
+			l.lowerNodeDrops(dropNode)
+		}
+	}
+
+	if out.NumInsts == 0 || out.Insts[out.NumInsts-1].Op != Opcode.Return {
+		l.emitDefersLIFO()
+		if mode != 3 {
+			out.Emit(Inst{Op: Opcode.Return, B: 0})
+		}
+	}
+
+	if l.nDefers > 0 && out.NumInsts+l.nDefers <= MaxInsts {
+		shift := l.nDefers
+		for k := out.NumInsts; k > bodyStartInst; k-- {
+			out.Insts[k-1+shift] = out.Insts[k-1]
+		}
+		for di := u32(0); di < l.nDefers; di++ {
+			out.Insts[bodyStartInst+di] = Inst{
+				Op:     Opcode.ZeroInit,
+				Dst:    l.defers[di].ActiveLoc,
+				TypeID: types.TYBool,
+				Imm:    1,
+			}
+		}
+		out.NumInsts += shift
+	}
 	return out.LowerOK
 }
 

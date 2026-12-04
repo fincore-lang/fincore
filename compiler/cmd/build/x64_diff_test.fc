@@ -1,0 +1,146 @@
+package build
+
+import (
+	"finc/store"
+	"finc/types"
+	"std/testing"
+)
+
+var (
+	x64DiffSrc    [32768]byte
+	x64DiffOutMir [4096]byte
+	x64DiffOutDbg [4096]byte
+)
+
+// TestDifferentialX64MirVsDebug generates a single FinCore program with
+// 24 deterministic randomized functions (arithmetic, branches, loops, (*[6]i64)[lo:hi],
+// len(*[6]i64), string[lo:hi], formatTo + string([]byte) + %f, structs, enum match,
+// defer, multi-return), compiles it TWO ways via BuildNativeBinary:
+//   1. x86-64 MIR (default, 100% MIR)
+//   2. x86-64 MIR + `-g` DWARF v4 / .symtab (100% MIR)
+// and asserts 100% MIR emission and byte-for-byte identical runtime output!
+func TestDifferentialX64MirVsDebug(t *testing.T, io Stdio, env Env, fs FS, ex Exec) with Div {
+	g := testing.NewGen(0x517CC1B727220A95)
+	p := usize(0)
+	p += formatTo(x64DiffSrc[p:],
+		"package main with Stdio\n"+
+			"type Tag enum { T0; T1(i64); T2(i64, f64) }\n"+
+			"type Rec struct { a i64; b f64 }\n"+
+			"func bump(p *i64, d i64) { *p = *p + d }\n"+
+			"func multi(x i64, y f64, s string) (i64, f64, string) { return x + 3, y * 1.5, s }\n"+
+			"func passSl(xs []i64, c *i64) []i64 { *c = *c + 1; return xs }\n"+
+			"func subStr(s string, lo usize, hi usize) string { return s[lo:hi] }\n"+
+			"func sumPtr(p *[6]i64, lo usize, hi usize) i64 {\n"+
+			"  sl := p[lo:hi]\n"+
+			"  var acc i64 = i64(len(p))\n"+
+			"  for i := usize(0); i < len(sl); i++ { acc += sl[i] }\n"+
+			"  return acc\n"+
+			"}\n")
+
+	const nFuncs usize = 24
+	for k := usize(0); k < nFuncs; k++ {
+		c0 := g.I64Range(-40, 40)
+		c1 := g.I64Range(-40, 40)
+		lo := g.U64Range(0, 5)
+		hi := g.U64Range(lo, 6)
+		sLo := g.U64Range(0, 7)
+		sHi := g.U64Range(sLo, 8)
+		cLo := g.U64Range(0, 4)
+		tag := g.U64Range(0, 2)
+		fC := f64(g.I64Range(-20, 20)) + 0.5
+		p += formatTo(x64DiffSrc[p:],
+			"func fn_%d(seed i64) (i64, f64) {\n"+
+				"  var arr [6]i64\n"+
+				"  arr[0] = seed + (%d); arr[1] = (%d) - seed; arr[2] = arr[0] ^ arr[1]\n"+
+				"  arr[3] = arr[0] + 5; arr[4] = arr[1] - 3; arr[5] = arr[2] + arr[3]\n"+
+				"  var acc i64 = sumPtr(&arr, %d, %d)\n"+
+				"  var calls i64 = 0\n"+
+				"  sub := passSl(arr[:], &calls)[%d:]\n"+
+				"  acc += i64(len(sub)) + calls*100\n"+
+				"  ss := subStr(\"abcdefgh\", %d, %d)\n"+
+				"  acc += i64(len(ss))\n"+
+				"  var tg Tag = Tag.T0\n"+
+				"  if %d == 1 { tg = Tag.T1(arr[0]) } else if %d == 2 { tg = Tag.T2(arr[1], %f) }\n"+
+				"  var fv f64 = %f\n"+
+				"  acc += match tg { Tag.T0 -> 9; Tag.T1(v) -> v + 2; Tag.T2(v, w) -> v + i64(w) }\n"+
+				"  rI, rF, rS := multi(acc, fv, ss)\n"+
+				"  var dOut i64 = 0\n"+
+				"  { defer bump(&dOut, 13); dOut += i64(len(rS)) }\n"+
+				"  return rI + dOut, rF\n"+
+				"}\n",
+			k, c0, c1, lo, hi, cLo, sLo, sHi, tag, tag, fC, fC)
+	}
+
+	p += formatTo(x64DiffSrc[p:],
+		"func main(io Stdio) i32 {\n"+
+			"  var msg [256]byte\n"+
+			"  var bar [8]byte\n"+
+			"  for i := usize(0); i < 8; i++ { bar[i] = byte('A' + i) }\n")
+	for k := usize(0); k < nFuncs; k++ {
+		seed := g.I64Range(-30, 30)
+		bLo := g.U64Range(0, 5)
+		bHi := g.U64Range(bLo+1, 8)
+		p += formatTo(x64DiffSrc[p:],
+			"  { r, f := fn_%d(%d); n := formatTo(msg[:], \"%d:%%d|%%f|[%%s]\\n\", r, f, string(bar[%d:%d])); _ = io.WriteStderr(msg[:n]) }\n",
+			k, seed, k, bLo, bHi)
+	}
+	p += formatTo(x64DiffSrc[p:], "  return 0\n}\n")
+
+	srcPath := "/tmp/finc_x64_diff_prog.fc"
+	binMir := "/tmp/finc_x64_diff_mir"
+	binDbg := "/tmp/finc_x64_diff_dbg"
+
+	if werr := fs.WriteFile(srcPath, x64DiffSrc[:p]); werr != nil {
+		t.Error("failed to write generated diff source")
+		return
+	}
+
+	prevMirDis := store.Cg.Asm.MirDisableFlag
+	prevDbg := store.Cg.Asm.EmitDebugInfo
+	prevArch := store.T.TargetArch
+	store.T.SetTargetArch(types.TargetX86_64)
+
+	var emptyAsm [0]byte
+	var srcPathBuf [64]byte
+	spLen := copy(srcPathBuf[:], strView(srcPath))
+	var outPathBuf [64]byte
+
+	// 1. Build with x86-64 MIR
+	store.Cg.Asm.MirDisableFlag = false
+	store.Cg.Asm.EmitDebugInfo = false
+	opLen := copy(outPathBuf[:], strView(binMir))
+	errMir := BuildNativeBinary(io, env, fs, srcPathBuf[:spLen], outPathBuf[:opLen], emptyAsm[:])
+	mirCnt1 := store.Cg.Asm.MirEmittedCount
+	monoCnt1 := store.Cg.Asm.MonoCount
+
+	// 2. Build with x86-64 MIR + `-g` DWARF v4 / .symtab
+	store.Cg.Asm.MirDisableFlag = false
+	store.Cg.Asm.EmitDebugInfo = true
+	opLen = copy(outPathBuf[:], strView(binDbg))
+	errDbg := BuildNativeBinary(io, env, fs, srcPathBuf[:spLen], outPathBuf[:opLen], emptyAsm[:])
+	mirCnt2 := store.Cg.Asm.MirEmittedCount
+	monoCnt2 := store.Cg.Asm.MonoCount
+
+	store.Cg.Asm.MirDisableFlag = prevMirDis
+	store.Cg.Asm.EmitDebugInfo = prevDbg
+	store.T.SetTargetArch(prevArch)
+
+	t.AssertNil(errMir, "x86-64 MIR build succeeds")
+	t.AssertNil(errDbg, "x86-64 -g MIR build succeeds")
+	t.AssertEqUint(u64(mirCnt1), u64(monoCnt1), "x86-64 MIR emitted 100% of functions via MIR")
+	t.AssertEqUint(u64(mirCnt2), u64(monoCnt2), "x86-64 -g emitted 100% of functions via MIR")
+
+	if errMir == nil && errDbg == nil {
+		var emptyArgs [0]string
+		var emptyEnv [0]string
+		c1, n1, re1 := ex.Run(binMir, emptyArgs[:], emptyEnv[:], "", x64DiffOutMir[:])
+		c2, n2, re2 := ex.Run(binDbg, emptyArgs[:], emptyEnv[:], "", x64DiffOutDbg[:])
+		t.Assert(re1 == nil && c1.Code == 0 && n1 > 0, "x86-64 MIR binary ran cleanly")
+		t.Assert(re2 == nil && c2.Code == 0 && n2 > 0, "x86-64 -g binary ran cleanly")
+		t.AssertEqBytes(x64DiffOutMir[:n1], x64DiffOutDbg[:n2], "x86-64 MIR output == x86-64 -g output")
+	}
+
+	_ = fs.RemoveAll(srcPath)
+	_ = fs.RemoveAll(binMir)
+	_ = fs.RemoveAll(binDbg)
+}

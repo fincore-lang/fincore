@@ -1,6 +1,8 @@
 package codegen pure
 
 import (
+	"finc/mir"
+	"finc/pool"
 	"finc/syntax"
 	"finc/types"
 )
@@ -226,31 +228,45 @@ func (f *FnGen) emitHandle(hn u32, isExpr bool, dstOff i64, wantTy u32) decrease
 		f.x.miLeaF(evBufOff, MRax)
 		f.x.miMovRF(8, MRax, evOff)
 
-		// Emit handled body INLINE!
-		if (n.Flags & 1) != 0 {
-			b := f.x.S.Nodes[n.A]
-			if isExpr && b.B > 0 {
-				for i := u32(0); i < b.B-1; i++ {
-					f.emitStmt(f.x.S.ListPool[b.A+i])
-				}
-				last := f.x.S.ListPool[b.A+b.B-1]
-				if f.x.S.Nodes[last].Kind == syntax.NKExprStmt && hi.ResType != 0 && dstOff != 0 {
-					f.emitExprTo(f.x.S.Nodes[last].A, dstOff, f.subst(hi.ResType))
-				} else {
-					f.emitStmt(last)
-				}
-				f.emitNodeDrops(n.A)
-			} else {
-				f.emitBlock(n.A)
-			}
-		} else {
-			if isExpr && hi.ResType != 0 && dstOff != 0 {
-				f.emitExprTo(n.A, dstOff, f.subst(hi.ResType))
-			} else {
-				f.emitExprDiscard(n.A)
-			}
+		// Emit handled body INLINE via MIR fragment (zero legacy AST codegen!)
+		cCtx := f.x
+		resTy := f.subst(hi.ResType)
+		if isExpr && resTy == 0 {
+			resTy = f.subst(cCtx.T.NodeType[hn])
 		}
-		f.emitNodeDrops(hn)
+		if cCtx.Cg.Asm.mirFragDepth < 4 {
+			slot := cCtx.Cg.Asm.mirFragDepth
+			cCtx.Cg.Asm.mirFragDepth++
+			mf := &cCtx.Cg.Asm.mirFragPool[slot]
+			cfg := mir.ConfigForArch(cCtx.T.TargetArch)
+			cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
+			var emptyU32 [0]u32
+			var emptyI64 [0]i64
+			ok := mir.LowerHandleFragRaw(
+				cCtx.P, cCtx.S, cCtx.T,
+				2, n.A, hn, (n.Flags&1) != 0, isExpr, resTy,
+				emptyU32[:], emptyU32[:], emptyU32[:],
+				f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)],
+				cfg, mf,
+			)
+			if ok {
+				mir.OptimizeFunc(cCtx.T, mf, cfg)
+				var retD [1]i64
+				nRD := usize(0)
+				if isExpr && resTy != 0 && dstOff != 0 {
+					retD[0] = dstOff
+					nRD = 1
+				}
+				doneLbl := cCtx.freshLabel()
+				f.x64EmitMirFragment(mf, emptyI64[:], retD[:nRD], doneLbl)
+				cCtx.miLbl(doneLbl)
+			} else {
+				cCtx.P.AddDiagStr(pool.E4001, n.FileID, n.Off, "MIR lowering failed for Tier-1 handle body")
+			}
+			cCtx.Cg.Asm.mirFragDepth--
+		} else {
+			cCtx.P.AddDiagStr(pool.E4001, n.FileID, n.Off, "MIR handle fragment nesting depth exceeded")
+		}
 		return
 	}
 
@@ -333,53 +349,42 @@ func (f *FnGen) emitHandle(hn u32, isExpr bool, dstOff i64, wantTy u32) decrease
 // ---------------------------------------------------------------------------
 // Emit Effect Operation Call (`CKEffectOp`) and Continuation Resume (`CKResume`)
 
-func (f *FnGen) emitEffectOpCall(en u32, ci types.CallInfo, dsts []i64) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
-	n := f.x.S.Nodes[en]
+func (f *FnGen) emitEffectOpCallFromSlots(ci types.CallInfo, evSlot i64, argSlots []i64, dsts []i64) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
 	sigTy := f.subst(ci.SigType)
 	sig := f.x.T.Types[sigTy]
 
 	var ptypes [32]u32
-	var argSlots [32]i64
-	_lim_i := sig.B
-	if 32 < _lim_i {
-		_lim_i = 32
+	nP := sig.B
+	if 32 < nP {
+		nP = 32
 	}
-	for i := u32(0); i < _lim_i; i++ {
+	if usize(nP) > len(argSlots) {
+		nP = u32(len(argSlots))
+	}
+	for i := u32(0); i < nP; i++ {
 		ptypes[i] = f.subst(f.x.T.TypeList[sig.A+i])
-		sz, al := f.x.T.LayoutOf(ptypes[i])
-		argSlots[i] = f.allocLocal(sz, al)
-		f.emitExprTo(f.x.S.ListPool[n.B+i], argSlots[i], ptypes[i])
 	}
 	var rtypes [16]u32
-	_lim_i := sig.D
-	if 16 < _lim_i {
-		_lim_i = 16
+	nR := sig.D
+	if 16 < nR {
+		nR = 16
 	}
-	for i := u32(0); i < _lim_i; i++ {
+	for i := u32(0); i < nR; i++ {
 		rtypes[i] = f.subst(f.x.T.TypeList[sig.C+i])
 	}
 
-	abi := f.x.computeCallABI(0, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+	abi := f.x.computeCallABI(0, ptypes[:usize(nP)], rtypes[:usize(nR)])
 	var packSz u64 = abi.totalSize
 	if packSz < 16 {
 		packSz = 16
 	}
 	packOff := f.allocLocal(packSz, 16)
-	_lim_i := sig.B
-	if 32 < _lim_i {
-		_lim_i = 32
-	}
-	for i := u32(0); i < _lim_i; i++ {
+	for i := u32(0); i < nP; i++ {
 		psz, _ := f.x.T.LayoutOf(ptypes[i])
 		f.emitCopyFrame(packOff+i64(abi.argOffs[i]), argSlots[i], psz)
 	}
 
-	// Load evidence pointer (*Evidence) into evSlot
-	evSlot := f.allocLocal(8, 8)
-	f.emitSymAddr(ci.CalleeSym)
-	f.x.miMovMR(8, MRax, 0, MRax)
-	f.x.miMovRF(8, MRax, evSlot)
-
+	f.x.miMovFR(8, evSlot, MRax)
 	genLbl := f.x.freshLabel()
 	doneLbl := f.x.freshLabel()
 	// Check ev->cont_ptr: 0 => Tier 1 direct call; !=0 => Tier 2/3 yield!
@@ -390,11 +395,7 @@ func (f *FnGen) emitEffectOpCall(en u32, ci types.CallInfo, dsts []i64) decrease
 	// TIER 1 FAST PATH: direct call to ev->op_fn[opIdx] with %r12 = ev->env_ptr!
 	if abi.totalSize > 0 {
 		f.x.miAluIR(5, 8, i64(abi.totalSize), MRsp)
-		_lim_i := sig.B
-		if 32 < _lim_i {
-			_lim_i = 32
-		}
-		for i := u32(0); i < _lim_i; i++ {
+		for i := u32(0); i < nP; i++ {
 			psz, _ := f.x.T.LayoutOf(ptypes[i])
 			f.emitCopyFrameToRSP(abi.argOffs[i], argSlots[i], psz)
 		}
@@ -403,7 +404,7 @@ func (f *FnGen) emitEffectOpCall(en u32, ci types.CallInfo, dsts []i64) decrease
 	f.x.miMovMR(8, MRax, 8, MR12)
 	f.x.miMovMR(8, MRax, i64(16+u64(ci.VarIdx)*8), MRax)
 	f.x.miCallReg(MRax)
-	for i := u32(0); i < sig.D; i++ {
+	for i := u32(0); i < nR; i++ {
 		if !(usize(i) < len(dsts)) {
 			break
 		}
@@ -422,7 +423,7 @@ func (f *FnGen) emitEffectOpCall(en u32, ci types.CallInfo, dsts []i64) decrease
 	f.x.miMovRR(8, MRcx, MRdi)
 	f.x.miMovIR(8, i64(ci.VarIdx)+1, MRsi)
 	f.x.miLeaF(packOff, MRdx)
-	if sig.D > 0 {
+	if nR > 0 {
 		f.x.miLeaF(packOff+i64(abi.retOffs[0]), MRcx)
 	} else {
 		f.x.miLeaF(packOff, MRcx)
@@ -430,33 +431,22 @@ func (f *FnGen) emitEffectOpCall(en u32, ci types.CallInfo, dsts []i64) decrease
 	f.x.miCallRt("_fc_rt_cont_yield")
 	f.x.miTestRR(8, MRax, MRax)
 	f.x.miJcc(MCCNE, f.epilogueLbl)
-	if sig.D > 0 && len(dsts) > 0 && dsts[0] != 0 {
+	if nR > 0 && len(dsts) > 0 && dsts[0] != 0 {
 		rsz, _ := f.x.T.LayoutOf(rtypes[0])
 		f.emitCopyFrame(dsts[0], packOff+i64(abi.retOffs[0]), rsz)
 	}
 	f.x.miLbl(doneLbl)
 }
 
-func (f *FnGen) emitResumeCall(en u32, ci types.CallInfo, dsts []i64) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
-	n := f.x.S.Nodes[en]
+func (f *FnGen) emitResumeFromSlots(en u32, hasVal bool, valSlot i64, dstOff i64) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	ci := f.x.T.Calls[f.x.T.NodeCall[en]]
 	opRetTy := f.subst(ci.SigType)
 	hResTy := f.subst(ci.ConvType)
 
-	if f.isHandleArm {
-		// TIER 1 TAIL-RESUMPTIVE: store resume arg into return slot and jump to epilogue!
-		if opRetTy != 0 && n.C >= 1 {
-			f.emitExprTo(f.x.S.ListPool[n.B], 16+i64(f.abi.retOffs[0]), opRetTy)
-		}
-		f.x.miJmp(f.epilogueLbl)
-		return
-	}
-
 	// TIER 2 / 3 GENERAL CONTINUATION:
 	// 1. Write resume value (if non-void) into *(cont.ret_ptr)
-	if opRetTy != 0 && n.C >= 1 {
-		sz, al := f.x.T.LayoutOf(opRetTy)
-		valSlot := f.allocLocal(sz, al)
-		f.emitExprTo(f.x.S.ListPool[n.B], valSlot, opRetTy)
+	if opRetTy != 0 && hasVal {
+		sz, _ := f.x.T.LayoutOf(opRetTy)
 		f.x.miMovFR(8, f.envSaveOff, MRax)
 		f.x.miLeaM(MRax, f.dispContOff, MRcx)
 		f.x.miMovMR(8, MRcx, 40, MRdi)
@@ -484,18 +474,14 @@ func (f *FnGen) emitResumeCall(en u32, ci types.CallInfo, dsts []i64) decreases(
 	f.x.miMovRS(8, MRax, 0)
 	f.x.miMovFR(8, f.envSaveOff, MR12)
 	f.x.miCallSym(MSymHelper, (u32(HHKDisp)<<24)|f.dispLabelNum, false)
-	if hResTy != 0 && len(dsts) > 0 && dsts[0] != 0 {
+	if hResTy != 0 && dstOff != 0 {
 		rsz, _ := f.x.T.LayoutOf(hResTy)
-		f.emitCopyRSPToFrame(dsts[0], dAbi.retOffs[0], rsz)
+		f.emitCopyRSPToFrame(dstOff, dAbi.retOffs[0], rsz)
 	}
 	f.x.miAluIR(0, 8, i64(dAbi.totalSize), MRsp)
 }
 
-// emitHandleDispReturn handles `return e0, e1` inside a Tier-2/3 handler arm
-// (aborts the suspended continuation, writes return values into the enclosing
-// real function's return slots, sets earlyRetFlag along the chain, and exits!).
-func (f *FnGen) emitHandleDispReturn(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
-	s := f.x.S.Nodes[sn]
+func (f *FnGen) emitHandleDispReturnFromSlots(tmps []i64) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
 	// Find enclosing real function ctx and hop count
 	realCid := f.parentCtxID
 	hops := u32(0)
@@ -508,28 +494,6 @@ func (f *FnGen) emitHandleDispReturn(sn u32) decreases(MaxCodegenDepth - f.x.Cg.
 	}
 	if realCid != 0 {
 		rctx := f.x.Cg.Asm.helperCtxs[realCid]
-		var tmps [16]i64
-		var rts [16]u32
-		if s.B == 1 && rctx.nResults > 1 {
-			for i := u32(0); i < rctx.nResults; i++ {
-				rts[i] = f.subst(rctx.results[i])
-				sz, al := f.x.T.LayoutOf(rts[i])
-				tmps[i] = f.allocLocal(sz, al)
-			}
-			f.emitMultiCallTo(f.x.S.ListPool[s.A], tmps[:usize(rctx.nResults)], rts[:usize(rctx.nResults)])
-		} else {
-			_lim_i := s.B
-			if rctx.nResults < _lim_i {
-				_lim_i = rctx.nResults
-			}
-			for i := u32(0); i < _lim_i; i++ {
-				rts[i] = f.subst(rctx.results[i])
-				sz, al := f.x.T.LayoutOf(rts[i])
-				tmps[i] = f.allocLocal(sz, al)
-				f.emitExprTo(f.x.S.ListPool[s.A+i], tmps[i], rts[i])
-			}
-		}
-		// Copy evaluated return values into enclosing real function's return slots
 		realRbpSlot := f.allocLocal(8, 8)
 		f.x.miMovFR(8, f.envSaveOff, MRax)
 		cur := f.parentCtxID
@@ -541,8 +505,9 @@ func (f *FnGen) emitHandleDispReturn(sn u32) decreases(MaxCodegenDepth - f.x.Cg.
 		f.x.miMovIM(1, 1, MRax, rctx.earlyRetOff)
 		f.x.miMovRF(8, MRax, realRbpSlot)
 
-		for i := u32(0); i < rctx.nResults; i++ {
-			sz, _ := f.x.T.LayoutOf(rts[i])
+		for i := u32(0); i < rctx.nResults && usize(i) < len(tmps); i++ {
+			rty := f.subst(rctx.results[i])
+			sz, _ := f.x.T.LayoutOf(rty)
 			f.x.miMovFR(8, realRbpSlot, MRdi)
 			f.x.miAluIR(0, 8, i64(16+rctx.retOffs[i]), MRdi)
 			f.emitCopyFrameToReg(tmps[i], sz)
@@ -587,38 +552,68 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 		_, opSig, _ := cCtx.T.FindEffectOp(effTy, arm.A)
 		sig := cCtx.T.Types[opSig]
 		f.nParams = sig.B
-		_lim_i := sig.B
-		if 32 < _lim_i {
-			_lim_i = 32
+		if 32 < f.nParams {
+			f.nParams = 32
 		}
-		for i := u32(0); i < _lim_i; i++ {
+		for i := u32(0); i < f.nParams; i++ {
 			f.params[i] = f.subst(cCtx.T.TypeList[sig.A+i])
 		}
 		f.nResults = sig.D
-		_lim_i := sig.D
-		if 16 < _lim_i {
-			_lim_i = 16
+		if 16 < f.nResults {
+			f.nResults = 16
 		}
-		for i := u32(0); i < _lim_i; i++ {
+		for i := u32(0); i < f.nResults; i++ {
 			f.results[i] = f.subst(cCtx.T.TypeList[sig.C+i])
 		}
 		f.abi = cCtx.computeCallABI(0, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
-		_lim_i := arm.C
-		if f.nParams < _lim_i {
-			_lim_i = f.nParams
+		var pSyms [32]u32
+		var pOffs [32]i64
+		nP := arm.C
+		if f.nParams < nP {
+			nP = f.nParams
 		}
-		for i := u32(0); i < _lim_i; i++ {
+		for i := u32(0); i < nP; i++ {
 			bn := cCtx.S.ListPool[arm.B+i]
 			if cCtx.S.Nodes[bn].Kind == syntax.NKIdent && cCtx.T.NodeSym[bn] != 0 {
-				f.setVarOff(cCtx.T.NodeSym[bn], 16+i64(f.abi.argOffs[i]))
+				pSyms[i] = cCtx.T.NodeSym[bn]
+				pOffs[i] = 16 + i64(f.abi.argOffs[i])
+				f.setVarOff(pSyms[i], pOffs[i])
 			}
 		}
-		f.prescanStmt(arm.D)
 		cCtx.mResetFunc()
-		if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
-			f.emitBlock(arm.D)
+		if cCtx.Cg.Asm.mirFragDepth < 4 {
+			slot := cCtx.Cg.Asm.mirFragDepth
+			cCtx.Cg.Asm.mirFragDepth++
+			mf := &cCtx.Cg.Asm.mirFragPool[slot]
+			cfg := mir.ConfigForArch(cCtx.T.TargetArch)
+			cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
+			var opRetTy u32 = 0
+			if f.nResults >= 1 {
+				opRetTy = f.results[0]
+			}
+			var emptyU32 [0]u32
+			ok := mir.LowerHandleFragRaw(
+				cCtx.P, cCtx.S, cCtx.T,
+				1, arm.D, an, cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock, false, opRetTy,
+				pSyms[:usize(nP)], f.params[:usize(nP)], emptyU32[:],
+				f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)],
+				cfg, mf,
+			)
+			if ok {
+				mir.OptimizeFunc(cCtx.T, mf, cfg)
+				var retD [1]i64
+				nRD := usize(0)
+				if f.nResults >= 1 {
+					retD[0] = 16 + i64(f.abi.retOffs[0])
+					nRD = 1
+				}
+				f.x64EmitMirFragment(mf, pOffs[:usize(nP)], retD[:nRD], f.epilogueLbl)
+			} else {
+				cCtx.P.AddDiagStr(pool.E4001, arm.FileID, arm.Off, "MIR lowering failed for Tier-1 handle arm")
+			}
+			cCtx.Cg.Asm.mirFragDepth--
 		} else {
-			f.emitStmt(arm.D)
+			cCtx.P.AddDiagStr(pool.E4001, arm.FileID, arm.Off, "MIR handle fragment nesting depth exceeded")
 		}
 		f.emitFinishedHelper(HHKArm, hh.LabelNum)
 		return
@@ -627,44 +622,49 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 	if hh.Kind == HHKBody {
 		// TIER 2 / 3 BODY THUNK (0 args, 0 rets, %r12 = handler_rbp)
 		f.isHandleBody = true
-		if (n.Flags & 1) != 0 {
-			f.prescanStmt(n.A)
-		} else {
-			f.prescanExpr(n.A)
-		}
 		cCtx.mResetFunc()
 		resTy := f.subst(hi.ResType)
-		if (n.Flags & 1) != 0 {
-			b := cCtx.S.Nodes[n.A]
-			if hi.IsExpr && b.B > 0 {
-				for i := u32(0); i < b.B-1; i++ {
-					f.emitStmt(cCtx.S.ListPool[b.A+i])
-				}
-				last := cCtx.S.ListPool[b.A+b.B-1]
-				if cCtx.S.Nodes[last].Kind == syntax.NKExprStmt && resTy != 0 {
+		if cCtx.Cg.Asm.mirFragDepth < 4 {
+			slot := cCtx.Cg.Asm.mirFragDepth
+			cCtx.Cg.Asm.mirFragDepth++
+			mf := &cCtx.Cg.Asm.mirFragPool[slot]
+			cfg := mir.ConfigForArch(cCtx.T.TargetArch)
+			cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
+			var emptyU32 [0]u32
+			var emptyI64 [0]i64
+			ok := mir.LowerHandleFragRaw(
+				cCtx.P, cCtx.S, cCtx.T,
+				2, n.A, hn, (n.Flags&1) != 0, hi.IsExpr, resTy,
+				emptyU32[:], emptyU32[:], emptyU32[:],
+				f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)],
+				cfg, mf,
+			)
+			if ok {
+				mir.OptimizeFunc(cCtx.T, mf, cfg)
+				var retD [1]i64
+				nRD := usize(0)
+				var tmp i64 = 0
+				if hi.IsExpr && resTy != 0 {
 					sz, al := cCtx.T.LayoutOf(resTy)
-					tmp := f.allocLocal(sz, al)
-					f.emitExprTo(cCtx.S.Nodes[last].A, tmp, resTy)
+					tmp = f.allocLocal(sz, al)
+					retD[0] = tmp
+					nRD = 1
+				}
+				bodyDoneLbl := cCtx.freshLabel()
+				f.x64EmitMirFragment(mf, emptyI64[:], retD[:nRD], bodyDoneLbl)
+				cCtx.miLbl(bodyDoneLbl)
+				if hi.IsExpr && resTy != 0 {
+					sz, _ := cCtx.T.LayoutOf(resTy)
 					cCtx.miMovFR(8, f.envSaveOff, MRdi)
 					cCtx.miAluIR(0, 8, ctx.resOff, MRdi)
 					f.emitCopyFrameToReg(tmp, sz)
-				} else {
-					f.emitStmt(last)
 				}
 			} else {
-				f.emitBlock(n.A)
+				cCtx.P.AddDiagStr(pool.E4001, n.FileID, n.Off, "MIR lowering failed for handle body thunk")
 			}
+			cCtx.Cg.Asm.mirFragDepth--
 		} else {
-			if hi.IsExpr && resTy != 0 {
-				sz, al := cCtx.T.LayoutOf(resTy)
-				tmp := f.allocLocal(sz, al)
-				f.emitExprTo(n.A, tmp, resTy)
-				cCtx.miMovFR(8, f.envSaveOff, MRdi)
-				cCtx.miAluIR(0, 8, ctx.resOff, MRdi)
-				f.emitCopyFrameToReg(tmp, sz)
-			} else {
-				f.emitExprDiscard(n.A)
-			}
+			cCtx.P.AddDiagStr(pool.E4001, n.FileID, n.Off, "MIR handle fragment nesting depth exceeded")
 		}
 		f.emitFinishedHelper(HHKBody, hh.LabelNum)
 		return
@@ -688,20 +688,24 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 	}
 	f.abi = cCtx.computeCallABI(0, f.params[:1], f.results[:usize(f.nResults)])
 
-	// Pre-scan all arm bodies
-	for i := u32(0); i < n.C; i++ {
-		an := cCtx.S.ListPool[n.B+i]
-		arm := cCtx.S.Nodes[an]
-		for j := u32(0); j < arm.C; j++ {
-			bn := cCtx.S.ListPool[arm.B+j]
-			if cCtx.S.Nodes[bn].Kind == syntax.NKIdent && cCtx.T.NodeSym[bn] != 0 {
-				_ = f.ensureLocal(cCtx.T.NodeSym[bn])
-			}
+	// Find enclosing real function's result types for early `return` inside handler arms
+	realCid := f.parentCtxID
+	for step := u32(0); step < 32; step++ {
+		if realCid == 0 || cCtx.Cg.Asm.helperCtxs[realCid].isRealFunc {
+			break
 		}
-		if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
-			f.prescanStmt(arm.D)
-		} else {
-			f.prescanExpr(arm.D)
+		realCid = cCtx.Cg.Asm.helperCtxs[realCid].parentCtxID
+	}
+	var dispRets [16]u32
+	var nDispRets u32 = 0
+	if realCid != 0 {
+		rctx := cCtx.Cg.Asm.helperCtxs[realCid]
+		nDispRets = rctx.nResults
+		if nDispRets > 16 {
+			nDispRets = 16
+		}
+		for ri := u32(0); ri < nDispRets; ri++ {
+			dispRets[ri] = f.subst(rctx.results[ri])
 		}
 	}
 
@@ -733,31 +737,37 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 		_, opSig, _ := cCtx.T.FindEffectOp(effTy, arm.A)
 		sig := cCtx.T.Types[opSig]
 		var optypes [32]u32
-		_lim_j := sig.B
-		if 32 < _lim_j {
-			_lim_j = 32
+		nOpP := sig.B
+		if 32 < nOpP {
+			nOpP = 32
 		}
-		for j := u32(0); j < _lim_j; j++ {
+		for j := u32(0); j < nOpP; j++ {
 			optypes[j] = f.subst(cCtx.T.TypeList[sig.A+j])
 		}
 		var ortypes [16]u32
-		_lim_j := sig.D
-		if 16 < _lim_j {
-			_lim_j = 16
+		nOpR := sig.D
+		if 16 < nOpR {
+			nOpR = 16
 		}
-		for j := u32(0); j < _lim_j; j++ {
+		for j := u32(0); j < nOpR; j++ {
 			ortypes[j] = f.subst(cCtx.T.TypeList[sig.C+j])
 		}
-		opAbi := cCtx.computeCallABI(0, optypes[:usize(sig.B)], ortypes[:usize(sig.D)])
-		_lim_j := arm.C
-		if sig.B < _lim_j {
-			_lim_j = sig.B
+		opAbi := cCtx.computeCallABI(0, optypes[:usize(nOpP)], ortypes[:usize(nOpR)])
+		var pSyms [32]u32
+		var pOffs [32]i64
+		nBind := arm.C
+		if nOpP < nBind {
+			nBind = nOpP
 		}
-		for j := u32(0); j < _lim_j; j++ {
+		for j := u32(0); j < nBind; j++ {
 			bn := cCtx.S.ListPool[arm.B+j]
 			if cCtx.S.Nodes[bn].Kind == syntax.NKIdent && cCtx.T.NodeSym[bn] != 0 {
-				pOff := f.ensureLocal(cCtx.T.NodeSym[bn])
-				psz, _ := cCtx.T.LayoutOf(optypes[j])
+				psym := cCtx.T.NodeSym[bn]
+				psz, pal := cCtx.T.LayoutOf(optypes[j])
+				pOff := f.allocLocal(psz, pal)
+				f.setVarOff(psym, pOff)
+				pSyms[j] = psym
+				pOffs[j] = pOff
 				cCtx.miMovFR(8, f.envSaveOff, MRax)
 				cCtx.miMovMR(8, MRax, ctx.contOff+32, MRax)
 				if opAbi.argOffs[j] != 0 {
@@ -767,26 +777,37 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 			}
 		}
 
-		// Emit arm body
-		if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
-			ab := cCtx.S.Nodes[arm.D]
-			if hi.IsExpr && ab.B > 0 {
-				for k := u32(0); k < ab.B-1; k++ {
-					f.emitStmt(cCtx.S.ListPool[ab.A+k])
+		// Emit arm body via MIR fragment (zero legacy AST codegen!)
+		if cCtx.Cg.Asm.mirFragDepth < 4 {
+			slot := cCtx.Cg.Asm.mirFragDepth
+			cCtx.Cg.Asm.mirFragDepth++
+			mf := &cCtx.Cg.Asm.mirFragPool[slot]
+			cfg := mir.ConfigForArch(cCtx.T.TargetArch)
+			cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
+			ok := mir.LowerHandleFragRaw(
+				cCtx.P, cCtx.S, cCtx.T,
+				3, arm.D, an, cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock, hi.IsExpr, resTy,
+				pSyms[:usize(nBind)], optypes[:usize(nBind)], dispRets[:usize(nDispRets)],
+				f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)],
+				cfg, mf,
+			)
+			if ok {
+				mir.OptimizeFunc(cCtx.T, mf, cfg)
+				var retD [1]i64
+				nRD := usize(0)
+				if hi.IsExpr && resTy != 0 {
+					retD[0] = 16 + i64(f.abi.retOffs[0])
+					nRD = 1
 				}
-				last := cCtx.S.ListPool[ab.A+ab.B-1]
-				if cCtx.S.Nodes[last].Kind == syntax.NKExprStmt && resTy != 0 {
-					f.emitExprTo(cCtx.S.Nodes[last].A, 16+i64(f.abi.retOffs[0]), resTy)
-				} else {
-					f.emitStmt(last)
-				}
+				armDoneLbl := cCtx.freshLabel()
+				f.x64EmitMirFragment(mf, pOffs[:usize(nBind)], retD[:nRD], armDoneLbl)
+				cCtx.miLbl(armDoneLbl)
 			} else {
-				f.emitBlock(arm.D)
+				cCtx.P.AddDiagStr(pool.E4001, arm.FileID, arm.Off, "MIR lowering failed for handle dispatch arm")
 			}
-		} else if hi.IsExpr && resTy != 0 {
-			f.emitExprTo(arm.D, 16+i64(f.abi.retOffs[0]), resTy)
+			cCtx.Cg.Asm.mirFragDepth--
 		} else {
-			f.emitStmt(arm.D)
+			cCtx.P.AddDiagStr(pool.E4001, arm.FileID, arm.Off, "MIR handle fragment nesting depth exceeded")
 		}
 
 		// Abort continuation if still suspended (abortive arm didn't call resume!)
@@ -804,46 +825,6 @@ func (f *FnGen) emitFinishedHelper(kind u8, labelNum u32) decreases(MaxCodegenDe
 	frameBytes := types.AlignUp64Safe(f.maxFrame, 16)
 	f.x.miLbl(f.epilogueLbl)
 
-	if f.nAllScope > 0 {
-		i := f.nAllScope
-		for step := u32(0); step < MaxFnScopes; step++ {
-			if i == 0 {
-				break
-			}
-			i--
-			off := f.allScopes[i]
-			skip := f.x.freshLabel()
-			f.x.miMovFR(8, off, MRdi)
-			f.x.miTestRR(8, MRdi, MRdi)
-			f.x.miJcc(MCCE, skip)
-			f.x.miMovIF(8, 0, off)
-			if f.allScopeKind[i] == 2 {
-				f.x.miLeaF(off+8, MRdi)
-				f.x.miCallRt("_fc_rt_ambient_pop")
-			} else if f.allScopeKind[i] == 1 {
-				f.x.miCallRt("_fc_rt_slab_release")
-			} else {
-				f.x.miCallRt("_fc_rt_scope_destroy")
-			}
-			f.x.miLbl(skip)
-		}
-	}
-	if f.nDefers > 0 {
-		i := f.nDefers
-		for step := u32(0); step < MaxFnDefers; step++ {
-			if i == 0 {
-				break
-			}
-			i--
-			ds := f.defers[i]
-			skip := f.x.freshLabel()
-			f.x.miAluIF(7, 1, 0, ds.activeOff)
-			f.x.miJcc(MCCE, skip)
-			f.x.miMovIF(1, 0, ds.activeOff)
-			f.emitDeferredCall(i)
-			f.x.miLbl(skip)
-		}
-	}
 	if f.x.Cg.X64.DirectBinMode {
 		var noCands [0]i64
 		f.x.mParQueueJob(false, false, true, MSymHelper, (u32(kind)<<24)|labelNum, 0, frameBytes, f.envSaveOff, 0, noCands[:])

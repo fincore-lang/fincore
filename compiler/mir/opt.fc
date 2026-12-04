@@ -1,16 +1,19 @@
 package mir pure
 
 import (
+	"finc/pool"
 	"finc/types"
 )
 
 // Shared MIR Optimization & Structural Verification Pass (`package mir pure`).
 //
 // Runs ONCE on lowered MIR before ANY backend emits machine code:
-//   1. Constant propagation & integer/boolean constant folding
-//   2. Algebraic identities (`x + 0 -> x`, `x * 1 -> x`, `x * 0 -> 0`, `x ^ 0 -> x`)
-//   3. Dead branch elimination (`if true` / `if false`)
-//   4. Structural & type verifier (`VerifyFunc`: balanced control flow, valid locals)
+//   1. Flow-sensitive constant propagation & int/bool/float constant folding
+//   2. Algebraic identities & integer strength reduction (pow2 mul/div/rem)
+//   3. Dead branch elimination (`if true` / `if false` at any nesting depth)
+//   4. Local CSE, copy propagation, and iterative dead-store elimination
+//   5. Loop-invariant code motion (LICM) and bounds-check elimination (BCE)
+//   6. Structural & type verifier (`VerifyFunc` / `VerifyFuncTyped`)
 
 func evalConstBin(op BinOp, a u64, b u64, isSigned bool) (u64, bool) {
 	match op {
@@ -144,228 +147,785 @@ func maskForIntType(ts const *types.State, ty u32, v u64) u64 {
 	return v
 }
 
-// optConstFoldAndBranch performs constant folding, algebraic simplification
-// (both RHS and commutative LHS constants, plus self-identities like x-x, x^x),
-// and dead-branch elimination.
-func optConstFoldAndBranch(ts const *types.State, f *Func) {
-	// Track locals that are single-assignment constants outside control flow.
-	var isConst [MaxLocals]bool
-	var constVal [MaxLocals]u64
-	var writeCount [MaxLocals]u16
+func f64BitsIsNormalOrZero(b u64) bool {
+	exp := (b >> 52) & 0x7ff
+	if exp == 0x7ff {
+		return false
+	}
+	if exp == 0 && (b&0x000fffffffffffff) != 0 {
+		return false
+	}
+	return true
+}
+
+// evalConstFloatBin evaluates IEEE-754 binary64 binary operations on finite
+// normal/zero bit patterns, preserving exact -0.0 sign rules and rejecting
+// NaN/Inf/subnormal results so constant folding is 100% bit-exact.
+func evalConstFloatBin(op BinOp, ab u64, bb u64) (u64, bool, bool) {
+	if !f64BitsIsNormalOrZero(ab) || !f64BitsIsNormalOrZero(bb) {
+		return 0, false, false
+	}
+	af := pool.F64FromBits(ab)
+	bf := pool.F64FromBits(bb)
+	if op == BinOp.Eq {
+		if af == bf {
+			return 1, true, true
+		}
+		return 0, true, true
+	}
+	if op == BinOp.Neq {
+		if af != bf {
+			return 1, true, true
+		}
+		return 0, true, true
+	}
+	if op == BinOp.Lt {
+		if af < bf {
+			return 1, true, true
+		}
+		return 0, true, true
+	}
+	if op == BinOp.Le {
+		if af <= bf {
+			return 1, true, true
+		}
+		return 0, true, true
+	}
+	if op == BinOp.Gt {
+		if af > bf {
+			return 1, true, true
+		}
+		return 0, true, true
+	}
+	if op == BinOp.Ge {
+		if af >= bf {
+			return 1, true, true
+		}
+		return 0, true, true
+	}
+	var rf f64 = 0.0
+	if op == BinOp.Add {
+		rf = af + bf
+	} else if op == BinOp.Sub {
+		rf = af - bf
+	} else if op == BinOp.Mul {
+		rf = af * bf
+	} else if op == BinOp.Div {
+		if bf == 0.0 {
+			return 0, false, false
+		}
+		rf = af / bf
+	} else {
+		return 0, false, false
+	}
+	// Reject NaN or Inf
+	if rf != rf || rf > 1.7976931348623157e308 || rf < -1.7976931348623157e308 {
+		return 0, false, false
+	}
+	if rf == 0.0 {
+		// Exact IEEE-754 signed zero rules under round-to-nearest-even
+		aNeg := (ab >> 63) != 0
+		bNeg := (bb >> 63) != 0
+		if op == BinOp.Add {
+			if aNeg && bNeg {
+				return u64(1) << 63, false, true
+			}
+			return 0, false, true
+		}
+		if op == BinOp.Sub {
+			if aNeg && !bNeg {
+				return u64(1) << 63, false, true
+			}
+			return 0, false, true
+		}
+		if aNeg != bNeg {
+			return u64(1) << 63, false, true
+		}
+		return 0, false, true
+	}
+	// Reject subnormal non-zero values (pool.F64ToBits flushes subnormals)
+	if rf > -2.2250738585072014e-308 && rf < 2.2250738585072014e-308 {
+		return 0, false, false
+	}
+	return pool.F64ToBits(rf), false, true
+}
+
+func intTypeBitWidth(ts const *types.State, ty u32) u32 {
+	u := ts.Under(ty)
+	if u == types.TYU8 || u == types.TYI8 {
+		return 8
+	}
+	if u == types.TYU16 || u == types.TYI16 {
+		return 16
+	}
+	if u == types.TYU32 || u == types.TYI32 {
+		return 32
+	}
+	if u == types.TYU64 || u == types.TYI64 || u == types.TYUsize {
+		return 64
+	}
+	return 0
+}
+
+func mirIsFloatType(ts const *types.State, ty u32) bool {
+	u := ts.Under(ty)
+	return u == types.TYF32 || u == types.TYF64
+}
+
+func pow2Shift(v u64, bitW u32) (u64, bool) {
+	if v < 2 || (v&(v-1)) != 0 || bitW == 0 {
+		return 0, false
+	}
+	k := u64(0)
+	cur := v
+	for step := u32(0); step < 64; step++ {
+		if cur == 1 {
+			break
+		}
+		cur >>= 1
+		k++
+	}
+	if k == 0 || u32(k) >= bitW {
+		return 0, false
+	}
+	return k, true
+}
+
+type optConstUndo struct {
+	loc      u16
+	prevKind u8
+	prevVal  u64
+}
+
+func mirFindMatchEndIf(f const *Func, ifIdx u32) (u32, bool, u32) {
+	depth := u32(0)
+	elseIdx := u32(0)
+	hasElse := false
+	for j := ifIdx + 1; j < f.NumInsts; j++ {
+		op := f.Insts[j].Op
+		if op == Opcode.If {
+			depth++
+		} else if op == Opcode.Else && depth == 0 {
+			elseIdx = j
+			hasElse = true
+		} else if op == Opcode.EndIf {
+			if depth == 0 {
+				return elseIdx, hasElse, j
+			}
+			depth--
+		}
+	}
+	return 0, false, 0
+}
+
+func mirFindMatchEndLoop(f const *Func, loopIdx u32) u32 {
+	depth := u32(0)
+	for j := loopIdx + 1; j < f.NumInsts; j++ {
+		op := f.Insts[j].Op
+		if op == Opcode.Loop {
+			depth++
+		} else if op == Opcode.EndLoop {
+			if depth == 0 {
+				return j
+			}
+			depth--
+		}
+	}
+	return 0
+}
+
+// optConstFoldAndBranch performs flow-sensitive constant propagation across
+// structured `If`/`Else`/`Loop` regions, integer/bool/float constant folding,
+// algebraic identities (int + exact IEEE-754 float), and dead-branch elimination.
+func optConstFoldAndBranch(ts const *types.State, f *Func, sc *OptScratch) {
+	constKind := sc.constKind[:]
+	constVal := sc.constVal[:]
+	addrTaken := sc.addrTaken[:]
+	for l := u16(0); l < f.NumLocals; l++ {
+		constKind[l] = 0
+		constVal[l] = 0
+		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+	}
 
 	for i := u32(0); i < f.NumInsts; i++ {
 		ins := f.Insts[i]
-		if ins.Dst != 0 && ins.Dst < f.NumLocals {
-			writeCount[ins.Dst]++
-		}
 		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
 			if ins.A != 0 && ins.A < f.NumLocals {
-				writeCount[ins.A] += 2 // address taken -> never treat as pure const
+				addrTaken[ins.A] = true
 			}
 		}
 	}
 
-	cfDepth := u32(0)
+	const (
+		f64PosZero u64 = 0x0000000000000000
+		f64NegZero u64 = 0x8000000000000000
+		f64PosOne  u64 = 0x3ff0000000000000
+		f64NegOne  u64 = 0xbff0000000000000
+	)
+
+	var undoBuf [512]optConstUndo
+	undoLen := u32(0)
+	undoOverflow := false
+	var ifUndoBase [16]u32
+	var ifStartStack [16]u32
+	var ifEndStack [16]u32
+	ifDepth := u32(0)
+	ifOverflow := u32(0)
+
+	var loopStartStack [16]u32
+	var loopEndStack [16]u32
+	loopDepth := u32(0)
+	loopOverflow := u32(0)
+
+	// Strength-reduction constant table (deduplicated, prepended once at function entry)
+	var srTy [32]u32
+	var srImm [32]u64
+	var srLoc [32]u16
+	nSR := u32(0)
+
 	for i := u32(0); i < f.NumInsts; i++ {
 		ins := f.Insts[i]
-		if ins.Op == Opcode.If || ins.Op == Opcode.Loop {
-			cfDepth++
-			continue
-		}
-		if ins.Op == Opcode.EndIf || ins.Op == Opcode.EndLoop {
-			if cfDepth > 0 {
-				cfDepth--
-			}
-			continue
-		}
-		if ins.Op == Opcode.Else || ins.Op == Opcode.LoopCont {
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
 			continue
 		}
 
-		if ins.Op == Opcode.ConstInt && ins.Dst != 0 && ins.Dst < f.NumLocals {
-			if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-				isConst[ins.Dst] = true
-				constVal[ins.Dst] = maskForIntType(ts, ins.TypeID, ins.Imm)
+		// Structured control-flow handling
+		if op == Opcode.Loop {
+			endIdx := mirFindMatchEndLoop(f, i)
+			if endIdx == 0 {
+				for l := u16(0); l < f.NumLocals; l++ {
+					constKind[l] = 0
+				}
+				continue
+			}
+			// Invalidate any local modified anywhere inside the loop body before entering
+			for j := i + 1; j < endIdx; j++ {
+				d := f.Insts[j].Dst
+				if d != 0 && d < f.NumLocals && constKind[d] != 0 {
+					if ifDepth > 0 {
+						if undoLen < 512 {
+							undoBuf[undoLen] = optConstUndo{loc: d, prevKind: constKind[d], prevVal: constVal[d]}
+							undoLen++
+						} else {
+							undoOverflow = true
+						}
+					}
+					constKind[d] = 0
+				}
+			}
+			if loopDepth < 16 {
+				loopStartStack[loopDepth] = i
+				loopEndStack[loopDepth] = endIdx
+				loopDepth++
+			} else {
+				loopOverflow++
 			}
 			continue
 		}
+		if op == Opcode.LoopCont {
+			if loopOverflow > 0 || loopDepth == 0 {
+				for l := u16(0); l < f.NumLocals; l++ {
+					constKind[l] = 0
+				}
+			} else {
+				ls := loopStartStack[loopDepth-1]
+				le := loopEndStack[loopDepth-1]
+				for j := ls + 1; j < le; j++ {
+					d := f.Insts[j].Dst
+					if d != 0 && d < f.NumLocals && constKind[d] != 0 {
+						if ifDepth > 0 {
+							if undoLen < 512 {
+								undoBuf[undoLen] = optConstUndo{loc: d, prevKind: constKind[d], prevVal: constVal[d]}
+								undoLen++
+							} else {
+								undoOverflow = true
+							}
+						}
+						constKind[d] = 0
+					}
+				}
+			}
+			continue
+		}
+		if op == Opcode.EndLoop {
+			if loopOverflow > 0 {
+				loopOverflow--
+				for l := u16(0); l < f.NumLocals; l++ {
+					constKind[l] = 0
+				}
+			} else if loopDepth > 0 {
+				loopDepth--
+				ls := loopStartStack[loopDepth]
+				le := loopEndStack[loopDepth]
+				for j := ls + 1; j < le; j++ {
+					d := f.Insts[j].Dst
+					if d != 0 && d < f.NumLocals && constKind[d] != 0 {
+						if ifDepth > 0 {
+							if undoLen < 512 {
+								undoBuf[undoLen] = optConstUndo{loc: d, prevKind: constKind[d], prevVal: constVal[d]}
+								undoLen++
+							} else {
+								undoOverflow = true
+							}
+						}
+						constKind[d] = 0
+					}
+				}
+			}
+			continue
+		}
+		if op == Opcode.If {
+			elseIdx, hasElse, endIdx := mirFindMatchEndIf(f, i)
+			if endIdx == 0 {
+				for l := u16(0); l < f.NumLocals; l++ {
+					constKind[l] = 0
+				}
+				continue
+			}
+			// Dead-branch elimination at ANY control-flow nesting depth!
+			if ins.A != 0 && ins.A < f.NumLocals && constKind[ins.A] == 1 {
+				condTrue := constVal[ins.A] != 0
+				f.Insts[i].Op = Opcode.Nop
+				f.Insts[endIdx].Op = Opcode.Nop
+				if hasElse {
+					f.Insts[elseIdx].Op = Opcode.Nop
+					if condTrue {
+						for k := elseIdx + 1; k < endIdx; k++ {
+							f.Insts[k].Op = Opcode.Nop
+						}
+					} else {
+						for k := i + 1; k < elseIdx; k++ {
+							f.Insts[k].Op = Opcode.Nop
+						}
+					}
+				} else {
+					if !condTrue {
+						for k := i + 1; k < endIdx; k++ {
+							f.Insts[k].Op = Opcode.Nop
+						}
+					}
+				}
+				continue
+			}
+			if ifDepth < 16 && ifOverflow == 0 {
+				ifUndoBase[ifDepth] = undoLen
+				ifStartStack[ifDepth] = i
+				ifEndStack[ifDepth] = endIdx
+				ifDepth++
+			} else {
+				ifOverflow++
+				for l := u16(0); l < f.NumLocals; l++ {
+					constKind[l] = 0
+				}
+			}
+			continue
+		}
+		if op == Opcode.Else {
+			if ifOverflow > 0 || undoOverflow || ifDepth == 0 {
+				for l := u16(0); l < f.NumLocals; l++ {
+					constKind[l] = 0
+				}
+			} else {
+				base := ifUndoBase[ifDepth-1]
+				for undoLen > base {
+					undoLen--
+					u := undoBuf[undoLen]
+					constKind[u.loc] = u.prevKind
+					constVal[u.loc] = u.prevVal
+				}
+			}
+			continue
+		}
+		if op == Opcode.EndIf {
+			if ifOverflow > 0 {
+				ifOverflow--
+				for l := u16(0); l < f.NumLocals; l++ {
+					constKind[l] = 0
+				}
+			} else if ifDepth > 0 {
+				ifDepth--
+				if undoOverflow {
+					for l := u16(0); l < f.NumLocals; l++ {
+						constKind[l] = 0
+					}
+					if ifDepth == 0 {
+						undoLen = 0
+						undoOverflow = false
+					}
+				} else {
+					base := ifUndoBase[ifDepth]
+					for undoLen > base {
+						undoLen--
+						u := undoBuf[undoLen]
+						constKind[u.loc] = u.prevKind
+						constVal[u.loc] = u.prevVal
+					}
+					// Invalidate all locals written in either branch of this If
+					is := ifStartStack[ifDepth]
+					ie := ifEndStack[ifDepth]
+					for j := is + 1; j < ie; j++ {
+						d := f.Insts[j].Dst
+						if d != 0 && d < f.NumLocals && constKind[d] != 0 {
+							if ifDepth > 0 {
+								if undoLen < 512 {
+									undoBuf[undoLen] = optConstUndo{loc: d, prevKind: constKind[d], prevVal: constVal[d]}
+									undoLen++
+								} else {
+									undoOverflow = true
+								}
+							}
+							constKind[d] = 0
+						}
+					}
+				}
+			}
+			continue
+		}
+		if op == Opcode.Break || op == Opcode.Continue || op == Opcode.Return {
+			continue
+		}
 
-		if ins.Op == Opcode.Copy && ins.Dst != 0 && ins.A != 0 && ins.A < f.NumLocals {
+		// Track new constant value (if any) written to ins.Dst
+		newKind := u8(0)
+		newVal := u64(0)
+
+		if op == Opcode.ConstInt && ins.Dst != 0 && ins.Dst < f.NumLocals {
+			if !addrTaken[ins.Dst] {
+				newKind = 1
+				newVal = maskForIntType(ts, ins.TypeID, ins.Imm)
+			}
+		} else if op == Opcode.ConstFloat && ins.Dst != 0 && ins.Dst < f.NumLocals {
+			if !addrTaken[ins.Dst] {
+				newKind = 2
+				newVal = ins.Imm
+			}
+		} else if op == Opcode.Copy && ins.Dst != 0 && ins.A != 0 && ins.A < f.NumLocals {
 			if ins.Dst == ins.A {
 				f.Insts[i].Op = Opcode.Nop
 				continue
 			}
-			if (isConst[ins.A] && ts.IsIntType(ins.TypeID)) || (isConst[ins.A] && ts.IsBoolType(ins.TypeID)) {
+			if constKind[ins.A] == 1 && (ts.IsIntType(ins.TypeID) || ts.IsBoolType(ins.TypeID)) {
 				v := maskForIntType(ts, ins.TypeID, constVal[ins.A])
 				f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
-				if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-					isConst[ins.Dst] = true
-					constVal[ins.Dst] = v
+				if !addrTaken[ins.Dst] {
+					newKind = 1
+					newVal = v
+				}
+			} else if constKind[ins.A] == 2 && mirIsFloatType(ts, ins.TypeID) && f.Locals[ins.A].TypeID == ins.TypeID {
+				v := constVal[ins.A]
+				f.Insts[i] = Inst{Op: Opcode.ConstFloat, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+				if !addrTaken[ins.Dst] {
+					newKind = 2
+					newVal = v
 				}
 			}
-			continue
-		}
-
-		if ins.Op == Opcode.Unary && ins.Dst != 0 && ins.A != 0 && ins.A < f.NumLocals && isConst[ins.A] {
-			a := constVal[ins.A]
-			var v u64 = 0
-			folded := false
-			if UnaryOp(ins.SubOp) == UnaryOp.Neg && ts.IsIntType(ins.TypeID) {
-				v = maskForIntType(ts, ins.TypeID, u64(-i64(a)))
-				folded = true
-			} else if UnaryOp(ins.SubOp) == UnaryOp.Not && ts.IsBoolType(ins.TypeID) {
-				if a == 0 {
-					v = 1
-				} else {
-					v = 0
+		} else if op == Opcode.Unary && ins.Dst != 0 && ins.A != 0 && ins.A < f.NumLocals {
+			if constKind[ins.A] == 1 {
+				a := constVal[ins.A]
+				var v u64 = 0
+				folded := false
+				if UnaryOp(ins.SubOp) == UnaryOp.Neg && ts.IsIntType(ins.TypeID) {
+					v = maskForIntType(ts, ins.TypeID, u64(-i64(a)))
+					folded = true
+				} else if UnaryOp(ins.SubOp) == UnaryOp.Not && ts.IsBoolType(ins.TypeID) {
+					if a == 0 {
+						v = 1
+					} else {
+						v = 0
+					}
+					folded = true
+				} else if UnaryOp(ins.SubOp) == UnaryOp.BitNot && ts.IsIntType(ins.TypeID) {
+					v = maskForIntType(ts, ins.TypeID, ^a)
+					folded = true
 				}
-				folded = true
-			} else if UnaryOp(ins.SubOp) == UnaryOp.BitNot && ts.IsIntType(ins.TypeID) {
-				v = maskForIntType(ts, ins.TypeID, ^a)
-				folded = true
+				if folded {
+					f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+					if !addrTaken[ins.Dst] {
+						newKind = 1
+						newVal = v
+					}
+				}
+			} else if constKind[ins.A] == 2 && UnaryOp(ins.SubOp) == UnaryOp.Neg && mirIsFloatType(ts, ins.TypeID) {
+				v := constVal[ins.A] ^ (u64(1) << 63)
+				f.Insts[i] = Inst{Op: Opcode.ConstFloat, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+				if !addrTaken[ins.Dst] {
+					newKind = 2
+					newVal = v
+				}
 			}
-			if folded {
+		} else if op == Opcode.Cast && ins.Dst != 0 && ins.A != 0 && ins.A < f.NumLocals {
+			du := ts.Under(ins.TypeID)
+			su := ts.Under(f.Locals[ins.A].TypeID)
+			if du == su {
+				if constKind[ins.A] == 1 && (ts.IsIntType(ins.TypeID) || ts.IsBoolType(ins.TypeID)) {
+					v := maskForIntType(ts, ins.TypeID, constVal[ins.A])
+					f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+					if !addrTaken[ins.Dst] {
+						newKind = 1
+						newVal = v
+					}
+				} else if constKind[ins.A] == 2 && mirIsFloatType(ts, ins.TypeID) {
+					v := constVal[ins.A]
+					f.Insts[i] = Inst{Op: Opcode.ConstFloat, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
+					if !addrTaken[ins.Dst] {
+						newKind = 2
+						newVal = v
+					}
+				} else if f.Locals[ins.Dst].Size == f.Locals[ins.A].Size {
+					f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+				}
+			} else if constKind[ins.A] == 1 && ts.IsIntType(du) && ts.IsIntType(su) {
+				v := maskForIntType(ts, ins.TypeID, constVal[ins.A])
 				f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
-				if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-					isConst[ins.Dst] = true
-					constVal[ins.Dst] = v
+				if !addrTaken[ins.Dst] {
+					newKind = 1
+					newVal = v
 				}
 			}
-			continue
-		}
-
-		if ins.Op == Opcode.Binary && ins.Dst != 0 && ins.A < f.NumLocals && ins.B < f.NumLocals {
+		} else if op == Opcode.Binary && ins.Dst != 0 && ins.A < f.NumLocals && ins.B < f.NumLocals {
 			opTy := f.Locals[ins.A].TypeID
+			bop := BinOp(ins.SubOp)
 			if ts.IsIntType(opTy) || ts.IsBoolType(opTy) {
-				bop := BinOp(ins.SubOp)
-				if isConst[ins.A] && isConst[ins.B] {
+				handled := false
+				if constKind[ins.A] == 1 && constKind[ins.B] == 1 {
 					isS := ts.IsSignedInt(opTy)
 					if v, ok := evalConstBin(bop, constVal[ins.A], constVal[ins.B], isS); ok {
 						v = maskForIntType(ts, ins.TypeID, v)
 						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: v}
-						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-							isConst[ins.Dst] = true
-							constVal[ins.Dst] = v
+						if !addrTaken[ins.Dst] {
+							newKind = 1
+							newVal = v
 						}
-						continue
+						handled = true
 					}
 				}
 				// Same-operand identities (x - x -> 0, x ^ x -> 0, x == x -> 1, etc.)
-				if ins.A == ins.B && ins.A != 0 {
+				if !handled && ins.A == ins.B && ins.A != 0 {
 					if bop == BinOp.Sub || bop == BinOp.Xor || bop == BinOp.Neq || bop == BinOp.Lt || bop == BinOp.Gt {
 						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
-						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-							isConst[ins.Dst] = true
-							constVal[ins.Dst] = 0
+						if !addrTaken[ins.Dst] {
+							newKind = 1
+							newVal = 0
 						}
-						continue
-					}
-					if bop == BinOp.Eq || bop == BinOp.Le || bop == BinOp.Ge {
+						handled = true
+					} else if bop == BinOp.Eq || bop == BinOp.Le || bop == BinOp.Ge {
 						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 1}
-						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-							isConst[ins.Dst] = true
-							constVal[ins.Dst] = 1
+						if !addrTaken[ins.Dst] {
+							newKind = 1
+							newVal = 1
 						}
-						continue
-					}
-					if bop == BinOp.And || bop == BinOp.Or {
+						handled = true
+					} else if bop == BinOp.And || bop == BinOp.Or {
 						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
-						continue
+						handled = true
 					}
 				}
-				// Algebraic identities with constant RHS
-				if isConst[ins.B] {
+				// Algebraic identities & integer strength reduction with constant RHS
+				if !handled && constKind[ins.B] == 1 {
 					bv := constVal[ins.B]
 					if (bop == BinOp.Add || bop == BinOp.Sub || bop == BinOp.Or || bop == BinOp.Xor || bop == BinOp.Shl || bop == BinOp.Shr) && bv == 0 {
 						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
-						continue
-					}
-					if (bop == BinOp.Mul || bop == BinOp.Div) && bv == 1 {
+						handled = true
+					} else if (bop == BinOp.Mul || bop == BinOp.Div) && bv == 1 {
 						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
-						continue
-					}
-					if (bop == BinOp.Mul || bop == BinOp.And) && bv == 0 {
+						handled = true
+					} else if bop == BinOp.Rem && bv == 1 {
 						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
-						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-							isConst[ins.Dst] = true
-							constVal[ins.Dst] = 0
+						if !addrTaken[ins.Dst] {
+							newKind = 1
+							newVal = 0
 						}
-						continue
+						handled = true
+					} else if (bop == BinOp.Mul || bop == BinOp.And) && bv == 0 {
+						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
+						if !addrTaken[ins.Dst] {
+							newKind = 1
+							newVal = 0
+						}
+						handled = true
+					} else if bop == BinOp.Mul && bv == 2 && ts.IsIntType(opTy) {
+						f.Insts[i] = Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ins.Dst, A: ins.A, B: ins.A, TypeID: ins.TypeID}
+						handled = true
+					} else if ts.IsIntType(opTy) {
+						bitW := intTypeBitWidth(ts, opTy)
+						isSigned := ts.IsSignedInt(opTy)
+						if sh, isPow2 := pow2Shift(bv, bitW); isPow2 {
+							wantOp := BinOp.None
+							wantImm := u64(0)
+							if bop == BinOp.Mul {
+								wantOp = BinOp.Shl
+								wantImm = sh
+							} else if !isSigned && bop == BinOp.Div {
+								wantOp = BinOp.Shr
+								wantImm = sh
+							} else if !isSigned && bop == BinOp.Rem {
+								wantOp = BinOp.And
+								wantImm = bv - 1
+							}
+							if wantOp != BinOp.None {
+								var kLoc u16 = 0
+								for sri := u32(0); sri < nSR; sri++ {
+									if srTy[sri] == opTy && srImm[sri] == wantImm {
+										kLoc = srLoc[sri]
+										break
+									}
+								}
+								if kLoc == 0 && nSR < 32 && f.NumLocals+1 < MaxLocals && f.NumInsts+nSR+1 < MaxInsts {
+									aloc := f.Locals[ins.A]
+									kLoc = f.NumLocals
+									f.Locals[kLoc] = Local{SymID: 0, TypeID: opTy, Size: aloc.Size, Align: aloc.Align, ScopeID: 0, Flags: LocTemp}
+									f.NumLocals++
+									constKind[kLoc] = 0
+									constVal[kLoc] = 0
+									addrTaken[kLoc] = false
+									srTy[nSR] = opTy
+									srImm[nSR] = wantImm
+									srLoc[nSR] = kLoc
+									nSR++
+								}
+								if kLoc != 0 {
+									f.Insts[i] = Inst{Op: Opcode.Binary, SubOp: u8(wantOp), Dst: ins.Dst, A: ins.A, B: kLoc, TypeID: ins.TypeID}
+									handled = true
+								}
+							}
+						}
 					}
 				}
-				// Algebraic identities with commutative constant LHS
-				if isConst[ins.A] {
+				// Algebraic identities & strength reduction with commutative constant LHS
+				if !handled && constKind[ins.A] == 1 {
 					av := constVal[ins.A]
 					if (bop == BinOp.Add || bop == BinOp.Or || bop == BinOp.Xor) && av == 0 {
 						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.B, TypeID: ins.TypeID}
-						continue
-					}
-					if bop == BinOp.Mul && av == 1 {
+						handled = true
+					} else if bop == BinOp.Mul && av == 1 {
 						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.B, TypeID: ins.TypeID}
-						continue
-					}
-					if (bop == BinOp.Mul || bop == BinOp.And) && av == 0 {
+						handled = true
+					} else if (bop == BinOp.Mul || bop == BinOp.And) && av == 0 {
 						f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: 0}
-						if cfDepth == 0 && writeCount[ins.Dst] == 1 {
-							isConst[ins.Dst] = true
-							constVal[ins.Dst] = 0
+						if !addrTaken[ins.Dst] {
+							newKind = 1
+							newVal = 0
 						}
-						continue
+						handled = true
+					} else if bop == BinOp.Mul && av == 2 && ts.IsIntType(opTy) {
+						f.Insts[i] = Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: ins.Dst, A: ins.B, B: ins.B, TypeID: ins.TypeID}
+						handled = true
+					} else if bop == BinOp.Mul && ts.IsIntType(opTy) {
+						bitW := intTypeBitWidth(ts, opTy)
+						if sh, isPow2 := pow2Shift(av, bitW); isPow2 {
+							var kLoc u16 = 0
+							for sri := u32(0); sri < nSR; sri++ {
+								if srTy[sri] == opTy && srImm[sri] == sh {
+									kLoc = srLoc[sri]
+									break
+								}
+							}
+							if kLoc == 0 && nSR < 32 && f.NumLocals+1 < MaxLocals && f.NumInsts+nSR+1 < MaxInsts {
+								aloc := f.Locals[ins.B]
+								kLoc = f.NumLocals
+								f.Locals[kLoc] = Local{SymID: 0, TypeID: opTy, Size: aloc.Size, Align: aloc.Align, ScopeID: 0, Flags: LocTemp}
+								f.NumLocals++
+								constKind[kLoc] = 0
+								constVal[kLoc] = 0
+								addrTaken[kLoc] = false
+								srTy[nSR] = opTy
+								srImm[nSR] = sh
+								srLoc[nSR] = kLoc
+								nSR++
+							}
+							if kLoc != 0 {
+								f.Insts[i] = Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Shl), Dst: ins.Dst, A: ins.B, B: kLoc, TypeID: ins.TypeID}
+								handled = true
+							}
+						}
 					}
 				}
+			} else if ts.Under(opTy) == types.TYF64 {
+				handled := false
+				if constKind[ins.A] == 2 && constKind[ins.B] == 2 {
+					if rv, isBoolRes, ok := evalConstFloatBin(bop, constVal[ins.A], constVal[ins.B]); ok {
+						if isBoolRes {
+							f.Insts[i] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: rv}
+							if !addrTaken[ins.Dst] {
+								newKind = 1
+								newVal = rv
+							}
+						} else {
+							f.Insts[i] = Inst{Op: Opcode.ConstFloat, Dst: ins.Dst, TypeID: ins.TypeID, Imm: rv}
+							if !addrTaken[ins.Dst] {
+								newKind = 2
+								newVal = rv
+							}
+						}
+						handled = true
+					}
+				}
+				// Exact IEEE-754 float identities with constant RHS
+				if !handled && constKind[ins.B] == 2 {
+					bv := constVal[ins.B]
+					if (bop == BinOp.Mul || bop == BinOp.Div) && bv == f64PosOne {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+						handled = true
+					} else if (bop == BinOp.Mul || bop == BinOp.Div) && bv == f64NegOne {
+						f.Insts[i] = Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+						handled = true
+					} else if bop == BinOp.Sub && bv == f64PosZero {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+						handled = true
+					} else if bop == BinOp.Add && bv == f64NegZero {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
+						handled = true
+					}
+				}
+				// Exact IEEE-754 float identities with commutative constant LHS
+				if !handled && constKind[ins.A] == 2 {
+					av := constVal[ins.A]
+					if bop == BinOp.Mul && av == f64PosOne {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.B, TypeID: ins.TypeID}
+						handled = true
+					} else if bop == BinOp.Mul && av == f64NegOne {
+						f.Insts[i] = Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Neg), Dst: ins.Dst, A: ins.B, TypeID: ins.TypeID}
+						handled = true
+					} else if bop == BinOp.Add && av == f64NegZero {
+						f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.B, TypeID: ins.TypeID}
+						handled = true
+					}
+				}
+			}
+		}
+
+		// Update flow-sensitive constant table for ins.Dst
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			if constKind[ins.Dst] != newKind || constVal[ins.Dst] != newVal {
+				if ifDepth > 0 {
+					if undoLen < 512 {
+						undoBuf[undoLen] = optConstUndo{loc: ins.Dst, prevKind: constKind[ins.Dst], prevVal: constVal[ins.Dst]}
+						undoLen++
+					} else {
+						undoOverflow = true
+					}
+				}
+				constKind[ins.Dst] = newKind
+				constVal[ins.Dst] = newVal
 			}
 		}
 	}
 
-	// Dead-branch elimination for `Opcode.If` with constant condition at top level
-	for i := u32(0); i < f.NumInsts; i++ {
-		ins := f.Insts[i]
-		if ins.Op != Opcode.If || ins.A == 0 || ins.A >= f.NumLocals || !isConst[ins.A] {
-			continue
+	// Prepend any deduplicated strength-reduction constant locals at function entry
+	if nSR > 0 && f.NumInsts+nSR <= MaxInsts {
+		for k := f.NumInsts; k > 0; k-- {
+			f.Insts[k-1+nSR] = f.Insts[k-1]
 		}
-		condTrue := constVal[ins.A] != 0
-		depth := u32(0)
-		elseIdx := u32(0)
-		hasElse := false
-		endIdx := u32(0)
-		for j := i + 1; j < f.NumInsts; j++ {
-			op := f.Insts[j].Op
-			if op == Opcode.If {
-				depth++
-			} else if op == Opcode.Else && depth == 0 {
-				elseIdx = j
-				hasElse = true
-			} else if op == Opcode.EndIf {
-				if depth == 0 {
-					endIdx = j
-					break
-				}
-				depth--
+		for sri := u32(0); sri < nSR; sri++ {
+			f.Insts[sri] = Inst{
+				Op:     Opcode.ConstInt,
+				Dst:    srLoc[sri],
+				TypeID: srTy[sri],
+				Imm:    srImm[sri],
 			}
 		}
-		if endIdx == 0 {
-			continue
-		}
-		f.Insts[i].Op = Opcode.Nop
-		f.Insts[endIdx].Op = Opcode.Nop
-		if hasElse {
-			f.Insts[elseIdx].Op = Opcode.Nop
-			if condTrue {
-				for k := elseIdx + 1; k < endIdx; k++ {
-					f.Insts[k].Op = Opcode.Nop
-				}
-			} else {
-				for k := i + 1; k < elseIdx; k++ {
-					f.Insts[k].Op = Opcode.Nop
-				}
-			}
-		} else {
-			if !condTrue {
-				for k := i + 1; k < endIdx; k++ {
-					f.Insts[k].Op = Opcode.Nop
-				}
-			}
-		}
+		f.NumInsts += nSR
 	}
 }
 
@@ -402,16 +962,27 @@ func mirResolveAlias(alias const []u16, id u16) u16 {
 // optCopyPropAndDSE performs sound single-assignment copy propagation and
 // iterative dead-store elimination, eliminating redundant temp chains like
 // `_m_9 = _m_7 + _m_8; _m_10 = _m_9; return _m_10` across all 6 backends.
-func optCopyPropAndDSE(f *Func) {
-	var writeCount [MaxLocals]u16
-	var defIdx [MaxLocals]u16
-	var defReg [MaxLocals]u16
-	var defLoop [MaxLocals]u8
-	var firstUse [MaxLocals]u16
-	var useReg [MaxLocals]u16
-	var multiUseReg [MaxLocals]bool
-	var addrTaken [MaxLocals]bool
-	var alias [MaxLocals]u16
+func optCopyPropAndDSE(f *Func, sc *OptScratch) {
+	writeCount := sc.writeCount[:]
+	defIdx := sc.defIdx[:]
+	defReg := sc.defReg[:]
+	defLoop := sc.defLoop[:]
+	firstUse := sc.firstUse[:]
+	useReg := sc.useReg[:]
+	multiUseReg := sc.multiUseReg[:]
+	addrTaken := sc.addrTaken[:]
+	alias := sc.alias[:]
+	for l := u16(0); l < f.NumLocals; l++ {
+		writeCount[l] = 0
+		defIdx[l] = 0
+		defReg[l] = 0
+		defLoop[l] = 0
+		firstUse[l] = 0
+		useReg[l] = 0
+		multiUseReg[l] = false
+		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+		alias[l] = 0
+	}
 
 	// Pass 1: Collect write counts, definition regions, address-taken flags, and read regions
 	reg := u16(1)
@@ -419,7 +990,7 @@ func optCopyPropAndDSE(f *Func) {
 	for i := u32(0); i < f.NumInsts; i++ {
 		ins := f.Insts[i]
 		op := ins.Op
-		if op == Opcode.Nop {
+		if op == Opcode.Nop || op == Opcode.Loc {
 			continue
 		}
 		if op == Opcode.Loop {
@@ -572,7 +1143,7 @@ func optCopyPropAndDSE(f *Func) {
 	for i := u32(0); i < f.NumInsts; i++ {
 		ins := f.Insts[i]
 		op := ins.Op
-		if op == Opcode.Nop {
+		if op == Opcode.Nop || op == Opcode.Loc {
 			continue
 		}
 		if op == Opcode.Call || op == Opcode.Perform {
@@ -607,7 +1178,7 @@ func optCopyPropAndDSE(f *Func) {
 	}
 
 	// Pass 4: Iterative Dead-Store Elimination (up to 4 passes for cascading dead temps)
-	var readCount [MaxLocals]u16
+	readCount := sc.readCount[:]
 	for iter := u32(0); iter < 4; iter++ {
 		for l := u16(0); l < f.NumLocals; l++ {
 			readCount[l] = 0
@@ -615,7 +1186,7 @@ func optCopyPropAndDSE(f *Func) {
 		for i := u32(0); i < f.NumInsts; i++ {
 			ins := f.Insts[i]
 			op := ins.Op
-			if op == Opcode.Nop {
+			if op == Opcode.Nop || op == Opcode.Loc {
 				continue
 			}
 			if op == Opcode.Call || op == Opcode.Perform {
@@ -681,22 +1252,687 @@ func compactMirNops(f *Func) {
 	f.NumInsts = w
 }
 
+type cseEntry struct {
+	op     Opcode
+	subOp  u8
+	a      u16
+	b      u16
+	dst    u16
+	typeID u32
+	aux    u32
+	imm    u64
+}
+
+func mirBinOpCommutative(bop BinOp) bool {
+	return bop == BinOp.Add || bop == BinOp.Mul || bop == BinOp.And || bop == BinOp.Or || bop == BinOp.Xor || bop == BinOp.Eq || bop == BinOp.Neq
+}
+
+// optLocalCSE eliminates redundant pure expressions within straight-line blocks
+// (Binary without Div/Rem, Unary, Cast, AddrLocal, AddrGlobal, FieldAddr, SliceLen,
+// and repeated IndexAddr with identical base/index). Replaced instructions become
+// `Copy`, which the subsequent `optCopyPropAndDSE` collapses completely.
+func optLocalCSE(f *Func, sc *OptScratch) {
+	addrTaken := sc.addrTaken[:]
+	for l := u16(0); l < f.NumLocals; l++ {
+		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				addrTaken[ins.A] = true
+			}
+		}
+	}
+
+	var tbl [64]cseEntry
+	nEnt := u32(0)
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+		if op == Opcode.If || op == Opcode.Else || op == Opcode.EndIf ||
+			op == Opcode.Loop || op == Opcode.LoopCont || op == Opcode.EndLoop ||
+			op == Opcode.Break || op == Opcode.Continue || op == Opcode.Return ||
+			op == Opcode.HandleBegin || op == Opcode.HandleEnd {
+			nEnt = 0
+			continue
+		}
+
+		// Determine if this instruction is CSE-eligible
+		eligible := false
+		kSub := ins.SubOp
+		kA := ins.A
+		kB := ins.B
+		kImm := ins.Imm
+		kAux := ins.Aux
+
+		if ins.Dst != 0 && ins.Dst < f.NumLocals && !addrTaken[ins.Dst] && (f.Locals[ins.Dst].Flags&(LocParam|LocRet)) == 0 {
+			if op == Opcode.Binary {
+				bop := BinOp(ins.SubOp)
+				if bop != BinOp.Div && bop != BinOp.Rem && kA < f.NumLocals && kB < f.NumLocals && !addrTaken[kA] && !addrTaken[kB] {
+					if mirBinOpCommutative(bop) && kA > kB {
+						tmp := kA
+						kA = kB
+						kB = tmp
+					}
+					eligible = true
+				}
+			} else if op == Opcode.Unary || op == Opcode.Cast {
+				if kA < f.NumLocals && !addrTaken[kA] {
+					kB = 0
+					eligible = true
+				}
+			} else if op == Opcode.AddrLocal {
+				kB = 0
+				eligible = true
+			} else if op == Opcode.AddrGlobal {
+				kA = 0
+				kB = 0
+				eligible = true
+			} else if op == Opcode.FieldAddr {
+				if ins.SubOp == 0 || (kA < f.NumLocals && !addrTaken[kA]) {
+					kB = 0
+					eligible = true
+				}
+			} else if op == Opcode.SliceLen {
+				if ins.SubOp == 1 || (kA < f.NumLocals && !addrTaken[kA]) {
+					if ins.SubOp == 1 {
+						kA = 0
+					}
+					kB = 0
+					eligible = true
+				}
+			} else if op == Opcode.IndexAddr {
+				if kA < f.NumLocals && kB < f.NumLocals && !addrTaken[kA] && !addrTaken[kB] {
+					kSub = ins.SubOp & IdxKindMask
+					eligible = true
+				}
+			}
+		}
+
+		if eligible {
+			hit := u16(0)
+			for e := u32(0); e < nEnt; e++ {
+				ent := tbl[e]
+				if ent.op == op && ent.subOp == kSub && ent.a == kA && ent.b == kB &&
+					ent.imm == kImm && ent.aux == kAux && ent.typeID == ins.TypeID {
+					hit = ent.dst
+					break
+				}
+			}
+			if hit != 0 && f.Locals[hit].TypeID == f.Locals[ins.Dst].TypeID && f.Locals[hit].Size == f.Locals[ins.Dst].Size {
+				if hit == ins.Dst {
+					f.Insts[i].Op = Opcode.Nop
+				} else {
+					f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: hit, TypeID: ins.TypeID}
+				}
+				// Invalidate entries using ins.Dst as operand or dst (since ins.Dst was overwritten)
+				d := ins.Dst
+				if hit != d {
+					w := u32(0)
+					for e := u32(0); e < nEnt; e++ {
+						ent := tbl[e]
+						if ent.dst != d && ent.a != d && ent.b != d {
+							tbl[w] = ent
+							w++
+						}
+					}
+					nEnt = w
+				}
+				continue
+			}
+		}
+
+		// Invalidate entries whose dst or read operands are overwritten by ins.Dst
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			d := ins.Dst
+			w := u32(0)
+			for e := u32(0); e < nEnt; e++ {
+				ent := tbl[e]
+				if ent.dst != d && ent.a != d && ent.b != d {
+					tbl[w] = ent
+					w++
+				}
+			}
+			nEnt = w
+		}
+
+		// Insert newly computed pure expression into table (if ins.Dst doesn't clobber its own inputs)
+		if eligible && ins.Dst != kA && ins.Dst != kB {
+			if nEnt < 64 {
+				tbl[nEnt] = cseEntry{
+					op:     op,
+					subOp:  kSub,
+					a:      kA,
+					b:      kB,
+					dst:    ins.Dst,
+					typeID: ins.TypeID,
+					aux:    kAux,
+					imm:    kImm,
+				}
+				nEnt++
+			}
+		}
+	}
+}
+
+func mirInstIsLICMSafe(ins Inst) bool {
+	op := ins.Op
+	if op == Opcode.ConstInt || op == Opcode.ConstFloat || op == Opcode.ConstStr ||
+		op == Opcode.AddrLocal || op == Opcode.AddrGlobal || op == Opcode.FieldAddr ||
+		op == Opcode.SliceLen || op == Opcode.Copy || op == Opcode.Unary || op == Opcode.Cast {
+		return true
+	}
+	if op == Opcode.Binary {
+		bop := BinOp(ins.SubOp)
+		return bop != BinOp.Div && bop != BinOp.Rem
+	}
+	return false
+}
+
+// optLICM hoists loop-invariant, pure, non-trapping computations (constants,
+// stack/field addresses, slice lengths, invariant arithmetic) out of structured
+// `Opcode.Loop .. Opcode.EndLoop` regions, inner-most first, in-place with zero
+// growth in `f.NumInsts`.
+func optLICM(f *Func, sc *OptScratch) {
+	writeCount := sc.writeCount[:]
+	firstDef := sc.defIdx[:]
+	addrTaken := sc.addrTaken[:]
+	modMark := sc.slotOff[:]
+
+	for l := u16(0); l < f.NumLocals; l++ {
+		writeCount[l] = 0
+		firstDef[l] = 65535
+		if l > 0 && (f.Locals[l].Flags&LocParam) != 0 {
+			firstDef[l] = 0
+		}
+		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+		modMark[l] = 0
+	}
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				addrTaken[ins.A] = true
+			}
+		}
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			writeCount[ins.Dst]++
+			if firstDef[ins.Dst] == 65535 && i+1 < 65535 {
+				firstDef[ins.Dst] = u16(i + 1)
+			}
+		}
+	}
+
+	modGen := u32(0)
+	var hoisted [64]Inst
+
+	// Scan backwards so inner loops are hoisted first and outer loops can hoist further!
+	for idx := f.NumInsts; idx > 0; idx-- {
+		loopIdx := idx - 1
+		if f.Insts[loopIdx].Op != Opcode.Loop {
+			continue
+		}
+		loopEnd := mirFindMatchEndLoop(f, loopIdx)
+		if loopEnd == 0 || loopEnd <= loopIdx+1 {
+			continue
+		}
+
+		modGen++
+		for j := loopIdx + 1; j < loopEnd; j++ {
+			d := f.Insts[j].Dst
+			if d != 0 && d < f.NumLocals {
+				modMark[d] = modGen
+			}
+		}
+
+		nH := u32(0)
+		for j := loopIdx + 1; j < loopEnd && nH < 64; j++ {
+			ins := f.Insts[j]
+			if !mirInstIsLICMSafe(ins) {
+				continue
+			}
+			d := ins.Dst
+			if d == 0 || d >= f.NumLocals || addrTaken[d] || (f.Locals[d].Flags&(LocParam|LocRet)) != 0 {
+				continue
+			}
+			if writeCount[d] != 1 {
+				continue
+			}
+
+			// Verify all read operands are defined before loopIdx (or already hoisted) and unmodified in loop
+			op := ins.Op
+			inv := true
+			readsA := op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.ConstStr &&
+				op != Opcode.AddrGlobal && op != Opcode.AddrLocal && !(op == Opcode.FieldAddr && ins.SubOp == 0) &&
+				!(op == Opcode.SliceLen && ins.SubOp == 1)
+			if readsA && ins.A != 0 {
+				if ins.A >= f.NumLocals || addrTaken[ins.A] || modMark[ins.A] == modGen {
+					inv = false
+				} else if u32(firstDef[ins.A]) > loopIdx {
+					inv = false
+				}
+			}
+			if inv && op == Opcode.Binary && ins.B != 0 {
+				if ins.B >= f.NumLocals || addrTaken[ins.B] || modMark[ins.B] == modGen {
+					inv = false
+				} else if u32(firstDef[ins.B]) > loopIdx {
+					inv = false
+				}
+			}
+			if !inv {
+				continue
+			}
+
+			hoisted[nH] = ins
+			nH++
+			f.Insts[j].Op = Opcode.Nop
+			// Mark d as now defined before loopIdx so subsequent invariant ops using d also hoist!
+			modMark[d] = 0
+			firstDef[d] = 0
+		}
+
+		if nH > 0 {
+			// Compact non-Nop instructions in [loopIdx .. loopEnd) to the right,
+			// then place hoisted[0..nH) directly before Opcode.Loop!
+			w := loopEnd
+			for r := loopEnd; r > loopIdx; r-- {
+				if f.Insts[r-1].Op != Opcode.Nop {
+					w--
+					f.Insts[w] = f.Insts[r-1]
+				}
+			}
+			for h := u32(0); h < nH; h++ {
+				f.Insts[loopIdx+h] = hoisted[h]
+			}
+			for k := loopIdx + nH; k < w; k++ {
+				f.Insts[k].Op = Opcode.Nop
+			}
+		}
+	}
+}
+
+type bceFact struct {
+	idx           u16
+	bound         u16
+	sliceLoc      u16
+	constBound    u64
+	hasConstBound bool
+	scopeDepth    u32
+}
+
+type bceDomIdx struct {
+	kind u8
+	base u16
+	idx  u16
+	aux  u32
+}
+
+type bceCmpInfo struct {
+	condLoc  u16
+	notLoc   u16
+	idx      u16
+	bound    u16
+	idxVer   u32
+	boundVer u32
+	isGe     bool
+}
+
+// optBCE proves `IdxFlagBoundsProven` on MIR `IndexAddr` instructions using:
+//   1. Constant in-bounds indices into fixed-size arrays (`0 <= c < ArrLen`)
+//   2. Guarded `If (i <u len(s))` / `If (i <u N)` branches
+//   3. Canonical loop exit guards (`If !(i <u bound) { Break }` or `If (i >=u bound) { Break/Return }`)
+//   4. Same-block dominant repeated indexing (`s[i]` already checked earlier in the block)
+func optBCE(ts const *types.State, f *Func, sc *OptScratch) {
+	writeCount := sc.writeCount[:]
+	addrTaken := sc.addrTaken[:]
+	constKind := sc.constKind[:]
+	constVal := sc.constVal[:]
+	sliceLenOf := sc.defIdx[:]
+	defVer := sc.slotSize[:]
+
+	for l := u16(0); l < f.NumLocals; l++ {
+		writeCount[l] = 0
+		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+		constKind[l] = 0
+		constVal[l] = 0
+		sliceLenOf[l] = 0
+		defVer[l] = 0
+	}
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				addrTaken[ins.A] = true
+			}
+		}
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			writeCount[ins.Dst]++
+		}
+	}
+
+	var facts [32]bceFact
+	nFacts := u32(0)
+	scopeDepth := u32(0)
+
+	var domTbl [32]bceDomIdx
+	nDom := u32(0)
+
+	var cmps [16]bceCmpInfo
+	nCmps := u32(0)
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+
+		if op == Opcode.Loop {
+			nDom = 0
+			nCmps = 0
+			scopeDepth++
+			endIdx := mirFindMatchEndLoop(f, i)
+			if endIdx > 0 {
+				for j := i + 1; j < endIdx; j++ {
+					d := f.Insts[j].Dst
+					if d != 0 && d < f.NumLocals {
+						defVer[d]++
+						constKind[d] = 0
+						w := u32(0)
+						for k := u32(0); k < nFacts; k++ {
+							ft := facts[k]
+							if ft.idx != d && ft.bound != d && ft.sliceLoc != d {
+								facts[w] = ft
+								w++
+							}
+						}
+						nFacts = w
+					}
+				}
+			} else {
+				nFacts = 0
+			}
+			continue
+		}
+		if op == Opcode.LoopCont {
+			nDom = 0
+			nCmps = 0
+			for nFacts > 0 && facts[nFacts-1].scopeDepth >= scopeDepth {
+				nFacts--
+			}
+			continue
+		}
+		if op == Opcode.EndLoop {
+			nDom = 0
+			nCmps = 0
+			for nFacts > 0 && facts[nFacts-1].scopeDepth >= scopeDepth {
+				nFacts--
+			}
+			if scopeDepth > 0 {
+				scopeDepth--
+			}
+			continue
+		}
+		if op == Opcode.Else {
+			nDom = 0
+			nCmps = 0
+			for nFacts > 0 && facts[nFacts-1].scopeDepth >= scopeDepth {
+				nFacts--
+			}
+			continue
+		}
+		if op == Opcode.EndIf {
+			nDom = 0
+			nCmps = 0
+			for nFacts > 0 && facts[nFacts-1].scopeDepth >= scopeDepth {
+				nFacts--
+			}
+			if scopeDepth > 0 {
+				scopeDepth--
+			}
+			continue
+		}
+		if op == Opcode.Break || op == Opcode.Continue || op == Opcode.Return || op == Opcode.HandleBegin || op == Opcode.HandleEnd {
+			nDom = 0
+			nCmps = 0
+			continue
+		}
+
+		if op == Opcode.If {
+			nDom = 0
+			elseIdx, hasElse, endIdx := mirFindMatchEndIf(f, i)
+			cond := ins.A
+			// Check for guard-exit pattern: `If cond { Break/Return } EndIf` (no Else)
+			// -> the negation of `cond` holds for the remainder of the enclosing scope!
+			if !hasElse && endIdx > i+1 && cond != 0 && cond < f.NumLocals {
+				bodyCount := u32(0)
+				bodyOp := Opcode.Nop
+				for k := i + 1; k < endIdx; k++ {
+					kop := f.Insts[k].Op
+					if kop != Opcode.Nop && kop != Opcode.Loc {
+						bodyCount++
+						bodyOp = kop
+					}
+				}
+				if bodyCount == 1 && (bodyOp == Opcode.Break || bodyOp == Opcode.Return) {
+					var gIdx u16 = 0
+					var gBound u16 = 0
+					for ci := nCmps; ci > 0; ci-- {
+						c := cmps[ci-1]
+						if defVer[c.idx] != c.idxVer || defVer[c.bound] != c.boundVer {
+							continue
+						}
+						if (!c.isGe && c.notLoc == cond) || (c.isGe && c.condLoc == cond) {
+							gIdx = c.idx
+							gBound = c.bound
+							break
+						}
+					}
+					if gIdx != 0 && gBound != 0 && nFacts < 32 {
+						facts[nFacts] = bceFact{
+							idx:           gIdx,
+							bound:         gBound,
+							sliceLoc:      sliceLenOf[gBound],
+							constBound:    constVal[gBound],
+							hasConstBound: constKind[gBound] == 1,
+							scopeDepth:    scopeDepth,
+						}
+						nFacts++
+						nCmps = 0
+						i = endIdx
+						continue
+					}
+				}
+			}
+			scopeDepth++
+			// Inside `then` branch of `If (idx <u bound)`: push fact for this scopeDepth
+			if cond != 0 && cond < f.NumLocals && nFacts < 32 {
+				for ci := nCmps; ci > 0; ci-- {
+					c := cmps[ci-1]
+					if !c.isGe && c.condLoc == cond && defVer[c.idx] == c.idxVer && defVer[c.bound] == c.boundVer {
+						facts[nFacts] = bceFact{
+							idx:           c.idx,
+							bound:         c.bound,
+							sliceLoc:      sliceLenOf[c.bound],
+							constBound:    constVal[c.bound],
+							hasConstBound: constKind[c.bound] == 1,
+							scopeDepth:    scopeDepth,
+						}
+						nFacts++
+						break
+					}
+				}
+			}
+			nCmps = 0
+			_ = elseIdx
+			continue
+		}
+
+		// Try to prove bounds on IndexAddr
+		if op == Opcode.IndexAddr && (ins.SubOp&IdxFlagBoundsProven) == 0 && ins.A < f.NumLocals && ins.B < f.NumLocals {
+			kind := ins.SubOp & IdxKindMask
+			proven := false
+			if kind == IdxArray && ins.Aux > 0 {
+				if constKind[ins.B] == 1 {
+					cv := constVal[ins.B]
+					if ts.IsSignedInt(f.Locals[ins.B].TypeID) {
+						if i64(cv) >= 0 && cv < u64(ins.Aux) {
+							proven = true
+						}
+					} else if cv < u64(ins.Aux) {
+						proven = true
+					}
+				}
+				if !proven {
+					for k := u32(0); k < nFacts; k++ {
+						ft := facts[k]
+						if ft.idx == ins.B && ft.hasConstBound && ft.constBound <= u64(ins.Aux) {
+							proven = true
+							break
+						}
+					}
+				}
+			} else if kind == IdxSlice {
+				for k := u32(0); k < nFacts; k++ {
+					ft := facts[k]
+					if ft.idx == ins.B && ft.sliceLoc != 0 && ft.sliceLoc == ins.A {
+						proven = true
+						break
+					}
+				}
+			}
+			if !proven && !addrTaken[ins.A] && !addrTaken[ins.B] {
+				for k := u32(0); k < nDom; k++ {
+					dm := domTbl[k]
+					if dm.kind == kind && dm.base == ins.A && dm.idx == ins.B && dm.aux == ins.Aux {
+						proven = true
+						break
+					}
+				}
+			}
+			if proven {
+				f.Insts[i].SubOp = ins.SubOp | IdxFlagBoundsProven
+			} else if !addrTaken[ins.A] && !addrTaken[ins.B] && nDom < 32 {
+				domTbl[nDom] = bceDomIdx{kind: kind, base: ins.A, idx: ins.B, aux: ins.Aux}
+				nDom++
+			}
+		}
+
+		// Record definitions & invalidate affected facts/dom entries on writes to ins.Dst
+		d := ins.Dst
+		if d != 0 && d < f.NumLocals {
+			defVer[d]++
+			w := u32(0)
+			for k := u32(0); k < nFacts; k++ {
+				ft := facts[k]
+				if ft.idx != d && ft.bound != d && ft.sliceLoc != d {
+					facts[w] = ft
+					w++
+				}
+			}
+			nFacts = w
+
+			wd := u32(0)
+			for k := u32(0); k < nDom; k++ {
+				dm := domTbl[k]
+				if dm.base != d && dm.idx != d {
+					domTbl[wd] = dm
+					wd++
+				}
+			}
+			nDom = wd
+
+			constKind[d] = 0
+			sliceLenOf[d] = 0
+
+			if !addrTaken[d] {
+				if op == Opcode.ConstInt {
+					constKind[d] = 1
+					constVal[d] = maskForIntType(ts, ins.TypeID, ins.Imm)
+				} else if op == Opcode.Copy && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] {
+					if constKind[ins.A] == 1 && (ts.IsIntType(ins.TypeID) || ts.IsBoolType(ins.TypeID)) {
+						constKind[d] = 1
+						constVal[d] = maskForIntType(ts, ins.TypeID, constVal[ins.A])
+					}
+					if sliceLenOf[ins.A] != 0 {
+						sliceLenOf[d] = sliceLenOf[ins.A]
+					}
+				} else if op == Opcode.SliceLen && ins.SubOp == 0 && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] {
+					// Sound only when the slice local cannot be mutated after this point
+					if writeCount[ins.A] == 0 || (writeCount[ins.A] == 1 && defVer[ins.A] == 1) {
+						sliceLenOf[d] = ins.A
+					}
+				} else if op == Opcode.Binary && ins.A != 0 && ins.B != 0 && ins.A < f.NumLocals && ins.B < f.NumLocals && !addrTaken[ins.A] && !addrTaken[ins.B] {
+					aty := f.Locals[ins.A].TypeID
+					bop := BinOp(ins.SubOp)
+					if ts.IsIntType(aty) && !ts.IsSignedInt(aty) && (bop == BinOp.Lt || bop == BinOp.Ge) {
+						if nCmps == 16 {
+							for ci := u32(1); ci < 16; ci++ {
+								cmps[ci-1] = cmps[ci]
+							}
+							nCmps = 15
+						}
+						cmps[nCmps] = bceCmpInfo{
+							condLoc:  d,
+							notLoc:   0,
+							idx:      ins.A,
+							bound:    ins.B,
+							idxVer:   defVer[ins.A],
+							boundVer: defVer[ins.B],
+							isGe:     bop == BinOp.Ge,
+						}
+						nCmps++
+					}
+				} else if op == Opcode.Unary && UnaryOp(ins.SubOp) == UnaryOp.Not && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] {
+					for ci := nCmps; ci > 0; ci-- {
+						if cmps[ci-1].condLoc == ins.A && !cmps[ci-1].isGe {
+							cmps[ci-1].notLoc = d
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // OptimizeFunc performs constant folding, algebraic simplification, dead-branch
-// elimination, sound copy propagation, dead-store elimination, Nop compaction,
-// and lexical frame layout (non-recursive, WCSE-safe for 32 KiB ParScope fibers).
+// elimination, LICM, local CSE, sound copy propagation, dead-store elimination,
+// bounds-check elimination, Nop compaction, and lexical frame layout.
 func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
+	var sc OptScratch
+	OptimizeFuncWithScratch(ts, f, cfg, &sc)
+}
+
+// OptimizeFuncWithScratch uses caller-provided OptScratch so ParScope fibers stay
+// well below 32 KiB stack even at MaxLocals = 12288.
+func OptimizeFuncWithScratch(ts const *types.State, f *Func, cfg TargetConfig, sc *OptScratch) {
 	if !f.LowerOK || f.NumInsts == 0 {
 		return
 	}
-	optConstFoldAndBranch(ts, f)
+	optConstFoldAndBranch(ts, f, sc)
 	compactMirNops(f)
-	optCopyPropAndDSE(f)
+	optCopyPropAndDSE(f, sc)
 	compactMirNops(f)
-	optConstFoldAndBranch(ts, f)
+	optLICM(f, sc)
 	compactMirNops(f)
-	optCopyPropAndDSE(f)
+	optLocalCSE(f, sc)
 	compactMirNops(f)
-	f.LayoutFrame(cfg)
+	optCopyPropAndDSE(f, sc)
+	compactMirNops(f)
+	optConstFoldAndBranch(ts, f, sc)
+	compactMirNops(f)
+	optCopyPropAndDSE(f, sc)
+	compactMirNops(f)
+	optBCE(ts, f, sc)
+	f.LayoutFrameWithScratch(cfg, sc)
 }
 
 // canInlineLeafCallee checks whether `cs` in `mod` is a small pure leaf function
@@ -907,7 +2143,7 @@ func VerifyFunc(f const *Func) (bool, u32) {
 			}
 			continue
 		}
-		if ins.Op == Opcode.Call {
+		if ins.Op == Opcode.Call || ins.Op == Opcode.Perform {
 			if u32(ins.A)+u32(ins.B) > f.NumArgs {
 				return false, i
 			}
@@ -948,6 +2184,101 @@ func VerifyFunc(f const *Func) (bool, u32) {
 	}
 	if sp != 0 {
 		return false, f.NumInsts
+	}
+	return true, 0
+}
+
+func mirIsAddrLikeType(ts const *types.State, ty u32) bool {
+	if ty == 0 {
+		return false
+	}
+	u := ts.Under(ty)
+	k := ts.Types[u].Kind
+	return k == types.TKindPtr || ts.IsIntType(u)
+}
+
+func mirIsSliceOrStrType(ts const *types.State, ty u32) bool {
+	if ty == 0 {
+		return false
+	}
+	u := ts.Under(ty)
+	return ts.Types[u].Kind == types.TKindSlice || ts.IsStringType(u)
+}
+
+// VerifyFuncTyped runs all structural checks from VerifyFunc PLUS strict MIR
+// type & memory-safety invariants so lowering bugs cannot slip silently into
+// target backends:
+//   - Opcode.SliceLen (SubOp==0): operand A must be TKindSlice or string (never TKindPtr!)
+//   - Opcode.IndexAddr[IdxSlice]: operand A must be TKindSlice or string; string stride must be 1
+//   - Opcode.IndexAddr[IdxArray|IdxPtr]: operand A must be pointer/usize address
+//   - Opcode.SliceMake: Dst must be TKindSlice or string
+//   - Opcode.Load / Opcode.Store / FieldAddr(SubOp==1): base A must be pointer/usize address
+//   - Opcode.Cast: forbids raw widening memcpy from string (16B/8B) into []T (24B/12B)
+func VerifyFuncTyped(ts const *types.State, f const *Func) (bool, u32) {
+	ok, failIdx := VerifyFunc(f)
+	if !ok {
+		return false, failIdx
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.SliceLen && ins.SubOp == 0 {
+			if ins.A == 0 || !mirIsSliceOrStrType(ts, f.Locals[ins.A].TypeID) {
+				return false, i
+			}
+			continue
+		}
+		if op == Opcode.IndexAddr {
+			if ins.A == 0 || ins.B == 0 {
+				return false, i
+			}
+			kind := ins.SubOp & IdxKindMask
+			aty := f.Locals[ins.A].TypeID
+			if kind == IdxSlice {
+				if !mirIsSliceOrStrType(ts, aty) {
+					return false, i
+				}
+				if ts.IsStringType(aty) && ins.Imm != 1 {
+					return false, i
+				}
+			} else if kind == IdxArray || kind == IdxPtr {
+				if !mirIsAddrLikeType(ts, aty) {
+					return false, i
+				}
+			} else {
+				return false, i
+			}
+			continue
+		}
+		if op == Opcode.SliceMake {
+			if ins.Dst == 0 || ins.A == 0 || ins.B == 0 {
+				return false, i
+			}
+			if !mirIsSliceOrStrType(ts, f.Locals[ins.Dst].TypeID) {
+				return false, i
+			}
+			continue
+		}
+		if op == Opcode.Load || op == Opcode.Store {
+			if ins.A == 0 || !mirIsAddrLikeType(ts, f.Locals[ins.A].TypeID) {
+				return false, i
+			}
+			continue
+		}
+		if op == Opcode.FieldAddr && ins.SubOp == 1 {
+			if ins.A == 0 || !mirIsAddrLikeType(ts, f.Locals[ins.A].TypeID) {
+				return false, i
+			}
+			continue
+		}
+		if op == Opcode.Cast && ins.Dst != 0 && ins.A != 0 {
+			du := ts.Under(f.Locals[ins.Dst].TypeID)
+			su := ts.Under(f.Locals[ins.A].TypeID)
+			if ts.Types[du].Kind == types.TKindSlice && ts.IsStringType(su) {
+				return false, i
+			}
+			continue
+		}
 	}
 	return true, 0
 }

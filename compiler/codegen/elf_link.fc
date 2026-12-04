@@ -16,6 +16,7 @@ const (
 	ELFMaxNeeded  usize = 64
 	ELFMaxDynSyms usize = 2048
 	ELFMaxDynStr  usize = 65536
+	ELFMaxDbgSyms usize = 16384
 )
 
 
@@ -129,12 +130,244 @@ func (cCtx *Ctx) elfDbgPutSleb(pos usize, v i64) usize {
 	return pos
 }
 
-// elfAppendDebugLine appends a spec-compliant DWARF v4 `.debug_line` section,
-// `.shstrtab`, and ELF64 section header table directly in memory (zero `as`/`ld`).
-func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u64, roVaddr u64, roFileOff u64, roFileSz u64, dataVaddr u64, dataFileOff u64) usize {
-	dbgOff := baseOff
-	pos := dbgOff
+func (cCtx *Ctx) elfDbgPut2(pos usize, v u16) usize {
+	pos = cCtx.elfDbgPut1(pos, u8(v))
+	return cCtx.elfDbgPut1(pos, u8(v>>8))
+}
 
+func (cCtx *Ctx) elfDbgPut4(pos usize, v u32) usize {
+	pos = cCtx.elfDbgPut1(pos, u8(v))
+	pos = cCtx.elfDbgPut1(pos, u8(v>>8))
+	pos = cCtx.elfDbgPut1(pos, u8(v>>16))
+	return cCtx.elfDbgPut1(pos, u8(v>>24))
+}
+
+func (cCtx *Ctx) elfDbgPut8(pos usize, v u64) usize {
+	pos = cCtx.elfDbgPut4(pos, u32(v))
+	return cCtx.elfDbgPut4(pos, u32(v>>32))
+}
+
+func (cCtx *Ctx) elfDbgPutCStr(pos usize, b []byte) usize {
+	for i := usize(0); i < len(b); i++ {
+		pos = cCtx.elfDbgPut1(pos, b[i])
+	}
+	return cCtx.elfDbgPut1(pos, 0)
+}
+
+func (cCtx *Ctx) elfDbgPutStrZ(pos usize, s string) usize {
+	return cCtx.elfDbgPutCStr(pos, strBytes(s))
+}
+
+func (cCtx *Ctx) elfDbgAlign8(pos usize) usize {
+	for pad := usize(0); pad < 8; pad++ {
+		if (pos & 7) == 0 {
+			break
+		}
+		pos = cCtx.elfDbgPut1(pos, 0)
+	}
+	return pos
+}
+
+func (cCtx *Ctx) elfWriteShdrFull(off usize, name u32, shType u32, flags u64, addr u64, foff u64, size u64, link u32, info u32, align u64, entsize u64) {
+	cCtx.elfWriteShdr(off, name, shType, flags, addr, foff, size, align)
+	if off+64 <= ELFMaxOut {
+		cCtx.elfPutU32(off+40, link)
+		cCtx.elfPutU32(off+44, info)
+		cCtx.elfPutU64(off+56, entsize)
+	}
+}
+
+// elfAppendDebugLine appends spec-compliant DWARF v4 (`.debug_info`, `.debug_abbrev`,
+// `.debug_line`), full ELF64 `.symtab` + `.strtab`, `.shstrtab`, and the section
+// header table directly in memory (zero `as`/`ld`).
+func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u64, roVaddr u64, roFileOff u64, roFileSz u64, dataVaddr u64, dataFileOff u64, bssVaddr u64) usize {
+	pos := baseOff
+
+	// 1. Collect all defined non-dot `.text` symbols and Shell-sort by section offset
+	//    so each function gets an exact `[low_pc, high_pc)` range & `st_size`.
+	sc := cCtx.Cg.X64.XSymCnt
+	nText := usize(0)
+	for si := u32(0); si < sc; si++ {
+		sym := cCtx.Cg.X64.xSyms[si]
+		if sym.defined == 0 || sym.sec != XSecText || sym.unitScope != 0 || sym.nameLen == 0 {
+			continue
+		}
+		if cCtx.Cg.X64.xNameBuf[usize(sym.nameOff)] == '.' {
+			continue
+		}
+		if nText < ELFMaxDbgSyms {
+			cCtx.Cg.Link.elfDbgTextSyms[nText] = si
+			nText++
+		}
+	}
+	gap := nText >> 1
+	for pass := usize(0); pass < 32; pass++ {
+		if gap == 0 {
+			break
+		}
+		for i := gap; i < nText; i++ {
+			v := cCtx.Cg.Link.elfDbgTextSyms[i]
+			vOff := cCtx.Cg.X64.xSyms[v].Off
+			j := i
+			for step := usize(0); step < nText; step++ {
+				if j < gap || cCtx.Cg.X64.xSyms[cCtx.Cg.Link.elfDbgTextSyms[j-gap]].Off <= vOff {
+					break
+				}
+				cCtx.Cg.Link.elfDbgTextSyms[j] = cCtx.Cg.Link.elfDbgTextSyms[j-gap]
+				j -= gap
+			}
+			cCtx.Cg.Link.elfDbgTextSyms[j] = v
+		}
+		gap >>= 1
+	}
+	for i := usize(0); i < nText; i++ {
+		startOff := cCtx.Cg.X64.xSyms[cCtx.Cg.Link.elfDbgTextSyms[i]].Off
+		endOff := cCtx.Cg.X64.XTextLen
+		for j := i + 1; j < nText; j++ {
+			nextOff := cCtx.Cg.X64.xSyms[cCtx.Cg.Link.elfDbgTextSyms[j]].Off
+			if nextOff > startOff {
+				endOff = nextOff
+				break
+			}
+		}
+		if endOff > startOff {
+			cCtx.Cg.Link.elfDbgTextSizes[i] = endOff - startOff
+		} else {
+			cCtx.Cg.Link.elfDbgTextSizes[i] = 0
+		}
+	}
+
+	// 2. Build ordered `.symtab` symbol list: all STB_LOCAL first, then STB_GLOBAL/STB_WEAK.
+	nAll := usize(0)
+	for i := usize(0); i < nText; i++ {
+		si := cCtx.Cg.Link.elfDbgTextSyms[i]
+		sym := cCtx.Cg.X64.xSyms[si]
+		if sym.isGlob == 0 && sym.isWeak == 0 && nAll < ELFMaxDbgSyms {
+			cCtx.Cg.Link.elfDbgAllSyms[nAll] = si
+			cCtx.Cg.Link.elfDbgAllSizes[nAll] = cCtx.Cg.Link.elfDbgTextSizes[i]
+			nAll++
+		}
+	}
+	for si := u32(0); si < sc; si++ {
+		sym := cCtx.Cg.X64.xSyms[si]
+		if sym.defined == 0 || sym.sec == XSecText || sym.unitScope != 0 || sym.nameLen == 0 {
+			continue
+		}
+		if cCtx.Cg.X64.xNameBuf[usize(sym.nameOff)] == '.' {
+			continue
+		}
+		if sym.isGlob == 0 && sym.isWeak == 0 && nAll < ELFMaxDbgSyms {
+			cCtx.Cg.Link.elfDbgAllSyms[nAll] = si
+			cCtx.Cg.Link.elfDbgAllSizes[nAll] = 0
+			nAll++
+		}
+	}
+	// Index 0 in .symtab is mandatory STN_UNDEF (local), so first global is 1 + nLocals.
+	firstGlobalIdx := u32(1 + nAll)
+	for i := usize(0); i < nText; i++ {
+		si := cCtx.Cg.Link.elfDbgTextSyms[i]
+		sym := cCtx.Cg.X64.xSyms[si]
+		if (sym.isGlob != 0 || sym.isWeak != 0) && nAll < ELFMaxDbgSyms {
+			cCtx.Cg.Link.elfDbgAllSyms[nAll] = si
+			cCtx.Cg.Link.elfDbgAllSizes[nAll] = cCtx.Cg.Link.elfDbgTextSizes[i]
+			nAll++
+		}
+	}
+	for si := u32(0); si < sc; si++ {
+		sym := cCtx.Cg.X64.xSyms[si]
+		if sym.defined == 0 || sym.sec == XSecText || sym.unitScope != 0 || sym.nameLen == 0 {
+			continue
+		}
+		if cCtx.Cg.X64.xNameBuf[usize(sym.nameOff)] == '.' {
+			continue
+		}
+		if (sym.isGlob != 0 || sym.isWeak != 0) && nAll < ELFMaxDbgSyms {
+			cCtx.Cg.Link.elfDbgAllSyms[nAll] = si
+			cCtx.Cg.Link.elfDbgAllSizes[nAll] = 0
+			nAll++
+		}
+	}
+
+	// 3. Emit `.debug_abbrev` (DWARF v4: Abbrev 1 = DW_TAG_compile_unit, Abbrev 2 = DW_TAG_subprogram)
+	abbrevOff := pos
+	// Abbrev 1: DW_TAG_compile_unit (0x11), DW_CHILDREN_yes (1)
+	pos = cCtx.elfDbgPut1(pos, 1)
+	pos = cCtx.elfDbgPut1(pos, 0x11)
+	pos = cCtx.elfDbgPut1(pos, 1)
+	pos = cCtx.elfDbgPut1(pos, 0x25) // DW_AT_producer
+	pos = cCtx.elfDbgPut1(pos, 0x08) // DW_FORM_string
+	pos = cCtx.elfDbgPut1(pos, 0x13) // DW_AT_language
+	pos = cCtx.elfDbgPut1(pos, 0x05) // DW_FORM_data2
+	pos = cCtx.elfDbgPut1(pos, 0x03) // DW_AT_name
+	pos = cCtx.elfDbgPut1(pos, 0x08) // DW_FORM_string
+	pos = cCtx.elfDbgPut1(pos, 0x1B) // DW_AT_comp_dir
+	pos = cCtx.elfDbgPut1(pos, 0x08) // DW_FORM_string
+	pos = cCtx.elfDbgPut1(pos, 0x11) // DW_AT_low_pc
+	pos = cCtx.elfDbgPut1(pos, 0x01) // DW_FORM_addr
+	pos = cCtx.elfDbgPut1(pos, 0x12) // DW_AT_high_pc
+	pos = cCtx.elfDbgPut1(pos, 0x01) // DW_FORM_addr
+	pos = cCtx.elfDbgPut1(pos, 0x10) // DW_AT_stmt_list
+	pos = cCtx.elfDbgPut1(pos, 0x17) // DW_FORM_sec_offset
+	pos = cCtx.elfDbgPut1(pos, 0)
+	pos = cCtx.elfDbgPut1(pos, 0)
+	// Abbrev 2: DW_TAG_subprogram (0x2e), DW_CHILDREN_no (0)
+	pos = cCtx.elfDbgPut1(pos, 2)
+	pos = cCtx.elfDbgPut1(pos, 0x2E)
+	pos = cCtx.elfDbgPut1(pos, 0)
+	pos = cCtx.elfDbgPut1(pos, 0x03) // DW_AT_name
+	pos = cCtx.elfDbgPut1(pos, 0x08) // DW_FORM_string
+	pos = cCtx.elfDbgPut1(pos, 0x11) // DW_AT_low_pc
+	pos = cCtx.elfDbgPut1(pos, 0x01) // DW_FORM_addr
+	pos = cCtx.elfDbgPut1(pos, 0x12) // DW_AT_high_pc
+	pos = cCtx.elfDbgPut1(pos, 0x01) // DW_FORM_addr
+	pos = cCtx.elfDbgPut1(pos, 0)
+	pos = cCtx.elfDbgPut1(pos, 0)
+	// End of abbrev table
+	pos = cCtx.elfDbgPut1(pos, 0)
+	abbrevLen := u64(pos - abbrevOff)
+
+	// 4. Emit `.debug_info` (DWARF v4 CU + subprograms for every `.text` function)
+	infoOff := pos
+	infoLenPos := pos
+	pos += 4                         // unit_length (patched below)
+	pos = cCtx.elfDbgPut2(pos, 4)    // version = 4
+	pos = cCtx.elfDbgPut4(pos, 0)    // debug_abbrev_offset = 0
+	pos = cCtx.elfDbgPut1(pos, 8)    // address_size = 8
+	// Root DIE: DW_TAG_compile_unit (abbrev 1)
+	pos = cCtx.elfDbgPut1(pos, 1)
+	pos = cCtx.elfDbgPutStrZ(pos, "finc")
+	pos = cCtx.elfDbgPut2(pos, 0x000C) // DW_LANG_C99
+	if cCtx.P.FileCount > 0 {
+		pos = cCtx.elfDbgPutCStr(pos, cCtx.P.StrSlice(cCtx.P.Files[0].PathID))
+	} else {
+		pos = cCtx.elfDbgPutStrZ(pos, "main.fc")
+	}
+	pos = cCtx.elfDbgPutStrZ(pos, ".")
+	pos = cCtx.elfDbgPut8(pos, textVaddr)
+	pos = cCtx.elfDbgPut8(pos, textVaddr+cCtx.Cg.X64.XTextLen)
+	pos = cCtx.elfDbgPut4(pos, 0) // DW_AT_stmt_list -> offset 0 in .debug_line
+	// Child DIEs: DW_TAG_subprogram (abbrev 2)
+	for i := usize(0); i < nText; i++ {
+		fsz := cCtx.Cg.Link.elfDbgTextSizes[i]
+		if fsz == 0 {
+			continue
+		}
+		si := cCtx.Cg.Link.elfDbgTextSyms[i]
+		sym := cCtx.Cg.X64.xSyms[si]
+		pos = cCtx.elfDbgPut1(pos, 2)
+		pos = cCtx.elfDbgPutCStr(pos, cCtx.xSymName(si))
+		pos = cCtx.elfDbgPut8(pos, sym.vaddr)
+		pos = cCtx.elfDbgPut8(pos, sym.vaddr+fsz)
+	}
+	// End of CU children
+	pos = cCtx.elfDbgPut1(pos, 0)
+	if infoLenPos+4 <= ELFMaxOut {
+		cCtx.elfPutU32(infoLenPos, u32(pos-(infoLenPos+4)))
+	}
+	infoLen := u64(pos - infoOff)
+
+	// 5. Emit `.debug_line` (DWARF v4 line number table)
+	dbgOff := pos
 	// Reserve unit_length (u32) + version=4 (u16) + header_length (u32)
 	unitLenPos := pos
 	pos += 4
@@ -185,15 +418,21 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 	lc := cCtx.Cg.X64.xDbgLocCnt
 	for i := u32(0); i < lc; i++ {
 		addr := textVaddr + u64(cCtx.Cg.X64.xDbgLocOff[i])
-		if !addrSet || addr < curAddr {
+		if addrSet && addr < curAddr {
+			// Terminate previous sequence before moving to a lower address
+			pos = cCtx.elfDbgPut1(pos, 0)
+			pos = cCtx.elfDbgPut1(pos, 1)
+			pos = cCtx.elfDbgPut1(pos, 1)
+			curFile = 1
+			curLine = 1
+			addrSet = false
+		}
+		if !addrSet {
 			// DW_LNE_set_address (extended opcode 2, 1+8=9 bytes)
 			pos = cCtx.elfDbgPut1(pos, 0)
 			pos = cCtx.elfDbgPut1(pos, 9)
 			pos = cCtx.elfDbgPut1(pos, 2)
-			if pos+8 <= ELFMaxOut {
-				cCtx.elfPutU64(pos, addr)
-			}
-			pos += 8
+			pos = cCtx.elfDbgPut8(pos, addr)
 			addrSet = true
 			curAddr = addr
 		} else if addr > curAddr {
@@ -230,10 +469,7 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 		pos = cCtx.elfDbgPut1(pos, 0)
 		pos = cCtx.elfDbgPut1(pos, 9)
 		pos = cCtx.elfDbgPut1(pos, 2)
-		if pos+8 <= ELFMaxOut {
-			cCtx.elfPutU64(pos, endAddr)
-		}
-		pos += 8
+		pos = cCtx.elfDbgPut8(pos, endAddr)
 	} else if endAddr > curAddr {
 		pos = cCtx.elfDbgPut1(pos, 2)
 		pos = cCtx.elfDbgPutUleb(pos, endAddr-curAddr)
@@ -248,45 +484,112 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 	}
 	dbgLen := u64(pos - dbgOff)
 
-	// Append `.shstrtab`
-	shstrOff := pos
-	shNames := "\x00.text\x00.rodata\x00.data\x00.debug_line\x00.shstrtab\x00"
-	snb := strBytes(shNames)
-	for i := usize(0); i < len(snb); i++ {
-		pos = cCtx.elfDbgPut1(pos, snb[i])
+	// 6. Emit `.strtab` for `.symtab`
+	strtabOff := pos
+	pos = cCtx.elfDbgPut1(pos, 0) // index 0 = empty string
+	for i := usize(0); i < nAll; i++ {
+		cCtx.Cg.Link.elfDbgAllStrOff[i] = u32(pos - strtabOff)
+		pos = cCtx.elfDbgPutCStr(pos, cCtx.xSymName(cCtx.Cg.Link.elfDbgAllSyms[i]))
 	}
-	shstrLen := u64(pos - shstrOff)
+	strtabLen := u64(pos - strtabOff)
 
-	// Align section header table to 8 bytes
-	for pad := usize(0); pad < 8; pad++ {
-		if (pos & 7) == 0 {
-			break
-		}
+	// 7. Emit `.symtab` (8-byte aligned, 24 bytes per Elf64_Sym)
+	pos = cCtx.elfDbgAlign8(pos)
+	symtabOff := pos
+	// Entry 0: mandatory STN_UNDEF
+	for k := usize(0); k < 24; k++ {
 		pos = cCtx.elfDbgPut1(pos, 0)
 	}
+	for i := usize(0); i < nAll; i++ {
+		si := cCtx.Cg.Link.elfDbgAllSyms[i]
+		sym := cCtx.Cg.X64.xSyms[si]
+		var bind u8 = 0 // STB_LOCAL
+		if sym.isWeak != 0 {
+			bind = 2 // STB_WEAK
+		} else if sym.isGlob != 0 {
+			bind = 1 // STB_GLOBAL
+		}
+		var stype u8 = 1 // STT_OBJECT
+		var shndx u16 = 3
+		if sym.sec == XSecText {
+			stype = 2 // STT_FUNC
+			shndx = 1
+		} else if sym.sec == XSecRodata {
+			shndx = 2
+		} else if sym.sec == XSecData {
+			shndx = 3
+		} else if sym.sec == XSecBss {
+			shndx = 4
+		}
+		pos = cCtx.elfDbgPut4(pos, cCtx.Cg.Link.elfDbgAllStrOff[i]) // st_name
+		pos = cCtx.elfDbgPut1(pos, (bind<<4)|stype)                // st_info
+		pos = cCtx.elfDbgPut1(pos, 0)                              // st_other
+		pos = cCtx.elfDbgPut2(pos, shndx)                          // st_shndx
+		pos = cCtx.elfDbgPut8(pos, sym.vaddr)                      // st_value
+		pos = cCtx.elfDbgPut8(pos, cCtx.Cg.Link.elfDbgAllSizes[i]) // st_size
+	}
+	symtabLen := u64(pos - symtabOff)
+
+	// 8. Emit `.shstrtab` (track exact offsets dynamically so no manual index math can drift)
+	shstrOff := pos
+	pos = cCtx.elfDbgPut1(pos, 0) // index 0 = ""
+	shNameText := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".text")
+	shNameRodata := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".rodata")
+	shNameData := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".data")
+	shNameBss := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".bss")
+	shNameDbgInfo := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".debug_info")
+	shNameDbgAbbrev := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".debug_abbrev")
+	shNameDbgLine := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".debug_line")
+	shNameSymtab := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".symtab")
+	shNameStrtab := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".strtab")
+	shNameShstrtab := u32(pos - shstrOff)
+	pos = cCtx.elfDbgPutStrZ(pos, ".shstrtab")
+	shstrLen := u64(pos - shstrOff)
+
+	// 9. Emit 11 ELF64 Section Headers (8-byte aligned)
+	pos = cCtx.elfDbgAlign8(pos)
 	shOff := pos
-	if shOff+6*64 > ELFMaxOut {
+	if shOff+11*64 > ELFMaxOut {
 		return baseOff
 	}
 	// 0: SHT_NULL
 	cCtx.elfWriteShdr(shOff+0*64, 0, 0, 0, 0, 0, 0, 0)
-	// 1: .text (off 1)
-	cCtx.elfWriteShdr(shOff+1*64, 1, 1, 6, textVaddr, textFileOff, cCtx.Cg.X64.XTextLen, 16)
-	// 2: .rodata (off 7)
-	cCtx.elfWriteShdr(shOff+2*64, 7, 1, 2, roVaddr, roFileOff, roFileSz, 16)
-	// 3: .data (off 15)
-	cCtx.elfWriteShdr(shOff+3*64, 15, 1, 3, dataVaddr, dataFileOff, cCtx.Cg.X64.xDataLen, 16)
-	// 4: .debug_line (off 21)
-	cCtx.elfWriteShdr(shOff+4*64, 21, 1, 0, 0, u64(dbgOff), dbgLen, 1)
-	// 5: .shstrtab (off 33)
-	cCtx.elfWriteShdr(shOff+5*64, 33, 3, 0, 0, u64(shstrOff), shstrLen, 1)
-	pos = shOff + 6*64
+	// 1: .text
+	cCtx.elfWriteShdr(shOff+1*64, shNameText, 1, 6, textVaddr, textFileOff, cCtx.Cg.X64.XTextLen, 16)
+	// 2: .rodata
+	cCtx.elfWriteShdr(shOff+2*64, shNameRodata, 1, 2, roVaddr, roFileOff, roFileSz, 16)
+	// 3: .data
+	cCtx.elfWriteShdr(shOff+3*64, shNameData, 1, 3, dataVaddr, dataFileOff, cCtx.Cg.X64.xDataLen, 16)
+	// 4: .bss (SHT_NOBITS = 8)
+	cCtx.elfWriteShdr(shOff+4*64, shNameBss, 8, 3, bssVaddr, dataFileOff+cCtx.Cg.X64.xDataLen, cCtx.Cg.X64.xBssLen, 16)
+	// 5: .debug_info
+	cCtx.elfWriteShdr(shOff+5*64, shNameDbgInfo, 1, 0, 0, u64(infoOff), infoLen, 1)
+	// 6: .debug_abbrev
+	cCtx.elfWriteShdr(shOff+6*64, shNameDbgAbbrev, 1, 0, 0, u64(abbrevOff), abbrevLen, 1)
+	// 7: .debug_line
+	cCtx.elfWriteShdr(shOff+7*64, shNameDbgLine, 1, 0, 0, u64(dbgOff), dbgLen, 1)
+	// 8: .symtab (SHT_SYMTAB = 2, sh_link = 9 (.strtab), sh_info = firstGlobalIdx, sh_entsize = 24)
+	cCtx.elfWriteShdrFull(shOff+8*64, shNameSymtab, 2, 0, 0, u64(symtabOff), symtabLen, 9, firstGlobalIdx, 8, 24)
+	// 9: .strtab (SHT_STRTAB = 3)
+	cCtx.elfWriteShdr(shOff+9*64, shNameStrtab, 3, 0, 0, u64(strtabOff), strtabLen, 1)
+	// 10: .shstrtab (SHT_STRTAB = 3)
+	cCtx.elfWriteShdr(shOff+10*64, shNameShstrtab, 3, 0, 0, u64(shstrOff), shstrLen, 1)
+	pos = shOff + 11*64
 
 	// Patch ELF64 header section-header fields
 	cCtx.elfPutU64(40, u64(shOff))
 	cCtx.elfPutU16(58, 64)
-	cCtx.elfPutU16(60, 6)
-	cCtx.elfPutU16(62, 5)
+	cCtx.elfPutU16(60, 11)
+	cCtx.elfPutU16(62, 10)
 	return pos
 }
 
@@ -418,7 +721,7 @@ func (cCtx *Ctx) ElfLinkStatic() bool {
 
 	outLen := usize(totalFileSz)
 	if cCtx.Cg.Asm.EmitDebugInfo {
-		outLen = cCtx.elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff)
+		outLen = cCtx.elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff, bssVaddr)
 	}
 	cCtx.Cg.Link.ElfOutLen = outLen
 	return true
@@ -1057,7 +1360,7 @@ func (cCtx *Ctx) ElfLinkDynamic() bool {
 
 	outLen := usize(totalFileSz)
 	if cCtx.Cg.Asm.EmitDebugInfo {
-		outLen = cCtx.elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff)
+		outLen = cCtx.elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff, bssVaddr)
 	}
 	cCtx.Cg.Link.ElfOutLen = outLen
 	return true

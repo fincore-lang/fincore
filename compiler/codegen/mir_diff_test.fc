@@ -778,3 +778,93 @@ func main() {
 	t.Assert(testCg.Asm.MirEmittedCount >= 2, "RP2040 Thumb-16 emitted findAlerts + main directly via MIR")
 	testT.SetTargetArch(types.TargetX86_64)
 }
+
+func TestMIRDebugInfoWithFlow(t *testing.T, env Env) {
+	src := `package main
+
+func reachCount(edges const []u32, out []u32) usize {
+	return flow[16] {
+		seed(x) <- edges
+		hit(x) :- seed(x).
+		emit hit -> out
+	}
+}
+
+func main() {
+	var e [2]u32
+	e[0] = 1
+	e[1] = 2
+	var out [4]u32
+	_ = reachCount(e[:], out[:])
+}
+`
+	t.Assert(mirDiffParseAndCheck(env, types.TargetX86_64, src), "x86_64 parse+check succeeds for flow[16] with -g")
+	cCtx := testCtx()
+	prevDbg := testCg.Asm.EmitDebugInfo
+	prevDirect := testCg.X64.DirectBinMode
+	testCg.Asm.EmitDebugInfo = true
+	testCg.X64.DirectBinMode = false
+	testCg.Asm.MirEmittedCount = 0
+	ok := cCtx.GenerateProgramAsm()
+	testCg.Asm.EmitDebugInfo = prevDbg
+	testCg.X64.DirectBinMode = prevDirect
+
+	t.Assert(ok, "GenerateProgramAsm succeeds with -g on program containing flow")
+	t.Assert(testCg.Asm.MirEmittedCount >= 1, "flow function lowered and emitted through MIR even with -g")
+	t.Assert(pool.BytesContains(testCg.Asm.TextBuf[:testCg.Asm.TextLen], strBytes(".loc ")), "MIR x86_64 emits .loc DWARF directives under -g")
+}
+
+func mirRegSumSliceF64(xs const []f64) f64 {
+	var acc f64 = 0.0
+	for i := usize(0); i < len(xs); i++ {
+		acc += xs[i]
+	}
+	return acc
+}
+
+func mirRegSlicePtrAll(p *[8]f64) f64 { return mirRegSumSliceF64(p[:]) }
+func mirRegSlicePtrSub(p *[8]f64) f64 { return mirRegSumSliceF64(p[2:5]) }
+func mirRegLenPtr(p *[8]f64) usize    { return len(p) }
+func mirRegSubStr(s string, lo usize, hi usize) string { return s[lo:hi] }
+func mirRegGetSlice(xs []u32, cnt *u32) []u32 { *cnt = *cnt + 1; return xs }
+func mirRegSliceOnce(xs []u32, cnt *u32) usize { return len(mirRegGetSlice(xs, cnt)[1:]) }
+
+func TestFormatToMixedStringByteSliceAndPtrArrRuntime(t *testing.T) {
+	// Bug A Repro 1: %f followed by string([]byte) must not clobber the f64 stack slot
+	var msg [384]byte
+	var barOut [12]byte
+	var barRef [12]byte
+	var barErr [12]byte
+	for i := usize(0); i < 12; i++ {
+		barOut[i] = '#'
+		barRef[i] = '+'
+		barErr[i] = '='
+	}
+	p1 := formatTo(msg[:], " (%f dB) Anti[%s]\n", 32.5, string(barOut[:]))
+	t.Assert(pool.SliceEq(msg[:p1], strBytes(" (32.500000 dB) Anti[############]\n")), "formatTo %f + string([]byte) preserves float")
+
+	// Bug A Repro 2: multiple interleaved %s, string([]byte), %f (previously SIGSEGV)
+	stTag := "ANC ON "
+	p2 := formatTo(msg[:], "  [%s] Ref[%s] Err[%s] (%f dB) Anti[%s] DSP=%f us\n",
+		stTag, string(barRef[:]), string(barErr[:]), -12.5, string(barOut[:]), 42.25)
+	t.Assert(pool.SliceEq(msg[:p2], strBytes("  [ANC ON ] Ref[++++++++++++] Err[============] (-12.500000 dB) Anti[############] DSP=42.250000 us\n")), "formatTo interleaved %s/string([]byte)/%f succeeds cleanly")
+
+	// Bug C & C2: (*[8]f64)[:], (*[8]f64)[2:5], len(*[8]f64) in MIR
+	var arr [8]f64
+	for i := usize(0); i < 8; i++ {
+		arr[i] = f64(i + 1)
+	}
+	t.Assert(mirRegSlicePtrAll(&arr) == 36.0, "(*[8]f64)[:] sums all 8 elements")
+	t.Assert(mirRegSlicePtrSub(&arr) == 12.0, "(*[8]f64)[2:5] sums elements 2..4")
+	t.AssertEqUint(u64(mirRegLenPtr(&arr)), 8, "len(*[8]f64) == 8")
+
+	// Bug C3: string[lo:hi] in MIR uses stride 1
+	sub := mirRegSubStr("abcdefg", 2, 5)
+	t.Assert(pool.SliceEq(strBytes(sub), strBytes("cde")), "MIR string[2:5] == 'cde'")
+
+	// Bug C4: f()[1:] evaluates base expression once
+	var nums [5]u32
+	var calls u32 = 0
+	t.AssertEqUint(u64(mirRegSliceOnce(nums[:], &calls)), 4, "f()[1:] returns len 4")
+	t.AssertEqUint(u64(calls), 1, "f()[1:] evaluates f() exactly once")
+}

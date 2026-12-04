@@ -1,0 +1,460 @@
+package codegen
+
+import (
+	"finc/mir"
+	"finc/pool"
+	"finc/types"
+	"std/testing"
+)
+
+var (
+	avrPropMod    mir.Module
+	avrPropFn     mir.Func
+	avrPropVM     mir.EvalVM
+	avrPropSrcBuf [4096]byte
+	elfPropAsmBuf [4096]byte
+)
+
+type PropBox struct {
+	tag u32
+	val i64
+}
+
+func (b PropBox) Format(dst []byte) usize {
+	return formatTo(dst, "Box(%d:%d)", b.tag, b.val)
+}
+
+type PropPairEnum enum {
+	Empty
+	Val(i64, f64)
+}
+
+func propMultiRet(a i64, b f64, s string) (i64, f64, string) {
+	return a + 7, b * 2.0, s
+}
+
+func propSumSliceF64(xs const []f64) f64 {
+	var acc f64 = 0.0
+	for i := usize(0); i < len(xs); i++ {
+		acc += xs[i]
+	}
+	return acc
+}
+
+func propSlicePtrRange(p *[8]f64, lo usize, hi usize) f64 {
+	return propSumSliceF64(p[lo:hi])
+}
+
+func propLenPtrArr(p *[8]f64) usize {
+	return len(p)
+}
+
+func propSubString(s string, lo usize, hi usize) string {
+	return s[lo:hi]
+}
+
+func propGetSliceOnce(xs []u32, cnt *u32) []u32 {
+	*cnt = *cnt + 1
+	return xs
+}
+
+func propSliceOnceLen(xs []u32, lo usize, cnt *u32) usize {
+	return len(propGetSliceOnce(xs, cnt)[lo:])
+}
+
+// PropStackCanaryFormatToAndSlices exercises randomized native x86-64 codegen for
+// formatTo + string([]byte) + (*[8]f64)[lo:hi] + len(*[8]f64) + string[lo:hi] +
+// single-eval f()[lo:], surrounded by 64-bit stack canaries to catch any stack-slot
+// overflow or neighbor clobber immediately.
+func PropStackCanaryFormatToAndSlices(t *testing.T, g *testing.Gen) {
+	const (
+		CanaryU0 u64 = 0xDEADBEEFCAFEBABE
+		CanaryU1 u64 = 0x123456789ABCDEF0
+		CanaryF0 f64 = 123.75
+		CanaryF1 f64 = -456.25
+	)
+	guardU0 := CanaryU0
+	guardF0 := CanaryF0
+	guardS0 := "GUARD_ALPHA"
+
+	var rawA [24]byte
+	var rawB [24]byte
+	lenA := usize(g.U64Range(1, 20))
+	lenB := usize(g.U64Range(1, 20))
+	for i := usize(0); i < lenA; i++ {
+		rawA[i] = byte(g.U64Range('a', 'z'))
+	}
+	for i := usize(0); i < lenB; i++ {
+		rawB[i] = byte(g.U64Range('A', 'Z'))
+	}
+	loA := usize(g.U64Range(0, u64(lenA)))
+	hiA := usize(g.U64Range(u64(loA), u64(lenA)))
+	loB := usize(g.U64Range(0, u64(lenB)))
+	hiB := usize(g.U64Range(u64(loB), u64(lenB)))
+
+	fVal := f64(g.I64Range(-500, 500)) + 0.25
+	iVal := g.I64Range(-10000, 10000)
+	bVal := g.Bool()
+	perm := g.OneOf(3)
+
+	guardU1 := CanaryU1
+	guardF1 := CanaryF1
+	guardS1 := "GUARD_OMEGA"
+
+	var out [512]byte
+	var ref [512]byte
+	var nOut usize = 0
+	var nRef usize = 0
+
+	if perm == 0 {
+		nOut = formatTo(out[:], "F=%f A=[%s] I=%d B=[%s] V=%v", fVal, string(rawA[loA:hiA]), iVal, string(rawB[loB:hiB]), bVal)
+		nRef += formatTo(ref[nRef:], "F=%f A=[", fVal)
+		nRef += copy(ref[nRef:], rawA[loA:hiA])
+		nRef += formatTo(ref[nRef:], "] I=%d B=[", iVal)
+		nRef += copy(ref[nRef:], rawB[loB:hiB])
+		nRef += formatTo(ref[nRef:], "] V=%v", bVal)
+	} else if perm == 1 {
+		nOut = formatTo(out[:], "[%s]|[%s]|(%f)|(%f)|%x", guardS0, string(rawA[loA:hiA]), guardF0, fVal, u64(iVal&0xFFFF))
+		nRef += formatTo(ref[nRef:], "[%s]|[", guardS0)
+		nRef += copy(ref[nRef:], rawA[loA:hiA])
+		nRef += formatTo(ref[nRef:], "]|(%f)|(%f)|%x", guardF0, fVal, u64(iVal&0xFFFF))
+	} else {
+		nOut = formatTo(out[:], "%s:%s:%f:%s:%f", string(rawA[loA:hiA]), string(rawB[loB:hiB]), fVal, guardS1, guardF1)
+		nRef += copy(ref[nRef:], rawA[loA:hiA])
+		ref[nRef] = ':'
+		nRef++
+		nRef += copy(ref[nRef:], rawB[loB:hiB])
+		nRef += formatTo(ref[nRef:], ":%f:%s:%f", fVal, guardS1, guardF1)
+	}
+
+	// Verify exact formatted output AND zero stack canary clobber!
+	t.Assert(pool.SliceEq(out[:nOut], ref[:nRef]), "formatTo mixed %f/string([]byte) matches reference")
+	t.AssertEqUint(guardU0, CanaryU0, "canary guardU0 intact")
+	t.AssertEqUint(guardU1, CanaryU1, "canary guardU1 intact")
+	t.Assert(guardF0 == CanaryF0, "canary guardF0 intact")
+	t.Assert(guardF1 == CanaryF1, "canary guardF1 intact")
+	t.AssertEqString(guardS0, "GUARD_ALPHA", "canary guardS0 intact")
+	t.AssertEqString(guardS1, "GUARD_OMEGA", "canary guardS1 intact")
+
+	// Verify (*[8]f64)[pLo:pHi] and len(*[8]f64) through MIR
+	var arr [8]f64
+	for i := usize(0); i < 8; i++ {
+		arr[i] = f64(g.I64Range(-20, 20))
+	}
+	pLo := usize(g.U64Range(0, 7))
+	pHi := usize(g.U64Range(u64(pLo), 8))
+	wantSum := 0.0
+	for i := pLo; i < pHi; i++ {
+		wantSum += arr[i]
+	}
+	t.Assert(propSlicePtrRange(&arr, pLo, pHi) == wantSum, "MIR (*[8]f64)[lo:hi] matches reference sum")
+	t.AssertEqUint(u64(propLenPtrArr(&arr)), 8, "MIR len(*[8]f64) == 8")
+
+	// Verify string[sLo:sHi] through MIR
+	fullStr := "0123456789ABCDEF"
+	sLo := usize(g.U64Range(0, 15))
+	sHi := usize(g.U64Range(u64(sLo), 16))
+	sub := propSubString(fullStr, sLo, sHi)
+	fb := strView(fullStr)
+	t.AssertEqBytes(strView(sub), fb[sLo:sHi], "MIR string[lo:hi] matches reference slice")
+
+	// Verify f()[lo:] evaluates base call exactly once
+	var nums [6]u32
+	nLo := usize(g.U64Range(0, 6))
+	var calls u32 = 0
+	t.AssertEqUint(u64(propSliceOnceLen(nums[:], nLo, &calls)), u64(6-nLo), "MIR f()[lo:] length matches")
+	t.AssertEqUint(u64(calls), 1, "MIR f()[lo:] evaluates base once")
+
+	// Level 3 extension: multi-return (i64, f64, string) + struct/enum + custom Format() in formatTo
+	box := PropBox{tag: u32(g.U64Range(1, 99)), val: iVal}
+	ev := PropPairEnum.Empty
+	if bVal {
+		ev = PropPairEnum.Val(iVal, fVal)
+	}
+	rI, rF, rS := propMultiRet(iVal, fVal, string(rawA[loA:hiA]))
+	t.AssertEqInt(rI, iVal+7, "multi-return i64 matches")
+	t.Assert(rF == fVal*2.0, "multi-return f64 matches")
+	t.AssertEqBytes(strView(rS), rawA[loA:hiA], "multi-return string matches")
+
+	var fmtBoxBuf [128]byte
+	var fmtRefBuf [128]byte
+	nb := formatTo(fmtBoxBuf[:], "%v|%f|%s", box, fVal, rS)
+	nr := formatTo(fmtRefBuf[:], "Box(%d:%d)|%f|", box.tag, box.val, fVal)
+	nr += copy(fmtRefBuf[nr:], rawA[loA:hiA])
+	t.AssertEqBytes(fmtBoxBuf[:nb], fmtRefBuf[:nr], "formatTo custom Format() + f64 + string matches")
+
+	evAcc := match ev {
+		PropPairEnum.Empty -> f64(0.0)
+		PropPairEnum.Val(iv, fv) -> f64(iv) + fv
+	}
+	if bVal {
+		t.Assert(evAcc == f64(iVal)+fVal, "enum payload match matches")
+	} else {
+		t.Assert(evAcc == 0.0, "enum Empty match == 0")
+	}
+	// Re-check all 6 canaries after multi-return, Format(), and enum match!
+	t.AssertEqUint(guardU0, CanaryU0, "canary guardU0 intact after Format/multi-ret")
+	t.AssertEqUint(guardU1, CanaryU1, "canary guardU1 intact after Format/multi-ret")
+	t.Assert(guardF0 == CanaryF0, "canary guardF0 intact after Format/multi-ret")
+	t.Assert(guardF1 == CanaryF1, "canary guardF1 intact after Format/multi-ret")
+	t.AssertEqString(guardS0, "GUARD_ALPHA", "canary guardS0 intact after Format/multi-ret")
+	t.AssertEqString(guardS1, "GUARD_OMEGA", "canary guardS1 intact after Format/multi-ret")
+}
+
+// PropElf64DebugInfoInvariants verifies ELF64 .symtab + DWARF v4 (.debug_info,
+// .debug_abbrev, .debug_line) binary invariants across 256 randomized layouts of
+// local/global functions and multi-file .loc tables (100% in-memory).
+func PropElf64DebugInfoInvariants(t *testing.T, g *testing.Gen) {
+	cCtx := testCtx()
+	cCtx.XAsmReset()
+	testP.PoolInit()
+
+	nFiles := u32(g.U64Range(1, 3))
+	srcOff := u32(0)
+	for fi := u32(0); fi < nFiles; fi++ {
+		var fpath [24]byte
+		fl := formatTo(fpath[:], "mod_%d.fc", fi)
+		var fbody [32]byte
+		bl := formatTo(fbody[:], "package p%d\nfunc f%d() {}\n", fi, fi)
+		copy(testP.SrcBuf[usize(srcOff):usize(srcOff)+bl], fbody[:bl])
+		_ = testP.AddSourceFile(fpath[:fl], srcOff, u32(bl))
+		srcOff += u32(bl)
+	}
+	testP.SrcUsed = srcOff
+
+	nLocals := u32(g.U64Range(1, 8))
+	nGlobals := u32(g.U64Range(1, 3))
+	p := usize(0)
+	p += formatTo(elfPropAsmBuf[p:], ".text\n")
+	for i := u32(0); i < nLocals; i++ {
+		fIdx := u32(g.U64Range(1, u64(nFiles)))
+		ln := u32(g.U64Range(1, 50))
+		nNops := u32(g.U64Range(1, 4))
+		p += formatTo(elfPropAsmBuf[p:], "_fc_fn_loc_%d:\n    .loc %d %d 1\n    pushq %%rbp\n    movq %%rsp, %%rbp\n", i, fIdx, ln)
+		for k := u32(0); k < nNops; k++ {
+			p += formatTo(elfPropAsmBuf[p:], "    nop\n")
+		}
+		p += formatTo(elfPropAsmBuf[p:], "    popq %%rbp\n    ret\n")
+	}
+	for i := u32(0); i < nGlobals; i++ {
+		fIdx := u32(g.U64Range(1, u64(nFiles)))
+		ln := u32(g.U64Range(1, 50))
+		p += formatTo(elfPropAsmBuf[p:], ".global _fc_glob_%d\n_fc_glob_%d:\n    .loc %d %d 1\n    nop\n    ret\n", i, i, fIdx, ln)
+	}
+	p += formatTo(elfPropAsmBuf[p:], ".global _start\n_start:\n    .loc 1 1 1\n    call _fc_fn_loc_0\n    ret\n")
+
+	t.Assert(cCtx.XAssembleUnit(elfPropAsmBuf[:p], 0), "PropElf64 assembled randomized unit")
+	prevDbg := testCg.Asm.EmitDebugInfo
+	testCg.Asm.EmitDebugInfo = true
+	okLink := cCtx.ElfLinkStatic()
+	testCg.Asm.EmitDebugInfo = prevDbg
+	t.Assert(okLink && testCg.Link.ElfOutLen > 4096, "PropElf64 static link with -g succeeded")
+	if !okLink {
+		return
+	}
+	blob := testCg.Link.ElfOutBuf[:testCg.Link.ElfOutLen]
+
+	// 1. Verify ELF64 section header table geometry
+	shOff := usize(elfReadU64(blob, 40))
+	t.AssertEqUint(u64(elfReadU16(blob, 60)), 11, "e_shnum == 11")
+	t.AssertEqUint(u64(elfReadU16(blob, 62)), 10, "e_shstrndx == 10")
+	t.Assert(shOff > 0 && shOff+11*64 <= len(blob), "section headers within file bounds")
+
+	textVaddr := elfReadU64(blob, shOff+1*64+16)
+	textSize := elfReadU64(blob, shOff+1*64+32)
+	textEnd := textVaddr + textSize
+
+	// 2. Verify .symtab ordering (all STB_LOCAL < sh_info <= STB_GLOBAL/WEAK) & STT_FUNC ranges
+	symSh := shOff + 8*64
+	t.AssertEqUint(u64(elfReadU32(blob, symSh+4)), 2, ".symtab sh_type == SHT_SYMTAB")
+	t.AssertEqUint(u64(elfReadU32(blob, symSh+40)), 9, ".symtab sh_link == .strtab (9)")
+	t.AssertEqUint(elfReadU64(blob, symSh+56), 24, ".symtab sh_entsize == 24")
+	shInfo := elfReadU32(blob, symSh+44)
+	symOff := usize(elfReadU64(blob, symSh+24))
+	symSize := usize(elfReadU64(blob, symSh+32))
+	symCount := u32(symSize / 24)
+	t.AssertEqUint(u64(symCount), u64(1+nLocals+nGlobals+1), "exact .symtab entry count")
+	t.AssertEqUint(u64(shInfo), u64(1+nLocals), "sh_info == 1 + nLocals")
+
+	for k := u32(1); k < symCount; k++ {
+		eo := symOff + usize(k)*24
+		sInfo := blob[eo+4]
+		bind := sInfo >> 4
+		stype := sInfo & 0x0F
+		shndx := elfReadU16(blob, eo+6)
+		val := elfReadU64(blob, eo+8)
+		sz := elfReadU64(blob, eo+16)
+		if k < shInfo {
+			t.AssertEqUint(u64(bind), 0, "local symbol before sh_info has STB_LOCAL")
+		} else {
+			t.Assert(bind == 1 || bind == 2, "global symbol >= sh_info has STB_GLOBAL/WEAK")
+		}
+		if stype == 2 {
+			t.AssertEqUint(u64(shndx), 1, "STT_FUNC lives in .text (shndx 1)")
+			t.Assert(val >= textVaddr && sz > 0 && val+sz <= textEnd, "STT_FUNC [st_value, st_value+st_size) inside .text")
+		}
+	}
+
+	// 3. Verify DWARF v4 .debug_info and .debug_line headers
+	infoSh := shOff + 5*64
+	infoOff := usize(elfReadU64(blob, infoSh+24))
+	infoSize := u32(elfReadU64(blob, infoSh+32))
+	t.Assert(infoSize >= 11, ".debug_info non-empty")
+	t.AssertEqUint(u64(elfReadU32(blob, infoOff)), u64(infoSize-4), ".debug_info unit_length == infoSize - 4")
+	t.AssertEqUint(u64(elfReadU16(blob, infoOff+4)), 4, ".debug_info DWARF version == 4")
+	t.AssertEqUint(u64(elfReadU32(blob, infoOff+6)), 0, ".debug_info abbrev_offset == 0")
+	t.AssertEqUint(u64(blob[infoOff+10]), 8, ".debug_info address_size == 8")
+
+	lineSh := shOff + 7*64
+	lineOff := usize(elfReadU64(blob, lineSh+24))
+	lineSize := u32(elfReadU64(blob, lineSh+32))
+	t.Assert(lineSize >= 10, ".debug_line non-empty")
+	t.AssertEqUint(u64(elfReadU32(blob, lineOff)), u64(lineSize-4), ".debug_line unit_length == lineSize - 4")
+	t.AssertEqUint(u64(elfReadU16(blob, lineOff+4)), 4, ".debug_line DWARF version == 4")
+}
+
+func avrCompileTestBytes(env Env, sb const []byte) bool {
+	cCtx := testCtx()
+	testP.PoolInit()
+	testS.LexerInit(&testP)
+	testS.AstInit()
+	testT.TypesInit(&testP, &testS)
+	sCtx := testSemaCtx()
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	testT.SetTargetArch(types.TargetAVR)
+
+	copy(testP.SrcBuf[:len(sb)], sb)
+	testP.SrcUsed = u32(len(sb))
+	var fnBuf [12]byte
+	fnLen := copy(fnBuf[:], strView("avr_prop.fc"))
+	fid := testP.AddSourceFile(fnBuf[:fnLen], 0, u32(len(sb)))
+	testS.LexFile(&testP, fid)
+	_ = testS.ParseFile(&testP, fid)
+	testT.PkgCount = 0
+	testT.PkgFileCount = 0
+	testT.PkgOrderCount = 0
+	testT.MainFuncSym = 0
+	testSem.UniSymCount = 0
+	testSem.FileImportCount = 0
+	sCtx.InitUniverse()
+	pid := testT.PkgCount
+	testT.PkgCount++
+	testT.Pkgs[pid] = types.Pkg{
+		ImportPathStr: testP.InternStr("main"),
+		NameStr:       testP.InternStr("main"),
+		FileStart:     testT.PkgFileCount,
+		FileCount:     1,
+	}
+	testT.PkgFiles[testT.PkgFileCount] = fid
+	testT.PkgFileCount++
+	testT.PkgOrder[0] = pid
+	testT.PkgOrderCount = 1
+	testT.RootPkgID = pid
+	if testP.DiagCount != 0 {
+		testT.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	sCtx.RegisterPkgDecls(pid)
+	sCtx.ResolvePkgSignatures(pid)
+	sCtx.CheckProgram()
+	if testP.DiagCount != 0 {
+		testT.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	ok := cCtx.GenerateAVR()
+	testT.SetTargetArch(types.TargetX86_64)
+	return ok
+}
+
+// PropDifferentialMIRVsAVR generates randomized 16-bit FinCore programs (branches,
+// loops, [5]u8 arrays, (*[5]u8)[lo:hi], len(*[5]u8), structs, enums, defer) and asserts
+// bit-for-bit agreement between MIR EvalVM and the live 8-bit ATmega32U4 AVR VM!
+func PropDifferentialMIRVsAVR(t *testing.T, g *testing.Gen, env Env) {
+	v0 := g.U64Range(1, 30)
+	v1 := g.U64Range(1, 30)
+	v2 := g.U64Range(1, 30)
+	v3 := g.U64Range(1, 30)
+	v4 := g.U64Range(1, 30)
+	lo := g.U64Range(0, 4)
+	hi := g.U64Range(lo, 5)
+	tagSel := g.U64Range(0, 2)
+	seedArg := g.U64Range(1, 20)
+
+	n := formatTo(avrPropSrcBuf[:],
+		"package main with Unsafe\n"+
+			"type Opt enum { None; Some(u8); Pair(u8) }\n"+
+			"type Acc struct { sum u8; bonus u8 }\n"+
+			"func bump(p *u8, d u8) { *p = *p + d }\n"+
+			"func sumPtr(p *[5]u8) u8 {\n"+
+			"  sl := p[%d:%d]\n"+
+			"  var acc u8 = u8(len(p))\n"+
+			"  for i := usize(0); i < len(sl); i++ { acc = acc + sl[i] }\n"+
+			"  return acc\n"+
+			"}\n"+
+			"func Compute(seed u8) u8 {\n"+
+			"  var arr [5]u8\n"+
+			"  arr[0] = u8(%d) + seed\n"+
+			"  arr[1] = u8(%d)\n"+
+			"  arr[2] = u8(%d)\n"+
+			"  arr[3] = u8(%d)\n"+
+			"  arr[4] = u8(%d)\n"+
+			"  var a Acc = Acc{sum: sumPtr(&arr), bonus: 3}\n"+
+			"  var o Opt = Opt.None\n"+
+			"  if %d == 1 { o = Opt.Some(a.bonus) } else if %d == 2 { o = Opt.Pair(seed) }\n"+
+			"  m := match o { Opt.None -> u8(7); Opt.Some(x) -> x + 2; Opt.Pair(x) -> x + 5 }\n"+
+			"  var dOut u8 = 0\n"+
+			"  { defer bump(&dOut, 11); dOut = dOut + 4 }\n"+
+			"  return a.sum + m + dOut\n"+
+			"}\n"+
+			"func main() with Unsafe {\n"+
+			"  res := Compute(u8(%d))\n"+
+			"  unsafe { mmioWrite8(0x80, res) }\n"+
+			"}\n",
+		lo, hi, v0, v1, v2, v3, v4, tagSel, tagSel, seedArg)
+
+	ok := avrCompileTestBytes(env, avrPropSrcBuf[:n])
+	t.Assert(ok, "generated AVR differential program compiles cleanly")
+	if !ok {
+		return
+	}
+
+	// 1. Evaluate Compute(seedArg) via MIR EvalVM (with VerifyFuncTyped!)
+	testT.SetTargetArch(types.TargetAVR)
+	avrPropMod.Reset()
+	cfg := mir.ConfigForArch(types.TargetAVR)
+	var empty [0]u32
+	compSym := u32(0)
+	cName := testP.InternStr("Compute")
+	for sym := u32(1); sym < testT.SymCount; sym++ {
+		s := testT.Syms[sym]
+		if (s.Kind == types.SymFunc || s.Kind == types.SymMethod) && s.DeclNode != 0 && testS.Nodes[s.DeclNode].D != 0 {
+			if s.NameStr == cName {
+				compSym = sym
+			}
+			if mir.LowerFuncRaw(&testP, &testS, &testT, sym, empty[:], empty[:], cfg, &avrPropFn) {
+				mir.OptimizeFunc(&testT, &avrPropFn, cfg)
+				vok, _ := mir.VerifyFuncTyped(&testT, &avrPropFn)
+				t.Assert(vok, "AVR MIR function passes VerifyFuncTyped")
+				if vok {
+					_, _ = avrPropMod.AddFunc(&avrPropFn)
+				}
+			}
+		}
+	}
+	fi, fok := avrPropMod.FindFunc(compSym)
+	t.Assert(compSym != 0 && fok, "Compute lowered into AVR MIR module")
+	avrPropVM.Reset()
+	var a1 [1]u64
+	a1[0] = seedArg
+	mirRes, mirOk := avrPropVM.EvalFunc(&testT, &avrPropMod, fi, a1[:])
+	testT.SetTargetArch(types.TargetX86_64)
+	t.Assert(mirOk, "MIR EvalVM executes AVR Compute")
+
+	// 2. Execute compiled ATmega32U4 binary on live 8-bit AVR VM
+	var vm AvrVM
+	halted, badOp := vm.run(200000)
+	t.AssertEqUint(u64(badOp), 0, "AVR VM decoded all opcodes")
+	t.Assert(halted, "AVR VM halted cleanly")
+	t.AssertEqUint(u64(vm.mem[0x80]), mirRes&0xFF, "AVR VM result == MIR EvalVM result")
+}

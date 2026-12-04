@@ -3,6 +3,7 @@ package codegen pure
 import (
 	"finc/mir"
 	"finc/pool"
+	"finc/sema"
 	"finc/syntax"
 	"finc/types"
 )
@@ -29,14 +30,14 @@ func x64MirFrameOff(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16)
 	return -i64(16 + u64(loc.Offset) + u64(loc.Size))
 }
 
-func (cCtx *Ctx) x64MirLoadToReg(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16, reg u8) {
-	loc := f.Locals[id]
+func (cCtx *Ctx) x64MirLoadLoc(mf const *mir.Func, locOff []i64, id u16, reg u8) {
+	loc := mf.Locals[id]
 	sz := loc.Size
 	if sz == 0 {
 		cCtx.miMovIR(8, 0, reg)
 		return
 	}
-	off := x64MirFrameOff(f, abi, hasRecv, id)
+	off := locOff[id]
 	isS := cCtx.T.IsSignedInt(loc.TypeID)
 	if sz == 1 {
 		if isS {
@@ -61,13 +62,13 @@ func (cCtx *Ctx) x64MirLoadToReg(f const *mir.Func, abi const *CallABI, hasRecv 
 	}
 }
 
-func (cCtx *Ctx) x64MirStoreReg(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16, reg u8) {
-	loc := f.Locals[id]
+func (cCtx *Ctx) x64MirStoreLoc(mf const *mir.Func, locOff []i64, id u16, reg u8) {
+	loc := mf.Locals[id]
 	sz := loc.Size
 	if sz == 0 {
 		return
 	}
-	off := x64MirFrameOff(f, abi, hasRecv, id)
+	off := locOff[id]
 	if sz == 1 {
 		cCtx.miMovRF(1, reg, off)
 	} else if sz == 2 {
@@ -329,9 +330,6 @@ func (cCtx *Ctx) x64MirIsScalar(ty u32) bool {
 // x64TryEmitFromMIR lowers MonoItems[monoIdx] via unified typed MIR and emits
 // x86_64 MInst into x64_mir.fc, reusing the full peephole/reg-promo/ELF64/PE32+ pipeline!
 func (cCtx *Ctx) x64TryEmitFromMIR(monoIdx u32) bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
-	if cCtx.Cg.Asm.EmitDebugInfo {
-		return false // keep line-level DWARF source locs on legacy path when -g is active
-	}
 	if !cCtx.mirTryLowerMonoFunc(monoIdx, cCtx.T.TargetArch) {
 		return false
 	}
@@ -341,36 +339,42 @@ func (cCtx *Ctx) x64TryEmitFromMIR(monoIdx u32) bool decreases(MaxCodegenDepth -
 // x64EmitFromLoweredMIR emits x86_64 MInst directly from a pre-lowered `mf`
 // (either from `mirCurFunc` or from a parallel `MirParJob`).
 func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
-	if cCtx.Cg.Asm.EmitDebugInfo {
-		return false
-	}
-	if !cCtx.mirCheckSupport(mf, 8, true, true, true, true, true, true) {
+	if !cCtx.mirCheckSupportEx(mf, 8, true, true, true, true, true, true, true) {
 		return false
 	}
 	it := cCtx.Cg.Asm.MonoItems[monoIdx]
-	// Skip main (which may take OS capability args / special exit handling)
-	if it.FuncSym == cCtx.T.MainFuncSym {
-		return false
-	}
-	dn := cCtx.T.Syms[it.FuncSym].DeclNode
-	// OS handles (Conn/Listener/CancelFunc) stay on legacy runtime path; user-defined Drop() structs are lowered in MIR!
-	for i := u16(1); i < mf.NumLocals; i++ {
-		u := cCtx.T.Under(mf.Locals[i].TypeID)
-		if u == types.TYConn || u == types.TYListener || u == types.TYCancelFunc {
-			return false
-		}
+	var dn u32 = 0
+	if it.LitNode != 0 {
+		dn = it.LitNode
+	} else {
+		dn = cCtx.T.Syms[it.FuncSym].DeclNode
 	}
 
 	f := FnGen{x: cCtx}
 	f.monoIdx = monoIdx
 	f.FuncSym = it.FuncSym
-	f.LitNode = 0
-	f.isMain = false
+	f.LitNode = it.LitNode
+	f.isMain = it.LitNode == 0 && it.FuncSym == cCtx.T.MainFuncSym && it.FuncSym != 0
+	f.isExportC = it.LitNode == 0 && dn != 0 && cCtx.S.FnIsExportC[dn] != 0
 	f.epilogueLbl = cCtx.freshLabel()
+	f.nTP = it.TpCount
+	if f.nTP > 16 {
+		f.nTP = 16
+	}
+	for ti := u32(0); ti < f.nTP; ti++ {
+		f.tpSyms[ti] = cCtx.T.TypeList[it.TpStart+ti]
+		f.targs[ti] = cCtx.T.TypeList[it.TaStart+ti]
+	}
 
-	recvNode := cCtx.S.Nodes[dn].B
+	var recvNode u32 = 0
+	var sigTy u32 = 0
+	if it.LitNode != 0 {
+		sigTy = f.subst(cCtx.T.NodeType[it.LitNode])
+	} else {
+		recvNode = cCtx.S.Nodes[dn].B
+		sigTy = cCtx.T.Syms[it.FuncSym].TypeID
+	}
 	hasRecv := recvNode != 0
-	sigTy := cCtx.T.Syms[it.FuncSym].TypeID
 	sig := cCtx.T.Types[sigTy]
 	if hasRecv {
 		rty := cCtx.T.NodeType[recvNode]
@@ -390,6 +394,13 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 		}
 		f.params[i] = pty
 	}
+	if it.LitNode == 0 && dn != 0 {
+		evCount := cCtx.T.FnEvCount[dn]
+		for ei := u32(0); ei < evCount && f.nParams < 32; ei++ {
+			f.params[f.nParams] = types.TYU64
+			f.nParams++
+		}
+	}
 	f.nResults = sig.D
 	if f.nResults > 16 {
 		f.nResults = 16
@@ -405,9 +416,267 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	f.frameUsed = u64(mf.FrameSize)
 	f.maxFrame = f.frameUsed
 	f.pinFrame = f.frameUsed
+	// MIR LayoutFrame packs non-overlapping lifetimes into shared frame offsets
+	// without populating FnGen's legacy reuse intervals; disable post-hoc
+	// callee-saved slot promotion so sub-fields of reused aggregates are never
+	// aliased to %r13-%r15.
+	f.reuseOverflow = true
 
 	cCtx.mResetFunc()
 
+	var locOff [mir.MaxLocals]i64
+	var cParamOffs [6]i64
+	var cParamCnt u32 = 0
+	var maxCReg u32 = 6
+	if cCtx.T.TargetArch == types.TargetWin64 {
+		maxCReg = 4
+	}
+	for id := u16(1); id < mf.NumLocals && id < mir.MaxLocals; id++ {
+		if f.isExportC && (mf.Locals[id].Flags&mir.LocParam) != 0 {
+			pidx := u32(id - 1)
+			if pidx < maxCReg {
+				off := f.allocLocal(8, 8)
+				locOff[id] = off
+				cParamOffs[usize(pidx)] = off
+				if pidx+1 > cParamCnt {
+					cParamCnt = pidx + 1
+				}
+			} else {
+				var stackArgOff i64 = 16 + i64(pidx-maxCReg)*8
+				if cCtx.T.TargetArch == types.TargetWin64 {
+					stackArgOff = 48 + i64(pidx-maxCReg)*8
+				}
+				locOff[id] = stackArgOff
+			}
+		} else {
+			locOff[id] = x64MirFrameOff(mf, &f.abi, hasRecv, id)
+		}
+		if mf.Locals[id].SymID != 0 {
+			f.setVarOff(mf.Locals[id].SymID, locOff[id])
+		}
+	}
+	if mf.EnvLoc != 0 && mf.EnvLoc < mir.MaxLocals {
+		f.envSaveOff = locOff[mf.EnvLoc]
+	}
+	var retDsts [16]i64
+	if f.isExportC {
+		var cRegs [6]u8
+		if cCtx.T.TargetArch == types.TargetWin64 {
+			cRegs[0] = MRcx
+			cRegs[1] = MRdx
+			cRegs[2] = MR8
+			cRegs[3] = MR9
+		} else {
+			cRegs[0] = MRdi
+			cRegs[1] = MRsi
+			cRegs[2] = MRdx
+			cRegs[3] = MRcx
+			cRegs[4] = MR8
+			cRegs[5] = MR9
+		}
+		for ci := u32(0); ci < cParamCnt && ci < 6; ci++ {
+			cCtx.miMovRF(8, cRegs[usize(ci)], cParamOffs[usize(ci)])
+		}
+		if f.nResults >= 1 {
+			f.cRetOff = f.allocLocal(8, 8)
+			cCtx.miMovIF(8, 0, f.cRetOff)
+			retDsts[0] = f.cRetOff
+		}
+	} else {
+		for ri := u32(0); ri < f.nResults && ri < 16; ri++ {
+			retDsts[ri] = 16 + i64(f.abi.retOffs[ri])
+		}
+	}
+	f.x64MirEmitBody(mf, locOff[:], retDsts[:usize(f.nResults)], f.epilogueLbl, dn)
+
+	var promoCands [32]i64
+	nPromoCands := usize(0)
+	if !f.hasHandle && !f.isExportC && !mf.HasHandle {
+		nPromoCands = cCtx.x64CollectMIRPromoteCands(mf, locOff[:], f.envSaveOff, promoCands[:])
+	}
+	f.emitFinishedFunc(promoCands[:nPromoCands])
+	cCtx.Cg.Asm.MirEmittedCount++
+	return true
+}
+
+// x64CollectMIRPromoteCands selects up to 32 hot, non-address-taken, 8-byte
+// integer/pointer MIR stack slots guaranteed to have zero sub-field aliasing
+// with any aggregate, parameter, return, float, or address-taken local.
+func (cCtx *Ctx) x64CollectMIRPromoteCands(mf const *mir.Func, locOff const []i64, envSaveOff i64, out []i64) usize {
+	if mf.NumLocals <= 1 || mf.NumInsts == 0 || len(out) == 0 {
+		return 0
+	}
+	var score [mir.MaxLocals]u32
+	loopDepth := u32(0)
+	for i := u32(0); i < mf.NumInsts; i++ {
+		ins := mf.Insts[i]
+		op := ins.Op
+		if op == mir.Opcode.Loop {
+			loopDepth++
+			continue
+		}
+		if op == mir.Opcode.EndLoop {
+			if loopDepth > 0 {
+				loopDepth--
+			}
+			continue
+		}
+		w := u32(1)
+		if loopDepth > 0 {
+			w = 10
+		}
+		if ins.Dst != 0 && ins.Dst < mf.NumLocals {
+			score[ins.Dst] += w
+		}
+		if op == mir.Opcode.Call || op == mir.Opcode.Perform {
+			for k := u16(0); k < ins.B; k++ {
+				ai := u32(ins.A) + u32(k)
+				if ai < mf.NumArgs {
+					lid := mf.Args[ai]
+					if lid != 0 && lid < mf.NumLocals {
+						score[lid] += w
+					}
+				}
+			}
+		} else if op == mir.Opcode.Return {
+			if ins.B == 1 && ins.A != 0 && ins.A < mf.NumLocals {
+				score[ins.A] += w
+			} else if ins.B > 1 {
+				for k := u16(0); k < ins.B; k++ {
+					ai := u32(ins.A) + u32(k)
+					if ai < mf.NumArgs {
+						lid := mf.Args[ai]
+						if lid != 0 && lid < mf.NumLocals {
+							score[lid] += w
+						}
+					}
+				}
+			}
+		} else {
+			if ins.A != 0 && ins.A < mf.NumLocals && op != mir.Opcode.ConstInt && op != mir.Opcode.ConstFloat && op != mir.Opcode.ConstStr && op != mir.Opcode.AddrGlobal && op != mir.Opcode.MultiRetGet && op != mir.Opcode.ZeroInit && op != mir.Opcode.Break && op != mir.Opcode.Continue && op != mir.Opcode.HandleBegin && op != mir.Opcode.HandleEnd {
+				score[ins.A] += w
+			}
+			if ins.B != 0 && ins.B < mf.NumLocals && (op == mir.Opcode.Binary || op == mir.Opcode.Store || op == mir.Opcode.IndexAddr || op == mir.Opcode.SliceMake) {
+				score[ins.B] += w
+			}
+		}
+	}
+
+	minFrameOff := -i64(mf.FrameSize) - 16
+	maxOut := len(out)
+	if maxOut > 32 {
+		maxOut = 32
+	}
+	var candOff [32]i64
+	var candScore [32]u32
+	nCand := usize(0)
+
+	for id := u16(1); id < mf.NumLocals && id < mir.MaxLocals; id++ {
+		loc := mf.Locals[id]
+		if loc.Size != 8 || (loc.Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken|mir.LocDead)) != 0 {
+			continue
+		}
+		if cCtx.T.IsFloatType(loc.TypeID) {
+			continue
+		}
+		off := locOff[id]
+		if off >= 0 || off < minFrameOff || (envSaveOff != 0 && off == envSaveOff) {
+			continue
+		}
+		sc := score[id]
+		if sc < 2 {
+			continue
+		}
+		// Deduplicate shared 8-byte offsets (summing their hotness scores)
+		found := false
+		for c := usize(0); c < nCand; c++ {
+			if candOff[c] == off {
+				candScore[c] += sc
+				found = true
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		if nCand < maxOut {
+			candOff[nCand] = off
+			candScore[nCand] = sc
+			nCand++
+		} else {
+			// Replace lowest-scoring candidate if this slot is hotter
+			minIdx := usize(0)
+			for c := usize(1); c < nCand; c++ {
+				if candScore[c] < candScore[minIdx] {
+					minIdx = c
+				}
+			}
+			if sc > candScore[minIdx] {
+				candOff[minIdx] = off
+				candScore[minIdx] = sc
+			}
+		}
+	}
+
+	// Strictly verify every candidate offset against ALL non-dead locals in mf:
+	// allow overlap ONLY with another 8-byte non-param/ret/addrTaken/float local
+	// at the exact same offset (safe disjoint-lifetime reuse by LayoutFrame).
+	nSafe := usize(0)
+	for c := usize(0); c < nCand; c++ {
+		off := candOff[c]
+		safe := true
+		for other := u16(1); other < mf.NumLocals && other < mir.MaxLocals; other++ {
+			ol := mf.Locals[other]
+			if (ol.Flags&mir.LocDead) != 0 || ol.Size == 0 {
+				continue
+			}
+			oOff := locOff[other]
+			oSz := i64(ol.Size)
+			if oOff < off+8 && off < oOff+oSz {
+				if oOff != off || oSz != 8 || (ol.Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken)) != 0 || cCtx.T.IsFloatType(ol.TypeID) {
+					safe = false
+					break
+				}
+			}
+		}
+		if safe {
+			out[nSafe] = off
+			nSafe++
+		}
+	}
+	return nSafe
+}
+
+// x64EmitMirFragment emits a lowered MIR fragment (`mf`) inside an already-active
+// `FnGen` frame (used by Tier-1/2/3 `handle` bodies and arm thunks in `codegen_effect.fc`).
+func (f *FnGen) x64EmitMirFragment(mf const *mir.Func, paramOffs []i64, retDsts []i64, doneLbl u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	var locOff [mir.MaxLocals]i64
+	for id := u16(1); id < mf.NumLocals && id < mir.MaxLocals; id++ {
+		loc := mf.Locals[id]
+		if (loc.Flags & mir.LocParam) != 0 {
+			pidx := usize(id - 1)
+			if pidx < len(paramOffs) {
+				locOff[id] = paramOffs[pidx]
+			}
+		} else if (loc.Flags & mir.LocDead) == 0 {
+			al := u64(loc.Align)
+			if al < 1 {
+				al = 1
+			}
+			locOff[id] = f.allocLocal(u64(loc.Size), al)
+		}
+		if loc.SymID != 0 {
+			f.setVarOff(loc.SymID, locOff[id])
+		}
+	}
+	f.x64MirEmitBody(mf, locOff[:], retDsts, doneLbl, mf.DeclNode)
+}
+
+// x64MirEmitBody is the single shared MIR -> x86_64 MInst instruction emitter,
+// used by both standalone MIR functions (`x64EmitFromLoweredMIR`) and inlined
+// auto-diff MIR fragments inside legacy functions (`emitAutoDiffBuiltin`).
+func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, doneLbl u32, errNode u32) {
+	cCtx := f.x
 	var ifElseLbl [64]u32
 	var ifEndLbl [64]u32
 	var ifHasElse [64]bool
@@ -426,9 +695,15 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 		if op == mir.Opcode.Nop {
 			continue
 		}
+		if op == mir.Opcode.Loc {
+			if cCtx.Cg.Asm.EmitDebugInfo {
+				cCtx.miLoc(ins.Aux, u32(ins.Imm>>32), u32(ins.Imm&0xFFFFFFFF))
+			}
+			continue
+		}
 		if op == mir.Opcode.ConstInt {
 			cCtx.miMovIR(8, i64(ins.Imm), MRax)
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.ConstFloat {
@@ -438,13 +713,18 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			} else {
 				cCtx.miMovIR(8, i64(ins.Imm), MRax)
 			}
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.ConstStr {
-			doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
-			rid := cCtx.internRodataStrID(ins.Aux)
-			slen := len(cCtx.P.StrSlice(ins.Aux))
+			doff := locOff[ins.Dst]
+			sid := ins.Aux
+			if ins.SubOp == 1 {
+				vid := cCtx.T.NodeVal[ins.Aux]
+				sid = cCtx.Sem.Vals[vid].A
+			}
+			rid := cCtx.internRodataStrID(sid)
+			slen := len(cCtx.P.StrSlice(sid))
 			cCtx.miLeaSym(MSymRodStr, rid, MRax)
 			cCtx.miMovRF(8, MRax, doff)
 			cCtx.miMovIR(8, i64(slen), MRax)
@@ -452,8 +732,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			continue
 		}
 		if op == mir.Opcode.ZeroInit {
-			off := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
-			cCtx.miLeaF(off, MRdi)
+			cCtx.miLeaF(locOff[ins.Dst], MRdi)
 			cCtx.x64MirZeroBytesAtRdi(mf.Locals[ins.Dst].Size)
 			continue
 		}
@@ -466,19 +745,17 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 				continue
 			}
 			if cCtx.x64MirIsScalar(dloc.TypeID) {
-				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
-				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			} else {
-				doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
-				soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
-				cCtx.miLeaF(doff, MRdi)
-				cCtx.miLeaF(soff, MRsi)
+				cCtx.miLeaF(locOff[ins.Dst], MRdi)
+				cCtx.miLeaF(locOff[ins.A], MRsi)
 				cCtx.x64MirCopyRsiToRdi(dloc.Size)
 			}
 			continue
 		}
 		if op == mir.Opcode.Unary {
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 			au := cCtx.T.Under(mf.Locals[ins.A].TypeID)
 			if mir.UnaryOp(ins.SubOp) == mir.UnaryOp.Neg {
 				if au == types.TYF32 {
@@ -497,14 +774,70 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 				cCtx.miSetccR(MCCE, MRax)
 				cCtx.miMovZXRR(1, MRax, MRax)
 			}
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.Binary {
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.B, MRcx)
-			cCtx.x64MirEmitBinary(mir.BinOp(ins.SubOp), mf.Locals[ins.A].TypeID)
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			opTy := mf.Locals[ins.A].TypeID
+			u := cCtx.T.Under(opTy)
+			if u == types.TYF32 || u == types.TYF64 {
+				var fsz u8 = 8
+				if u == types.TYF32 {
+					fsz = 4
+				}
+				subOp := mir.BinOp(ins.SubOp)
+				if subOp == mir.BinOp.Add || subOp == mir.BinOp.Sub || subOp == mir.BinOp.Mul || subOp == mir.BinOp.Div {
+					var aop u8 = 0
+					if subOp == mir.BinOp.Sub {
+						aop = 1
+					} else if subOp == mir.BinOp.Mul {
+						aop = 2
+					} else if subOp == mir.BinOp.Div {
+						aop = 3
+					}
+					cCtx.miSseMovFX(fsz, locOff[ins.A], 0)
+					cCtx.miSseArithF(aop, fsz, locOff[ins.B], 0)
+					cCtx.miSseMovXF(fsz, 0, locOff[ins.Dst])
+					continue
+				}
+				if subOp == mir.BinOp.Eq || subOp == mir.BinOp.Neq {
+					cCtx.miSseMovFX(fsz, locOff[ins.A], 0)
+					cCtx.miSseArithF(4, fsz, locOff[ins.B], 0)
+					if subOp == mir.BinOp.Eq {
+						cCtx.miSetccR(MCCE, MRax)
+						cCtx.miSetccR(MCCNP, MRdx)
+						cCtx.miAluRR(4, 1, MRdx, MRax)
+					} else {
+						cCtx.miSetccR(MCCNE, MRax)
+						cCtx.miSetccR(MCCP, MRdx)
+						cCtx.miAluRR(1, 1, MRdx, MRax)
+					}
+					cCtx.miMovZXRR(1, MRax, MRax)
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+					continue
+				}
+				if subOp == mir.BinOp.Lt || subOp == mir.BinOp.Le {
+					cCtx.miSseMovFX(fsz, locOff[ins.B], 0)
+					cCtx.miSseArithF(4, fsz, locOff[ins.A], 0) // ucomisd lhs, xmm0 (rhs - lhs)
+				} else {
+					cCtx.miSseMovFX(fsz, locOff[ins.A], 0)
+					cCtx.miSseArithF(4, fsz, locOff[ins.B], 0) // ucomisd rhs, xmm0 (lhs - rhs)
+				}
+				if subOp == mir.BinOp.Lt || subOp == mir.BinOp.Gt {
+					cCtx.miSetccR(MCCA, MRax)
+				} else {
+					cCtx.miSetccR(MCCAE, MRax)
+					cCtx.miSetccR(MCCNP, MRdx)
+					cCtx.miAluRR(4, 1, MRdx, MRax)
+				}
+				cCtx.miMovZXRR(1, MRax, MRax)
+				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				continue
+			}
+			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+			cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
+			cCtx.x64MirEmitBinary(mir.BinOp(ins.SubOp), opTy)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.Cast {
@@ -513,15 +846,17 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			du := cCtx.T.Under(dloc.TypeID)
 			su := cCtx.T.Under(sloc.TypeID)
 			if !cCtx.x64MirIsScalar(dloc.TypeID) || !cCtx.x64MirIsScalar(sloc.TypeID) {
-				if dloc.Size > 0 {
-					doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
-					soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
-					cCtx.miLeaF(doff, MRdi)
-					cCtx.miLeaF(soff, MRsi)
-					cCtx.x64MirCopyRsiToRdi(dloc.Size)
+				cpSz := dloc.Size
+				if sloc.Size < cpSz {
+					cpSz = sloc.Size
+				}
+				if cpSz > 0 {
+					cCtx.miLeaF(locOff[ins.Dst], MRdi)
+					cCtx.miLeaF(locOff[ins.A], MRsi)
+					cCtx.x64MirCopyRsiToRdi(cpSz)
 				}
 			} else if cCtx.T.IsFloatType(du) {
-				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 				if su == types.TYF64 && du == types.TYF32 {
 					cCtx.miMovGPToXmm(8, MRax, 0)
 					cCtx.miSseCvt(1, 0, true, 0, true)
@@ -539,9 +874,9 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 						cCtx.miMovXmmToGP(8, 0, MRax)
 					}
 				}
-				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			} else if cCtx.T.IsFloatType(su) {
-				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 				if su == types.TYF32 {
 					cCtx.miMovGPToXmm(4, MRax, 0)
 					cCtx.miSseCvt(4, 0, true, MRax, false)
@@ -549,46 +884,49 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 					cCtx.miMovGPToXmm(8, MRax, 0)
 					cCtx.miSseCvt(5, 0, true, MRax, false)
 				}
-				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			} else {
-				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
-				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			}
 			continue
 		}
 		if op == mir.Opcode.AddrLocal {
-			off := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A) + i64(ins.Imm)
-			cCtx.miLeaF(off, MRax)
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.miLeaF(locOff[ins.A]+i64(ins.Imm), MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.AddrGlobal {
-			cCtx.miLeaSym(MSymGlobal, ins.Aux, MRax)
+			if ins.Aux != 0 && ins.Aux < cCtx.T.SymCount && cCtx.T.Syms[ins.Aux].Kind == types.SymConst && cCtx.T.Syms[ins.Aux].ValID != 0 {
+				lbl := cCtx.emitCValRodata(cCtx.T.Syms[ins.Aux].TypeID, cCtx.T.Syms[ins.Aux].ValID)
+				cCtx.miLeaSym(MSymCVal, lbl, MRax)
+			} else {
+				cCtx.miLeaSym(MSymGlobal, ins.Aux, MRax)
+			}
 			if ins.Imm != 0 {
 				cCtx.miAluIR(0, 8, i64(ins.Imm), MRax)
 			}
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.FieldAddr {
 			if ins.SubOp == 0 {
-				off := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A) + i64(ins.Imm)
-				cCtx.miLeaF(off, MRax)
+				cCtx.miLeaF(locOff[ins.A]+i64(ins.Imm), MRax)
 			} else {
-				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 				if ins.Imm != 0 {
 					cCtx.miAluIR(0, 8, i64(ins.Imm), MRax)
 				}
 			}
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.IndexAddr {
 			kind := ins.SubOp & mir.IdxKindMask
 			proven := (ins.SubOp & mir.IdxFlagBoundsProven) != 0
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.B, MRcx)
+			cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
 			if kind == mir.IdxSlice {
-				soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
+				soff := locOff[ins.A]
 				if !proven {
 					cCtx.miMovFR(8, soff+8, MRdx)
 					cCtx.miAluRR(7, 8, MRdx, MRcx) // cmpq %rdx, %rcx (idx vs len)
@@ -601,20 +939,20 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 					cCtx.miAluRR(7, 8, MRdx, MRcx) // cmpq %rdx, %rcx
 					f.emitBoundsTrapLoc(mf.DeclNode, MCCB, MRcx, boundsLenImm, i64(ins.Aux), 0, 0)
 				}
-				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 			}
 			if ins.Imm != 1 {
 				cCtx.miImulIR(i64(ins.Imm), MRcx)
 			}
 			cCtx.miAluRR(0, 8, MRcx, MRax)
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.SliceMake {
-			doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+			doff := locOff[ins.Dst]
+			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 			cCtx.miMovRF(8, MRax, doff)
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.B, MRax)
+			cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRax)
 			cCtx.miMovRF(8, MRax, doff+8)
 			if mf.Locals[ins.Dst].Size >= 24 {
 				cCtx.miMovRF(8, MRax, doff+16) // cap = len for 24-byte []T slices
@@ -625,24 +963,22 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			if ins.SubOp == 1 {
 				cCtx.miMovIR(8, i64(ins.Imm), MRax)
 			} else {
-				soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
-				cCtx.miMovFR(8, soff+8, MRax)
+				cCtx.miMovFR(8, locOff[ins.A]+8, MRax)
 			}
-			cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
 		if op == mir.Opcode.Load {
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRsi)
+			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRsi)
 			dloc := mf.Locals[ins.Dst]
 			if cCtx.x64MirIsScalar(dloc.TypeID) {
 				cCtx.x64MirLoadMemToReg(MRsi, i64(ins.Imm), dloc.TypeID, dloc.Size, MRax)
-				cCtx.x64MirStoreReg(mf, &f.abi, hasRecv, ins.Dst, MRax)
+				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			} else if dloc.Size > 0 {
 				if ins.Imm != 0 {
 					cCtx.miAluIR(0, 8, i64(ins.Imm), MRsi)
 				}
-				doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
-				cCtx.miLeaF(doff, MRdi)
+				cCtx.miLeaF(locOff[ins.Dst], MRdi)
 				cCtx.x64MirCopyRsiToRdi(dloc.Size)
 			}
 			continue
@@ -654,16 +990,15 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			if sz == 0 {
 				sz = bloc.Size
 			}
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRdi)
+			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRdi)
 			if cCtx.x64MirIsScalar(ins.TypeID) {
-				cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.B, MRax)
+				cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRax)
 				cCtx.x64MirStoreRegToMem(MRax, MRdi, i64(ins.Imm), sz)
 			} else if sz > 0 {
 				if ins.Imm != 0 {
 					cCtx.miAluIR(0, 8, i64(ins.Imm), MRdi)
 				}
-				soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.B)
-				cCtx.miLeaF(soff, MRsi)
+				cCtx.miLeaF(locOff[ins.B], MRsi)
 				cCtx.x64MirCopyRsiToRdi(sz)
 			}
 			continue
@@ -671,7 +1006,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 		if op == mir.Opcode.If {
 			elseLbl := cCtx.freshLabel()
 			endLbl := cCtx.freshLabel()
-			cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, ins.A, MRax)
+			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 			cCtx.miTestRR(8, MRax, MRax)
 			cCtx.miJcc(MCCE, elseLbl)
 			if ifSP < len(ifElseLbl) {
@@ -705,7 +1040,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			sl := cCtx.freshLabel()
 			cl := cCtx.freshLabel()
 			el := cCtx.freshLabel()
-			cCtx.miLbl(sl)
+			cCtx.miLblFlag(sl, 1)
 			if loopSP < len(loopStartLbl) {
 				loopStartLbl[loopSP] = sl
 				loopContLbl[loopSP] = cl
@@ -730,7 +1065,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 					cCtx.miLbl(loopContLbl[loopSP])
 				}
 				cCtx.miJmp(loopStartLbl[loopSP])
-				cCtx.miLbl(loopEndLbl[loopSP])
+				cCtx.miLblFlag(loopEndLbl[loopSP], 2)
 			}
 			continue
 		}
@@ -746,24 +1081,730 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			}
 			continue
 		}
-		if op == mir.Opcode.Call {
-			csym := ins.Aux
-			var empty [0]u32
-			cmi := cCtx.requestFunc(csym, empty[:])
-			cdn := cCtx.T.Syms[csym].DeclNode
-			crecvNode := cCtx.S.Nodes[cdn].B
-			var crecvTy u32 = 0
-			if crecvNode != 0 {
-				crecvTy = cCtx.T.NodeType[crecvNode]
+		if op == mir.Opcode.HandleBegin {
+			var dOff i64 = 0
+			if ins.Dst != 0 {
+				dOff = locOff[ins.Dst]
 			}
-			csig := cCtx.T.Types[cCtx.T.Syms[csym].TypeID]
+			f.emitHandle(ins.Aux, ins.Imm != 0, dOff, ins.TypeID)
+			continue
+		}
+		if op == mir.Opcode.Perform && ins.B >= 1 {
+			callEn := ins.Aux
+			ci := cCtx.T.Calls[cCtx.T.NodeCall[callEn]]
+			var pDsts [16]i64
+			nDst := usize(0)
+			if ins.Dst != 0 {
+				pDsts[0] = locOff[ins.Dst]
+				nDst = 1
+			}
+			for mrStep := u32(0); mrStep < 16; mrStep++ {
+				if idx+1 >= mf.NumInsts {
+					break
+				}
+				nxt := mf.Insts[idx+1]
+				if nxt.Op == mir.Opcode.Nop {
+					idx++
+					continue
+				}
+				if nxt.Op != mir.Opcode.MultiRetGet {
+					break
+				}
+				idx++
+				ri := usize(nxt.Imm)
+				if nxt.Dst != 0 && ri < len(pDsts) {
+					pDsts[ri] = locOff[nxt.Dst]
+					if ri+1 > nDst {
+						nDst = ri + 1
+					}
+				}
+			}
+			argStart := usize(ins.A)
+			evOff := locOff[mf.Args[argStart]]
+			nArg := usize(ins.B - 1)
+			if nArg > 16 {
+				nArg = 16
+			}
+			var argSlots [16]i64
+			for k := usize(0); k < nArg; k++ {
+				argSlots[k] = locOff[mf.Args[argStart+1+k]]
+			}
+			f.emitEffectOpCallFromSlots(ci, evOff, argSlots[:nArg], pDsts[:nDst])
+			continue
+		}
+		if op == mir.Opcode.Call && ins.SubOp == mir.CallBuiltinMeth {
+			var bmDsts [4]i64
+			nDst := usize(0)
+			if ins.Dst != 0 {
+				bmDsts[0] = locOff[ins.Dst]
+				nDst = 1
+			}
+			for mrStep := u32(0); mrStep < 16; mrStep++ {
+				if idx+1 >= mf.NumInsts {
+					break
+				}
+				nxt := mf.Insts[idx+1]
+				if nxt.Op == mir.Opcode.Nop {
+					idx++
+					continue
+				}
+				if nxt.Op != mir.Opcode.MultiRetGet {
+					break
+				}
+				idx++
+				ri := usize(nxt.Imm)
+				if nxt.Dst != 0 && ri < len(bmDsts) {
+					bmDsts[ri] = locOff[nxt.Dst]
+					if ri+1 > nDst {
+						nDst = ri + 1
+					}
+				}
+			}
+			var recvOff i64 = 0
+			argStart := usize(ins.A)
+			argCnt := usize(ins.B)
+			if (ins.Imm&1) == 1 && argCnt >= 1 {
+				recvOff = locOff[mf.Args[argStart]]
+				argStart++
+				argCnt--
+			}
+			var argOffs [16]i64
+			if argCnt > 16 {
+				argCnt = 16
+			}
+			for k := usize(0); k < argCnt; k++ {
+				argOffs[k] = locOff[mf.Args[argStart+k]]
+			}
+			bm := u16(ins.Aux)
+			if bm == types.BMScopeAcquireSlot && argCnt >= 2 {
+				callEn := u32(ins.Imm >> 1)
+				ci := cCtx.T.Calls[cCtx.T.NodeCall[callEn]]
+				ctxOff := argOffs[0]
+				poolPtrOff := argOffs[1]
+				poolArgTy := f.subst(cCtx.T.NodeType[cCtx.S.ListPool[cCtx.S.Nodes[callEn].B+1]])
+				var poolLen u64 = cCtx.T.Types[f.subst(cCtx.T.TypeList[ci.TargStart])].LenVal
+				if cCtx.T.Types[cCtx.T.Under(poolArgTy)].Kind == types.TKindPtr {
+					au := cCtx.T.Under(cCtx.T.Types[cCtx.T.Under(poolArgTy)].A)
+					if cCtx.T.Types[au].Kind == types.TKindArray {
+						poolLen = cCtx.T.Types[au].LenVal
+					}
+				}
+				elemTy := f.subst(cCtx.T.TypeList[ci.TargStart+1])
+				es, ea := cCtx.T.LayoutOf(elemTy)
+				stride := types.AlignUp64Safe(es, ea)
+				cCtx.miMovFR(8, recvOff, MRdi)
+				cCtx.miMovFR(8, ctxOff, MRsi)
+				cCtx.miMovFR(8, ctxOff+8, MRdx)
+				cCtx.miMovFR(8, poolPtrOff, MRcx)
+				cCtx.miMovIR(8, i64(poolLen), MR8)
+				cCtx.miMovIR(8, i64(stride), MR9)
+				cCtx.miCallRt("_fc_rt_scope_acquire")
+				if nDst > 0 && bmDsts[0] != 0 {
+					cCtx.miMovRF(8, MRax, bmDsts[0])
+					cCtx.miMovRF(8, MRdx, bmDsts[0]+8)
+				}
+				if nDst > 1 && bmDsts[1] != 0 {
+					cCtx.miMovRF(8, MRcx, bmDsts[1])
+				}
+				continue
+			}
+			if bm == types.BMParScopeGo && argCnt >= 1 {
+				callEn := u32(ins.Imm >> 1)
+				fnArg := cCtx.S.ListPool[cCtx.S.Nodes[callEn].B]
+				fnOff := argOffs[0]
+				var envSz u64 = 0
+				if cCtx.S.Nodes[fnArg].Kind == syntax.NKFuncLit {
+					envSz = f.getGoLitEnvSize(fnArg)
+				}
+				cCtx.miMovFR(8, recvOff, MRdi)
+				cCtx.miAluRR(6, 8, MRsi, MRsi)
+				cCtx.miAluRR(6, 8, MRdx, MRdx)
+				cCtx.miMovFR(8, fnOff, MRcx)
+				cCtx.miMovFR(8, fnOff+8, MR8)
+				cCtx.miMovIR(8, i64(envSz), MR9)
+				cCtx.miCallRt("_fc_rt_scope_spawn")
+				continue
+			}
+			if bm == types.BMScopeGo && argCnt >= 1 {
+				callEn := u32(ins.Imm >> 1)
+				cn := cCtx.S.Nodes[callEn]
+				if argCnt == 1 {
+					fnArg := cCtx.S.ListPool[cn.B]
+					fnOff := argOffs[0]
+					var envSz u64 = 0
+					if cCtx.S.Nodes[fnArg].Kind == syntax.NKFuncLit {
+						envSz = f.getGoLitEnvSize(fnArg)
+					}
+					cCtx.miCallRt("_fc_rt_ambient_ctx")
+					cCtx.miMovFR(8, recvOff, MRdi)
+					cCtx.miAluRR(6, 8, MRsi, MRsi)
+					cCtx.miMovFR(8, fnOff, MRcx)
+					cCtx.miMovFR(8, fnOff+8, MR8)
+					cCtx.miMovIR(8, i64(envSz), MR9)
+					cCtx.miCallRt("_fc_rt_scope_spawn")
+					if nDst > 0 && bmDsts[0] != 0 {
+						cCtx.miMovRF(8, MRax, bmDsts[0])
+					}
+				} else {
+					slotOff := argOffs[0]
+					fnOff := argOffs[1]
+					fnArg := cCtx.S.ListPool[cn.B+1]
+					var envSz u64 = 0
+					if cCtx.S.Nodes[fnArg].Kind == syntax.NKFuncLit {
+						envSz = f.getGoLitEnvSize(fnArg)
+					}
+					cCtx.miMovFR(8, recvOff, MRdi)
+					cCtx.miMovFR(8, slotOff, MRsi)
+					cCtx.miMovFR(8, slotOff+8, MRdx)
+					cCtx.miMovFR(8, fnOff, MRcx)
+					cCtx.miMovFR(8, fnOff+8, MR8)
+					cCtx.miMovIR(8, i64(envSz), MR9)
+					cCtx.miCallRt("_fc_rt_scope_go")
+				}
+				continue
+			}
+			if bm == types.BMScopeSpawn && argCnt >= 1 {
+				callEn := u32(ins.Imm >> 1)
+				cn := cCtx.S.Nodes[callEn]
+				if argCnt == 1 {
+					fnArg := cCtx.S.ListPool[cn.B]
+					fnOff := argOffs[0]
+					var envSz u64 = 0
+					if cCtx.S.Nodes[fnArg].Kind == syntax.NKFuncLit {
+						envSz = f.getGoLitEnvSize(fnArg)
+					}
+					cCtx.miCallRt("_fc_rt_ambient_ctx")
+					cCtx.miMovFR(8, recvOff, MRdi)
+					cCtx.miAluRR(6, 8, MRsi, MRsi)
+					cCtx.miMovFR(8, fnOff, MRcx)
+					cCtx.miMovFR(8, fnOff+8, MR8)
+					cCtx.miMovIR(8, i64(envSz), MR9)
+					cCtx.miCallRt("_fc_rt_scope_spawn")
+				} else {
+					ctxOff := argOffs[0]
+					fnOff := argOffs[1]
+					fnArg := cCtx.S.ListPool[cn.B+1]
+					var envSz u64 = 0
+					if cCtx.S.Nodes[fnArg].Kind == syntax.NKFuncLit {
+						envSz = f.getGoLitEnvSize(fnArg)
+					}
+					cCtx.miMovFR(8, recvOff, MRdi)
+					cCtx.miMovFR(8, ctxOff, MRsi)
+					cCtx.miMovFR(8, ctxOff+8, MRdx)
+					cCtx.miMovFR(8, fnOff, MRcx)
+					cCtx.miMovFR(8, fnOff+8, MR8)
+					cCtx.miMovIR(8, i64(envSz), MR9)
+					cCtx.miCallRt("_fc_rt_scope_spawn")
+				}
+				if nDst > 0 && bmDsts[0] != 0 {
+					cCtx.miMovRF(8, MRax, bmDsts[0])
+				}
+				continue
+			}
+			if bm == types.BMParScopeForEachMut && argCnt >= 2 {
+				elemSz := ins.Imm >> 1
+				dstOff := argOffs[0]
+				fnOff := argOffs[1]
+				descOff := f.allocLocal(48, 8)
+				cCtx.miMovFR(8, dstOff, MRax)
+				cCtx.miMovRF(8, MRax, descOff)
+				cCtx.miMovFR(8, dstOff+8, MRax)
+				cCtx.miMovRF(8, MRax, descOff+8)
+				cCtx.miMovIF(8, i64(elemSz), descOff+16)
+				cCtx.miMovFR(8, fnOff, MRax)
+				cCtx.miMovRF(8, MRax, descOff+24)
+				cCtx.miMovFR(8, fnOff+8, MRax)
+				cCtx.miMovRF(8, MRax, descOff+32)
+				cCtx.miMovIF(8, 0, descOff+40)
+				cCtx.miMovFR(8, recvOff, MRdi)
+				cCtx.miLeaF(descOff, MRsi)
+				cCtx.miCallRt("_fc_rt_fscope_foreach_mut")
+				continue
+			}
+			if bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS {
+				elemTy := u32(ins.Imm >> 1)
+				esz, _ := cCtx.T.LayoutOf(elemTy)
+				var dst0 i64 = 0
+				if nDst > 0 {
+					dst0 = bmDsts[0]
+				}
+				if bm == types.BMAtomicLoad {
+					cCtx.miMovFR(8, recvOff, MRcx)
+					if esz == 8 {
+						cCtx.miMovMR(8, MRcx, 0, MRax)
+					} else if esz == 4 {
+						cCtx.miMovMR(4, MRcx, 0, MRax)
+					} else {
+						cCtx.miMovZXMR(3, MRcx, 0, MRax)
+					}
+					if dst0 != 0 {
+						f.emitStoreScalarToFrame(dst0, elemTy)
+					}
+				} else if (bm == types.BMAtomicStore || bm == types.BMAtomicSwap) && argCnt >= 1 {
+					cCtx.x64MirLoadLoc(mf, locOff, mf.Args[argStart], MRax)
+					cCtx.miMovFR(8, recvOff, MRcx)
+					if esz == 8 {
+						cCtx.miXchgRM(8, MRax, MRcx, 0, false)
+					} else if esz == 4 {
+						cCtx.miXchgRM(4, MRax, MRcx, 0, false)
+					} else {
+						cCtx.miXchgRM(1, MRax, MRcx, 0, false)
+					}
+					if bm == types.BMAtomicSwap && dst0 != 0 {
+						f.emitStoreScalarToFrame(dst0, elemTy)
+					}
+				} else if bm == types.BMAtomicAdd && argCnt >= 1 {
+					cCtx.x64MirLoadLoc(mf, locOff, mf.Args[argStart], MRax)
+					cCtx.miMovRR(8, MRax, MRdx)
+					cCtx.miMovFR(8, recvOff, MRcx)
+					if esz == 8 {
+						cCtx.miXaddRM(8, MRax, MRcx, 0, true)
+						cCtx.miAluRR(0, 8, MRdx, MRax)
+					} else {
+						cCtx.miXaddRM(4, MRax, MRcx, 0, true)
+						cCtx.miAluRR(0, 4, MRdx, MRax)
+					}
+					if dst0 != 0 {
+						f.emitStoreScalarToFrame(dst0, elemTy)
+					}
+				} else if bm == types.BMAtomicCAS && argCnt >= 2 {
+					cCtx.x64MirLoadLoc(mf, locOff, mf.Args[argStart], MRax)
+					cCtx.x64MirLoadLoc(mf, locOff, mf.Args[argStart+1], MRdx)
+					cCtx.miMovFR(8, recvOff, MRcx)
+					if esz == 8 {
+						cCtx.miCmpxchgRM(8, MRdx, MRcx, 0, true)
+					} else if esz == 4 {
+						cCtx.miCmpxchgRM(4, MRdx, MRcx, 0, true)
+					} else {
+						cCtx.miCmpxchgRM(1, MRdx, MRcx, 0, true)
+					}
+					if dst0 != 0 {
+						cCtx.miSetccF(MCCE, dst0)
+					}
+				}
+				continue
+			}
+			f.emitBuiltinMethodFromSlots(bm, recvOff, argOffs[:argCnt], bmDsts[:nDst])
+			continue
+		}
+		if op == mir.Opcode.Call && ins.SubOp == mir.CallBuiltin {
+			bid := u16(ins.Aux)
+			if bid == types.BFStrBytes && ins.B >= 1 {
+				sOff := locOff[mf.Args[usize(ins.A)]]
+				cCtx.miMovFR(8, sOff, MRdi)
+				cCtx.miMovFR(8, sOff+8, MRsi)
+				cCtx.miCallRt("_fc_rt_str_bytes")
+				if ins.Dst != 0 {
+					dOff := locOff[ins.Dst]
+					cCtx.miMovRF(8, MRax, dOff)
+					cCtx.miMovRF(8, MRdx, dOff+8)
+					cCtx.miMovRF(8, MRdx, dOff+16)
+				}
+				continue
+			}
+			if bid == types.BFBytesToStr && ins.B >= 1 {
+				bOff := locOff[mf.Args[usize(ins.A)]]
+				cCtx.miMovFR(8, bOff, MRdi)
+				cCtx.miMovFR(8, bOff+8, MRsi)
+				cCtx.miCallRt("_fc_rt_bytes_to_str")
+				if ins.Dst != 0 {
+					dOff := locOff[ins.Dst]
+					cCtx.miMovRF(8, MRax, dOff)
+					cCtx.miMovRF(8, MRdx, dOff+8)
+				}
+				continue
+			}
+			if bid == types.BFCopy && ins.B >= 2 {
+				dLoc := mf.Args[usize(ins.A)]
+				sLoc := mf.Args[usize(ins.A)+1]
+				dOff := locOff[dLoc]
+				sOff := locOff[sLoc]
+				dTy := cCtx.T.Under(mf.Locals[dLoc].TypeID)
+				elemTy := cCtx.T.Types[dTy].A
+				es, ea := cCtx.T.LayoutOf(elemTy)
+				stride := types.AlignUp64Safe(es, ea)
+				cCtx.miMovFR(8, dOff+8, MRax)
+				cCtx.miMovFR(8, sOff+8, MRcx)
+				cCtx.miAluRR(7, 8, MRcx, MRax)
+				cCtx.miCmovRR(MCCA, MRcx, MRax)
+				if ins.Dst != 0 {
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				}
+				cCtx.miImulIRR(i64(stride), MRax, MRdx)
+				cCtx.miMovFR(8, dOff, MRdi)
+				cCtx.miMovFR(8, sOff, MRsi)
+				cCtx.miCallRt("_fc_rt_memmove")
+				continue
+			}
+			if bid == types.BFBytesEqual && ins.B >= 2 {
+				aOff := locOff[mf.Args[usize(ins.A)]]
+				bOff := locOff[mf.Args[usize(ins.A)+1]]
+				cCtx.miMovFR(8, aOff, MRdi)
+				cCtx.miMovFR(8, aOff+8, MRsi)
+				cCtx.miMovFR(8, bOff, MRdx)
+				cCtx.miMovFR(8, bOff+8, MRcx)
+				cCtx.miCallRt("_fc_rt_bytes_eq")
+				if ins.Dst != 0 {
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				}
+				continue
+			}
+			if bid == types.BFFiberYield {
+				cCtx.miCallRt("_fc_rt_fiber_yield")
+				continue
+			}
+			if bid == 900 {
+				cCtx.miMovIR(8, i64(ins.Imm), MRdi)
+				cCtx.miCallRt("_fc_rt_select_rr")
+				if ins.Dst != 0 {
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				}
+				continue
+			}
+			if bid == 901 {
+				fnEn := u32(ins.Imm)
+				if ins.Dst != 0 {
+					dOff := locOff[ins.Dst]
+					if cCtx.S.Nodes[fnEn].Kind == syntax.NKFuncLit {
+						f.emitFuncLit(fnEn, dOff)
+					} else {
+						sym := cCtx.T.NodeSym[fnEn]
+						var empty [0]u32
+						mi := cCtx.requestFunc(sym, empty[:])
+						cCtx.miLeaSym(MSymMono, mi, MRax)
+						cCtx.miMovRF(8, MRax, dOff)
+						cCtx.miMovIF(8, 0, dOff+8)
+					}
+				}
+				continue
+			}
+			if bid == types.BFSpirvBytes || bid == types.BFWgslSource {
+				callEn := u32(ins.Imm)
+				arg := cCtx.S.ListPool[cCtx.S.Nodes[callEn].B]
+				fsym := cCtx.T.NodeSym[arg]
+				var eid u32 = 0
+				if bid == types.BFWgslSource {
+					eid = cCtx.wgslEmbedForFunc(fsym)
+				} else {
+					eid = cCtx.spirvEmbedForFunc(fsym)
+				}
+				if eid > 0 && eid <= cCtx.Sem.EmbedCount && ins.Dst != 0 {
+					dOff := locOff[ins.Dst]
+					emLen := i64(cCtx.Sem.EmbedEntries[eid-1].Length)
+					cCtx.emitEmbedRodata(eid)
+					cCtx.miLeaSym(MSymEmb, eid, MRax)
+					cCtx.miMovRF(8, MRax, dOff)
+					cCtx.miMovIF(8, emLen, dOff+8)
+					cCtx.miMovIF(8, emLen, dOff+16)
+				}
+				continue
+			}
+			if bid == types.BFCFuncPtr {
+				callEn := u32(ins.Imm)
+				arg := cCtx.S.ListPool[cCtx.S.Nodes[callEn].B]
+				fsym := cCtx.T.NodeSym[arg]
+				var noTargs [0]u32
+				mi := cCtx.requestFunc(fsym, noTargs[:])
+				if ins.Dst != 0 {
+					cCtx.miLeaSym(MSymMono, mi, MRax)
+					cCtx.miMovRF(8, MRax, locOff[ins.Dst])
+				}
+				continue
+			}
+			if bid == 904 && ins.Dst != 0 {
+				vid := u32(ins.Imm)
+				v := cCtx.Sem.Vals[vid]
+				dOff := locOff[ins.Dst]
+				dty := mf.Locals[ins.Dst].TypeID
+				if v.Kind == sema.VKInt {
+					cCtx.miMovIR(8, i64(v.U64Val), MRax)
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				} else if v.Kind == sema.VKBool {
+					var bv i64 = 0
+					if v.A != 0 {
+						bv = 1
+					}
+					cCtx.miMovIR(8, bv, MRax)
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				} else if v.Kind == sema.VKErr {
+					cCtx.miMovIR(8, i64(u64(v.A)), MRax)
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				} else if v.Kind == sema.VKFloat {
+					if cCtx.T.Under(dty) == types.TYF32 {
+						b32 := pool.F64BitsToF32Bits(v.U64Val)
+						cCtx.miMovIR(8, i64(u64(b32)), MRax)
+					} else {
+						cCtx.miMovIR(8, i64(v.U64Val), MRax)
+					}
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				} else if v.Kind == sema.VKStr {
+					sid := v.A
+					sl := len(cCtx.P.StrSlice(sid))
+					if sl == 0 {
+						cCtx.miMovIF(8, 0, dOff)
+						cCtx.miMovIF(8, 0, dOff+8)
+					} else {
+						rid := cCtx.internRodataStrID(sid)
+						cCtx.miLeaSym(MSymRodStr, rid, MRax)
+						cCtx.miMovRF(8, MRax, dOff)
+						cCtx.miMovIR(8, i64(sl), MRax)
+						cCtx.miMovRF(8, MRax, dOff+8)
+					}
+				} else if v.Kind == sema.VKEnum && cCtx.T.IsTypedIntEnum(dty) {
+					cCtx.miMovIR(8, i64(cCtx.T.EnumTagValue(dty, v.A)), MRax)
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				} else {
+					lbl := cCtx.emitCValRodata(dty, vid)
+					cCtx.miLeaSym(MSymCVal, lbl, MRsi)
+					cCtx.miLeaF(dOff, MRdi)
+					cCtx.x64MirCopyRsiToRdi(mf.Locals[ins.Dst].Size)
+				}
+				continue
+			}
+			if bid == 905 && ins.Dst != 0 {
+				f.emitSymAddr(u32(ins.Imm))
+				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				continue
+			}
+			if bid == 906 {
+				callEn := u32(ins.Imm)
+				var valOff i64 = 0
+				hasVal := false
+				if ins.B >= 1 {
+					valOff = locOff[mf.Args[usize(ins.A)]]
+					hasVal = true
+				}
+				var dOff i64 = 0
+				if ins.Dst != 0 {
+					dOff = locOff[ins.Dst]
+				}
+				f.emitResumeFromSlots(callEn, hasVal, valOff, dOff)
+				continue
+			}
+			if bid == 907 {
+				var rOffs [16]i64
+				nR := usize(ins.B)
+				if nR > 16 {
+					nR = 16
+				}
+				for ri := usize(0); ri < nR; ri++ {
+					rOffs[ri] = locOff[mf.Args[usize(ins.A)+ri]]
+				}
+				f.emitHandleDispReturnFromSlots(rOffs[:nR])
+				continue
+			}
+			if bid == 908 && ins.B >= 2 {
+				savePtrOff := locOff[mf.Args[usize(ins.A)]]
+				durOff := locOff[mf.Args[usize(ins.A)+1]]
+				cCtx.miMovFR(8, durOff, MRdi)
+				cCtx.miMovFR(8, savePtrOff, MRsi)
+				cCtx.miAluIR(0, 8, 8, MRsi)
+				if ins.Imm == 1 {
+					cCtx.miCallRt("_fc_rt_ambient_push_shield")
+				} else {
+					cCtx.miCallRt("_fc_rt_ambient_push_timeout")
+				}
+				cCtx.miMovFR(8, savePtrOff, MRax)
+				cCtx.miMovIR(8, 1, MRcx)
+				cCtx.miMovRM(8, MRcx, MRax, 0)
+				continue
+			}
+			if bid == 909 && ins.B >= 1 {
+				savePtrOff := locOff[mf.Args[usize(ins.A)]]
+				skip := cCtx.freshLabel()
+				cCtx.miMovFR(8, savePtrOff, MRax)
+				cCtx.miMovMR(8, MRax, 0, MRcx)
+				cCtx.miTestRR(8, MRcx, MRcx)
+				cCtx.miJcc(MCCE, skip)
+				cCtx.miAluRR(6, 8, MRcx, MRcx)
+				cCtx.miMovRM(8, MRcx, MRax, 0)
+				cCtx.miLeaM(MRax, 8, MRdi)
+				cCtx.miCallRt("_fc_rt_ambient_pop")
+				cCtx.miLbl(skip)
+				continue
+			}
+			if bid == types.BFNewContext {
+				var dst0 i64 = 0
+				var dst1 i64 = 0
+				if ins.Dst != 0 {
+					dst0 = locOff[ins.Dst]
+				}
+				for mrStep := u32(0); mrStep < 8; mrStep++ {
+					if idx+1 >= mf.NumInsts {
+						break
+					}
+					nxt := mf.Insts[idx+1]
+					if nxt.Op == mir.Opcode.Nop {
+						idx++
+						continue
+					}
+					if nxt.Op != mir.Opcode.MultiRetGet {
+						break
+					}
+					idx++
+					if nxt.Imm == 1 && nxt.Dst != 0 {
+						dst1 = locOff[nxt.Dst]
+					}
+				}
+				cCtx.miCallRt("_fc_rt_new_ctx")
+				if dst0 != 0 {
+					cCtx.miMovRF(8, MRax, dst0)
+					cCtx.miMovIF(8, 0, dst0+8)
+					cCtx.miMovIF(8, 0, dst0+16)
+				}
+				if dst1 != 0 {
+					cCtx.miLeaRt("_fc_rt_cancel_fn", MRcx)
+					cCtx.miMovRF(8, MRcx, dst1)
+					cCtx.miMovRF(8, MRax, dst1+8)
+				}
+				continue
+			}
+			if bid == types.BFNewScope && ins.B >= 1 {
+				cCtx.miMovFR(8, locOff[mf.Args[usize(ins.A)]], MRdi)
+				cCtx.miCallRt("_fc_rt_scope_new")
+				if ins.Dst != 0 {
+					cCtx.miMovRF(8, MRax, locOff[ins.Dst])
+				}
+				continue
+			}
+			if (bid == types.BFNewFiberScope || bid == types.BFNewParScope) && ins.B >= 2 {
+				cCtx.miMovFR(8, locOff[mf.Args[usize(ins.A)]], MRdi)
+				cCtx.miMovFR(8, locOff[mf.Args[usize(ins.A)+1]], MRsi)
+				cCtx.miCallRt("_fc_rt_fscope_new")
+				if ins.Dst != 0 {
+					cCtx.miMovRF(8, MRax, locOff[ins.Dst])
+				}
+				continue
+			}
+			if bid == types.BFCancelled {
+				cCtx.miCallRt("_fc_rt_ambient_err")
+				if ins.Dst != 0 {
+					cCtx.miMovRF(8, MRax, locOff[ins.Dst])
+				}
+				continue
+			}
+			if bid == 903 && ins.B >= 1 {
+				sloc := mf.Args[usize(ins.A)]
+				off := locOff[sloc]
+				skip := cCtx.freshLabel()
+				cCtx.miMovFR(8, off, MRdi)
+				cCtx.miTestRR(8, MRdi, MRdi)
+				cCtx.miJcc(MCCE, skip)
+				cCtx.miMovIF(8, 0, off)
+				if cCtx.T.Under(mf.Locals[sloc].TypeID) == types.TYSlab {
+					cCtx.miCallRt("_fc_rt_slab_release")
+				} else {
+					cCtx.miCallRt("_fc_rt_scope_destroy")
+				}
+				cCtx.miLbl(skip)
+				continue
+			}
+			if bid == 902 && ins.B >= 1 {
+				off := locOff[mf.Args[usize(ins.A)]]
+				u := u32(ins.Imm)
+				if u == types.TYConn || u == types.TYListener {
+					skip := cCtx.freshLabel()
+					cCtx.miMovFR(8, off, MRdi)
+					cCtx.miTestRR(8, MRdi, MRdi)
+					cCtx.miJcc(MCCLE, skip)
+					cCtx.miCallRt("_fc_rt_close_fd")
+					cCtx.miLbl(skip)
+				} else if u == types.TYCancelFunc {
+					skip := cCtx.freshLabel()
+					cCtx.miMovFR(8, off, MRax)
+					cCtx.miTestRR(8, MRax, MRax)
+					cCtx.miJcc(MCCE, skip)
+					cCtx.miMovFR(8, off+8, MR12)
+					cCtx.miCallReg(MRax)
+					cCtx.miLbl(skip)
+				}
+				continue
+			}
+			if bid == types.BFPanic && ins.B >= 1 {
+				sOff := locOff[mf.Args[usize(ins.A)]]
+				cCtx.miMovFR(8, sOff, MRdi)
+				cCtx.miMovFR(8, sOff+8, MRsi)
+				cCtx.miCallRt("_fc_rt_panic")
+				continue
+			}
+			if bid == types.BFFormatTo && ins.B >= 1 {
+				cid := u32(ins.Imm)
+				ci := cCtx.T.Calls[cid]
+				dLoc := mf.Args[usize(ins.A)]
+				dstSlot := FrameSlot{Off: locOff[dLoc], Size: u64(mf.Locals[dLoc].Size)}
+				var fmtSlots [32]FrameSlot
+				var fmtTypes [32]u32
+				nFmt := usize(ins.B) - 1
+				if nFmt > 32 {
+					nFmt = 32
+				}
+				for fi := usize(0); fi < nFmt; fi++ {
+					al := mf.Args[usize(ins.A)+1+fi]
+					fmtSlots[fi] = FrameSlot{Off: locOff[al], Size: u64(mf.Locals[al].Size)}
+					fmtTypes[fi] = mf.Locals[al].TypeID
+				}
+				var retDst i64 = 0
+				if ins.Dst != 0 {
+					retDst = locOff[ins.Dst]
+				}
+				f.emitFormatToFromSlots(ci, dstSlot, fmtSlots[:nFmt], fmtTypes[:nFmt], retDst)
+				continue
+			}
+			if bid >= types.BFFieldGetBool && bid <= types.BFFieldSetElemF64 && bid != types.BFFieldElemLen && ins.B >= 2 {
+				st := u32(ins.Imm)
+				ptrSlot := locOff[mf.Args[usize(ins.A)]]
+				idxSlot := locOff[mf.Args[usize(ins.A)+1]]
+				var valSlot i64 = 0
+				var elemSlot i64 = 0
+				var slSlot i64 = 0
+				if (bid == types.BFFieldSetBool || bid == types.BFFieldSetI64 || bid == types.BFFieldSetU64 || bid == types.BFFieldSetF64) && ins.B >= 3 {
+					valSlot = locOff[mf.Args[usize(ins.A)+2]]
+				} else if (bid == types.BFFieldReadBytes || bid == types.BFFieldWriteBytes) && ins.B >= 3 {
+					slSlot = locOff[mf.Args[usize(ins.A)+2]]
+				} else if (bid == types.BFFieldGetElemU64 || bid == types.BFFieldGetElemF64) && ins.B >= 3 {
+					elemSlot = locOff[mf.Args[usize(ins.A)+2]]
+				} else if (bid == types.BFFieldSetElemU64 || bid == types.BFFieldSetElemF64) && ins.B >= 4 {
+					elemSlot = locOff[mf.Args[usize(ins.A)+2]]
+					valSlot = locOff[mf.Args[usize(ins.A)+3]]
+				} else if (bid == types.BFFieldReadElemBytes || bid == types.BFFieldWriteElemBytes) && ins.B >= 4 {
+					elemSlot = locOff[mf.Args[usize(ins.A)+2]]
+					slSlot = locOff[mf.Args[usize(ins.A)+3]]
+				}
+				var dst0 i64 = 0
+				if ins.Dst != 0 {
+					dst0 = locOff[ins.Dst]
+				}
+				f.emitFieldAccessFromSlots(st, bid, ptrSlot, idxSlot, valSlot, elemSlot, slSlot, dst0)
+				continue
+			}
+			if bid == types.BFEmbed || bid == types.BFEmbedBytes {
+				embEn := u32(ins.Imm)
+				eid := cCtx.Sem.NodeEmbedID[embEn]
+				if eid > 0 && eid <= cCtx.Sem.EmbedCount && ins.Dst != 0 {
+					emLen := i64(cCtx.Sem.EmbedEntries[eid-1].Length)
+					cCtx.emitEmbedRodata(eid)
+					dOff := locOff[ins.Dst]
+					cCtx.miLeaSym(MSymEmb, eid, MRax)
+					cCtx.miMovRF(8, MRax, dOff)
+					cCtx.miMovIF(8, emLen, dOff+8)
+					if bid == types.BFEmbedBytes {
+						cCtx.miMovIF(8, emLen, dOff+16)
+					}
+				}
+				continue
+			}
+		}
+		if op == mir.Opcode.Call && ins.SubOp == mir.CallIndirect && ins.B >= 1 {
+			callEn := u32(ins.Imm)
+			ci := cCtx.T.Calls[cCtx.T.NodeCall[callEn]]
+			csig := cCtx.T.Types[f.subst(ci.SigType)]
 			var cparams [32]u32
 			cnP := csig.B
 			if cnP > 32 {
 				cnP = 32
 			}
 			for k := u32(0); k < cnP; k++ {
-				cparams[k] = cCtx.T.TypeList[csig.A+k]
+				cparams[k] = f.subst(cCtx.T.TypeList[csig.A+k])
 			}
 			var crets [16]u32
 			cnR := csig.D
@@ -771,10 +1812,210 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 				cnR = 16
 			}
 			for k := u32(0); k < cnR; k++ {
-				crets[k] = cCtx.T.TypeList[csig.C+k]
+				crets[k] = f.subst(cCtx.T.TypeList[csig.C+k])
+			}
+			cabi := cCtx.computeCallABI(0, cparams[:usize(cnP)], crets[:usize(cnR)])
+			cCtx.memRecordIndirect(f.monoIdx)
+			outBytes := types.AlignUp64Safe(cabi.totalSize, 16)
+			if outBytes > 0 {
+				cCtx.miAluIR(5, 8, i64(outBytes), MRsp)
+			}
+			fnValOff := locOff[mf.Args[usize(ins.A)]]
+			argBase := usize(ins.A) + 1
+			argCnt := ins.B - 1
+			for k := u16(0); k < argCnt && u32(k) < cnP; k++ {
+				aloc := mf.Args[argBase+usize(k)]
+				paramTy := cparams[k]
+				psz, _ := cCtx.T.LayoutOf(paramTy)
+				cCtx.miLeaS(i64(cabi.argOffs[k]), MRdi)
+				if cCtx.x64MirIsScalar(paramTy) && cCtx.x64MirIsScalar(mf.Locals[aloc].TypeID) {
+					cCtx.x64MirLoadLoc(mf, locOff, aloc, MRax)
+					cCtx.x64MirStoreRegToMem(MRax, MRdi, 0, u32(psz))
+				} else {
+					cCtx.miLeaF(locOff[aloc], MRsi)
+					cCtx.x64MirCopyRsiToRdi(u32(psz))
+				}
+			}
+			cCtx.miMovFR(8, fnValOff, MRax)
+			cCtx.miMovFR(8, fnValOff+8, MR12)
+			cCtx.miCallReg(MRax)
+			if ins.Dst != 0 && cnR >= 1 {
+				cCtx.miLeaF(locOff[ins.Dst], MRdi)
+				cCtx.miLeaS(i64(cabi.retOffs[0]), MRsi)
+				cCtx.x64MirCopyRsiToRdi(mf.Locals[ins.Dst].Size)
+			}
+			for mrStep := u32(0); mrStep < 16; mrStep++ {
+				if idx+1 >= mf.NumInsts {
+					break
+				}
+				if mf.Insts[idx+1].Op == mir.Opcode.Nop {
+					idx++
+					continue
+				}
+				if mf.Insts[idx+1].Op != mir.Opcode.MultiRetGet {
+					break
+				}
+				idx++
+				mr := mf.Insts[idx]
+				ri := u32(mr.Imm)
+				if mr.Dst != 0 && ri < cnR {
+					cCtx.miLeaF(locOff[mr.Dst], MRdi)
+					cCtx.miLeaS(i64(cabi.retOffs[ri]), MRsi)
+					cCtx.x64MirCopyRsiToRdi(mf.Locals[mr.Dst].Size)
+				}
+			}
+			if outBytes > 0 {
+				cCtx.miAluIR(0, 8, i64(outBytes), MRsp)
+			}
+			continue
+		}
+		if op == mir.Opcode.Call && (ins.SubOp == mir.CallDirect || ins.SubOp == mir.CallMono) {
+			csym := ins.Aux
+			if ins.SubOp == mir.CallDirect && (cCtx.S.Nodes[cCtx.T.Syms[csym].DeclNode].Flags&1) != 0 {
+				cdn := cCtx.T.Syms[csym].DeclNode
+				cSymStr := cCtx.S.Nodes[cdn].E
+				if cSymStr == 0 {
+					cSymStr = cCtx.T.Syms[csym].NameStr
+				}
+				csig := cCtx.T.Types[cCtx.T.Syms[csym].TypeID]
+				var ePtypes [16]u32
+				var eArgSlots [16]i64
+				var eArgIsFloat [16]bool
+				nEA := csig.B
+				if nEA > 16 {
+					nEA = 16
+				}
+				if u32(ins.B) < nEA {
+					nEA = u32(ins.B)
+				}
+				for ei := u32(0); ei < nEA; ei++ {
+					al := mf.Args[usize(ins.A)+usize(ei)]
+					ePtypes[ei] = cCtx.T.TypeList[csig.A+ei]
+					eArgSlots[ei] = locOff[al]
+					eArgIsFloat[ei] = cCtx.T.IsFloatType(ePtypes[ei])
+				}
+				var eDst0 i64 = 0
+				if ins.Dst != 0 {
+					eDst0 = locOff[ins.Dst]
+				}
+				f.emitExternCallFromSlots(cSymStr, csig, ePtypes[:usize(nEA)], eArgSlots[:usize(nEA)], eArgIsFloat[:usize(nEA)], eDst0)
+				continue
+			}
+			var cmi u32 = 0
+			var crecvTy u32 = 0
+			var hasCallRecv bool = false
+			var cparams [32]u32
+			var cnP u32 = 0
+			var crets [16]u32
+			var cnR u32 = 0
+			var callEvCnt u32 = 0
+			if ins.SubOp == mir.CallMono {
+				callEn := u32(ins.Imm)
+				ci := cCtx.T.Calls[cCtx.T.NodeCall[callEn]]
+				var targs [16]u32
+				var nt u32 = 0
+				if ci.Kind == types.CKTraitMethod {
+					baseTy := f.subst(ci.VarType)
+					needPtr := (cCtx.T.Syms[csym].Flags & 8) != 0
+					hasCallRecv = true
+					if ci.RecvExpr == 0 {
+						if needPtr {
+							crecvTy = cCtx.T.MakePtrType(baseTy)
+						} else {
+							crecvTy = baseTy
+						}
+					} else {
+						origRecv := f.subst(ci.RecvType)
+						isPtr := cCtx.T.Types[cCtx.T.Under(origRecv)].Kind == types.TKindPtr
+						if needPtr && !isPtr {
+							crecvTy = cCtx.T.MakePtrType(baseTy)
+						} else if !needPtr && isPtr {
+							crecvTy = baseTy
+						} else {
+							crecvTy = origRecv
+						}
+					}
+					if baseTy != 0 && cCtx.T.Types[baseTy].Kind == types.TKindNamed && cCtx.T.Types[baseTy].D > 0 {
+						nt = cCtx.T.Types[baseTy].D
+						for ti := u32(0); ti < nt && ti < 16; ti++ {
+							targs[ti] = f.subst(cCtx.T.TypeList[cCtx.T.Types[baseTy].C+ti])
+						}
+					}
+				} else {
+					if ci.Kind == types.CKMethod {
+						hasCallRecv = true
+						crecvTy = f.subst(ci.RecvType)
+					}
+					nt = ci.TargCount
+					tStart := ci.TargStart
+					if nt == 0 {
+						nt = cCtx.T.NodeInstCount[callEn]
+						tStart = cCtx.T.NodeInstStart[callEn]
+					}
+					for ti := u32(0); ti < nt && ti < 16; ti++ {
+						targs[ti] = f.subst(cCtx.T.TypeList[tStart+ti])
+					}
+				}
+				cmi = cCtx.requestFunc(csym, targs[:usize(nt)])
+				csig := cCtx.T.Types[f.subst(ci.SigType)]
+				cnP = csig.B
+				if cnP > 32 {
+					cnP = 32
+				}
+				for k := u32(0); k < cnP; k++ {
+					cparams[k] = f.subst(cCtx.T.TypeList[csig.A+k])
+				}
+				cdnM := cCtx.T.Syms[csym].DeclNode
+				if cdnM != 0 {
+					evC := cCtx.T.FnEvCount[cdnM]
+					callEvCnt = evC
+					for ei := u32(0); ei < evC && cnP < 32; ei++ {
+						cparams[cnP] = types.TYU64
+						cnP++
+					}
+				}
+				cnR = csig.D
+				if cnR > 16 {
+					cnR = 16
+				}
+				for k := u32(0); k < cnR; k++ {
+					crets[k] = f.subst(cCtx.T.TypeList[csig.C+k])
+				}
+			} else {
+				var empty [0]u32
+				cmi = cCtx.requestFunc(csym, empty[:])
+				cdn := cCtx.T.Syms[csym].DeclNode
+				crecvNode := cCtx.S.Nodes[cdn].B
+				if crecvNode != 0 {
+					hasCallRecv = true
+					crecvTy = cCtx.T.NodeType[crecvNode]
+				}
+				csig := cCtx.T.Types[cCtx.T.Syms[csym].TypeID]
+				cnP = csig.B
+				if cnP > 32 {
+					cnP = 32
+				}
+				for k := u32(0); k < cnP; k++ {
+					cparams[k] = cCtx.T.TypeList[csig.A+k]
+				}
+				if cdn != 0 {
+					evC := cCtx.T.FnEvCount[cdn]
+					callEvCnt = evC
+					for ei := u32(0); ei < evC && cnP < 32; ei++ {
+						cparams[cnP] = types.TYU64
+						cnP++
+					}
+				}
+				cnR = csig.D
+				if cnR > 16 {
+					cnR = 16
+				}
+				for k := u32(0); k < cnR; k++ {
+					crets[k] = cCtx.T.TypeList[csig.C+k]
+				}
 			}
 			cabi := cCtx.computeCallABI(crecvTy, cparams[:usize(cnP)], crets[:usize(cnR)])
-			cCtx.memRecordCallEdge(monoIdx, cmi, cabi.totalSize)
+			cCtx.memRecordCallEdge(f.monoIdx, cmi, cabi.totalSize)
 			outBytes := types.AlignUp64Safe(cabi.totalSize, 16)
 			if outBytes > 0 {
 				cCtx.miAluIR(5, 8, i64(outBytes), MRsp) // subq $outBytes, %rsp
@@ -785,7 +2026,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 				aloc := mf.Args[argBase+usize(k)]
 				var targetOff u64 = 0
 				var paramTy u32 = mf.Locals[aloc].TypeID
-				if crecvNode != 0 {
+				if hasCallRecv {
 					if k == 0 {
 						targetOff = cabi.recvOff
 						paramTy = crecvTy
@@ -804,33 +2045,37 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 				psz, _ := cCtx.T.LayoutOf(paramTy)
 				cCtx.miLeaS(i64(targetOff), MRdi)
 				if cCtx.x64MirIsScalar(paramTy) && cCtx.x64MirIsScalar(mf.Locals[aloc].TypeID) {
-					cCtx.x64MirLoadToReg(mf, &f.abi, hasRecv, aloc, MRax)
+					cCtx.x64MirLoadLoc(mf, locOff, aloc, MRax)
 					cCtx.x64MirStoreRegToMem(MRax, MRdi, 0, u32(psz))
 				} else {
-					soff := x64MirFrameOff(mf, &f.abi, hasRecv, aloc)
-					cCtx.miLeaF(soff, MRsi)
+					cCtx.miLeaF(locOff[aloc], MRsi)
 					cCtx.x64MirCopyRsiToRdi(u32(psz))
 				}
 			}
 			cCtx.miCallSym(MSymMono, cmi, false)
 			// Extract return value 0
 			if ins.Dst != 0 && cnR >= 1 {
-				doff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.Dst)
-				cCtx.miLeaF(doff, MRdi)
+				cCtx.miLeaF(locOff[ins.Dst], MRdi)
 				cCtx.miLeaS(i64(cabi.retOffs[0]), MRsi)
 				cCtx.x64MirCopyRsiToRdi(mf.Locals[ins.Dst].Size)
 			}
 			// Drain consecutive OpMultiRetGet before popping outgoing frame
 			for mrStep := u32(0); mrStep < 16; mrStep++ {
-				if idx+1 >= mf.NumInsts || mf.Insts[idx+1].Op != mir.Opcode.MultiRetGet {
+				if idx+1 >= mf.NumInsts {
+					break
+				}
+				if mf.Insts[idx+1].Op == mir.Opcode.Nop {
+					idx++
+					continue
+				}
+				if mf.Insts[idx+1].Op != mir.Opcode.MultiRetGet {
 					break
 				}
 				idx++
 				mr := mf.Insts[idx]
 				ri := u32(mr.Imm)
 				if mr.Dst != 0 && ri < cnR {
-					doff := x64MirFrameOff(mf, &f.abi, hasRecv, mr.Dst)
-					cCtx.miLeaF(doff, MRdi)
+					cCtx.miLeaF(locOff[mr.Dst], MRdi)
 					cCtx.miLeaS(i64(cabi.retOffs[ri]), MRsi)
 					cCtx.x64MirCopyRsiToRdi(mf.Locals[mr.Dst].Size)
 				}
@@ -838,32 +2083,48 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			if outBytes > 0 {
 				cCtx.miAluIR(0, 8, i64(outBytes), MRsp) // addq $outBytes, %rsp
 			}
+			// Propagate abort/unwind from any passed Tier-2/3 effect capability so our own defers & scopes run in LIFO order!
+			if callEvCnt > 0 && u32(ins.B) >= callEvCnt {
+				evBase := argBase + usize(u32(ins.B)-callEvCnt)
+				for ei := u32(0); ei < callEvCnt; ei++ {
+					evLoc := mf.Args[evBase+usize(ei)]
+					okLbl := cCtx.freshLabel()
+					cCtx.miMovFR(8, locOff[evLoc], MRax)
+					cCtx.miMovMR(8, MRax, 0, MRcx)
+					cCtx.miTestRR(8, MRcx, MRcx)
+					cCtx.miJcc(MCCE, okLbl)
+					cCtx.miAluIM(7, 8, 3, MRcx, 16)
+					cCtx.miJcc(MCCE, doneLbl)
+					cCtx.miLbl(okLbl)
+				}
+			}
 			continue
 		}
 		if op == mir.Opcode.Return {
-			if ins.B == 1 && f.nResults >= 1 {
-				doff := 16 + i64(f.abi.retOffs[0])
-				soff := x64MirFrameOff(mf, &f.abi, hasRecv, ins.A)
-				cCtx.miLeaF(doff, MRdi)
-				cCtx.miLeaF(soff, MRsi)
-				cCtx.x64MirCopyRsiToRdi(mf.Locals[ins.A].Size)
+			if ins.B == 1 {
+				if len(retDsts) > 0 && retDsts[0] != 0 {
+					cCtx.miLeaF(retDsts[0], MRdi)
+					cCtx.miLeaF(locOff[ins.A], MRsi)
+					cCtx.x64MirCopyRsiToRdi(mf.Locals[ins.A].Size)
+				}
 			} else if ins.B > 1 {
 				argBase := usize(ins.A)
-				for ri := u16(0); ri < ins.B && u32(ri) < f.nResults; ri++ {
-					lid := mf.Args[argBase+usize(ri)]
-					doff := 16 + i64(f.abi.retOffs[ri])
-					soff := x64MirFrameOff(mf, &f.abi, hasRecv, lid)
-					cCtx.miLeaF(doff, MRdi)
-					cCtx.miLeaF(soff, MRsi)
-					cCtx.x64MirCopyRsiToRdi(mf.Locals[lid].Size)
+				for ri := u16(0); ri < ins.B && usize(ri) < len(retDsts); ri++ {
+					if retDsts[ri] != 0 {
+						lid := mf.Args[argBase+usize(ri)]
+						cCtx.miLeaF(retDsts[ri], MRdi)
+						cCtx.miLeaF(locOff[lid], MRsi)
+						cCtx.x64MirCopyRsiToRdi(mf.Locals[lid].Size)
+					}
 				}
 			}
-			cCtx.miJmp(f.epilogueLbl)
+			cCtx.miJmp(doneLbl)
 			continue
 		}
+		if errNode != 0 {
+			en := cCtx.S.Nodes[errNode]
+			cCtx.P.AddDiagStr(pool.E4001, en.FileID, en.Off, "unsupported MIR opcode in x86_64 MIR emitter")
+			return
+		}
 	}
-
-	f.emitFinishedFunc()
-	cCtx.Cg.Asm.MirEmittedCount++
-	return true
 }

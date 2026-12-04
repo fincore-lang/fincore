@@ -1187,3 +1187,158 @@ func TestRP2040Thumb16AlgebraicEffectsDI(t *testing.T, env Env) {
 	}
 	store.T.SetTargetArch(types.TargetX86_64)
 }
+
+var rpPropSrcBuf [4096]byte
+
+// PropDifferentialMIRVsRP2040 generates randomized 32-bit FinCore programs (branches,
+// loops, [6]u32 arrays, (*[6]u32)[lo:hi], len(*[6]u32), string(buf[lo:hi]), structs,
+// and AutoDrop) and asserts bit-for-bit agreement between MIR EvalVM and the live
+// RP2040 Cortex-M0+ Thumb-16 Emulator!
+func PropDifferentialMIRVsRP2040(t *testing.T, g *testing.Gen, env Env) {
+	cCtx := store.CodegenCtx()
+	v0 := g.U64Range(1, 50)
+	v1 := g.U64Range(1, 50)
+	v2 := g.U64Range(1, 50)
+	lo := g.U64Range(0, 5)
+	hi := g.U64Range(lo, 6)
+	bLo := g.U64Range(0, 4)
+	bHi := g.U64Range(bLo, 6)
+	dropVal := g.U64Range(1, 40)
+	seedArg := g.U64Range(1, 30)
+
+	n := formatTo(rpPropSrcBuf[:],
+		"package main with Unsafe, Globals\n"+
+			"var dropAcc u32\n"+
+			"type Guard struct { v u32 }\n"+
+			"func (g *Guard) Drop() { dropAcc += g.v }\n"+
+			"func sumPtr(p *[6]u32) u32 {\n"+
+			"  sl := p[%d:%d]\n"+
+			"  var acc u32 = u32(len(p))\n"+
+			"  for i := usize(0); i < len(sl); i++ { acc += sl[i] }\n"+
+			"  return acc\n"+
+			"}\n"+
+			"func strSliceLen() u32 {\n"+
+			"  var buf [6]byte\n"+
+			"  buf[0] = 'a'; buf[1] = 'b'; buf[2] = 'c'; buf[3] = 'd'; buf[4] = 'e'; buf[5] = 'f'\n"+
+			"  s := string(buf[%d:%d])\n"+
+			"  return u32(len(s))\n"+
+			"}\n"+
+			"func ComputeRP(seed u32) u32 {\n"+
+			"  dropAcc = 0\n"+
+			"  var arr [6]u32\n"+
+			"  arr[0] = seed + %d\n"+
+			"  arr[1] = seed + %d\n"+
+			"  arr[2] = %d\n"+
+			"  arr[3] = arr[0] ^ arr[1]\n"+
+			"  arr[4] = arr[2] + 5\n"+
+			"  arr[5] = arr[0] + arr[2]\n"+
+			"  s := sumPtr(&arr) + strSliceLen()\n"+
+			"  { gd := Guard{v: %d}; s += gd.v }\n"+
+			"  return s + dropAcc\n"+
+			"}\n"+
+			"func main() with Unsafe {\n"+
+			"  res := ComputeRP(%d)\n"+
+			"  unsafe { mmioWrite32(0x50000000, res) }\n"+
+			"}\n",
+		lo, hi, bLo, bHi, v0, v1, v2, dropVal, seedArg)
+
+	store.P.PoolInit()
+	store.S.LexerInit(&store.P)
+	store.S.AstInit()
+	store.T.TypesInit(&store.P, &store.S)
+	sCtx := store.SemaCtx()
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	store.T.PkgCount = 0
+	store.T.PkgFileCount = 0
+	store.T.PkgOrderCount = 0
+	store.T.MainFuncSym = 0
+	store.Sem.TestMode = false
+	store.T.SetTargetArch(types.TargetRP2040)
+
+	copy(store.P.SrcBuf[:n], rpPropSrcBuf[:n])
+	store.P.SrcUsed = u32(n)
+	fid := store.P.AddSourceFile(strBytes("rp2040_prop.fc"), 0, u32(n))
+	store.S.LexFile(&store.P, fid)
+	_ = store.S.ParseFile(&store.P, fid)
+	pid := store.T.PkgCount
+	store.T.PkgCount++
+	store.T.Pkgs[pid] = types.Pkg{
+		ImportPathStr: store.P.InternStr("main"),
+		NameStr:       store.P.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	store.T.PkgFiles[0] = fid
+	store.T.PkgFileCount = 1
+	store.T.PkgOrder[0] = pid
+	store.T.PkgOrderCount = 1
+	store.T.RootPkgID = pid
+	sCtx.RegisterPkgDecls(pid)
+	sCtx.ResolvePkgSignatures(pid)
+	sCtx.CheckProgram()
+	t.AssertEqUint(u64(store.P.DiagCount), 0, "RP2040 prop program typechecks")
+	if store.P.DiagCount != 0 {
+		store.T.SetTargetArch(types.TargetX86_64)
+		return
+	}
+
+	// 1. Evaluate ComputeRP(seedArg) via MIR EvalVM (with VerifyFuncTyped!)
+	thumbDiffMod.Reset()
+	cfg := mir.ConfigForArch(types.TargetRP2040)
+	var empty [0]u32
+	computeSym := u32(0)
+	cName := store.P.InternStr("ComputeRP")
+	for sym := u32(1); sym < store.T.SymCount; sym++ {
+		s := store.T.Syms[sym]
+		if (s.Kind == types.SymFunc || s.Kind == types.SymMethod) && s.DeclNode != 0 && store.S.Nodes[s.DeclNode].D != 0 {
+			if s.NameStr == cName {
+				computeSym = sym
+			}
+			if mir.LowerFuncRaw(&store.P, &store.S, &store.T, sym, empty[:], empty[:], cfg, &thumbDiffFn) {
+				mir.OptimizeFunc(&store.T, &thumbDiffFn, cfg)
+				vok, _ := mir.VerifyFuncTyped(&store.T, &thumbDiffFn)
+				t.Assert(vok, "RP2040 MIR function passes VerifyFuncTyped")
+				if vok {
+					_, _ = thumbDiffMod.AddFunc(&thumbDiffFn)
+				}
+			}
+		}
+	}
+	fi, fok := thumbDiffMod.FindFunc(computeSym)
+	t.Assert(computeSym != 0 && fok, "ComputeRP lowered into MIR Module")
+	thumbDiffVM.Reset()
+	var a1 [1]u64
+	a1[0] = seedArg
+	vmRes, vmOk := thumbDiffVM.EvalFunc(&store.T, &thumbDiffMod, fi, a1[:])
+	t.Assert(vmOk, "MIR EvalVM executes ComputeRP")
+
+	// 2. Compile to RP2040 Thumb-16 UF2 via MIR and run on live Cortex-M0+ Emulator!
+	ok := cCtx.GenerateRP2040Image()
+	t.Assert(ok, "RP2040 prop firmware builds cleanly")
+	if ok {
+		var emu RP2040Emu
+		numBlocks := store.Cg.Th.ThUF2Len / 512
+		for b := usize(0); b < numBlocks; b++ {
+			boff := b * 512
+			for k := usize(0); k < 256; k++ {
+				if b*256+k < len(emu.flash) {
+					emu.flash[b*256+k] = store.Cg.Th.ThUF2Buf[boff+32+k]
+				}
+			}
+		}
+		emu.regs[13] = 0x20041F00
+		emu.regs[14] = 0
+		emu.regs[15] = codegen.RP2040FlashBase
+		for step := u32(0); step < 200000; step++ {
+			if emu.halted {
+				break
+			}
+			emu.step()
+		}
+		t.Assert(emu.halted, "RP2040 prop firmware halted cleanly")
+		t.AssertEqUint(u64(emu.resultReg), vmRes&0xFFFFFFFF, "RP2040 Thumb-16 Emulator == MIR EvalVM")
+	}
+	store.T.SetTargetArch(types.TargetX86_64)
+}
