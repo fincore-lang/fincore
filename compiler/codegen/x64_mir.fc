@@ -488,6 +488,14 @@ func (cCtx *Ctx) miSseMovXF(sz u8, xmm u8, frameOff i64) {
 	cCtx.mPush(MInst{Op: MOpSseMov, sz: sz, srcK: MKXmm, srcR: xmm, dstK: MKFrame, imm2: frameOff})
 }
 
+func (cCtx *Ctx) miSseMovMX(sz u8, base u8, disp i64, xmm u8) {
+	cCtx.mPush(MInst{Op: MOpSseMov, sz: sz, srcK: MKMem, srcR: base, imm: disp, dstK: MKXmm, dstR: xmm})
+}
+
+func (cCtx *Ctx) miSseMovXM(sz u8, xmm u8, base u8, disp i64) {
+	cCtx.mPush(MInst{Op: MOpSseMov, sz: sz, srcK: MKXmm, srcR: xmm, dstK: MKMem, dstR: base, imm2: disp})
+}
+
 func (cCtx *Ctx) miSseArith(arithOp u8, sz u8, srcXmm u8, dstXmm u8) {
 	cCtx.mPush(MInst{Op: MOpSseArith, sz: sz, Flags: arithOp, srcK: MKXmm, srcR: srcXmm, dstK: MKXmm, dstR: dstXmm})
 }
@@ -1243,6 +1251,122 @@ func (cCtx *Ctx) mOptPromoteSlots(candOffs []i64) u32 {
 	return nPromo
 }
 
+// Structured XMM register promotion for leaf functions: promotes up to 6 hot
+// non-address-taken `f64` frame slots (`MKFrame`) into caller-saved `%xmm2..%xmm7`
+// (`%xmm2..%xmm5` on Win64) with zero callee-save push/pop overhead.
+func (cCtx *Ctx) mOptPromoteFloatSlots(candOffs []i64) u32 {
+	nCand := len(candOffs)
+	if nCand == 0 {
+		return 0
+	}
+	n := cCtx.Cg.X64.mInstLen
+	for i := u32(0); i < n; i++ {
+		if cCtx.Cg.X64.mInsts[i].Op == MOpCall {
+			return 0
+		}
+	}
+	var disqualified [32]bool
+	var uses [32]u32
+	if nCand > 32 {
+		nCand = 32
+	}
+	var loopDepth u32 = 0
+	for i := u32(0); i < n; i++ {
+		in := cCtx.Cg.X64.mInsts[i]
+		if in.Op == MOpLabel {
+			if in.Flags == 1 {
+				loopDepth++
+			} else if in.Flags == 2 && loopDepth > 0 {
+				loopDepth--
+			}
+			continue
+		}
+		var w u32 = 1
+		if loopDepth > 0 {
+			w = 10
+		}
+		if in.srcK == MKFrame {
+			for c := usize(0); c < nCand; c++ {
+				if in.imm == candOffs[c] {
+					ok := in.sz == 8 && ((in.Op == MOpSseMov && in.dstK == MKXmm) || (in.Op == MOpSseArith && in.dstK == MKXmm) || (in.Op == MOpMov && in.dstK == MKReg))
+					if !ok {
+						disqualified[c] = true
+					} else {
+						uses[c] += w
+					}
+					break
+				}
+			}
+		}
+		if in.dstK == MKFrame {
+			for c := usize(0); c < nCand; c++ {
+				if in.imm2 == candOffs[c] {
+					ok := in.sz == 8 && ((in.Op == MOpSseMov && in.srcK == MKXmm) || (in.Op == MOpMov && in.srcK == MKReg))
+					if !ok {
+						disqualified[c] = true
+					} else {
+						uses[c] += w
+					}
+					break
+				}
+			}
+		}
+	}
+	var maxRegs u32 = 14
+	if cCtx.T.TargetArch == types.TargetWin64 {
+		maxRegs = 4
+	}
+	var promoOff [14]i64
+	var promoReg [14]u8
+	for ri := u32(0); ri < 14; ri++ {
+		promoReg[ri] = u8(2 + ri)
+	}
+	var nPromo u32 = 0
+	var picked [32]bool
+	for slot := u32(0); slot < maxRegs; slot++ {
+		var bestIdx usize = 999
+		var bestUses u32 = 5
+		for c := usize(0); c < nCand; c++ {
+			if !picked[c] && !disqualified[c] && uses[c] > bestUses {
+				bestUses = uses[c]
+				bestIdx = c
+			}
+		}
+		if bestIdx == 999 {
+			break
+		}
+		picked[bestIdx] = true
+		promoOff[nPromo] = candOffs[bestIdx]
+		nPromo++
+	}
+	if nPromo == 0 {
+		return 0
+	}
+	for i := u32(0); i < n; i++ {
+		if cCtx.Cg.X64.mInsts[i].srcK == MKFrame {
+			for p := u32(0); p < nPromo; p++ {
+				if cCtx.Cg.X64.mInsts[i].imm == promoOff[p] {
+					cCtx.Cg.X64.mInsts[i].srcK = MKXmm
+					cCtx.Cg.X64.mInsts[i].srcR = promoReg[p]
+					cCtx.Cg.X64.mInsts[i].imm = 0
+					break
+				}
+			}
+		}
+		if cCtx.Cg.X64.mInsts[i].dstK == MKFrame {
+			for p := u32(0); p < nPromo; p++ {
+				if cCtx.Cg.X64.mInsts[i].imm2 == promoOff[p] {
+					cCtx.Cg.X64.mInsts[i].dstK = MKXmm
+					cCtx.Cg.X64.mInsts[i].dstR = promoReg[p]
+					cCtx.Cg.X64.mInsts[i].imm2 = 0
+					break
+				}
+			}
+		}
+	}
+	return nPromo
+}
+
 // Structured O(N) peephole pass directly over mInsts[]:
 func (cCtx *Ctx) mOptPeephole() {
 	n := cCtx.Cg.X64.mInstLen
@@ -1251,8 +1375,12 @@ func (cCtx *Ctx) mOptPeephole() {
 		if a.Op == MOpNop {
 			continue
 		}
-		// 1. Identity ops: mov %r, %r; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
+		// 1. Identity ops: mov %r, %r; movsd %xmm, %xmm; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
 		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && a.srcR == a.dstR && a.sz == 8 {
+			cCtx.Cg.X64.mInsts[i].Op = MOpNop
+			continue
+		}
+		if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && a.srcR == a.dstR {
 			cCtx.Cg.X64.mInsts[i].Op = MOpNop
 			continue
 		}
@@ -1328,6 +1456,13 @@ func (cCtx *Ctx) mOptPeephole() {
 				continue
 			}
 			if b.Op == MOpMovZX && b.srcK == MKFrame && b.dstK == MKReg && b.sz == a.sz && b.imm == a.imm2 {
+				if i > 0 && b.dstR == a.srcR {
+					prev := cCtx.Cg.X64.mInsts[i-1]
+					if prev.Op == MOpMovZX && prev.sz == b.sz && prev.dstK == MKReg && prev.dstR == a.srcR {
+						cCtx.Cg.X64.mInsts[i+1].Op = MOpNop
+						continue
+					}
+				}
 				cCtx.Cg.X64.mInsts[i+1] = MInst{Op: MOpMovZX, sz: b.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: b.dstR}
 				continue
 			}
@@ -1348,6 +1483,18 @@ func (cCtx *Ctx) mOptPeephole() {
 		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && i+1 < n {
 			b := cCtx.Cg.X64.mInsts[i+1]
 			if b.Op == MOpMov && b.srcK == MKReg && b.dstK == MKReg && b.sz == a.sz && b.srcR == a.dstR {
+				if b.dstR == a.srcR {
+					cCtx.Cg.X64.mInsts[i+1].Op = MOpNop
+				} else {
+					cCtx.Cg.X64.mInsts[i+1].srcR = a.srcR
+				}
+				continue
+			}
+		}
+		// 5d. XMM-to-XMM store (from float slot promotion) followed by reload from promoted XMM
+		if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && i+1 < n {
+			b := cCtx.Cg.X64.mInsts[i+1]
+			if b.Op == MOpSseMov && b.srcK == MKXmm && b.dstK == MKXmm && b.sz == a.sz && b.srcR == a.dstR {
 				if b.dstR == a.srcR {
 					cCtx.Cg.X64.mInsts[i+1].Op = MOpNop
 				} else {
@@ -1912,7 +2059,7 @@ func (cCtx *Ctx) mEmitOneOut(inst MInst) {
 
 // Emits function label + prologue + current mInsts[] (body + epilogue) directly
 // into xTextBuf (when directBinMode) or SecText (when emitting GAS text).
-func (cCtx *Ctx) mEmitFnWithPrologue(isMain bool, symKind u8, symID u32, frameBytes u64, envSaveOff i64, nPromoted u32) {
+func (cCtx *Ctx) mEmitFnWithPrologue(isMain bool, symKind u8, symID u32, frameBytes u64, envSaveOff i64, nPromoted u32, nFloatPromoted u32) {
 	if cCtx.Cg.X64.DirectBinMode {
 		cCtx.Cg.X64.xCurSec = XSecText
 		cCtx.xAlign(16)
@@ -1977,6 +2124,12 @@ func (cCtx *Ctx) mEmitFnWithPrologue(isMain bool, symKind u8, symID u32, frameBy
 	}
 	if (nPromoted & 1) == 1 {
 		cCtx.mEmitOneOut(MInst{Op: MOpALU, sz: 8, Flags: 5, srcK: MKImm, imm: 8, dstK: MKReg, dstR: MRsp})
+	}
+	if nFloatPromoted > 0 {
+		cCtx.mEmitOneOut(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
+		for fi := u32(0); fi < nFloatPromoted && fi < 14; fi++ {
+			cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRax, dstK: MKXmm, dstR: u8(2 + fi)})
+		}
 	}
 	if envSaveOff != 0 {
 		cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR12, dstK: MKFrame, imm2: envSaveOff})

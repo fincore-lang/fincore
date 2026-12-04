@@ -941,6 +941,9 @@ func mirInstIsPureDef(ins Inst) bool {
 		bop := BinOp(ins.SubOp)
 		return bop != BinOp.Div && bop != BinOp.Rem
 	}
+	if op == Opcode.Call && ins.SubOp == CallBuiltin && ins.Aux == 901 && ins.B == 0 {
+		return true
+	}
 	return false
 }
 
@@ -1431,6 +1434,9 @@ func mirInstIsLICMSafe(ins Inst) bool {
 		bop := BinOp(ins.SubOp)
 		return bop != BinOp.Div && bop != BinOp.Rem
 	}
+	if op == Opcode.Call && ins.SubOp == CallBuiltin && ins.Aux == 901 && ins.B == 0 {
+		return true
+	}
 	return false
 }
 
@@ -1903,9 +1909,630 @@ func optBCE(ts const *types.State, f *Func, sc *OptScratch) {
 	}
 }
 
-// OptimizeFunc performs constant folding, algebraic simplification, dead-branch
-// elimination, LICM, local CSE, sound copy propagation, dead-store elimination,
-// bounds-check elimination, Nop compaction, and lexical frame layout.
+type sroaCand struct {
+	localID    u16
+	nFields    u8
+	fieldTy    [8]u32
+	fieldOff   [8]u64
+	fieldSz    [8]u32
+	fieldAlign [8]u32
+	fieldLoc   [8]u16
+}
+
+func sroaScalarLayout(ts const *types.State, ty u32, ptrSz u32) (u32, u32, bool) {
+	u := ts.Under(ty)
+	if u == types.TYBool || u == types.TYI8 || u == types.TYU8 {
+		return 1, 1, true
+	}
+	if u == types.TYI16 || u == types.TYU16 {
+		return 2, 2, true
+	}
+	if u == types.TYI32 || u == types.TYU32 || u == types.TYF32 {
+		return 4, 4, true
+	}
+	if u == types.TYI64 || u == types.TYU64 || u == types.TYF64 {
+		return 8, 8, true
+	}
+	if u == types.TYUsize {
+		return ptrSz, ptrSz, true
+	}
+	if u != 0 && u < ts.TypeCount && ts.Types[u].Kind == types.TKindPtr {
+		return ptrSz, ptrSz, true
+	}
+	return 0, 0, false
+}
+
+// optSROA performs Scalar Replacement of Aggregates on small non-escaping local
+// structs (<= 8 scalar fields, <= 64 bytes) whose only uses are ZeroInit and
+// FieldAddr(SubOp==0) feeding matching Load(Imm==0) / Store(Imm==0).
+// Splitting struct fields into independent non-address-taken scalar locals
+// unlocks constant folding, copy propagation, DSE, LICM, BCE, and register
+// promotion (`%r13..%r15` / `%xmm2..%xmm15`).
+func optSROA(ts const *types.State, f *Func, cfg TargetConfig, sc *OptScratch) {
+	if f.NumLocals <= 1 || f.NumInsts == 0 {
+		return
+	}
+	nLoc := usize(f.NumLocals)
+	if nLoc > MaxLocals {
+		nLoc = MaxLocals
+	}
+	ptrSz := u32(cfg.PtrSize)
+	if ptrSz != 2 && ptrSz != 4 && ptrSz != 8 {
+		ptrSz = 8
+	}
+
+	isCand := sc.addrTaken[:nLoc]
+	ptrBase := sc.alias[:nLoc]
+	ptrOff := sc.slotOff[:nLoc]
+	ptrDefs := sc.writeCount[:nLoc]
+	candSlot := sc.defIdx[:nLoc]
+	for i := usize(0); i < nLoc; i++ {
+		isCand[i] = false
+		ptrBase[i] = 0
+		ptrOff[i] = 0
+		ptrDefs[i] = 0
+		candSlot[i] = 0
+	}
+
+	// Pass 0: discover small all-scalar local struct candidates
+	var cands [32]sroaCand
+	nCands := usize(0)
+	for id := u16(1); usize(id) < nLoc && nCands < 32; id++ {
+		loc := f.Locals[id]
+		if (loc.Flags&(LocParam|LocRet|LocDead)) != 0 || loc.Size == 0 || loc.Size > 64 {
+			continue
+		}
+		u := ts.Under(loc.TypeID)
+		if u == 0 || u >= ts.TypeCount || ts.Types[u].Kind != types.TKindStruct {
+			continue
+		}
+		nf := ts.Types[u].B
+		if nf == 0 || nf > 8 {
+			continue
+		}
+		fStart := ts.Types[u].A
+		if usize(fStart+nf) > len(ts.Fields) {
+			continue
+		}
+		var cand sroaCand
+		cand.localID = id
+		cand.nFields = u8(nf)
+		var off u64 = 0
+		var maxAl u64 = 1
+		ok := true
+		for fi := u32(0); fi < nf; fi++ {
+			fty := ts.Fields[fStart+fi].TypeID
+			fsz, fal, sok := sroaScalarLayout(ts, fty, ptrSz)
+			if !sok {
+				ok = false
+				break
+			}
+			off = types.AlignUp64Safe(off, u64(fal))
+			if u64(fal) > maxAl {
+				maxAl = u64(fal)
+			}
+			cand.fieldTy[fi] = fty
+			cand.fieldOff[fi] = off
+			cand.fieldSz[fi] = fsz
+			cand.fieldAlign[fi] = fal
+			off += u64(fsz)
+		}
+		if !ok || types.AlignUp64Safe(off, maxAl) != u64(loc.Size) {
+			continue
+		}
+		cands[nCands] = cand
+		isCand[id] = true
+		candSlot[id] = u16(nCands + 1)
+		nCands++
+	}
+	if nCands == 0 {
+		return
+	}
+
+	// Pass 1: map pointer temps derived from AddrLocal / FieldAddr(SubOp==0) /
+	// chained FieldAddr(SubOp==1) and disqualify structs used outside allowed ops.
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+		if ins.Dst != 0 && usize(ins.Dst) < nLoc {
+			ptrDefs[ins.Dst]++
+		}
+		if (op == Opcode.AddrLocal || (op == Opcode.FieldAddr && ins.SubOp == 0)) && ins.A != 0 && usize(ins.A) < nLoc && isCand[ins.A] {
+			s := ins.A
+			p := ins.Dst
+			if p == 0 || usize(p) >= nLoc || p == s || (f.Locals[p].Flags&(LocParam|LocRet|LocAddrTaken)) != 0 || ins.Imm > 64 {
+				isCand[s] = false
+				continue
+			}
+			if ptrBase[p] != 0 {
+				isCand[ptrBase[p]] = false
+				isCand[s] = false
+				continue
+			}
+			ptrBase[p] = s
+			ptrOff[p] = u32(ins.Imm)
+			continue
+		}
+		if op == Opcode.FieldAddr && ins.SubOp == 1 && ins.A != 0 && usize(ins.A) < nLoc && ptrBase[ins.A] != 0 {
+			s := ptrBase[ins.A]
+			p := ins.Dst
+			if p == 0 || usize(p) >= nLoc || p == s || p == ins.A || (f.Locals[p].Flags&(LocParam|LocRet|LocAddrTaken)) != 0 || ins.Imm > 64 {
+				isCand[s] = false
+				continue
+			}
+			if ptrBase[p] != 0 {
+				isCand[ptrBase[p]] = false
+				isCand[s] = false
+				continue
+			}
+			ptrBase[p] = s
+			ptrOff[p] = ptrOff[ins.A] + u32(ins.Imm)
+			continue
+		}
+		if op == Opcode.Copy && ins.Dst != 0 && ins.A != 0 && usize(ins.Dst) < nLoc && usize(ins.A) < nLoc {
+			if ins.Dst != ins.A {
+				if isCand[ins.Dst] && isCand[ins.A] && ts.Under(f.Locals[ins.Dst].TypeID) == ts.Under(f.Locals[ins.A].TypeID) {
+					continue
+				}
+				if isCand[ins.Dst] {
+					isCand[ins.Dst] = false
+				}
+				if isCand[ins.A] {
+					isCand[ins.A] = false
+				}
+			}
+			continue
+		}
+		if ins.Dst != 0 && usize(ins.Dst) < nLoc && isCand[ins.Dst] {
+			if op != Opcode.ZeroInit {
+				isCand[ins.Dst] = false
+			}
+		}
+		if op == Opcode.Call || op == Opcode.Perform {
+			for k := u16(0); k < ins.B; k++ {
+				ai := u32(ins.A) + u32(k)
+				if ai < f.NumArgs {
+					lid := f.Args[ai]
+					if lid != 0 && usize(lid) < nLoc && isCand[lid] {
+						isCand[lid] = false
+					}
+				}
+			}
+		} else if op == Opcode.Return {
+			if ins.B == 1 {
+				if ins.A != 0 && usize(ins.A) < nLoc && isCand[ins.A] {
+					isCand[ins.A] = false
+				}
+			} else if ins.B > 1 {
+				for k := u16(0); k < ins.B; k++ {
+					ai := u32(ins.A) + u32(k)
+					if ai < f.NumArgs {
+						lid := f.Args[ai]
+						if lid != 0 && usize(lid) < nLoc && isCand[lid] {
+							isCand[lid] = false
+						}
+					}
+				}
+			}
+		} else {
+			if ins.A != 0 && usize(ins.A) < nLoc && op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.ConstStr && op != Opcode.AddrGlobal && op != Opcode.MultiRetGet && op != Opcode.ZeroInit && op != Opcode.Break && op != Opcode.Continue && op != Opcode.HandleBegin && op != Opcode.HandleEnd {
+				if isCand[ins.A] {
+					isCand[ins.A] = false
+				}
+			}
+			if ins.B != 0 && usize(ins.B) < nLoc && (op == Opcode.Binary || op == Opcode.Store || op == Opcode.IndexAddr || op == Opcode.SliceMake) {
+				if isCand[ins.B] {
+					isCand[ins.B] = false
+				}
+			}
+		}
+	}
+
+	// Pass 2: verify every derived pointer temp is single-def and ONLY used by
+	// chained FieldAddr(SubOp==1), or matching Load / Store at an exact field offset.
+	for p := usize(1); p < nLoc; p++ {
+		if ptrBase[p] != 0 && ptrDefs[p] != 1 {
+			isCand[ptrBase[p]] = false
+		}
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+		if (op == Opcode.AddrLocal || op == Opcode.FieldAddr) && ins.Dst != 0 && usize(ins.Dst) < nLoc && ptrBase[ins.Dst] != 0 {
+			continue
+		}
+		if ins.Dst != 0 && usize(ins.Dst) < nLoc && ptrBase[ins.Dst] != 0 {
+			isCand[ptrBase[ins.Dst]] = false
+		}
+		if op == Opcode.Load && ins.A != 0 && usize(ins.A) < nLoc && ptrBase[ins.A] != 0 {
+			s := ptrBase[ins.A]
+			if isCand[s] {
+				ci := usize(candSlot[s] - 1)
+				effOff := u64(ptrOff[ins.A]) + ins.Imm
+				matched := false
+				for fi := u8(0); fi < cands[ci].nFields; fi++ {
+					if cands[ci].fieldOff[fi] == effOff {
+						if ins.Dst != 0 && usize(ins.Dst) < nLoc && ins.Dst != ins.A &&
+							ts.Under(f.Locals[ins.Dst].TypeID) == ts.Under(cands[ci].fieldTy[fi]) &&
+							f.Locals[ins.Dst].Size == cands[ci].fieldSz[fi] {
+							matched = true
+						}
+						break
+					}
+				}
+				if !matched {
+					isCand[s] = false
+				}
+			}
+			continue
+		}
+		if op == Opcode.Store {
+			if ins.B != 0 && usize(ins.B) < nLoc && ptrBase[ins.B] != 0 {
+				isCand[ptrBase[ins.B]] = false
+			}
+			if ins.A != 0 && usize(ins.A) < nLoc && ptrBase[ins.A] != 0 {
+				s := ptrBase[ins.A]
+				if isCand[s] {
+					ci := usize(candSlot[s] - 1)
+					effOff := u64(ptrOff[ins.A]) + ins.Imm
+					matched := false
+					for fi := u8(0); fi < cands[ci].nFields; fi++ {
+						if cands[ci].fieldOff[fi] == effOff {
+							if ins.B != 0 && usize(ins.B) < nLoc && ins.B != ins.A &&
+								ts.Under(ins.TypeID) == ts.Under(cands[ci].fieldTy[fi]) &&
+								ts.Under(f.Locals[ins.B].TypeID) == ts.Under(cands[ci].fieldTy[fi]) &&
+								f.Locals[ins.B].Size == cands[ci].fieldSz[fi] {
+								matched = true
+							}
+							break
+						}
+					}
+					if !matched {
+						isCand[s] = false
+					}
+				}
+			}
+			continue
+		}
+		if op == Opcode.Call || op == Opcode.Perform {
+			for k := u16(0); k < ins.B; k++ {
+				ai := u32(ins.A) + u32(k)
+				if ai < f.NumArgs {
+					lid := f.Args[ai]
+					if lid != 0 && usize(lid) < nLoc && ptrBase[lid] != 0 {
+						isCand[ptrBase[lid]] = false
+					}
+				}
+			}
+		} else if op == Opcode.Return {
+			if ins.B == 1 {
+				if ins.A != 0 && usize(ins.A) < nLoc && ptrBase[ins.A] != 0 {
+					isCand[ptrBase[ins.A]] = false
+				}
+			} else if ins.B > 1 {
+				for k := u16(0); k < ins.B; k++ {
+					ai := u32(ins.A) + u32(k)
+					if ai < f.NumArgs {
+						lid := f.Args[ai]
+						if lid != 0 && usize(lid) < nLoc && ptrBase[lid] != 0 {
+							isCand[ptrBase[lid]] = false
+						}
+					}
+				}
+			}
+		} else {
+			if ins.A != 0 && usize(ins.A) < nLoc && op != Opcode.ConstInt && op != Opcode.ConstFloat && op != Opcode.ConstStr && op != Opcode.AddrGlobal && op != Opcode.MultiRetGet && op != Opcode.ZeroInit && op != Opcode.Break && op != Opcode.Continue && op != Opcode.HandleBegin && op != Opcode.HandleEnd {
+				if ptrBase[ins.A] != 0 {
+					isCand[ptrBase[ins.A]] = false
+				}
+			}
+			if ins.B != 0 && usize(ins.B) < nLoc && (op == Opcode.Binary || op == Opcode.IndexAddr || op == Opcode.SliceMake) {
+				if ptrBase[ins.B] != 0 {
+					isCand[ptrBase[ins.B]] = false
+				}
+			}
+		}
+	}
+
+	// Propagate disqualifications across struct-to-struct Copy pairs so linked
+	// candidates (e.g. `p := Pair{a: 1, b: 2}`) are promoted atomically.
+	for iter := u32(0); iter < 8; iter++ {
+		changed := false
+		for i := u32(0); i < f.NumInsts; i++ {
+			ins := f.Insts[i]
+			if ins.Op == Opcode.Copy && ins.Dst != 0 && ins.A != 0 && ins.Dst != ins.A && usize(ins.Dst) < nLoc && usize(ins.A) < nLoc {
+				if isCand[ins.Dst] && !isCand[ins.A] {
+					isCand[ins.Dst] = false
+					changed = true
+				} else if isCand[ins.A] && !isCand[ins.Dst] {
+					isCand[ins.A] = false
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// Count exact extra instructions needed for ZeroInit and struct-to-struct Copy
+	extraInsts := usize(0)
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.ZeroInit && ins.Dst != 0 && usize(ins.Dst) < nLoc && isCand[ins.Dst] {
+			ci := usize(candSlot[ins.Dst] - 1)
+			extraInsts += usize(cands[ci].nFields) - 1
+		} else if ins.Op == Opcode.Copy && ins.Dst != 0 && ins.A != 0 && ins.Dst != ins.A && usize(ins.Dst) < nLoc && usize(ins.A) < nLoc && isCand[ins.Dst] && isCand[ins.A] {
+			ci := usize(candSlot[ins.Dst] - 1)
+			extraInsts += usize(cands[ci].nFields) - 1
+		}
+	}
+
+	// Pass 3: check capacity and allocate scalar field locals for surviving candidates
+	totalNewLocs := usize(0)
+	nPromoted := usize(0)
+	for ci := usize(0); ci < nCands; ci++ {
+		s := cands[ci].localID
+		if !isCand[s] {
+			continue
+		}
+		totalNewLocs += usize(cands[ci].nFields)
+		nPromoted++
+	}
+	if nPromoted == 0 || usize(f.NumLocals)+totalNewLocs >= MaxLocals || usize(f.NumInsts)+extraInsts >= MaxInsts {
+		return
+	}
+	for ci := usize(0); ci < nCands; ci++ {
+		s := cands[ci].localID
+		if !isCand[s] {
+			continue
+		}
+		nf := usize(cands[ci].nFields)
+		scopeID := f.Locals[s].ScopeID
+		for fi := usize(0); fi < nf; fi++ {
+			nid := f.NumLocals
+			f.NumLocals++
+			f.Locals[nid] = Local{
+				SymID:   0,
+				TypeID:  cands[ci].fieldTy[fi],
+				Size:    cands[ci].fieldSz[fi],
+				Align:   u16(cands[ci].fieldAlign[fi]),
+				ScopeID: scopeID,
+				Flags:   LocTemp,
+			}
+			cands[ci].fieldLoc[fi] = nid
+		}
+		f.Locals[s].Flags = f.Locals[s].Flags & (255 ^ LocAddrTaken)
+	}
+
+	// Pass 4a: rewrite AddrLocal / FieldAddr -> Nop, Load/Store -> scalar Copy
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if (op == Opcode.AddrLocal || op == Opcode.FieldAddr) && ins.Dst != 0 && usize(ins.Dst) < nLoc && ptrBase[ins.Dst] != 0 && isCand[ptrBase[ins.Dst]] {
+			f.Insts[i].Op = Opcode.Nop
+			continue
+		}
+		if op == Opcode.Load && ins.A != 0 && usize(ins.A) < nLoc && ptrBase[ins.A] != 0 {
+			s := ptrBase[ins.A]
+			if isCand[s] {
+				ci := usize(candSlot[s] - 1)
+				effOff := u64(ptrOff[ins.A]) + ins.Imm
+				for fi := u8(0); fi < cands[ci].nFields; fi++ {
+					if cands[ci].fieldOff[fi] == effOff {
+						f.Insts[i] = Inst{
+							Op:     Opcode.Copy,
+							Dst:    ins.Dst,
+							A:      cands[ci].fieldLoc[fi],
+							TypeID: f.Locals[ins.Dst].TypeID,
+						}
+						break
+					}
+				}
+			}
+			continue
+		}
+		if op == Opcode.Store && ins.A != 0 && usize(ins.A) < nLoc && ptrBase[ins.A] != 0 {
+			s := ptrBase[ins.A]
+			if isCand[s] {
+				ci := usize(candSlot[s] - 1)
+				effOff := u64(ptrOff[ins.A]) + ins.Imm
+				for fi := u8(0); fi < cands[ci].nFields; fi++ {
+					if cands[ci].fieldOff[fi] == effOff {
+						f.Insts[i] = Inst{
+							Op:     Opcode.Copy,
+							Dst:    cands[ci].fieldLoc[fi],
+							A:      ins.B,
+							TypeID: cands[ci].fieldTy[fi],
+						}
+						break
+					}
+				}
+			}
+			continue
+		}
+	}
+
+	// Pass 4b: expand ZeroInit(s) and struct-to-struct Copy(d, a) in one O(N) reverse pass
+	oldN := f.NumInsts
+	writePos := oldN + u32(extraInsts)
+	f.NumInsts = writePos
+	for rev := u32(0); rev < oldN; rev++ {
+		idx := oldN - 1 - rev
+		ins := f.Insts[idx]
+		if ins.Op == Opcode.ZeroInit && ins.Dst != 0 && usize(ins.Dst) < nLoc && isCand[ins.Dst] {
+			ci := usize(candSlot[ins.Dst] - 1)
+			nf := usize(cands[ci].nFields)
+			for fRev := usize(0); fRev < nf; fRev++ {
+				fi := nf - 1 - fRev
+				writePos--
+				fty := cands[ci].fieldTy[fi]
+				fu := ts.Under(fty)
+				zOp := Opcode.ConstInt
+				if fu == types.TYF32 || fu == types.TYF64 {
+					zOp = Opcode.ConstFloat
+				}
+				f.Insts[writePos] = Inst{
+					Op:     zOp,
+					Dst:    cands[ci].fieldLoc[fi],
+					TypeID: fty,
+					Imm:    0,
+				}
+			}
+		} else if ins.Op == Opcode.Copy && ins.Dst != 0 && ins.A != 0 && ins.Dst != ins.A && usize(ins.Dst) < nLoc && usize(ins.A) < nLoc && isCand[ins.Dst] && isCand[ins.A] {
+			dci := usize(candSlot[ins.Dst] - 1)
+			aci := usize(candSlot[ins.A] - 1)
+			nf := usize(cands[dci].nFields)
+			for fRev := usize(0); fRev < nf; fRev++ {
+				fi := nf - 1 - fRev
+				writePos--
+				f.Insts[writePos] = Inst{
+					Op:     Opcode.Copy,
+					Dst:    cands[dci].fieldLoc[fi],
+					A:      cands[aci].fieldLoc[fi],
+					TypeID: cands[dci].fieldTy[fi],
+				}
+			}
+		} else {
+			writePos--
+			f.Insts[writePos] = ins
+		}
+	}
+}
+
+// optDevirt rewrites `CallIndirect` to `CallDirect` whenever the callee local
+// provably holds a known non-capturing, non-generic, non-effectful `SymFunc`
+// (either via a top-level single-definition binding or within the current
+// straight-line basic block).
+func optDevirt(ts const *types.State, f *Func, sc *OptScratch) {
+	if f.NumLocals <= 1 || f.NumInsts == 0 {
+		return
+	}
+	nLoc := usize(f.NumLocals)
+	if nLoc > MaxLocals {
+		nLoc = MaxLocals
+	}
+	addrTaken := sc.addrTaken[:nLoc]
+	writeCount := sc.writeCount[:nLoc]
+	topFnSym := sc.slotOff[:nLoc]
+	bbFnSym := sc.slotSize[:nLoc]
+	for i := usize(0); i < nLoc; i++ {
+		addrTaken[i] = false
+		writeCount[i] = 0
+		topFnSym[i] = 0
+		bbFnSym[i] = 0
+	}
+	for id := u16(1); usize(id) < nLoc; id++ {
+		if (f.Locals[id].Flags & (LocAddrTaken | LocParam)) != 0 {
+			addrTaken[id] = true
+		}
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && usize(ins.A) < nLoc {
+				addrTaken[ins.A] = true
+			}
+		}
+		if ins.Dst != 0 && usize(ins.Dst) < nLoc {
+			writeCount[ins.Dst]++
+		}
+	}
+
+	ctrlDepth := u32(0)
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+		if op == Opcode.If || op == Opcode.Loop || op == Opcode.HandleBegin {
+			ctrlDepth++
+			for l := usize(0); l < nLoc; l++ {
+				bbFnSym[l] = 0
+			}
+			continue
+		}
+		if op == Opcode.Else || op == Opcode.LoopCont {
+			for l := usize(0); l < nLoc; l++ {
+				bbFnSym[l] = 0
+			}
+			continue
+		}
+		if op == Opcode.EndIf || op == Opcode.EndLoop || op == Opcode.HandleEnd {
+			if ctrlDepth > 0 {
+				ctrlDepth--
+			}
+			for l := usize(0); l < nLoc; l++ {
+				bbFnSym[l] = 0
+			}
+			continue
+		}
+
+		// Devirtualize CallIndirect if callee local resolves to a known SymFunc
+		if op == Opcode.Call && ins.SubOp == CallIndirect && ins.B >= 1 && u32(ins.A) < f.NumArgs {
+			fnLoc := f.Args[ins.A]
+			if fnLoc != 0 && usize(fnLoc) < nLoc && !addrTaken[fnLoc] {
+				sym := bbFnSym[fnLoc]
+				if sym == 0 {
+					sym = topFnSym[fnLoc]
+				}
+				if sym != 0 && sym < ts.SymCount {
+					csig := ts.Types[ts.Syms[sym].TypeID]
+					if csig.Kind == types.TKindSig && u32(ins.B-1) == csig.B {
+						f.Insts[i].SubOp = CallDirect
+						f.Insts[i].A = ins.A + 1
+						f.Insts[i].B = ins.B - 1
+						f.Insts[i].Aux = sym
+						f.Insts[i].Imm = 0
+					}
+				}
+			}
+		}
+
+		// Track known SymFunc values flowing through CallBuiltin(901) and Copy
+		if ins.Dst != 0 && usize(ins.Dst) < nLoc {
+			d := ins.Dst
+			var resolvedSym u32 = 0
+			if !addrTaken[d] {
+				if op == Opcode.Call && ins.SubOp == CallBuiltin && ins.Aux == 901 && ins.B == 0 {
+					en := u32(ins.Imm)
+					if en != 0 && usize(en) < len(ts.NodeSym) {
+						sym := ts.NodeSym[en]
+						if sym != 0 && sym < ts.SymCount {
+							s := ts.Syms[sym]
+							if s.Kind == types.SymFunc && s.Builtin == 0 && s.Extra2 == 0 &&
+								s.DeclNode != 0 && s.DeclNode != en &&
+								usize(s.DeclNode) < len(ts.FnEvCount) && ts.FnEvCount[s.DeclNode] == 0 {
+								resolvedSym = sym
+							}
+						}
+					}
+				} else if op == Opcode.Copy && ins.A != 0 && usize(ins.A) < nLoc && !addrTaken[ins.A] {
+					resolvedSym = bbFnSym[ins.A]
+					if resolvedSym == 0 {
+						resolvedSym = topFnSym[ins.A]
+					}
+				}
+			}
+			bbFnSym[d] = resolvedSym
+			if ctrlDepth == 0 && writeCount[d] == 1 && !addrTaken[d] {
+				topFnSym[d] = resolvedSym
+			}
+		}
+	}
+}
+
+// OptimizeFunc performs SROA, constant folding, algebraic simplification,
+// dead-branch elimination, devirtualization, LICM, local CSE, sound copy
+// propagation, dead-store elimination, bounds-check elimination, Nop
+// compaction, and lexical frame layout.
 func OptimizeFunc(ts const *types.State, f *Func, cfg TargetConfig) {
 	var sc OptScratch
 	OptimizeFuncWithScratch(ts, f, cfg, &sc)
@@ -1917,10 +2544,13 @@ func OptimizeFuncWithScratch(ts const *types.State, f *Func, cfg TargetConfig, s
 	if !f.LowerOK || f.NumInsts == 0 {
 		return
 	}
+	optSROA(ts, f, cfg, sc)
+	compactMirNops(f)
 	optConstFoldAndBranch(ts, f, sc)
 	compactMirNops(f)
 	optCopyPropAndDSE(f, sc)
 	compactMirNops(f)
+	optDevirt(ts, f, sc)
 	optLICM(f, sc)
 	compactMirNops(f)
 	optLocalCSE(f, sc)

@@ -48,9 +48,12 @@ type MFuncJob struct {
 	instStart   u32
 	bodyInstLen u32
 	instLen     u32
-	candStart   u32
-	candLen     u32
-	codeStart   u32
+	candStart      u32
+	candLen        u32
+	fCandStart     u32
+	fCandLen       u32
+	nFloatPromoted u32
+	codeStart      u32
 	codeCap     u32
 	codeLen     u32
 	relStart    u32
@@ -124,7 +127,7 @@ func (cCtx *Ctx) mParPush(inst MInst) {
 	}
 }
 
-func (cCtx *Ctx) mParQueueJob(isMain bool, isFiber bool, hasHandle bool, symKind u8, symID u32, monoIdx u32, frameBytes u64, envSaveOff i64, bodyInstLen u32, cands []i64) {
+func (cCtx *Ctx) mParQueueJob(isMain bool, isFiber bool, hasHandle bool, symKind u8, symID u32, monoIdx u32, frameBytes u64, envSaveOff i64, bodyInstLen u32, cands []i64, fcands []i64) {
 	instLen := cCtx.Cg.X64.mProgLen - cCtx.Cg.X64.mCurStart
 	codeCap := instLen*12 + 256
 	relCap := cCtx.Cg.X64.mCurRelCnt + 4
@@ -133,7 +136,7 @@ func (cCtx *Ctx) mParQueueJob(isMain bool, isFiber bool, hasHandle bool, symKind
 	// Ensure pool capacity for this job (if exceeded, flush prior jobs and slide this function to 0)
 	if usize(cCtx.Cg.X64.mJobCount) >= MaxMJobs || usize(cCtx.Cg.X64.mCodeUsed)+usize(codeCap) > MaxMCodePool ||
 		usize(cCtx.Cg.X64.mRelocUsed)+usize(relCap) > MaxMRelocPool || usize(cCtx.Cg.X64.mFixupUsed)+usize(fixCap) > MaxMFixupPool ||
-		usize(cCtx.Cg.X64.mCandLen)+len(cands) > MaxMCandPool {
+		usize(cCtx.Cg.X64.mCandLen)+len(cands)+len(fcands) > MaxMCandPool {
 		// Copy this function's instructions aside into mInsts[], flush prior jobs, then restore at 0
 		lim := instLen
 		if usize(lim) > MaxMInsts {
@@ -156,30 +159,39 @@ func (cCtx *Ctx) mParQueueJob(isMain bool, isFiber bool, hasHandle bool, symKind
 		cCtx.Cg.X64.mCandPool[cCtx.Cg.X64.mCandLen] = cands[usize(i)]
 		cCtx.Cg.X64.mCandLen++
 	}
+	fcs := cCtx.Cg.X64.mCandLen
+	fnc := u32(len(fcands))
+	for i := u32(0); i < fnc; i++ {
+		cCtx.Cg.X64.mCandPool[cCtx.Cg.X64.mCandLen] = fcands[usize(i)]
+		cCtx.Cg.X64.mCandLen++
+	}
 
 	cCtx.Cg.X64.mJobs[cCtx.Cg.X64.mJobCount] = MFuncJob{
-		isMain:      isMain,
-		isFiber:     isFiber,
-		hasHandle:   hasHandle,
-		symKind:     symKind,
-		symID:       symID,
-		monoIdx:     monoIdx,
-		frameBytes:  frameBytes,
-		envSaveOff:  envSaveOff,
-		nPromoted:   0,
-		instStart:   cCtx.Cg.X64.mCurStart,
-		bodyInstLen: bodyInstLen,
-		instLen:     instLen,
-		candStart:   cs,
-		candLen:     nc,
-		codeStart:   cCtx.Cg.X64.mCodeUsed,
-		codeCap:     codeCap,
-		codeLen:     0,
-		relStart:    cCtx.Cg.X64.mRelocUsed,
-		relCap:      relCap,
-		relLen:      0,
-		fixStart:    cCtx.Cg.X64.mFixupUsed,
-		fixCap:      fixCap,
+		isMain:         isMain,
+		isFiber:        isFiber,
+		hasHandle:      hasHandle,
+		symKind:        symKind,
+		symID:          symID,
+		monoIdx:        monoIdx,
+		frameBytes:     frameBytes,
+		envSaveOff:     envSaveOff,
+		nPromoted:      0,
+		instStart:      cCtx.Cg.X64.mCurStart,
+		bodyInstLen:    bodyInstLen,
+		instLen:        instLen,
+		candStart:      cs,
+		candLen:        nc,
+		fCandStart:     fcs,
+		fCandLen:       fnc,
+		nFloatPromoted: 0,
+		codeStart:      cCtx.Cg.X64.mCodeUsed,
+		codeCap:        codeCap,
+		codeLen:        0,
+		relStart:       cCtx.Cg.X64.mRelocUsed,
+		relCap:         relCap,
+		relLen:         0,
+		fixStart:       cCtx.Cg.X64.mFixupUsed,
+		fixCap:         fixCap,
 	}
 	cCtx.Cg.X64.mJobCount++
 	cCtx.Cg.X64.mCodeUsed += codeCap
@@ -293,6 +305,120 @@ func mOptPromoteSlotsRange(x64 *X64State, start u32, count u32, candStart u32, c
 	return nPromo
 }
 
+func mOptPromoteFloatSlotsRange(x64 *X64State, arch u8, start u32, count u32, candStart u32, candLen u32) u32 {
+	if candLen == 0 || count == 0 {
+		return 0
+	}
+	end := start + count
+	for i := start; i < end; i++ {
+		if x64.mProgInsts[i].Op == MOpCall {
+			return 0
+		}
+	}
+	nCand := usize(candLen)
+	if nCand > 32 {
+		nCand = 32
+	}
+	var disqualified [32]bool
+	var uses [32]u32
+	var loopDepth u32 = 0
+	for i := start; i < end; i++ {
+		in := x64.mProgInsts[i]
+		if in.Op == MOpLabel {
+			if in.Flags == 1 {
+				loopDepth++
+			} else if in.Flags == 2 && loopDepth > 0 {
+				loopDepth--
+			}
+			continue
+		}
+		var w u32 = 1
+		if loopDepth > 0 {
+			w = 10
+		}
+		if in.srcK == MKFrame {
+			for c := usize(0); c < nCand; c++ {
+				if in.imm == x64.mCandPool[usize(candStart)+c] {
+					ok := in.sz == 8 && ((in.Op == MOpSseMov && in.dstK == MKXmm) || (in.Op == MOpSseArith && in.dstK == MKXmm) || (in.Op == MOpMov && in.dstK == MKReg))
+					if !ok {
+						disqualified[c] = true
+					} else {
+						uses[c] += w
+					}
+					break
+				}
+			}
+		}
+		if in.dstK == MKFrame {
+			for c := usize(0); c < nCand; c++ {
+				if in.imm2 == x64.mCandPool[usize(candStart)+c] {
+					ok := in.sz == 8 && ((in.Op == MOpSseMov && in.srcK == MKXmm) || (in.Op == MOpMov && in.srcK == MKReg))
+					if !ok {
+						disqualified[c] = true
+					} else {
+						uses[c] += w
+					}
+					break
+				}
+			}
+		}
+	}
+
+	var maxRegs u32 = 14
+	if arch == types.TargetWin64 {
+		maxRegs = 4
+	}
+	var promoOff [14]i64
+	var promoReg [14]u8
+	for ri := u32(0); ri < 14; ri++ {
+		promoReg[ri] = u8(2 + ri)
+	}
+	var nPromo u32 = 0
+	var picked [32]bool
+	for slot := u32(0); slot < maxRegs; slot++ {
+		var bestIdx usize = 999
+		var bestUses u32 = 5
+		for c := usize(0); c < nCand; c++ {
+			if !picked[c] && !disqualified[c] && uses[c] > bestUses {
+				bestUses = uses[c]
+				bestIdx = c
+			}
+		}
+		if bestIdx == 999 {
+			break
+		}
+		picked[bestIdx] = true
+		promoOff[nPromo] = x64.mCandPool[usize(candStart)+bestIdx]
+		nPromo++
+	}
+	if nPromo == 0 {
+		return 0
+	}
+	for i := start; i < end; i++ {
+		if x64.mProgInsts[i].srcK == MKFrame {
+			for p := u32(0); p < nPromo; p++ {
+				if x64.mProgInsts[i].imm == promoOff[p] {
+					x64.mProgInsts[i].srcK = MKXmm
+					x64.mProgInsts[i].srcR = promoReg[p]
+					x64.mProgInsts[i].imm = 0
+					break
+				}
+			}
+		}
+		if x64.mProgInsts[i].dstK == MKFrame {
+			for p := u32(0); p < nPromo; p++ {
+				if x64.mProgInsts[i].imm2 == promoOff[p] {
+					x64.mProgInsts[i].dstK = MKXmm
+					x64.mProgInsts[i].dstR = promoReg[p]
+					x64.mProgInsts[i].imm2 = 0
+					break
+				}
+			}
+		}
+	}
+	return nPromo
+}
+
 func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 	end := start + count
 	for i := start; i < end; i++ {
@@ -300,8 +426,12 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 		if a.Op == MOpNop {
 			continue
 		}
-		// 1. Identity ops: mov %r, %r; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
+		// 1. Identity ops: mov %r, %r; movsd %xmm, %xmm; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
 		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && a.srcR == a.dstR && a.sz == 8 {
+			x64.mProgInsts[i].Op = MOpNop
+			continue
+		}
+		if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && a.srcR == a.dstR {
 			x64.mProgInsts[i].Op = MOpNop
 			continue
 		}
@@ -377,6 +507,13 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 				continue
 			}
 			if b.Op == MOpMovZX && b.srcK == MKFrame && b.dstK == MKReg && b.sz == a.sz && b.imm == a.imm2 {
+				if i > start && b.dstR == a.srcR {
+					prev := x64.mProgInsts[i-1]
+					if prev.Op == MOpMovZX && prev.sz == b.sz && prev.dstK == MKReg && prev.dstR == a.srcR {
+						x64.mProgInsts[i+1].Op = MOpNop
+						continue
+					}
+				}
 				x64.mProgInsts[i+1] = MInst{Op: MOpMovZX, sz: b.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: b.dstR}
 				continue
 			}
@@ -397,6 +534,18 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && i+1 < end {
 			b := x64.mProgInsts[i+1]
 			if b.Op == MOpMov && b.srcK == MKReg && b.dstK == MKReg && b.sz == a.sz && b.srcR == a.dstR {
+				if b.dstR == a.srcR {
+					x64.mProgInsts[i+1].Op = MOpNop
+				} else {
+					x64.mProgInsts[i+1].srcR = a.srcR
+				}
+				continue
+			}
+		}
+		// 5d. XMM-to-XMM store (from float slot promotion) followed by reload from promoted XMM
+		if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && i+1 < end {
+			b := x64.mProgInsts[i+1]
+			if b.Op == MOpSseMov && b.srcK == MKXmm && b.dstK == MKXmm && b.sz == a.sz && b.srcR == a.dstR {
 				if b.dstR == a.srcR {
 					x64.mProgInsts[i+1].Op = MOpNop
 				} else {
@@ -1199,12 +1348,17 @@ func (cb *MCodeBuf) emitInst(inst MInst) {
 // Per-Function Worker Entry Point (runs in parallel via ParScope.ForEachMut!)
 
 func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
-	// 1. Register promotion (`%r13/%r14/%r15`) on function body
+	// 1. Register promotion (`%r13/%r14/%r15` + leaf `%xmm2..%xmm7`) on function body
 	var nPromoted u32 = 0
+	var nFloatPromoted u32 = 0
 	if !job.hasHandle && job.candLen > 0 {
 		nPromoted = mOptPromoteSlotsRange(x64, job.instStart, job.bodyInstLen, job.candStart, job.candLen)
 	}
+	if !job.hasHandle && job.fCandLen > 0 {
+		nFloatPromoted = mOptPromoteFloatSlotsRange(x64, arch, job.instStart, job.bodyInstLen, job.fCandStart, job.fCandLen)
+	}
 	job.nPromoted = nPromoted
+	job.nFloatPromoted = nFloatPromoted
 
 	// 2. O(N) structured peephole pass over body + epilogue
 	mOptPeepholeRange(x64, job.instStart, job.instLen)
@@ -1272,6 +1426,12 @@ func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
 	}
 	if (nPromoted & 1) == 1 {
 		cb.emitInst(MInst{Op: MOpALU, sz: 8, Flags: 5, srcK: MKImm, imm: 8, dstK: MKReg, dstR: MRsp})
+	}
+	if nFloatPromoted > 0 {
+		cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
+		for fi := u32(0); fi < nFloatPromoted && fi < 14; fi++ {
+			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRax, dstK: MKXmm, dstR: u8(2 + fi)})
+		}
 	}
 	if job.envSaveOff != 0 {
 		cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR12, dstK: MKFrame, imm2: job.envSaveOff})

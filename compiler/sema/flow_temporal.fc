@@ -343,46 +343,6 @@ func (c *Checker) tfEvalTimeExpr(
 	return false, 0, false
 }
 
-func (c *Checker) isTemporalFlow(nid u32) bool {
-	n := c.x.S.Nodes[nid]
-	if (n.Flags & 1) != 0 || (n.Flags & 8) != 0 {
-		return true
-	}
-	for ci := u32(0); ci < n.D; ci++ {
-		cn := c.x.S.ListPool[n.C+ci]
-		cl := c.x.S.Nodes[cn]
-		if cl.Kind == syntax.NKDLRule {
-			return false
-		}
-		if cl.Kind == syntax.NKShortDecl {
-			return true
-		}
-		if cl.Kind == syntax.NKDLEmit && (cl.Flags&2) != 0 {
-			return true
-		}
-		if cl.Kind == syntax.NKDLFact {
-			if (cl.Flags & 4) != 0 || (cl.Flags & 8) != 0 {
-				return true
-			}
-			if (cl.Flags&3) == 0 && cl.E != 0 {
-				return true
-			}
-			if (cl.Flags&3) == 0 && cl.D != 0 && cl.C >= 1 {
-				a0 := c.x.S.Nodes[c.x.S.ListPool[cl.B]]
-				if a0.Kind == syntax.NKBinary && a0.Op == syntax.TKAdd {
-					return true
-				}
-				if a0.Kind == syntax.NKIdent {
-					if _, locOk := c.lookupLocal(a0.A); !locOk && c.x.lookupPkgOrUniverse(c.PkgID, a0.A) == 0 {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
 func (c *Checker) tfParseBinds(headBind u32, binds []tfBind) usize {
 	nb := usize(0)
 	cur := headBind
@@ -1396,6 +1356,14 @@ func (c *Checker) checkTemporalFlow(nid u32, isExpr bool) u32 decreases(MaxCheck
 	for ci := u32(0); ci < n.D; ci++ {
 		cn := c.x.S.ListPool[n.C+ci]
 		cl := c.x.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLRule {
+			c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "relational ':-' rule belongs in 'datalog { ... }', not 'flow { ... }'")
+			continue
+		}
+		if cl.Kind == syntax.NKDLQuery {
+			c.x.P.AddDiagStr(pool.E2002, cl.FileID, cl.Off, "relational 'query' belongs in 'datalog { ... }', not 'flow { ... }'")
+			continue
+		}
 		if cl.Kind == syntax.NKShortDecl {
 			ln := c.x.S.ListPool[cl.A]
 			rn := c.x.S.ListPool[cl.C]
@@ -1769,7 +1737,80 @@ func (c *Checker) checkTemporalFlow(nid u32, isExpr bool) u32 decreases(MaxCheck
 				okUsing = true
 				if u64(slots) > et.LenVal {
 					un := c.x.S.Nodes[n.E]
-					c.x.P.AddDiagStr(pool.E2002, un.FileID, un.Off, "flow 'using' state array is smaller than required persistent ring-buffer & parameter state")
+					var mb [160]byte
+					mn := formatTo(mb[:], "flow 'using' state array has %d elements, but this flow requires at least %d elements", et.LenVal, u64(slots))
+					c.x.P.AddDiagBytes(pool.E2002, un.FileID, un.Off, mb[:mn])
+				}
+			} else if et.Kind == types.TKindStruct {
+				okUsing = true
+				un := c.x.S.Nodes[n.E]
+				fStart := et.A
+				fCount := et.B
+				var fieldUsed [64]bool
+				remSlots := slots
+				// Bind persistent signal parameters (`hasNext` or `hasInit`) by matching struct field name
+				for si := usize(0); si < nSigs; si++ {
+					if !(sigs[si].hasNext || sigs[si].hasInit) {
+						continue
+					}
+					for fi := u32(0); fi < fCount && fi < 64; fi++ {
+						fld := c.x.T.Fields[fStart+fi]
+						if fld.NameStr != sigs[si].nameStr {
+							continue
+						}
+						fu := c.x.T.Under(fld.TypeID)
+						ft := c.x.T.Types[fu]
+						if sigs[si].dim == 1 {
+							if fu == c.x.T.Under(weightTy) || (ft.Kind == types.TKindArray && ft.LenVal == 1 && c.x.T.Under(ft.A) == c.x.T.Under(weightTy)) {
+								fieldUsed[fi] = true
+								if remSlots >= 1 {
+									remSlots -= 1
+								}
+							} else {
+								var mb [160]byte
+								mn := formatTo(mb[:], "flow 'using' struct field '%s' must have scalar element type matching the flow", c.x.P.StrSlice(fld.NameStr))
+								c.x.P.AddDiagBytes(pool.E2002, un.FileID, un.Off, mb[:mn])
+							}
+						} else {
+							if ft.Kind == types.TKindArray && ft.LenVal == u64(sigs[si].dim) && c.x.T.Under(ft.A) == c.x.T.Under(weightTy) {
+								fieldUsed[fi] = true
+								if remSlots >= sigs[si].dim {
+									remSlots -= sigs[si].dim
+								}
+							} else {
+								var mb [160]byte
+								mn := formatTo(mb[:], "flow 'using' struct field '%s' must have type [%d]f64 (matching signal dimension)", c.x.P.StrSlice(fld.NameStr), u64(sigs[si].dim))
+								c.x.P.AddDiagBytes(pool.E2002, un.FileID, un.Off, mb[:mn])
+							}
+						}
+						break
+					}
+				}
+				if remSlots > 0 {
+					foundBuf := false
+					bufLen := u64(0)
+					for fi := u32(0); fi < fCount && fi < 64; fi++ {
+						if fieldUsed[fi] {
+							continue
+						}
+						fld := c.x.T.Fields[fStart+fi]
+						fu := c.x.T.Under(fld.TypeID)
+						ft := c.x.T.Types[fu]
+						if ft.Kind == types.TKindArray && c.x.T.Under(ft.A) == c.x.T.Under(weightTy) {
+							foundBuf = true
+							bufLen = ft.LenVal
+							break
+						}
+					}
+					if !foundBuf {
+						var mb [160]byte
+						mn := formatTo(mb[:], "flow 'using' struct requires a '[%d]f64' buffer field for internal ring-buffer state", u64(remSlots))
+						c.x.P.AddDiagBytes(pool.E2002, un.FileID, un.Off, mb[:mn])
+					} else if bufLen < u64(remSlots) {
+						var mb [160]byte
+						mn := formatTo(mb[:], "flow 'using' struct buffer field has %d elements, but requires at least %d elements", bufLen, u64(remSlots))
+						c.x.P.AddDiagBytes(pool.E2002, un.FileID, un.Off, mb[:mn])
+					}
 				}
 			}
 		} else if ut.Kind == types.TKindSlice && c.x.T.Under(ut.A) == c.x.T.Under(weightTy) && (ut.Flags&1) == 0 {
@@ -1777,7 +1818,7 @@ func (c *Checker) checkTemporalFlow(nid u32, isExpr bool) u32 decreases(MaxCheck
 		}
 		if !okUsing && uTy != types.TYInvalid {
 			un := c.x.S.Nodes[n.E]
-			c.x.P.AddDiagStr(pool.E2002, un.FileID, un.Off, "flow 'using' requires pointer to fixed float array (*[N]f64) or mutable float slice ([]f64)")
+			c.x.P.AddDiagStr(pool.E2002, un.FileID, un.Off, "flow 'using' requires pointer to typed state struct (*State), fixed float array (*[N]f64), or mutable float slice ([]f64)")
 		}
 	}
 

@@ -36,8 +36,8 @@ type mirTFSig struct {
 	inputLoc   u16
 	inputKind  u8
 	inputLen   u16
-	paramOff   u32
-	delayOff   u32
+	paramByteOff u64
+	delayByteOff u64
 	ringBase   u16
 	paramLocs  [MaxMirTFDim]u16
 	delay1Locs [MaxMirTFDim]u16
@@ -1843,31 +1843,78 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 		}
 	}
 	hasUsing := (n.Flags & 1) != 0
+	isStructState := false
+	hasBoundStructParam := false
+	var structStateTy u32 = 0
+	var bufBaseByteOff u64 = 0
+	var sigBound [MaxMirTFSigs]bool
+	if hasUsing {
+		uTy := l.typeOf(n.E)
+		uu := l.ts.Under(uTy)
+		if l.ts.Types[uu].Kind == types.TKindPtr {
+			eu := l.ts.Under(l.ts.Types[uu].A)
+			if l.ts.Types[eu].Kind == types.TKindStruct {
+				isStructState = true
+				structStateTy = eu
+				et := l.ts.Types[eu]
+				fStart := et.A
+				fCount := et.B
+				var fieldUsed [64]bool
+				for i := usize(0); i < ctx.nSigs; i++ {
+					if !(ctx.sigs[i].hasNext || ctx.sigs[i].hasInit) {
+						continue
+					}
+					for fi := u32(0); fi < fCount && fi < 64; fi++ {
+						if l.ts.Fields[fStart+fi].NameStr == ctx.sigs[i].nameStr {
+							ctx.sigs[i].paramByteOff = l.ts.StructFieldOffset(eu, fi)
+							sigBound[i] = true
+							fieldUsed[fi] = true
+							hasBoundStructParam = true
+							break
+						}
+					}
+				}
+				for fi := u32(0); fi < fCount && fi < 64; fi++ {
+					if fieldUsed[fi] {
+						continue
+					}
+					fu := l.ts.Under(l.ts.Fields[fStart+fi].TypeID)
+					ft := l.ts.Types[fu]
+					if ft.Kind == types.TKindArray && l.ts.Under(ft.A) == l.ts.Under(weightTy) {
+						bufBaseByteOff = l.ts.StructFieldOffset(eu, fi)
+						break
+					}
+				}
+			}
+		}
+	}
+	_ = structStateTy
+
 	slotCur := u32(0)
-	var ringPosSlot u32 = 0
+	var ringPosByteOff u64 = 0
 	if hasAnyRing {
-		ringPosSlot = slotCur
+		ringPosByteOff = bufBaseByteOff + u64(slotCur)*elemSz
 		slotCur++
 	}
-	var initFlagSlot u32 = 0
+	var initFlagByteOff u64 = 0
 	if hasAnyInit && hasUsing {
-		initFlagSlot = slotCur
+		initFlagByteOff = bufBaseByteOff + u64(slotCur)*elemSz
 		slotCur++
 	}
 	for i := usize(0); i < ctx.nSigs; i++ {
-		if ctx.sigs[i].hasNext || ctx.sigs[i].hasInit {
-			ctx.sigs[i].paramOff = slotCur
+		if (ctx.sigs[i].hasNext || ctx.sigs[i].hasInit) && !sigBound[i] {
+			ctx.sigs[i].paramByteOff = bufBaseByteOff + u64(slotCur)*elemSz
 			slotCur += ctx.sigs[i].dim
 		}
 		if ctx.sigs[i].maxLag == 1 {
-			ctx.sigs[i].delayOff = slotCur
+			ctx.sigs[i].delayByteOff = bufBaseByteOff + u64(slotCur)*elemSz
 			slotCur += ctx.sigs[i].dim
 		} else if ctx.sigs[i].maxLag > 1 {
-			ctx.sigs[i].delayOff = slotCur
+			ctx.sigs[i].delayByteOff = bufBaseByteOff + u64(slotCur)*elemSz
 			slotCur += ctx.sigs[i].ringCap * ctx.sigs[i].dim
 		}
 	}
-	if slotCur < totalSlots {
+	if !isStructState && slotCur < totalSlots {
 		slotCur = totalSlots
 	}
 
@@ -1879,7 +1926,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 
 	// 6. Obtain `stateBasePtr` (from `using &state` or stack-allocated zeroed array)
 	var stateBasePtr u16 = 0
-	if slotCur > 0 {
+	if slotCur > 0 || hasBoundStructParam {
 		if hasUsing {
 			uTy := l.typeOf(n.E)
 			uu := l.ts.Under(uTy)
@@ -1904,7 +1951,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 		ctx.ringPosLoc = l.allocTemp(types.TYUsize)
 		if hasUsing {
 			pf := l.allocTemp(weightTy)
-			l.fn.Emit(Inst{Op: Opcode.Load, Dst: pf, A: stateBasePtr, TypeID: weightTy, Imm: u64(ringPosSlot) * elemSz})
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: pf, A: stateBasePtr, TypeID: weightTy, Imm: ringPosByteOff})
 			l.fn.Emit(Inst{Op: Opcode.Cast, Dst: ctx.ringPosLoc, A: pf, TypeID: types.TYUsize})
 		} else {
 			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: ctx.ringPosLoc, A: zeroU, TypeID: types.TYUsize})
@@ -1918,7 +1965,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 			for k := u32(0); k < ctx.sigs[i].dim; k++ {
 				pl := l.allocTemp(weightTy)
 				if hasUsing {
-					l.fn.Emit(Inst{Op: Opcode.Load, Dst: pl, A: stateBasePtr, TypeID: weightTy, Imm: u64(ctx.sigs[i].paramOff+k) * elemSz})
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: pl, A: stateBasePtr, TypeID: weightTy, Imm: ctx.sigs[i].paramByteOff + u64(k)*elemSz})
 				} else {
 					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: pl, A: ctx.zeroF, TypeID: weightTy})
 				}
@@ -1929,7 +1976,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 			for k := u32(0); k < ctx.sigs[i].dim; k++ {
 				dl := l.allocTemp(weightTy)
 				if hasUsing {
-					l.fn.Emit(Inst{Op: Opcode.Load, Dst: dl, A: stateBasePtr, TypeID: weightTy, Imm: u64(ctx.sigs[i].delayOff+k) * elemSz})
+					l.fn.Emit(Inst{Op: Opcode.Load, Dst: dl, A: stateBasePtr, TypeID: weightTy, Imm: ctx.sigs[i].delayByteOff + u64(k)*elemSz})
 				} else {
 					l.fn.Emit(Inst{Op: Opcode.Copy, Dst: dl, A: ctx.zeroF, TypeID: weightTy})
 				}
@@ -1937,8 +1984,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 			}
 		} else if ctx.sigs[i].maxLag > 1 {
 			rb := l.allocTemp(types.TYUsize)
-			offC := l.emitConstInt(types.TYUsize, u64(ctx.sigs[i].delayOff))
-			l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray | IdxFlagBoundsProven, Dst: rb, A: stateBasePtr, B: offC, TypeID: types.TYUsize, Imm: elemSz})
+			l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: rb, A: stateBasePtr, TypeID: types.TYUsize, Imm: ctx.sigs[i].delayByteOff})
 			ctx.sigs[i].ringBase = rb
 		}
 	}
@@ -1947,7 +1993,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 	if hasAnyInit {
 		if hasUsing {
 			fVal := l.allocTemp(weightTy)
-			l.fn.Emit(Inst{Op: Opcode.Load, Dst: fVal, A: stateBasePtr, TypeID: weightTy, Imm: u64(initFlagSlot) * elemSz})
+			l.fn.Emit(Inst{Op: Opcode.Load, Dst: fVal, A: stateBasePtr, TypeID: weightTy, Imm: initFlagByteOff})
 			notInited := l.allocTemp(types.TYBool)
 			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Eq), Dst: notInited, A: fVal, B: ctx.zeroF, TypeID: types.TYBool})
 			l.fn.Emit(Inst{Op: Opcode.If, A: notInited})
@@ -2011,7 +2057,7 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 			}
 		}
 		if hasUsing {
-			l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.oneF, TypeID: weightTy, Imm: u64(initFlagSlot) * elemSz})
+			l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.oneF, TypeID: weightTy, Imm: initFlagByteOff})
 			l.ifDepth--
 			l.fn.Emit(Inst{Op: Opcode.EndIf})
 		}
@@ -2541,21 +2587,21 @@ func (l *Lowerer) lowerTemporalFlow(nid u32, isExpr bool, totalSlots u32) u16 de
 	l.fn.Emit(Inst{Op: Opcode.EndLoop})
 
 	// 10. Write back persistent state scalars & cursor if `using &state`
-	if hasUsing && slotCur > 0 {
+	if hasUsing && (slotCur > 0 || hasBoundStructParam) {
 		if hasAnyRing {
 			pf := l.allocTemp(weightTy)
 			l.fn.Emit(Inst{Op: Opcode.Cast, Dst: pf, A: ctx.ringPosLoc, TypeID: weightTy})
-			l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: pf, TypeID: weightTy, Imm: u64(ringPosSlot) * elemSz})
+			l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: pf, TypeID: weightTy, Imm: ringPosByteOff})
 		}
 		for i := usize(0); i < ctx.nSigs; i++ {
 			if ctx.sigs[i].hasNext || ctx.sigs[i].hasInit {
 				for k := u32(0); k < ctx.sigs[i].dim; k++ {
-					l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.sigs[i].paramLocs[k], TypeID: weightTy, Imm: u64(ctx.sigs[i].paramOff+k) * elemSz})
+					l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.sigs[i].paramLocs[k], TypeID: weightTy, Imm: ctx.sigs[i].paramByteOff + u64(k)*elemSz})
 				}
 			}
 			if ctx.sigs[i].maxLag == 1 {
 				for k := u32(0); k < ctx.sigs[i].dim; k++ {
-					l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.sigs[i].delay1Locs[k], TypeID: weightTy, Imm: u64(ctx.sigs[i].delayOff+k) * elemSz})
+					l.fn.Emit(Inst{Op: Opcode.Store, A: stateBasePtr, B: ctx.sigs[i].delay1Locs[k], TypeID: weightTy, Imm: ctx.sigs[i].delayByteOff + u64(k)*elemSz})
 				}
 			}
 		}
