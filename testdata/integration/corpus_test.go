@@ -277,7 +277,7 @@ func TestSinceSkip(t *testing.T) {
 		return p
 	}
 	write("pass/future.fc", "// A test of a future language version.\n// SINCE: v9.9\npackage main\n\nnot v0.1 syntax\n")
-	write("pass/hello.fc", "// SINCE: v0.1\npackage main\n\ndriver func main(io Stdio) error {\n\treturn io.WriteStdout(strBytes(\"hi\\n\"))\n}\n")
+	write("pass/hello.fc", "// SINCE: v0.1\npackage main\n\ndriver func main(io Stdio) error {\n\treturn io.WriteStdout(strView(\"hi\\n\"))\n}\n")
 	write("pass/hello.out", "hi\n")
 	write("fail/future.fc", "// SINCE: v9.9\npackage main\n\nvar g u32 // ERROR E9999\n")
 	write("pass/second/a.fc", "package main\n\nnot v0.1 syntax\n")

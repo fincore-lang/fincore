@@ -131,8 +131,6 @@ const (
 	BFCap         u16 = 2
 	BFCopy        u16 = 3
 	BFBytesEqual  u16 = 4
-	BFStrBytes    u16 = 5
-	BFBytesToStr  u16 = 6
 	BFFormatUint  u16 = 7
 	BFParseUint   u16 = 8
 	BFNewContext  u16 = 9
@@ -1801,6 +1799,123 @@ func (tState *State) Assignable(src u32, dst u32) bool decreases(MaxTypeRecDepth
 	return false
 }
 
+// Convertible reports whether an explicit type conversion `dst(src)` is valid.
+// Enforces sound newtype wrap/unwrap, const preservation (never strips `const`),
+// numeric/enum conversions, and zero-cost `string` <-> `const []byte` views.
+func (tState *State) Convertible(src u32, dst u32) bool {
+	if src == 0 || dst == 0 || src >= tState.TypeCount || dst >= tState.TypeCount {
+		return true
+	}
+	if tState.Assignable(src, dst) {
+		return true
+	}
+	su := tState.Under(src)
+	du := tState.Under(dst)
+	if su == 0 || du == 0 {
+		return true
+	}
+	// Newtype wrap/unwrap across identical underlying types (preserves const Flags!)
+	if tState.TypeEqual(su, du) {
+		return true
+	}
+	// Widening mutable []T/*T -> const []T/*T across newtypes (reverse forbidden)
+	if (tState.Types[su].Kind == TKindSlice && tState.Types[du].Kind == TKindSlice) || (tState.Types[su].Kind == TKindPtr && tState.Types[du].Kind == TKindPtr) {
+		if tState.Types[su].Flags == 0 && tState.Types[du].Flags == 1 && tState.TypeEqual(tState.Types[su].A, tState.Types[du].A) {
+			return true
+		}
+	}
+	// Zero-cost `string` newtype views over `const []byte` (and widening `[]byte` -> `string`)
+	if tState.IsStringType(dst) && tState.IsByteSlice(src) {
+		return true
+	}
+	if tState.IsByteSlice(dst) && tState.IsConstView(dst) && tState.IsStringType(src) {
+		return true
+	}
+	// Numeric / typed-int-enum / dimensional float conversions
+	srcNum := tState.IsIntType(src) || tState.IsFloatType(src) || tState.IsTypedIntEnum(src) || src == TYUntypedInt || src == TYUntypedFloat
+	dstNum := tState.IsIntType(dst) || tState.IsFloatType(dst) || tState.IsTypedIntEnum(dst)
+	if srcNum && dstNum {
+		return true
+	}
+	// Bool newtype conversions
+	if (tState.IsBoolType(src) || src == TYUntypedBool) && tState.IsBoolType(dst) {
+		return true
+	}
+	// Raw pointer conversions (*T <-> *U, *T <-> u64/usize)
+	srcPtr := tState.Types[su].Kind == TKindPtr
+	dstPtr := tState.Types[du].Kind == TKindPtr
+	if (srcPtr && dstPtr) || (srcPtr && (du == TYU64 || du == TYUsize)) || (dstPtr && (su == TYU64 || su == TYUsize || src == TYUntypedInt)) {
+		return true
+	}
+	return false
+}
+
+// ContainsBorrowedView reports whether `ty` is or contains a non-owning view/reference
+// (`string`, `[]T`, `const []T`, `*T`) whose backing storage must not outlive its lexical scope.
+func (tState *State) ContainsBorrowedView(ty u32) bool decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if ty == 0 || ty >= tState.TypeCount {
+		return false
+	}
+	if tState.typeRecDepth >= MaxTypeRecDepth {
+		return false
+	}
+	t := tState.Types[ty]
+	if ty == TYString || t.Kind == TKindSlice || t.Kind == TKindPtr {
+		return true
+	}
+	if t.Kind == TKindNamed {
+		if t.B == 0 {
+			return false
+		}
+		tState.typeRecDepth++
+		res := tState.ContainsBorrowedView(t.B)
+		tState.typeRecDepth--
+		return res
+	}
+	if t.Kind == TKindArray {
+		tState.typeRecDepth++
+		res := tState.ContainsBorrowedView(t.A)
+		tState.typeRecDepth--
+		return res
+	}
+	if t.Kind == TKindStruct {
+		tState.typeRecDepth++
+		for i := u32(0); i < t.B; i++ {
+			if tState.ContainsBorrowedView(tState.Fields[t.A+i].TypeID) {
+				tState.typeRecDepth--
+				return true
+			}
+		}
+		tState.typeRecDepth--
+		return false
+	}
+	if t.Kind == TKindEnum {
+		tState.typeRecDepth++
+		for i := u32(0); i < t.B; i++ {
+			v := tState.Variants[t.A+i]
+			for j := u32(0); j < v.PayCount; j++ {
+				if tState.ContainsBorrowedView(tState.TypeList[v.PayStart+j]) {
+					tState.typeRecDepth--
+					return true
+				}
+			}
+		}
+		tState.typeRecDepth--
+		return false
+	}
+	if t.Kind == TKindTuple {
+		tState.typeRecDepth++
+		for i := u32(0); i < t.B; i++ {
+			if tState.ContainsBorrowedView(tState.TypeList[t.A+i]) {
+				tState.typeRecDepth--
+				return true
+			}
+		}
+		tState.typeRecDepth--
+		return false
+	}
+	return false
+}
 // isStrictLinearType reports whether ty is a user-defined `linear type` (exact single-use typestate resource).
 func (tState *State) IsStrictLinearType(ty u32) bool {
 	if ty == 0 || ty >= tState.TypeCount {
@@ -1935,7 +2050,7 @@ func (tState *State) IsParAccType(ps *pool.State, ty u32) bool {
 	t := tState.Types[ty]
 	if t.Kind == TKindNamed && t.A != 0 {
 		pid := tState.Syms[t.A].PkgID
-		if pid < tState.PkgCount && pool.SliceEq(ps.StrSlice(tState.Pkgs[pid].ImportPathStr), strBytes("std/par")) {
+		if pid < tState.PkgCount && pool.SliceEq(ps.StrSlice(tState.Pkgs[pid].ImportPathStr), strView("std/par")) {
 			return true
 		}
 	}
@@ -1958,8 +2073,8 @@ func (tState *State) IsOptionEnum(ps *pool.State, ty u32) (u32, bool) {
 	v0 := tState.Variants[tState.Types[u].A]
 	v1 := tState.Variants[tState.Types[u].A+1]
 	if v0.PayCount == 0 && v1.PayCount == 1 &&
-	pool.SliceEq(ps.StrSlice(v0.NameStr), strBytes("None")) &&
-	pool.SliceEq(ps.StrSlice(v1.NameStr), strBytes("Some")) {
+	pool.SliceEq(ps.StrSlice(v0.NameStr), strView("None")) &&
+	pool.SliceEq(ps.StrSlice(v1.NameStr), strView("Some")) {
 		return tState.TypeList[v1.PayStart], true
 	}
 	return 0, false
@@ -1977,8 +2092,8 @@ func (tState *State) IsResultEnum(ps *pool.State, ty u32) (u32, u32, bool) {
 	v0 := tState.Variants[tState.Types[u].A]
 	v1 := tState.Variants[tState.Types[u].A+1]
 	if v0.PayCount == 1 && v1.PayCount == 1 &&
-	pool.SliceEq(ps.StrSlice(v0.NameStr), strBytes("Ok")) &&
-	pool.SliceEq(ps.StrSlice(v1.NameStr), strBytes("Err")) {
+	pool.SliceEq(ps.StrSlice(v0.NameStr), strView("Ok")) &&
+	pool.SliceEq(ps.StrSlice(v1.NameStr), strView("Err")) {
 		return tState.TypeList[v0.PayStart], tState.TypeList[v1.PayStart], true
 	}
 	return 0, 0, false
@@ -2787,181 +2902,181 @@ func (tState *State) FindUserMethodForType(baseTy u32, nameStr u32) (u32, bool) 
 func (tState *State) LookupBuiltinMethod(ps *pool.State, recvTy u32, nameStr u32) u16 {
 	s := ps.StrSlice(nameStr)
 	if recvTy == TYNet {
-		if pool.SliceEq(s, strBytes("ListenTCP")) {
+		if pool.SliceEq(s, strView("ListenTCP")) {
 			return BMNetListenTCP
 		}
-		if pool.SliceEq(s, strBytes("DialTCP")) {
+		if pool.SliceEq(s, strView("DialTCP")) {
 			return BMNetDialTCP
 		}
-		if pool.SliceEq(s, strBytes("DialUDP")) {
+		if pool.SliceEq(s, strView("DialUDP")) {
 			return BMNetDialUDP
 		}
 	} else if recvTy == TYListener {
-		if pool.SliceEq(s, strBytes("Addr")) {
+		if pool.SliceEq(s, strView("Addr")) {
 			return BMListenerAddr
 		}
-		if pool.SliceEq(s, strBytes("Accept")) {
+		if pool.SliceEq(s, strView("Accept")) {
 			return BMListenerAccept
 		}
-		if pool.SliceEq(s, strBytes("Close")) {
+		if pool.SliceEq(s, strView("Close")) {
 			return BMListenerClose
 		}
 	} else if recvTy == TYConn {
-		if pool.SliceEq(s, strBytes("Read")) {
+		if pool.SliceEq(s, strView("Read")) {
 			return BMConnRead
 		}
-		if pool.SliceEq(s, strBytes("Write")) {
+		if pool.SliceEq(s, strView("Write")) {
 			return BMConnWrite
 		}
-		if pool.SliceEq(s, strBytes("CloseWrite")) {
+		if pool.SliceEq(s, strView("CloseWrite")) {
 			return BMConnCloseWrite
 		}
-		if pool.SliceEq(s, strBytes("Close")) {
+		if pool.SliceEq(s, strView("Close")) {
 			return BMConnClose
 		}
 	} else if recvTy == TYSignals {
-		if pool.SliceEq(s, strBytes("NotifyContext")) {
+		if pool.SliceEq(s, strView("NotifyContext")) {
 			return BMSignalsNotifyCtx
 		}
-		if pool.SliceEq(s, strBytes("CancelOn")) {
+		if pool.SliceEq(s, strView("CancelOn")) {
 			return BMSignalsCancelOn
 		}
 	} else if recvTy == TYClock {
-		if pool.SliceEq(s, strBytes("Now")) {
+		if pool.SliceEq(s, strView("Now")) {
 			return BMClockNow
 		}
-		if pool.SliceEq(s, strBytes("UnixNs")) {
+		if pool.SliceEq(s, strView("UnixNs")) {
 			return BMClockUnixNs
 		}
-		if pool.SliceEq(s, strBytes("Sleep")) {
+		if pool.SliceEq(s, strView("Sleep")) {
 			return BMClockSleep
 		}
 	} else if recvTy == TYContext {
-		if pool.SliceEq(s, strBytes("Done")) {
+		if pool.SliceEq(s, strView("Done")) {
 			return BMCtxDone
 		}
-		if pool.SliceEq(s, strBytes("Err")) {
+		if pool.SliceEq(s, strView("Err")) {
 			return BMCtxErr
 		}
-		if pool.SliceEq(s, strBytes("WithTimeout")) {
+		if pool.SliceEq(s, strView("WithTimeout")) {
 			return BMCtxWithTimeout
 		}
 	} else if recvTy == TYScope {
-		if pool.SliceEq(s, strBytes("AcquireSlot")) {
+		if pool.SliceEq(s, strView("AcquireSlot")) {
 			return BMScopeAcquireSlot
 		}
-		if pool.SliceEq(s, strBytes("ReleaseSlot")) {
+		if pool.SliceEq(s, strView("ReleaseSlot")) {
 			return BMScopeReleaseSlot
 		}
-		if pool.SliceEq(s, strBytes("Go")) {
+		if pool.SliceEq(s, strView("Go")) {
 			return BMScopeGo
 		}
-		if pool.SliceEq(s, strBytes("Spawn")) {
+		if pool.SliceEq(s, strView("Spawn")) {
 			return BMScopeSpawn
 		}
-		if pool.SliceEq(s, strBytes("Ready")) {
+		if pool.SliceEq(s, strView("Ready")) {
 			return BMScopeReady
 		}
-		if pool.SliceEq(s, strBytes("Cancel")) {
+		if pool.SliceEq(s, strView("Cancel")) {
 			return BMScopeCancel
 		}
-		if pool.SliceEq(s, strBytes("Wait")) {
+		if pool.SliceEq(s, strView("Wait")) {
 			return BMScopeWait
 		}
-		if pool.SliceEq(s, strBytes("WaitTimeout")) {
+		if pool.SliceEq(s, strView("WaitTimeout")) {
 			return BMScopeWaitTimeout
 		}
 	} else if recvTy == TYParScope {
-		if pool.SliceEq(s, strBytes("Go")) {
+		if pool.SliceEq(s, strView("Go")) {
 			return BMParScopeGo
 		}
-		if pool.SliceEq(s, strBytes("ForEachMut")) {
+		if pool.SliceEq(s, strView("ForEachMut")) {
 			return BMParScopeForEachMut
 		}
 	} else if recvTy == TYFS {
-		if pool.SliceEq(s, strBytes("ReadFileInto")) {
+		if pool.SliceEq(s, strView("ReadFileInto")) {
 			return BMFSReadFileInto
 		}
-		if pool.SliceEq(s, strBytes("WriteFile")) {
+		if pool.SliceEq(s, strView("WriteFile")) {
 			return BMFSWriteFile
 		}
-		if pool.SliceEq(s, strBytes("IsDir")) {
+		if pool.SliceEq(s, strView("IsDir")) {
 			return BMFSIsDir
 		}
-		if pool.SliceEq(s, strBytes("ListSourceFiles")) {
+		if pool.SliceEq(s, strView("ListSourceFiles")) {
 			return BMFSListSourceFiles
 		}
-		if pool.SliceEq(s, strBytes("MkdirTemp")) {
+		if pool.SliceEq(s, strView("MkdirTemp")) {
 			return BMFSMkdirTemp
 		}
-		if pool.SliceEq(s, strBytes("RemoveAll")) {
+		if pool.SliceEq(s, strView("RemoveAll")) {
 			return BMFSRemoveAll
 		}
 	} else if recvTy == TYEnv {
-		if pool.SliceEq(s, strBytes("ArgsCount")) {
+		if pool.SliceEq(s, strView("ArgsCount")) {
 			return BMEnvArgsCount
 		}
-		if pool.SliceEq(s, strBytes("Arg")) {
+		if pool.SliceEq(s, strView("Arg")) {
 			return BMEnvArg
 		}
-		if pool.SliceEq(s, strBytes("GetEnv")) {
+		if pool.SliceEq(s, strView("GetEnv")) {
 			return BMEnvGetenv
 		}
 	} else if recvTy == TYStdio {
-		if pool.SliceEq(s, strBytes("WriteStdout")) {
+		if pool.SliceEq(s, strView("WriteStdout")) {
 			return BMStdioWriteStdout
 		}
-		if pool.SliceEq(s, strBytes("WriteStderr")) {
+		if pool.SliceEq(s, strView("WriteStderr")) {
 			return BMStdioWriteStderr
 		}
-		if pool.SliceEq(s, strBytes("ReadStdin")) {
+		if pool.SliceEq(s, strView("ReadStdin")) {
 			return BMStdioReadStdin
 		}
-		if pool.SliceEq(s, strBytes("EnableRawMode")) {
+		if pool.SliceEq(s, strView("EnableRawMode")) {
 			return BMStdioEnableRawMode
 		}
-		if pool.SliceEq(s, strBytes("RestoreMode")) {
+		if pool.SliceEq(s, strView("RestoreMode")) {
 			return BMStdioRestoreMode
 		}
-		if pool.SliceEq(s, strBytes("TermSize")) {
+		if pool.SliceEq(s, strView("TermSize")) {
 			return BMStdioTermSize
 		}
-		if pool.SliceEq(s, strBytes("ReadStdinTimeout")) {
+		if pool.SliceEq(s, strView("ReadStdinTimeout")) {
 			return BMStdioReadStdinTimeout
 		}
 	} else if recvTy == TYExec {
-		if pool.SliceEq(s, strBytes("Run")) {
+		if pool.SliceEq(s, strView("Run")) {
 			return BMExecRun
 		}
 	} else if recvTy == TYSyscall {
-		if pool.SliceEq(s, strBytes("Raw6")) {
+		if pool.SliceEq(s, strView("Raw6")) {
 			return BMSyscallRaw6
 		}
 	} else if recvTy == TYMem {
-		if pool.SliceEq(s, strBytes("Reserve")) {
+		if pool.SliceEq(s, strView("Reserve")) {
 			return BMMemReserve
 		}
 	} else if recvTy == TYSlab {
-		if pool.SliceEq(s, strBytes("Bytes")) {
+		if pool.SliceEq(s, strView("Bytes")) {
 			return BMSlabBytes
 		}
-		if pool.SliceEq(s, strBytes("Len")) {
+		if pool.SliceEq(s, strView("Len")) {
 			return BMSlabLen
 		}
 	} else if tState.IsAtomicType(recvTy) {
-		if pool.SliceEq(s, strBytes("Load")) {
+		if pool.SliceEq(s, strView("Load")) {
 			return BMAtomicLoad
 		}
-		if pool.SliceEq(s, strBytes("Store")) {
+		if pool.SliceEq(s, strView("Store")) {
 			return BMAtomicStore
 		}
-		if pool.SliceEq(s, strBytes("Add")) {
+		if pool.SliceEq(s, strView("Add")) {
 			return BMAtomicAdd
 		}
-		if pool.SliceEq(s, strBytes("Swap")) {
+		if pool.SliceEq(s, strView("Swap")) {
 			return BMAtomicSwap
 		}
-		if pool.SliceEq(s, strBytes("CompareAndSwap")) {
+		if pool.SliceEq(s, strView("CompareAndSwap")) {
 			return BMAtomicCAS
 		}
 	}

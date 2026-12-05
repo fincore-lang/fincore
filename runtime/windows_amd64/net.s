@@ -441,7 +441,7 @@ _fc_rt_net_listen_tcp:
     popq    %rbp
     ret
 
-# _fc_rt_listener_addr(%rdi = packed_ip_port) -> (%rax = str_ptr, %rdx = str_len)
+# _fc_rt_listener_addr(%rdi = packed_ip_port, %rsi = dst_ptr, %rdx = dst_len) -> (%rax = str_ptr, %rdx = str_len)
 .global _fc_rt_listener_addr
 _fc_rt_listener_addr:
     pushq   %rbp
@@ -449,11 +449,13 @@ _fc_rt_listener_addr:
     pushq   %rbx
     pushq   %r12
     pushq   %r13
-    subq    $40, %rsp
+    pushq   %r14
+    pushq   %r15
+    subq    $88, %rsp               # 32B shadow + 48B tmp buf at +32 + 8B align
     movq    %rdi, %rbx              # low32 = ip_be, bits 32..47 = port_be
-    movq    $32, %rdi
-    call    _fc_rt_bump_alloc
-    movq    %rax, %r12              # dst
+    movq    %rsi, %r14              # caller dst_ptr
+    movq    %rdx, %r15              # caller dst_len
+    leaq    32(%rsp), %r12          # tmp buf
     xorq    %r13, %r13              # pos
     # Format 4 octets
     xorq    %rcx, %rcx
@@ -490,9 +492,21 @@ _fc_rt_listener_addr:
     movq    $8, %rcx
     call    _fc_rt_format_uint
     addq    %rax, %r13
-    movq    %r12, %rax
-    movq    %r13, %rdx
-    addq    $40, %rsp
+    # Copy min(pos, dst_len) into caller dst
+    movq    %r13, %rcx
+    cmpq    %r15, %rcx
+    jbe     .L_la_copy
+    movq    %r15, %rcx
+.L_la_copy:
+    movq    %rcx, %rdx
+    movq    %r14, %rdi
+    movq    %r12, %rsi
+    cld
+    rep movsb
+    movq    %r14, %rax
+    addq    $88, %rsp
+    popq    %r15
+    popq    %r14
     popq    %r13
     popq    %r12
     popq    %rbx

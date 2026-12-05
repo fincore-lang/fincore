@@ -41,7 +41,7 @@
 .equ ERR_EXEC,           10
 .equ ERR_OVERFLOW,       11
 
-.equ STR_ARENA_SIZE,     (16 * 1024 * 1024)
+.equ ERR_ARENAFULL,      9
 .equ MAX_WIN_ARGS,       256
 
 # ---------------------------------------------------------------------------
@@ -174,32 +174,6 @@ _start:
     popq    %rbx
     ret
 
-# ---------------------------------------------------------------------------
-# Internal bump scratch arena (zero-GC, thread-safe atomic bump)
-# _fc_rt_bump_alloc(%rdi = nbytes) -> %rax = ptr
-.global _fc_rt_bump_alloc
-_fc_rt_bump_alloc:
-    addq    $7, %rdi
-    andq    $-8, %rdi
-    movq    %rdi, %rax
-    lock xaddq %rax, _fc_str_arena_pos(%rip)
-    movq    %rax, %rcx
-    addq    %rdi, %rcx
-    cmpq    $STR_ARENA_SIZE, %rcx
-    ja      .L_ba_oom
-    leaq    _fc_str_arena(%rip), %rdx
-    addq    %rdx, %rax
-    ret
-.L_ba_oom:
-    leaq    .L_panic_arena(%rip), %rdi
-    movq    $29, %rsi
-    call    _fc_rt_panic
-
-.global _fc_rt_str_arena_reset
-_fc_rt_str_arena_reset:
-    movq    $0, _fc_str_arena_pos(%rip)
-    ret
-
 .global _fc_rt_syscall6
 _fc_rt_syscall6:
     movq    $-38, %rax
@@ -297,60 +271,6 @@ _fc_rt_bytes_eq:
     ret
 .L_be_no:
     xorq    %rax, %rax
-    ret
-
-.global _fc_rt_bytes_to_str
-_fc_rt_bytes_to_str:
-    pushq   %rbx
-    pushq   %r12
-    movq    %rdi, %rbx
-    movq    %rsi, %r12
-    testq   %r12, %r12
-    jz      .L_b2s_empty
-    movq    %r12, %rdi
-    call    _fc_rt_bump_alloc
-    movq    %rax, %rdi
-    movq    %rbx, %rsi
-    movq    %r12, %rcx
-    cld
-    rep movsb
-    movq    %r12, %rdx
-    popq    %r12
-    popq    %rbx
-    ret
-.L_b2s_empty:
-    xorq    %rax, %rax
-    xorq    %rdx, %rdx
-    popq    %r12
-    popq    %rbx
-    ret
-
-.global _fc_rt_str_bytes
-_fc_rt_str_bytes:
-    pushq   %rbx
-    pushq   %r12
-    movq    %rdi, %rbx
-    movq    %rsi, %r12
-    testq   %r12, %r12
-    jz      .L_s2b_empty
-    movq    %r12, %rdi
-    call    _fc_rt_bump_alloc
-    movq    %rax, %rdi
-    movq    %rbx, %rsi
-    movq    %r12, %rcx
-    cld
-    rep movsb
-    movq    %r12, %rdx
-    movq    %r12, %rcx
-    popq    %r12
-    popq    %rbx
-    ret
-.L_s2b_empty:
-    xorq    %rax, %rax
-    xorq    %rdx, %rdx
-    xorq    %rcx, %rcx
-    popq    %r12
-    popq    %rbx
     ret
 
 .global _fc_rt_parse_uint
@@ -860,49 +780,76 @@ _fc_rt_arg:
     ret
 
 # _fc_rt_getenv(%rdi = name_ptr, %rsi = name_len) -> (%rax = ptr, %rdx = len, %rcx = ok)
+# Zero-allocation lookup directly over OS GetEnvironmentStringsA block.
 .global _fc_rt_getenv
 _fc_rt_getenv:
     pushq   %rbp
     movq    %rsp, %rbp
     pushq   %rbx
     pushq   %r12
-    subq    $4640, %rsp             # 32B shadow + name[512] at +32 + val[4096] at +544
-    cmpq    $510, %rsi
-    ja      .L_ge_no
-    leaq    32(%rsp), %rbx          # name cstr
-    movq    %rsi, %rcx
-    movq    %rdi, %rsi
-    movq    %rbx, %rdi
-    cld
-    rep movsb
-    movb    $0, (%rdi)
-
-    # GetEnvironmentVariableA(name, valBuf, 4096)
-    movq    %rbx, %rcx
-    leaq    544(%rsp), %rdx
-    movq    $4096, %r8
-    call    *__imp_GetEnvironmentVariableA(%rip)
+    pushq   %r13
+    subq    $40, %rsp               # 32B Win64 shadow + 8B align
+    movq    %rdi, %r12              # name_ptr
+    movq    %rsi, %r13              # name_len
+    testq   %r13, %r13
+    jz      .L_ge_no
+    movq    _fc_win_env_block(%rip), %rbx
+    testq   %rbx, %rbx
+    jnz     .L_ge_scan
+    call    *__imp_GetEnvironmentStringsA(%rip)
+    testq   %rax, %rax
+    jz      .L_ge_no
+    movq    %rax, _fc_win_env_block(%rip)
+    movq    %rax, %rbx
+.L_ge_scan:
+    movzbl  (%rbx), %eax
     testl   %eax, %eax
     jz      .L_ge_no
-    cmpl    $4096, %eax
-    jae     .L_ge_no
-    movl    %eax, %r12d             # valLen
-    movq    %r12, %rdi
-    call    _fc_rt_bump_alloc
-    movq    %rax, %rdi
-    leaq    544(%rsp), %rsi
-    movq    %r12, %rcx
-    cld
-    rep movsb
-    movq    %r12, %rdx
-    movq    $1, %rcx
+    xorq    %rcx, %rcx
+.L_ge_cmp:
+    cmpq    %r13, %rcx
+    je      .L_ge_check_eq
+    movzbl  (%rbx, %rcx, 1), %eax
+    testl   %eax, %eax
+    jz      .L_ge_next
+    movzbl  (%r12, %rcx, 1), %edx
+    leal    -65(%eax), %r8d
+    cmpl    $26, %r8d
+    jae     .L_ge_n1
+    orl     $32, %eax
+.L_ge_n1:
+    leal    -65(%edx), %r8d
+    cmpl    $26, %r8d
+    jae     .L_ge_n2
+    orl     $32, %edx
+.L_ge_n2:
+    cmpl    %edx, %eax
+    jne     .L_ge_next
+    incq    %rcx
+    jmp     .L_ge_cmp
+.L_ge_check_eq:
+    cmpb    $'=', (%rbx, %rcx, 1)
+    jne     .L_ge_next
+    leaq    1(%rbx, %rcx, 1), %rdi  # val_ptr
+    pushq   %rdi
+    call    _fc_rt_strlen
+    popq    %rdi
+    movq    %rax, %rdx              # val_len
+    movq    %rdi, %rax              # val_ptr
+    movq    $1, %rcx                # ok = true
     jmp     .L_ge_ret
+.L_ge_next:
+    movq    %rbx, %rdi
+    call    _fc_rt_strlen
+    leaq    1(%rbx, %rax, 1), %rbx
+    jmp     .L_ge_scan
 .L_ge_no:
     xorq    %rax, %rax
     xorq    %rdx, %rdx
     xorq    %rcx, %rcx
 .L_ge_ret:
-    addq    $4640, %rsp
+    addq    $40, %rsp
+    popq    %r13
     popq    %r12
     popq    %rbx
     popq    %rbp
@@ -1442,7 +1389,8 @@ _fc_rt_fs_is_dir:
     popq    %rbp
     ret
 
-# _fc_rt_fs_list_fc(%rdi = dir_ptr, %rsi = dir_len, %rdx = out_strings_ptr, %rcx = out_cap) -> (%rax = count, %rdx = err)
+# _fc_rt_fs_list_fc(%rdi = dir_ptr, %rsi = dir_len, %rdx = out_strings_ptr, %rcx = out_cap, %r8 = nbuf_ptr, %r9 = nbuf_cap)
+# -> (%rax = count, %rdx = err)
 .global _fc_rt_fs_list_fc
 _fc_rt_fs_list_fc:
     pushq   %rbp
@@ -1452,7 +1400,10 @@ _fc_rt_fs_list_fc:
     pushq   %r13
     pushq   %r14
     pushq   %r15
-    subq    $4520, %rsp             # 5 pushes (40B) + 4520B = 4560B aligned; 32B shadow + WIN32_FIND_DATAA (320B at +32) + pattern (4096B at +384)
+    subq    $4552, %rsp             # 5 pushes (40B) + 4552B = 4592B aligned; 32B shadow + WIN32_FIND_DATAA (320B at +32) + pattern (4096B at +384) + nbuf state at -48/-56/-64(%rbp)
+    movq    %r8, -48(%rbp)          # nbuf_ptr
+    movq    %r9, -56(%rbp)          # nbuf_cap
+    movq    $0,  -64(%rbp)          # nbuf_used
     movq    %rdx, %r12              # out_ptr
     movq    %rcx, %r13              # out_cap
     cmpq    $4080, %rsi
@@ -1479,7 +1430,7 @@ _fc_rt_fs_list_fc:
     xorq    %r15, %r15              # count
 .L_lf_loop:
     cmpq    %r13, %r15
-    jae     .L_lf_close
+    jae     .L_lf_full
     # Skip directories
     movl    32(%rsp), %eax
     andl    $FILE_ATTRIBUTE_DIRECTORY, %eax
@@ -1487,8 +1438,14 @@ _fc_rt_fs_list_fc:
     leaq    76(%rsp), %rdi          # cFileName (32 + 44)
     call    _fc_rt_strlen
     movq    %rax, %rbx              # nameLen
-    movq    %rbx, %rdi
-    call    _fc_rt_bump_alloc
+    movq    -64(%rbp), %rcx         # nbuf_used
+    movq    %rcx, %rdx
+    addq    %rbx, %rdx
+    cmpq    -56(%rbp), %rdx
+    ja      .L_lf_full
+    movq    %rdx, -64(%rbp)
+    movq    -48(%rbp), %rax
+    addq    %rcx, %rax              # dst = nbuf_ptr + old_used
     movq    %rax, %rdi
     leaq    76(%rsp), %rsi
     movq    %rbx, %rcx
@@ -1511,6 +1468,12 @@ _fc_rt_fs_list_fc:
     movq    %r15, %rax
     xorq    %rdx, %rdx
     jmp     .L_lf_ret
+.L_lf_full:
+    movq    %r14, %rcx
+    call    *__imp_FindClose(%rip)
+    movq    %r15, %rax
+    movq    $ERR_ARENAFULL, %rdx
+    jmp     .L_lf_ret
 .L_lf_empty:
     xorq    %rax, %rax
     xorq    %rdx, %rdx
@@ -1519,7 +1482,7 @@ _fc_rt_fs_list_fc:
     xorq    %rax, %rax
     movq    $ERR_IO, %rdx
 .L_lf_ret:
-    addq    $4520, %rsp
+    addq    $4552, %rsp
     popq    %r15
     popq    %r14
     popq    %r13
@@ -1603,7 +1566,8 @@ _fc_rt_fs_list_entries:
     popq    %rbp
     ret
 
-# _fc_rt_fs_mkdir_temp(%rdi = prefix_ptr, %rsi = prefix_len) -> (%rax = path_ptr, %rdx = path_len, %rcx = err)
+# _fc_rt_fs_mkdir_temp(%rdi = prefix_ptr, %rsi = prefix_len, %rdx = dst_ptr, %rcx = dst_len)
+# -> (%rax = path_ptr, %rdx = path_len, %rcx = err)
 .global _fc_rt_fs_mkdir_temp
 _fc_rt_fs_mkdir_temp:
     pushq   %rbp
@@ -1611,9 +1575,13 @@ _fc_rt_fs_mkdir_temp:
     pushq   %rbx
     pushq   %r12
     pushq   %r13
+    pushq   %r14
+    pushq   %r15
     subq    $1080, %rsp
     movq    %rdi, %r12
     movq    %rsi, %r13
+    movq    %rdx, %r14
+    movq    %rcx, %r15
     movq    $512, %rcx
     leaq    32(%rsp), %rdx
     call    *__imp_GetTempPathA(%rip)
@@ -1641,15 +1609,21 @@ _fc_rt_fs_mkdir_temp:
     call    *__imp_CreateDirectoryA(%rip)
     testl   %eax, %eax
     jz      .L_mt_err
-    movq    %rbx, %rdi
-    call    _fc_rt_bump_alloc
-    movq    %rax, %rdi
+    cmpq    %r15, %rbx
+    ja      .L_mt_full
+    movq    %r14, %rdi
     leaq    32(%rsp), %rsi
     movq    %rbx, %rcx
     cld
     rep movsb
+    movq    %r14, %rax
     movq    %rbx, %rdx
     xorq    %rcx, %rcx
+    jmp     .L_mt_ret
+.L_mt_full:
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+    movq    $ERR_ARENAFULL, %rcx
     jmp     .L_mt_ret
 .L_mt_err:
     xorq    %rax, %rax
@@ -1657,6 +1631,8 @@ _fc_rt_fs_mkdir_temp:
     movq    $ERR_IO, %rcx
 .L_mt_ret:
     addq    $1080, %rsp
+    popq    %r15
+    popq    %r14
     popq    %r13
     popq    %r12
     popq    %rbx
@@ -1798,7 +1774,6 @@ _fc_rt_exec_run:
 .L_panic_prefix: .ascii "panic: "
 .L_panic_bounds: .ascii "index out of bounds"
 .L_panic_div0:   .ascii "division by zero"
-.L_panic_arena:  .ascii "panic: scratch arena overflow"
 .L_panic_at:     .ascii "panic at "
 .L_panic_colon:  .ascii ":"
 .L_panic_idx:    .ascii ": index "
@@ -1843,6 +1818,4 @@ _fc_sim_fault_count:   .skip 8
 _fc_ambient_state:     .skip 8
 _fc_ambient_deadline:  .skip 8
 _fc_tmp_seq:           .skip 8
-_fc_str_arena_pos:     .skip 8
-.balign 16
-_fc_str_arena:         .skip STR_ARENA_SIZE
+_fc_win_env_block:     .skip 8

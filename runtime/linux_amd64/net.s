@@ -571,13 +571,17 @@ _fc_rt_net_listen_tcp:
     popq    %rbx
     ret
 
-# _fc_rt_listener_addr(%rdi = packed_ip_port) -> (%rax = ptr, %rdx = len)
+# _fc_rt_listener_addr(%rdi = packed_ip_port, %rsi = dst_ptr, %rdx = dst_len) -> (%rax = ptr, %rdx = len)
 .global _fc_rt_listener_addr
 _fc_rt_listener_addr:
     pushq   %rbx
     pushq   %r12
+    pushq   %r13
+    pushq   %r14
     subq    $48, %rsp
     movq    %rdi, %r12
+    movq    %rsi, %r13
+    movq    %rdx, %r14
     movq    %rsp, %rbx
     # Format 4 octets
     xorq    %rcx, %rcx
@@ -610,11 +614,22 @@ _fc_rt_listener_addr:
     movq    $8, %rdx
     call    _fc_rt_format_uint
     addq    %rax, %rbx
-    movq    %rbx, %rsi
-    subq    %rsp, %rsi
-    movq    %rsp, %rdi
-    call    _fc_rt_str_bytes
+    # Copy min(len, dst_len) into caller's dst (%r13, %r14)
+    movq    %rbx, %rcx
+    subq    %rsp, %rcx
+    cmpq    %r14, %rcx
+    jbe     .L_la_copy
+    movq    %r14, %rcx
+.L_la_copy:
+    movq    %rcx, %rdx
+    movq    %r13, %rdi
+    movq    %rsp, %rsi
+    cld
+    rep movsb
+    movq    %r13, %rax
     addq    $48, %rsp
+    popq    %r14
+    popq    %r13
     popq    %r12
     popq    %rbx
     ret

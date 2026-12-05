@@ -370,40 +370,6 @@ _fc_rt_panic:
     movq    $SYS_exit_group, %rax
     syscall
 
-# ---------------------------------------------------------------------------
-# Bounded static bump arena (1 MiB in .bss, lazily paged, thread-safe)
-# _fc_rt_bump_alloc(%rdi = nbytes) -> %rax = ptr
-.equ STR_ARENA_CAP, (1024 * 1024)
-.global _fc_rt_bump_alloc
-_fc_rt_bump_alloc:
-    testq   %rdi, %rdi
-    jnz     .L_ba_nonzero
-    leaq    _fc_str_arena(%rip), %rax
-    ret
-.L_ba_nonzero:
-    # Align size up to 8 bytes
-    movq    %rdi, %rcx
-    addq    $7, %rcx
-    andq    $-8, %rcx
-    movq    %rcx, %rax
-    lock xaddq %rax, _fc_str_arena_pos(%rip)
-    movq    %rax, %rdx
-    addq    %rcx, %rdx
-    cmpq    $STR_ARENA_CAP, %rdx
-    ja      .L_ba_full
-    leaq    _fc_str_arena(%rip), %rcx
-    addq    %rcx, %rax
-    ret
-.L_ba_full:
-    leaq    .L_panic_arena(%rip), %rdi
-    movq    $31, %rsi
-    call    _fc_rt_panic
-
-.global _fc_rt_str_arena_reset
-_fc_rt_str_arena_reset:
-    movq    $0, _fc_str_arena_pos(%rip)
-    ret
-
 # _fc_rt_syscall6(%rdi = ptr to [7]u64 {num, a1, a2, a3, a4, a5, a6}) -> %rax (i64)
 # Minimal root OS syscall primitive enabling pure-FinCore std/os and std/net libraries.
 .global _fc_rt_syscall6
@@ -459,37 +425,6 @@ _fc_rt_memmove:
     rep movsb
 .L_mm_done:
     ret
-
-# _fc_rt_str_bytes(%rdi = ptr, %rsi = len) -> (%rax = copy_ptr, %rdx = len)
-.global _fc_rt_str_bytes
-_fc_rt_str_bytes:
-    testq   %rsi, %rsi
-    jnz     .L_sb_copy
-    xorq    %rax, %rax
-    xorq    %rdx, %rdx
-    ret
-.L_sb_copy:
-    pushq   %rbx
-    pushq   %r12
-    movq    %rdi, %rbx
-    movq    %rsi, %r12
-    movq    %r12, %rdi
-    call    _fc_rt_bump_alloc
-    movq    %rax, %rdi
-    movq    %rbx, %rsi
-    movq    %r12, %rdx
-    pushq   %rax
-    call    _fc_rt_memcpy
-    popq    %rax
-    movq    %r12, %rdx
-    popq    %r12
-    popq    %rbx
-    ret
-
-# _fc_rt_bytes_to_str(%rdi = ptr, %rsi = len) -> (%rax = copy_ptr, %rdx = len)
-.global _fc_rt_bytes_to_str
-_fc_rt_bytes_to_str:
-    jmp     _fc_rt_str_bytes
 
 # _fc_rt_bytes_eq(%rdi = p1, %rsi = l1, %rdx = p2, %rcx = l2) -> %rax (0/1)
 .global _fc_rt_bytes_eq
@@ -1800,7 +1735,8 @@ _fc_rt_fs_is_dir:
     popq    %rbp
     ret
 
-# _fc_rt_fs_mkdir_temp(%rdi = pref_ptr, %rsi = pref_len) -> (%rax = ptr, %rdx = len, %rcx = err)
+# _fc_rt_fs_mkdir_temp(%rdi = pref_ptr, %rsi = pref_len, %rdx = dst_ptr, %rcx = dst_len)
+# -> (%rax = ptr, %rdx = len, %rcx = err)
 .global _fc_rt_fs_mkdir_temp
 _fc_rt_fs_mkdir_temp:
     pushq   %rbp
@@ -1808,9 +1744,13 @@ _fc_rt_fs_mkdir_temp:
     pushq   %rbx
     pushq   %r12
     pushq   %r13
+    pushq   %r14
+    pushq   %r15
     subq    $256, %rsp
     movq    %rdi, %r12
     movq    %rsi, %r13
+    movq    %rdx, %r14
+    movq    %rcx, %r15
     # Build "/tmp/<pref><pid>_<seq>" on stack
     movq    %rsp, %rbx
     movb    $'/', 0(%rbx)
@@ -1862,12 +1802,23 @@ _fc_rt_fs_mkdir_temp:
     jnz     .L_mt_try
     jmp     .L_mt_err
 .L_mt_ok:
-    # Copy into bump arena and return string
-    movq    %rbx, %rsi
-    subq    %rsp, %rsi
-    movq    %rsp, %rdi
-    call    _fc_rt_str_bytes
+    # Copy created path into caller-provided dst (%r14, %r15)
+    movq    %rbx, %rdx
+    subq    %rsp, %rdx
+    cmpq    %r15, %rdx
+    ja      .L_mt_full
+    movq    %r14, %rdi
+    movq    %rsp, %rsi
+    movq    %rdx, %rcx
+    cld
+    rep movsb
+    movq    %r14, %rax
     xorq    %rcx, %rcx
+    jmp     .L_mt_ret
+.L_mt_full:
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+    movq    $ERR_ARENAFULL, %rcx
     jmp     .L_mt_ret
 .L_mt_err:
     xorq    %rax, %rax
@@ -1875,6 +1826,8 @@ _fc_rt_fs_mkdir_temp:
     movq    $ERR_IO, %rcx
 .L_mt_ret:
     addq    $256, %rsp
+    popq    %r15
+    popq    %r14
     popq    %r13
     popq    %r12
     popq    %rbx
@@ -1928,9 +1881,9 @@ _fc_rt_fs_remove_all:
     popq    %rbp
     ret
 
-# _fc_rt_fs_list_fc(%rdi = dir_ptr, %rsi = dir_len, %rdx = dst_ptr, %rcx = dst_len)
+# _fc_rt_fs_list_fc(%rdi = dir_ptr, %rsi = dir_len, %rdx = dst_ptr, %rcx = dst_len, %r8 = nbuf_ptr, %r9 = nbuf_cap)
 # -> (%rax = count, %rdx = err)
-# dst_ptr points to an array of 16-byte strings ({ptr, len}).
+# dst_ptr points to an array of 16-byte strings ({ptr, len}) backed by caller's nbuf.
 .global _fc_rt_fs_list_fc
 _fc_rt_fs_list_fc:
     pushq   %rbp
@@ -1940,7 +1893,10 @@ _fc_rt_fs_list_fc:
     pushq   %r13
     pushq   %r14
     pushq   %r15
-    subq    $8208, %rsp       # cpath[4096] + dirents[4096]
+    subq    $8240, %rsp       # dirents[4096] + cpath[4096] + nbuf state at -48/-56/-64(%rbp)
+    movq    %r8, -48(%rbp)    # nbuf_ptr
+    movq    %r9, -56(%rbp)    # nbuf_cap
+    movq    $0,  -64(%rbp)    # nbuf_used
     movq    %rdx, %r12        # dst_ptr
     movq    %rcx, %r13        # dst_len
     cmpq    $4095, %rsi
@@ -1998,8 +1954,24 @@ _fc_rt_fs_list_fc:
     jne     .L_lf_skip
     cmpq    %r13, %r15
     jae     .L_lf_full
-    movq    %rax, %rsi
-    call    _fc_rt_str_bytes  # copy name into bump arena -> (rax, rdx)
+    # Copy d_name (%rdi, len=%rax) into caller-provided nbuf
+    movq    -64(%rbp), %rcx   # nbuf_used
+    movq    %rcx, %rdx
+    addq    %rax, %rdx        # new_used
+    cmpq    -56(%rbp), %rdx   # > nbuf_cap?
+    ja      .L_lf_full
+    movq    %rdx, -64(%rbp)
+    movq    -48(%rbp), %rdx   # nbuf_ptr
+    addq    %rcx, %rdx        # dst = nbuf_ptr + old_used
+    pushq   %rdx              # save dst
+    pushq   %rax              # save len
+    movq    %rdi, %rsi        # src = d_name
+    movq    %rdx, %rdi        # dst
+    movq    %rax, %rcx        # len
+    cld
+    rep movsb
+    popq    %rdx              # len
+    popq    %rax              # dst
     movq    %r15, %rcx
     shlq    $4, %rcx
     movq    %rax, (%r12, %rcx)
@@ -2082,7 +2054,7 @@ _fc_rt_fs_list_fc:
     xorq    %rax, %rax
     movq    $ERR_NOTFOUND, %rdx
 .L_lf_ret:
-    addq    $8208, %rsp
+    addq    $8240, %rsp
     popq    %r15
     popq    %r14
     popq    %r13
@@ -2198,7 +2170,8 @@ _fc_rt_exec_run:
     pushq   %r13
     pushq   %r14
     pushq   %r15
-    subq    $1056, %rsp       # argv[64] (512B), pipe fds (8B), wstatus (8B), bin cstr (512B)
+    subq    $5672, %rsp       # argv[64] (512B), pipe (8B), wstatus (8B), bin (512B), workdir (512B), argScratch (4096B), argPos (8B)
+    movq    $0, 5648(%rsp)    # argScratchPos = 0
     movq    %rdi, %r12        # args struct
     # Check ctx err
     movq    0(%r12), %rdi
@@ -2215,7 +2188,7 @@ _fc_rt_exec_run:
     cld
     rep movsb
     movb    $0, (%rdi)
-    # Build argv array at (%rsp): argv[0] = bin, argv[1..n] = NUL-terminated copies
+    # Build argv array at (%rsp): argv[0] = bin, argv[1..n] = NUL-terminated copies in stack scratch
     leaq    528(%rsp), %rax
     movq    %rax, (%rsp)
     movq    40(%r12), %r13    # nargs
@@ -2230,14 +2203,17 @@ _fc_rt_exec_run:
     shlq    $4, %rcx
     movq    (%rax, %rcx), %r14
     movq    8(%rax, %rcx), %r15
-    leaq    1(%r15), %rdi
-    call    _fc_rt_bump_alloc
+    movq    5648(%rsp), %rcx  # old argScratchPos
+    leaq    1(%rcx, %r15), %rdx
+    cmpq    $4096, %rdx
+    ja      .L_ex_err
+    movq    %rdx, 5648(%rsp)
+    leaq    1552(%rsp, %rcx), %rax
     movq    %rax, %rdi
     movq    %r14, %rsi
-    movq    %r15, %rdx
-    pushq   %rax
-    call    _fc_rt_memcpy
-    popq    %rax
+    movq    %r15, %rcx
+    cld
+    rep movsb
     movb    $0, (%rax, %r15)
     movq    %rax, 8(%rsp, %rbx, 8)
     incq    %rbx
@@ -2262,20 +2238,18 @@ _fc_rt_exec_run:
     movq    $2, %rsi
     movq    $SYS_dup2, %rax
     syscall
-    # chdir if workdir_len > 0
+    # chdir if workdir_len > 0 (using stack workdir buffer at 1040(%rsp))
     movq    72(%r12), %rcx
     testq   %rcx, %rcx
     jz      .L_ex_do_exec
-    leaq    1(%rcx), %rdi
-    call    _fc_rt_bump_alloc
-    movq    %rax, %rdi
+    cmpq    $511, %rcx
+    ja      .L_ex_do_exec
+    leaq    1040(%rsp), %rdi
     movq    64(%r12), %rsi
-    movq    72(%r12), %rdx
-    pushq   %rax
-    call    _fc_rt_memcpy
-    popq    %rdi
-    movq    72(%r12), %rcx
-    movb    $0, (%rdi, %rcx)
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    leaq    1040(%rsp), %rdi
     movq    $SYS_chdir, %rax
     syscall
 .L_ex_do_exec:
@@ -2364,7 +2338,7 @@ _fc_rt_exec_run:
     movq    $-1, %rax
     xorq    %rdx, %rdx
 .L_ex_ret:
-    addq    $1056, %rsp
+    addq    $5672, %rsp
     popq    %r15
     popq    %r14
     popq    %r13
@@ -2381,7 +2355,6 @@ _fc_rt_exec_run:
 .L_panic_prefix:  .ascii "panic: "
 .L_panic_bounds:  .ascii "panic: index/slice out of range\n"
 .L_panic_div0:    .ascii "panic: integer divide by zero\n"
-.L_panic_arena:   .ascii "panic: runtime str arena full\n"
 .L_panic_at:      .ascii "panic at "
 .L_panic_colon:   .ascii ":"
 .L_panic_idx:     .ascii ": index "
@@ -2610,8 +2583,6 @@ _fc_sim_fault_count:    .skip 8
 _fc_hot_seq:            .skip 8
 _fc_term_saved:    .skip 8
 _fc_term_orig:     .skip 64
-_fc_str_arena_pos: .skip 8
 .balign 16
 .global _fc_main_tls
 _fc_main_tls:      .skip 64
-_fc_str_arena:     .skip STR_ARENA_CAP
