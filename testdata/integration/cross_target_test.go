@@ -393,8 +393,8 @@ func main(fs FS, out Stdio) {
 	_ = fs.WriteFile("vs.spv", spirvBytes(VS3D))
 	_ = fs.WriteFile("fs.spv", spirvBytes(FS3D))
 	_ = fs.WriteFile("cs.spv", spirvBytes(SimCS))
-	_ = fs.WriteFile("fs.wgsl", strView(wgslSource(FS3D)))
-	_ = fs.WriteFile("cs.wgsl", strView(wgslSource(SimCS)))
+	_ = fs.WriteFile("fs.wgsl", wgslSource(FS3D))
+	_ = fs.WriteFile("cs.wgsl", wgslSource(SimCS))
 	var buf [128]byte
 	n := formatTo(buf[:], "%d,%d,%d,%d,%d\n",
 		i64(s*f32(1000.0)), i64(c*f32(1000.0)), i64(sq*f32(1000.0)), i64(pw*f32(1000.0)), i64(rv.Y*f32(1000.0)))
