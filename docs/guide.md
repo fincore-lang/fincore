@@ -79,7 +79,7 @@ func at[n usize, T any](a *[n]T, i usize where i < n) T {
 ```
 
 ### Immutable Views, Compile-Time `embed`, Bounded `Arena`, `f32`/`f64`, `Atomic[T]`, Generic Constraints
-- `const []T`, `const *T`, zero-copy `strView(s string) const []byte`
+- `const []T`, `const *T`, zero-alloc `string` ↔ `const []byte` newtype conversions (`const []byte(s)`, `string(b)`)
 - Compile-time file embedding directly into `.rodata` (FinCore's equivalent of Go `//go:embed`, zero heap, zero syscalls, relative paths only — `..` and `/...` rejected at compile time):
   ```go
   const indexHTML = embed("assets/index.html")       // string (works in comptime len/index & const structs)

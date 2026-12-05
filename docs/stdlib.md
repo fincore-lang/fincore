@@ -197,7 +197,7 @@ compiler/sema.fc's `names` (`intern`/`nameBytes`) is one.
 | Method | Result |
 | :--- | :--- |
 | `Intern(b []byte) (u32, bool)` | ID of `b`, adding a copy if new; `(0, false)` and `Full` when the buckets, the `N` IDs or the byte arena are exhausted (existing strings still resolve) |
-| `InternStr(s string) (u32, bool)` | `Intern(strBytes(s))` |
+| `InternStr(s string) (u32, bool)` | `Intern(const []byte(s))` |
 | `Lookup(b []byte) u32`, `LookupStr(s string) u32` | ID or 0, never adds |
 | `Bytes(id u32) []byte` | the string (aliases the arena; empty for 0 or unknown IDs) |
 | `Len()`, `Used()`, `Full()` | IDs handed out, arena bytes used, sticky overflow flag |
