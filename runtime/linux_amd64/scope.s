@@ -578,20 +578,9 @@ _fc_rt_scope_spawn:
     movq    24(%rsp), %r13      # slot_idx
     addq    $32, %rsp
     call    *%rax
-    movq    %rbx, %rdi
-    movq    %r13, %rsi
-    call    _fc_rt_scope_release
-    lock decl 20(%rbx)
-    jnz     .L_ssp_cexit
-    movq    $SYS_futex, %rax
-    leaq    20(%rbx), %rdi
-    movq    $FUTEX_WAKE_PRIVATE, %rsi
-    movq    $0x7fffffff, %rdx
-    syscall
-.L_ssp_cexit:
-    xorq    %rdi, %rdi
-    movq    $SYS_exit, %rax
-    syscall
+    # IMPORTANT: Never touch (%rsp) after releasing slot_idx — the parent may
+    # immediately reuse this slot's stack for a newly cloned thread!
+    jmp     .L_ce_lock
 
 # ---------------------------------------------------------------------------
 # Boot-Time Capability `Mem` Scoped Slab (`mem.Reserve(cap)` -> `munmap`)
