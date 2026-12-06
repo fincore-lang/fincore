@@ -1,0 +1,655 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+const MaxCloneDepth u32 = 256
+const MaxSpecDepth u32 = 64
+
+func (sCtx *Ctx) isSpecBuiltinName(strID u32) bool {
+	s := sCtx.P.StrSlice(strID)
+	return pool.SliceEq(s, const []byte("typeKind")) ||
+		pool.SliceEq(s, const []byte("hasMethod")) ||
+		pool.SliceEq(s, const []byte("fieldRef")) ||
+		pool.SliceEq(s, const []byte("variantCount")) ||
+		pool.SliceEq(s, const []byte("variantName")) ||
+		pool.SliceEq(s, const []byte("variantPayCount"))
+}
+
+func (sCtx *Ctx) isUnrollBuiltinName(strID u32) bool {
+	s := sCtx.P.StrSlice(strID)
+	return sCtx.isSpecBuiltinName(strID) ||
+		pool.SliceEq(s, const []byte("fieldName")) ||
+		pool.SliceEq(s, const []byte("fieldKind")) ||
+		pool.SliceEq(s, const []byte("fieldTag")) ||
+		pool.SliceEq(s, const []byte("fieldCount")) ||
+		pool.SliceEq(s, const []byte("fieldOffset")) ||
+		pool.SliceEq(s, const []byte("fieldLen")) ||
+		pool.SliceEq(s, const []byte("fieldElemKind")) ||
+		pool.SliceEq(s, const []byte("fieldElemLen"))
+}
+
+func (sCtx *Ctx) astScanSpec(pkgID u32, nid u32, forUnroll bool) bool decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	if nid == 0 || usize(nid) >= syntax.MaxNodes || sCtx.Sem.cloneDepth >= MaxCloneDepth {
+		return false
+	}
+	sCtx.Sem.cloneDepth++
+	res := sCtx.astScanSpecInner(pkgID, nid, forUnroll)
+	sCtx.Sem.cloneDepth--
+	return res
+}
+
+func (sCtx *Ctx) astScanSpecList(pkgID u32, start u32, cnt u32, forUnroll bool) bool decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	for i := u32(0); i < cnt; i++ {
+		if sCtx.astScanSpec(pkgID, sCtx.S.ListPool[start+i], forUnroll) {
+			return true
+		}
+	}
+	return false
+}
+
+func (sCtx *Ctx) astScanSpecInner(pkgID u32, nid u32, forUnroll bool) bool decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	n := sCtx.S.Nodes[nid]
+	k := n.Kind
+	if k == syntax.NKIf {
+		if (n.Flags & 2) != 0 {
+			return true
+		}
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpec(pkgID, n.B, forUnroll) ||
+			sCtx.astScanSpec(pkgID, n.C, forUnroll) || sCtx.astScanSpec(pkgID, n.D, forUnroll)
+	}
+	if k == syntax.NKCall {
+		if n.A != 0 {
+			callee := sCtx.S.Nodes[n.A]
+			if callee.Kind == syntax.NKIdent {
+				nameID := callee.A
+				if forUnroll {
+					if sCtx.isUnrollBuiltinName(nameID) {
+						return true
+					}
+				} else if sCtx.isSpecBuiltinName(nameID) {
+					return true
+				} else {
+					csym := sCtx.LookupPkgSym(pkgID, nameID)
+					if csym != 0 && sCtx.isComptimeGenericSymRec(csym) {
+						return true
+					}
+				}
+			} else if !forUnroll && callee.Kind == syntax.NKSelector && callee.A != 0 && sCtx.S.Nodes[callee.A].Kind == syntax.NKIdent {
+				if targetPkg, ok := sCtx.lookupFileImport(callee.FileID, sCtx.S.Nodes[callee.A].A); ok {
+					csym := sCtx.LookupPkgSym(targetPkg, callee.B)
+					if csym != 0 && sCtx.isComptimeGenericSymRec(csym) {
+						return true
+					}
+				}
+			} else if !forUnroll && callee.Kind == syntax.NKIndex && callee.A != 0 {
+				// Explicit generic call `foo[T](...)` or `pkg.Foo[T](...)`
+				base := sCtx.S.Nodes[callee.A]
+				if base.Kind == syntax.NKIdent {
+					csym := sCtx.LookupPkgSym(pkgID, base.A)
+					if csym != 0 && sCtx.isComptimeGenericSymRec(csym) {
+						return true
+					}
+				} else if base.Kind == syntax.NKSelector && base.A != 0 && sCtx.S.Nodes[base.A].Kind == syntax.NKIdent {
+					if targetPkg, ok := sCtx.lookupFileImport(base.FileID, sCtx.S.Nodes[base.A].A); ok {
+						csym := sCtx.LookupPkgSym(targetPkg, base.B)
+						if csym != 0 && sCtx.isComptimeGenericSymRec(csym) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpecList(pkgID, n.B, n.C, forUnroll)
+	}
+	if k == syntax.NKForRange {
+		if (n.Flags & 2) != 0 && n.C != 0 && sCtx.S.Nodes[n.C].Kind == syntax.NKCall {
+			callee := sCtx.S.Nodes[n.C].A
+			if callee != 0 && sCtx.S.Nodes[callee].Kind == syntax.NKIdent {
+				nm := sCtx.P.StrSlice(sCtx.S.Nodes[callee].A)
+				if pool.SliceEq(nm, const []byte("fieldCount")) || pool.SliceEq(nm, const []byte("variantCount")) {
+					return true
+				}
+			}
+		}
+		return sCtx.astScanSpec(pkgID, n.C, forUnroll) || sCtx.astScanSpec(pkgID, n.D, forUnroll)
+	}
+	if k == syntax.NKBlock {
+		return sCtx.astScanSpecList(pkgID, n.A, n.B, forUnroll)
+	}
+	if k == syntax.NKExprStmt || k == syntax.NKIncDec || k == syntax.NKDefer || k == syntax.NKUnsafeBlock || k == syntax.NKDeclStmt || k == syntax.NKUnary || k == syntax.NKTry {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll)
+	}
+	if k == syntax.NKVarDecl || k == syntax.NKConstDecl {
+		return sCtx.astScanSpec(pkgID, n.C, forUnroll)
+	}
+	if k == syntax.NKAssign || k == syntax.NKShortDecl {
+		return sCtx.astScanSpecList(pkgID, n.A, n.B, forUnroll) || sCtx.astScanSpecList(pkgID, n.C, n.D, forUnroll)
+	}
+	if k == syntax.NKFor {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpec(pkgID, n.B, forUnroll) ||
+			sCtx.astScanSpec(pkgID, n.C, forUnroll) || sCtx.astScanSpec(pkgID, n.D, forUnroll)
+	}
+	if k == syntax.NKMatchStmt || k == syntax.NKMatchExpr {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpecList(pkgID, n.B, n.C, forUnroll)
+	}
+	if k == syntax.NKMatchArm {
+		return sCtx.astScanSpec(pkgID, n.B, forUnroll) || sCtx.astScanSpec(pkgID, n.C, forUnroll)
+	}
+	if k == syntax.NKScope || k == syntax.NKCancelScope {
+		return sCtx.astScanSpec(pkgID, n.B, forUnroll) || sCtx.astScanSpec(pkgID, n.C, forUnroll)
+	}
+	if k == syntax.NKReturn {
+		return sCtx.astScanSpecList(pkgID, n.A, n.B, forUnroll)
+	}
+	if k == syntax.NKBinary {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpec(pkgID, n.B, forUnroll)
+	}
+	if k == syntax.NKIndex {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpecList(pkgID, n.B, n.C, forUnroll)
+	}
+	if k == syntax.NKSlice {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpec(pkgID, n.B, forUnroll) ||
+			sCtx.astScanSpec(pkgID, n.C, forUnroll) || sCtx.astScanSpec(pkgID, n.D, forUnroll)
+	}
+	if k == syntax.NKSelector {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll)
+	}
+	if k == syntax.NKStructLit || k == syntax.NKArrayLit {
+		return sCtx.astScanSpecList(pkgID, n.B, n.C, forUnroll)
+	}
+	if k == syntax.NKFieldInit {
+		return sCtx.astScanSpec(pkgID, n.B, forUnroll)
+	}
+	if k == syntax.NKFuncLit {
+		return sCtx.astScanSpec(pkgID, n.B, forUnroll)
+	}
+	if k == syntax.NKHandleStmt || k == syntax.NKHandleExpr {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpecList(pkgID, n.B, n.C, forUnroll)
+	}
+	if k == syntax.NKHandleArm {
+		return sCtx.astScanSpec(pkgID, n.D, forUnroll)
+	}
+	if k == syntax.NKSelect {
+		return sCtx.astScanSpecList(pkgID, n.A, n.B, forUnroll)
+	}
+	if k == syntax.NKSelectArm {
+		return sCtx.astScanSpec(pkgID, n.A, forUnroll) || sCtx.astScanSpec(pkgID, n.D, forUnroll)
+	}
+	return false
+}
+
+func (sCtx *Ctx) astNeedsSemaUnroll(nid u32) bool {
+	return sCtx.astScanSpec(0, nid, true)
+}
+
+func (sCtx *Ctx) isComptimeGenericSymRec(sym u32) bool decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	if sym == 0 || sym >= sCtx.T.SymCount || sym >= types.MaxSyms || sCtx.Sem.cloneDepth >= MaxCloneDepth {
+		return false
+	}
+	st := sCtx.Sem.symComptimeSpec[sym]
+	if st == 3 {
+		return true
+	}
+	if st == 1 || st == 2 {
+		return false
+	}
+	if sCtx.T.Syms[sym].Kind != types.SymFunc {
+		sCtx.Sem.symComptimeSpec[sym] = 2
+		return false
+	}
+	dn := sCtx.T.Syms[sym].DeclNode
+	if dn == 0 || sCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl || sCtx.S.Nodes[dn].B != 0 || sCtx.S.Nodes[dn].D == 0 {
+		sCtx.Sem.symComptimeSpec[sym] = 2
+		return false
+	}
+	if sCtx.T.NodeInstCount[dn] == 0 {
+		sCtx.Sem.symComptimeSpec[sym] = 2
+		return false
+	}
+	sCtx.Sem.symComptimeSpec[sym] = 1
+	sCtx.Sem.cloneDepth++
+	yes := sCtx.astScanSpec(sCtx.T.Syms[sym].PkgID, sCtx.S.Nodes[dn].D, false)
+	sCtx.Sem.cloneDepth--
+	if yes {
+		sCtx.Sem.symComptimeSpec[sym] = 3
+		return true
+	}
+	sCtx.Sem.symComptimeSpec[sym] = 2
+	return false
+}
+
+func (sCtx *Ctx) isComptimeGenericSym(sym u32) bool {
+	return sCtx.isComptimeGenericSymRec(sym)
+}
+
+func (sCtx *Ctx) cloneList(start u32, cnt u32) (u32, u32) decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	if cnt == 0 {
+		return 0, 0
+	}
+	var items [256]u32
+	n := usize(cnt)
+	if n > len(items) {
+		n = len(items)
+	}
+	for i := usize(0); i < n; i++ {
+		items[i] = sCtx.cloneNode(sCtx.S.ListPool[usize(start)+i])
+	}
+	return sCtx.S.PushList(items[:n])
+}
+
+func (sCtx *Ctx) cloneNode(nid u32) u32 decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	if nid == 0 || usize(nid) >= syntax.MaxNodes || sCtx.Sem.cloneDepth >= MaxCloneDepth {
+		return 0
+	}
+	sCtx.Sem.cloneDepth++
+	res := sCtx.cloneNodeInner(nid)
+	sCtx.Sem.cloneDepth--
+	return res
+}
+
+func (sCtx *Ctx) cloneNodeInner(nid u32) u32 decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	orig := sCtx.S.Nodes[nid]
+	dst := sCtx.S.NewNode(sCtx.P, orig.Kind, orig.FileID, orig.Off)
+	if dst == 0 {
+		return 0
+	}
+	sCtx.S.Nodes[dst].Op = orig.Op
+	sCtx.S.Nodes[dst].Flags = orig.Flags
+	sCtx.S.NodeBoundCap[dst] = sCtx.S.NodeBoundCap[nid]
+	k := orig.Kind
+
+	if k == syntax.NKIdent || k == syntax.NKIntLit || k == syntax.NKStrLit || k == syntax.NKCharLit ||
+		k == syntax.NKBoolLit || k == syntax.NKNilLit || k == syntax.NKFloatLit ||
+		k == syntax.NKBreak || k == syntax.NKContinue || k == syntax.NKPatWild || k == syntax.NKTypeCode {
+		sCtx.S.Nodes[dst].A = orig.A
+		sCtx.S.Nodes[dst].B = orig.B
+		sCtx.S.Nodes[dst].C = orig.C
+		sCtx.S.Nodes[dst].D = orig.D
+		sCtx.S.Nodes[dst].E = orig.E
+		return dst
+	}
+	if k == syntax.NKBlock || k == syntax.NKReturn || k == syntax.NKList || k == syntax.NKPatOr || k == syntax.NKSelect {
+		a, b := sCtx.cloneList(orig.A, orig.B)
+		sCtx.S.Nodes[dst].A = a
+		sCtx.S.Nodes[dst].B = b
+		return dst
+	}
+	if k == syntax.NKExprStmt || k == syntax.NKIncDec || k == syntax.NKDefer || k == syntax.NKDeclStmt ||
+		k == syntax.NKUnsafeBlock || k == syntax.NKUnary || k == syntax.NKTry || k == syntax.NKPatLit ||
+		k == syntax.NKTypeSlice || k == syntax.NKTypePtr || k == syntax.NKTypeExpr || k == syntax.NKTypeEl {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		return dst
+	}
+	if k == syntax.NKBinary || k == syntax.NKTypeArray || k == syntax.NKFuncLit || k == syntax.NKCancelScope {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		return dst
+	}
+	if k == syntax.NKSelector {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		sCtx.S.Nodes[dst].B = orig.B
+		return dst
+	}
+	if k == syntax.NKField || k == syntax.NKFieldInit {
+		sCtx.S.Nodes[dst].A = orig.A
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		sCtx.S.Nodes[dst].C = orig.C
+		return dst
+	}
+	if k == syntax.NKParam {
+		sCtx.S.Nodes[dst].A = orig.A
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		if sCtx.S.ParamWhere[nid] != 0 {
+			sCtx.S.ParamWhere[dst] = sCtx.cloneNode(sCtx.S.ParamWhere[nid])
+		}
+		return dst
+	}
+	if k == syntax.NKVarDecl || k == syntax.NKConstDecl {
+		sCtx.S.Nodes[dst].A = orig.A
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		sCtx.S.Nodes[dst].C = sCtx.cloneNode(orig.C)
+		sCtx.S.Nodes[dst].D = orig.D
+		sCtx.S.Nodes[dst].E = orig.E
+		return dst
+	}
+	if k == syntax.NKAssign || k == syntax.NKShortDecl {
+		a, b := sCtx.cloneList(orig.A, orig.B)
+		c, d := sCtx.cloneList(orig.C, orig.D)
+		sCtx.S.Nodes[dst].A = a
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = d
+		return dst
+	}
+	if k == syntax.NKIf || k == syntax.NKFor || k == syntax.NKForRange {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		sCtx.S.Nodes[dst].C = sCtx.cloneNode(orig.C)
+		sCtx.S.Nodes[dst].D = sCtx.cloneNode(orig.D)
+		return dst
+	}
+	if k == syntax.NKCall || k == syntax.NKIndex || k == syntax.NKMatchStmt || k == syntax.NKMatchExpr ||
+		k == syntax.NKStructLit || k == syntax.NKArrayLit || k == syntax.NKPatCtor {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		b, c := sCtx.cloneList(orig.B, orig.C)
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		return dst
+	}
+	if k == syntax.NKMatchArm {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		sCtx.S.Nodes[dst].C = sCtx.cloneNode(orig.C)
+		return dst
+	}
+	if k == syntax.NKSlice {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		sCtx.S.Nodes[dst].C = sCtx.cloneNode(orig.C)
+		sCtx.S.Nodes[dst].D = sCtx.cloneNode(orig.D)
+		return dst
+	}
+	if k == syntax.NKScope {
+		sCtx.S.Nodes[dst].A = orig.A
+		sCtx.S.Nodes[dst].B = sCtx.cloneNode(orig.B)
+		sCtx.S.Nodes[dst].C = sCtx.cloneNode(orig.C)
+		return dst
+	}
+	if k == syntax.NKTypeName {
+		sCtx.S.Nodes[dst].A = orig.A
+		sCtx.S.Nodes[dst].B = orig.B
+		c, d := sCtx.cloneList(orig.C, orig.D)
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = d
+		return dst
+	}
+	if k == syntax.NKTypeStruct || k == syntax.NKTypeEnum || k == syntax.NKTypeTrait {
+		a, b := sCtx.cloneList(orig.A, orig.B)
+		sCtx.S.Nodes[dst].A = a
+		sCtx.S.Nodes[dst].B = b
+		return dst
+	}
+	if k == syntax.NKVariant {
+		sCtx.S.Nodes[dst].A = orig.A
+		b, c := sCtx.cloneList(orig.B, orig.C)
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		return dst
+	}
+	if k == syntax.NKTypeFunc {
+		a, b := sCtx.cloneList(orig.A, orig.B)
+		c, d := sCtx.cloneList(orig.C, orig.D)
+		sCtx.S.Nodes[dst].A = a
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = d
+		return dst
+	}
+	if k == syntax.NKFuncSig {
+		a, b := sCtx.cloneList(orig.A, orig.B)
+		c, d := sCtx.cloneList(orig.C, orig.D)
+		sCtx.S.Nodes[dst].A = a
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = d
+		sCtx.S.Nodes[dst].E = sCtx.cloneNode(orig.E)
+		if sCtx.S.SigEffCount[nid] > 0 {
+			es, ec := sCtx.cloneList(sCtx.S.SigEffStart[nid], sCtx.S.SigEffCount[nid])
+			sCtx.S.SigEffStart[dst] = es
+			sCtx.S.SigEffCount[dst] = ec
+		}
+		return dst
+	}
+	if k == syntax.NKHandleStmt || k == syntax.NKHandleExpr {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		b, c := sCtx.cloneList(orig.B, orig.C)
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = sCtx.cloneNode(orig.D)
+		return dst
+	}
+	if k == syntax.NKHandleArm {
+		sCtx.S.Nodes[dst].A = orig.A
+		b, c := sCtx.cloneList(orig.B, orig.C)
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = sCtx.cloneNode(orig.D)
+		return dst
+	}
+	if k == syntax.NKSelectArm {
+		sCtx.S.Nodes[dst].A = sCtx.cloneNode(orig.A)
+		b, c := sCtx.cloneList(orig.B, orig.C)
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = sCtx.cloneNode(orig.D)
+		return dst
+	}
+	if k == syntax.NKTypeDecl {
+		sCtx.S.Nodes[dst].A = orig.A
+		b, c := sCtx.cloneList(orig.B, orig.C)
+		sCtx.S.Nodes[dst].B = b
+		sCtx.S.Nodes[dst].C = c
+		sCtx.S.Nodes[dst].D = sCtx.cloneNode(orig.D)
+		return dst
+	}
+	sCtx.S.Nodes[dst].A = orig.A
+	sCtx.S.Nodes[dst].B = orig.B
+	sCtx.S.Nodes[dst].C = orig.C
+	sCtx.S.Nodes[dst].D = orig.D
+	sCtx.S.Nodes[dst].E = orig.E
+	return dst
+}
+
+func (sCtx *Ctx) typeContainsParam(ty u32) bool decreases(MaxCloneDepth - sCtx.Sem.cloneDepth) {
+	if ty == 0 || ty >= sCtx.T.TypeCount || sCtx.Sem.cloneDepth >= MaxCloneDepth {
+		return false
+	}
+	sCtx.Sem.cloneDepth++
+	res := false
+	t := sCtx.T.Types[ty]
+	if t.Kind == types.TKindTypeParam {
+		res = true
+	} else if t.Kind == types.TKindPtr || t.Kind == types.TKindSlice || t.Kind == types.TKindArray {
+		res = sCtx.typeContainsParam(t.A)
+	} else if t.Kind == types.TKindNamed {
+		for i := u32(0); i < t.D; i++ {
+			if sCtx.typeContainsParam(sCtx.T.TypeList[t.C+i]) {
+				res = true
+				break
+			}
+		}
+	} else if t.Kind == types.TKindTuple {
+		for i := u32(0); i < t.B; i++ {
+			if sCtx.typeContainsParam(sCtx.T.TypeList[t.A+i]) {
+				res = true
+				break
+			}
+		}
+	} else if t.Kind == types.TKindSig {
+		for i := u32(0); i < t.B; i++ {
+			if sCtx.typeContainsParam(sCtx.T.TypeList[t.A+i]) {
+				res = true
+				break
+			}
+		}
+		if !res {
+			for i := u32(0); i < t.D; i++ {
+				if sCtx.typeContainsParam(sCtx.T.TypeList[t.C+i]) {
+					res = true
+					break
+				}
+			}
+		}
+	}
+	sCtx.Sem.cloneDepth--
+	return res
+}
+
+func (sCtx *Ctx) rewriteNodeToValLit(en u32, valID u32, ty u32) bool {
+	if en == 0 || valID == 0 || valID >= sCtx.Sem.valCount {
+		return false
+	}
+	v := sCtx.Sem.Vals[valID]
+	orig := sCtx.S.Nodes[en]
+	if v.Kind == VKBool {
+		sCtx.S.Nodes[en] = syntax.Node{Kind: syntax.NKBoolLit, FileID: orig.FileID, Off: orig.Off, A: v.A}
+		sCtx.T.NodeCall[en] = 0
+		sCtx.T.NodeType[en] = ty
+		sCtx.T.NodeVal[en] = valID
+		return true
+	}
+	if v.Kind == VKInt {
+		uidx := sCtx.S.NewU64(v.U64Val)
+		sCtx.S.Nodes[en] = syntax.Node{Kind: syntax.NKIntLit, FileID: orig.FileID, Off: orig.Off, B: uidx}
+		sCtx.T.NodeCall[en] = 0
+		sCtx.T.NodeType[en] = ty
+		sCtx.T.NodeVal[en] = valID
+		return true
+	}
+	if v.Kind == VKStr {
+		sCtx.S.Nodes[en] = syntax.Node{Kind: syntax.NKStrLit, FileID: orig.FileID, Off: orig.Off, A: v.A}
+		sCtx.T.NodeCall[en] = 0
+		sCtx.T.NodeType[en] = ty
+		sCtx.T.NodeVal[en] = valID
+		return true
+	}
+	return false
+}
+
+func (sCtx *Ctx) specializeComptimeGeneric(origSym u32, targs []u32, concreteSigTy u32) u32 decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	nt := len(targs)
+	if nt == 0 || nt > 8 {
+		return origSym
+	}
+	for i := usize(0); i < nt; i++ {
+		if sCtx.typeContainsParam(targs[i]) {
+			return origSym
+		}
+	}
+	// Check memoization cache (also handles recursive specialization!)
+	for i := u32(0); i < sCtx.Sem.SpecCacheCount; i++ {
+		e := sCtx.Sem.SpecCache[i]
+		if e.OrigSym == origSym && usize(e.TargCount) == nt {
+			matchAll := true
+			for k := usize(0); k < nt; k++ {
+				if e.TArgs[k] != targs[k] {
+					matchAll = false
+					break
+				}
+			}
+			if matchAll {
+				return e.SpecSym
+			}
+		}
+	}
+	if sCtx.Sem.specDepth >= MaxSpecDepth || sCtx.Sem.checkRecDepth+2 >= MaxCheckDepth ||
+		sCtx.Sem.SpecCacheCount >= types.MaxSpecFuncs || sCtx.T.SpecCount >= types.MaxSpecFuncs {
+		return origSym
+	}
+
+	origS := sCtx.T.Syms[origSym]
+	dn := origS.DeclNode
+	if dn == 0 || sCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl || sCtx.S.Nodes[dn].D == 0 {
+		return origSym
+	}
+	origDecl := sCtx.S.Nodes[dn]
+	ntp := usize(sCtx.T.NodeInstCount[dn])
+	if ntp != nt {
+		return origSym
+	}
+	var tpSyms [8]u32
+	for k := usize(0); k < ntp; k++ {
+		tpSyms[k] = sCtx.T.TypeList[usize(sCtx.T.NodeInstStart[dn])+k]
+	}
+
+	// Build unique specialized symbol name `<origName>$spec<idx>`
+	specIdx := sCtx.Sem.SpecCacheCount
+	var nmBuf [192]byte
+	nmLen := formatTo(nmBuf[:], "%s$spec%d", sCtx.P.StrSlice(origS.NameStr), specIdx)
+	specNameStr := sCtx.P.InternBytes(nmBuf[:nmLen])
+
+	clonedSig := sCtx.cloneNode(origDecl.C)
+	clonedBody := sCtx.cloneNode(origDecl.D)
+	clonedDecr := sCtx.cloneNode(origDecl.E)
+	clonedDecl := sCtx.S.NewNode(sCtx.P, syntax.NKFuncDecl, origDecl.FileID, origDecl.Off)
+	sCtx.S.Nodes[clonedDecl].Op = origDecl.Op
+	sCtx.S.Nodes[clonedDecl].Flags = origDecl.Flags
+	sCtx.S.Nodes[clonedDecl].A = specNameStr
+	sCtx.S.Nodes[clonedDecl].B = 0
+	sCtx.S.Nodes[clonedDecl].C = clonedSig
+	sCtx.S.Nodes[clonedDecl].D = clonedBody
+	sCtx.S.Nodes[clonedDecl].E = clonedDecr
+	sCtx.S.FnShaderStage[clonedDecl] = sCtx.S.FnShaderStage[dn]
+
+	// Bind concrete substituted parameter types onto the cloned NKParam nodes
+	origSigNode := sCtx.S.Nodes[origDecl.C]
+	newSigNode := sCtx.S.Nodes[clonedSig]
+	for pi := u32(0); pi < origSigNode.D && pi < newSigNode.D; pi++ {
+		opn := sCtx.S.ListPool[origSigNode.C+pi]
+		npn := sCtx.S.ListPool[newSigNode.C+pi]
+		pty := sCtx.T.SubstType(sCtx.T.NodeType[opn], tpSyms[:ntp], targs)
+		sCtx.T.NodeType[npn] = pty
+	}
+
+	specSym := sCtx.addSym(types.Sym{
+		Kind:     types.SymFunc,
+		Flags:    origS.Flags,
+		NameStr:  specNameStr,
+		PkgID:    origS.PkgID,
+		FileID:   origS.FileID,
+		Off:      origS.Off,
+		DeclNode: clonedDecl,
+		TypeID:   concreteSigTy,
+	})
+	if specSym < types.MaxSyms {
+		sCtx.Sem.symComptimeSpec[specSym] = 2
+	}
+	sCtx.T.NodeSym[clonedDecl] = specSym
+	sCtx.T.NodeType[clonedDecl] = concreteSigTy
+	sCtx.T.NodeInstStart[clonedDecl] = 0
+	sCtx.T.NodeInstCount[clonedDecl] = 0
+
+	// Register in SpecCache & T.SpecSyms BEFORE checking body (enables recursion!)
+	var entry SpecEntry
+	entry.OrigSym = origSym
+	entry.TargCount = u8(nt)
+	for k := usize(0); k < nt; k++ {
+		entry.TArgs[k] = targs[k]
+	}
+	entry.SpecSym = specSym
+	sCtx.Sem.SpecCache[sCtx.Sem.SpecCacheCount] = entry
+	sCtx.Sem.SpecCacheCount++
+	sCtx.T.SpecSyms[sCtx.T.SpecCount] = specSym
+	sCtx.T.SpecCount++
+
+	// Push active type-param -> concrete TypeID substitutions and typecheck the specialized body!
+	savedTP := sCtx.Sem.activeTPCount
+	var savedSyms [32]u32
+	var savedVals [32]u32
+	for i := u32(0); i < savedTP && i < 32; i++ {
+		savedSyms[i] = sCtx.Sem.activeTPSyms[i]
+		savedVals[i] = sCtx.Sem.activeTPVals[i]
+	}
+	sCtx.Sem.activeTPCount = 0
+	for k := usize(0); k < ntp && sCtx.Sem.activeTPCount < 32; k++ {
+		sCtx.Sem.activeTPSyms[sCtx.Sem.activeTPCount] = tpSyms[k]
+		sCtx.Sem.activeTPVals[sCtx.Sem.activeTPCount] = targs[k]
+		sCtx.Sem.activeTPCount++
+	}
+	sCtx.Sem.specDepth++
+	sCtx.Sem.checkRecDepth++
+	sCtx.checkFuncDecl(origS.PkgID, clonedDecl)
+	sCtx.Sem.checkRecDepth--
+	sCtx.Sem.specDepth--
+
+	sCtx.Sem.activeTPCount = savedTP
+	for i := u32(0); i < savedTP && i < 32; i++ {
+		sCtx.Sem.activeTPSyms[i] = savedSyms[i]
+		sCtx.Sem.activeTPVals[i] = savedVals[i]
+	}
+	return specSym
+}

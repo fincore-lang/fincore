@@ -1,4 +1,4 @@
-package cli with Stdio
+package cli with Stdio, FS
 
 import (
 	"finc/pool"
@@ -19,11 +19,14 @@ func extractSourceLine(ps const *pool.State, fileID u32, ln u32) (usize, usize, 
 		return 0, 0, false
 	}
 	f := ps.Files[fileID]
-	if ln < 1 || ln > f.LineCount {
+	if f.SrcEvicted || ln < 1 || ln > f.LineCount {
 		return 0, 0, false
 	}
 	ls := usize(f.SrcOff + ps.LineOffs[f.LineStart+ln-1])
 	fEnd := usize(f.SrcOff + f.SrcLen)
+	if fEnd > len(ps.SrcBuf) || ls > fEnd {
+		return 0, 0, false
+	}
 	le := ls
 	for scan := usize(0); scan < 256; scan++ {
 		if le >= fEnd || ps.SrcBuf[le] == '\n' || ps.SrcBuf[le] == '\r' {
@@ -32,6 +35,68 @@ func extractSourceLine(ps const *pool.State, fileID u32, ln u32) (usize, usize, 
 		le++
 	}
 	return ls, le, true
+}
+
+func extractEvictedSourceLine(ps *pool.State, fs FS, fileID u32, ln u32, dst []byte) (usize, bool) {
+	if fileID >= ps.FileCount {
+		return 0, false
+	}
+	f := ps.Files[fileID]
+	if !f.SrcEvicted || ln < 1 || ln > f.LineCount {
+		return 0, false
+	}
+	lineOff := u64(ps.LineOffs[f.LineStart+ln-1])
+	p := ps.StrSlice(f.PathID)
+	if len(p) == 0 {
+		return 0, false
+	}
+	nRead, err := fs.ReadFileAt(string(p), lineOff, dst)
+	if err != nil || nRead == 0 {
+		return 0, false
+	}
+	le := usize(0)
+	for le < nRead {
+		if dst[le] == '\n' || dst[le] == '\r' {
+			break
+		}
+		le++
+	}
+	return le, true
+}
+
+func emitPrettyCaretLine(io Stdio, ln u32, col u32, spanLen u8, srcLine const []byte) error {
+	var ctxBuf [640]byte
+	cp := formatTo(ctxBuf[:], "  %4d | ", ln)
+	cp += copy(ctxBuf[cp:], srcLine)
+	cp = pool.BufAppendByte(ctxBuf[:], cp, '\n')
+	cp = pool.BufAppendStr(ctxBuf[:], cp, "       | ")
+	var caretCol u32 = 1
+	if col > 1 {
+		caretCol = col
+	}
+	for c := u32(1); c < caretCol; c++ {
+		if cp+4 >= len(ctxBuf) {
+			break
+		}
+		if usize(c-1) < len(srcLine) && srcLine[usize(c-1)] == '\t' {
+			cp = pool.BufAppendByte(ctxBuf[:], cp, '\t')
+		} else {
+			cp = pool.BufAppendByte(ctxBuf[:], cp, ' ')
+		}
+	}
+	cp = pool.BufAppendByte(ctxBuf[:], cp, '^')
+	var span u8 = spanLen
+	if span > 64 {
+		span = 64
+	}
+	for s := u8(1); s < span; s++ {
+		if cp+2 >= len(ctxBuf) {
+			break
+		}
+		cp = pool.BufAppendByte(ctxBuf[:], cp, '~')
+	}
+	cp = pool.BufAppendByte(ctxBuf[:], cp, '\n')
+	return io.WriteStderr(ctxBuf[:cp])
 }
 
 func PrintDiags(ps *pool.State, io Stdio) error {
@@ -66,38 +131,55 @@ func PrintDiags(ps *pool.State, io Stdio) error {
 		}
 		if ps.PrettyDiags && d.Severity != pool.DiagNote {
 			if ls, le, ok := extractSourceLine(ps, d.FileID, ln); ok {
-				var ctxBuf [640]byte
-				cp := formatTo(ctxBuf[:], "  %4d | ", ln)
-				cp += copy(ctxBuf[cp:], ps.SrcBuf[ls:le])
-				cp = pool.BufAppendByte(ctxBuf[:], cp, '\n')
-				cp = pool.BufAppendStr(ctxBuf[:], cp, "       | ")
-				var caretCol u32 = 1
-				if col > 1 {
-					caretCol = col
+				if err := emitPrettyCaretLine(io, ln, col, d.SpanLen, ps.SrcBuf[ls:le]); err != nil {
+					return err
 				}
-				for c := u32(1); c < caretCol; c++ {
-					if cp+4 >= len(ctxBuf) {
-						break
-					}
-					if ls+usize(c-1) < le && ps.SrcBuf[ls+usize(c-1)] == '\t' {
-						cp = pool.BufAppendByte(ctxBuf[:], cp, '\t')
-					} else {
-						cp = pool.BufAppendByte(ctxBuf[:], cp, ' ')
-					}
+			}
+		}
+	}
+	return nil
+}
+
+// PrintDiagsFS prints diagnostics and lazily re-reads source lines from the original
+// `.fc` file on disk when post-parse eviction freed the file's bytes from `SrcBuf`.
+func PrintDiagsFS(ps *pool.State, fs FS, io Stdio) error {
+	ps.SortDiags()
+	dc := ps.DiagCount
+	var lineBuf [768]byte
+	var diskLine [256]byte
+	for i := u32(0); i < dc; i++ {
+		d := ps.Diags[i]
+		ln, col := ps.OffsetToLineCol(d.FileID, d.Off)
+		p := ps.StrSlice(ps.Files[d.FileID].PathID)
+		m := ps.DiagMsgBuf[usize(d.MsgOff) : usize(d.MsgOff+d.MsgLen)]
+		pos := usize(0)
+		pos += copy(lineBuf[pos:], p)
+		if d.Severity == pool.DiagWarning {
+			if ps.DenyWarnings {
+				pos += formatTo(lineBuf[pos:], ":%d:%d: error[E%d]: ", ln, col, d.Code)
+			} else {
+				pos += formatTo(lineBuf[pos:], ":%d:%d: warning[W%d]: ", ln, col, d.Code)
+			}
+		} else if d.Severity == pool.DiagNote {
+			pos += formatTo(lineBuf[pos:], ":%d:%d: note: ", ln, col)
+		} else {
+			pos += formatTo(lineBuf[pos:], ":%d:%d: error[E%d]: ", ln, col, d.Code)
+		}
+		pos += copy(lineBuf[pos:], m)
+		if pos < len(lineBuf) {
+			lineBuf[pos] = '\n'
+			pos++
+		}
+		if err := io.WriteStderr(lineBuf[:pos]); err != nil {
+			return err
+		}
+		if ps.PrettyDiags && d.Severity != pool.DiagNote {
+			if ls, le, ok := extractSourceLine(ps, d.FileID, ln); ok {
+				if err := emitPrettyCaretLine(io, ln, col, d.SpanLen, ps.SrcBuf[ls:le]); err != nil {
+					return err
 				}
-				cp = pool.BufAppendByte(ctxBuf[:], cp, '^')
-				var span u8 = d.SpanLen
-				if span > 64 {
-					span = 64
-				}
-				for s := u8(1); s < span; s++ {
-					if cp+2 >= len(ctxBuf) {
-						break
-					}
-					cp = pool.BufAppendByte(ctxBuf[:], cp, '~')
-				}
-				cp = pool.BufAppendByte(ctxBuf[:], cp, '\n')
-				if err := io.WriteStderr(ctxBuf[:cp]); err != nil {
+			} else if nDisk, ok2 := extractEvictedSourceLine(ps, fs, d.FileID, ln, diskLine[:]); ok2 {
+				if err := emitPrettyCaretLine(io, ln, col, d.SpanLen, diskLine[:nDisk]); err != nil {
 					return err
 				}
 			}

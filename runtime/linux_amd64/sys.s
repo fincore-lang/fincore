@@ -20,6 +20,7 @@
 .equ SYS_rt_sigaction, 13
 .equ SYS_rt_sigreturn, 15
 .equ SYS_ioctl,        16
+.equ SYS_pread64,      17
 .equ SYS_pipe,         22
 .equ SYS_dup2,         33
 .equ SYS_getpid,       39
@@ -28,6 +29,10 @@
 .equ SYS_execve,       59
 .equ SYS_exit,         60
 .equ SYS_wait4,        61
+.equ SYS_kill,         62
+.equ SYS_fcntl,        72
+.equ SYS_fdatasync,    75
+.equ SYS_getcwd,       79
 .equ SYS_chdir,        80
 .equ SYS_chmod,        90
 .equ SYS_arch_prctl,   158
@@ -40,6 +45,7 @@
 .equ SYS_newfstatat,   262
 .equ SYS_unlinkat,     263
 .equ SYS_renameat,     264
+.equ SYS_faccessat,    269
 .equ SYS_pipe2,        293
 
 # Error sentinel IDs (must match bootstrap/internal/codegen/amd64)
@@ -62,13 +68,19 @@
 .equ O_WRONLY,      1
 .equ O_CREAT,       0x40
 .equ O_TRUNC,       0x200
+.equ O_APPEND,      0x400
 .equ O_DIRECTORY,   0x10000
 .equ O_CLOEXEC,     0x80000
 .equ O_NONBLOCK,    0x800
 .equ EINTR,         4
+.equ EAGAIN,        11
 .equ ENOENT,        2
+.equ EINVAL,        22
 .equ EEXIST,        17
 .equ ENOTDIR,       20
+.equ F_SETFL,       4
+.equ SIGPIPE,       13
+.equ SIGTERM,       15
 .equ CLOCK_REALTIME,  0
 .equ CLOCK_MONOTONIC, 1
 .equ TCGETS,          0x5401
@@ -665,6 +677,10 @@ _fc_rt_term_raw:
     rep     movsq
     # c_iflag &= ~(BRKINT|INPCK|ISTRIP|ICRNL|IXON) = ~0x532
     andl    $~0x532, 0(%rsp)
+    # c_oflag &= ~OPOST
+    andl    $~1, 4(%rsp)
+    # c_cflag |= CS8
+    orl     $0x30, 8(%rsp)
     # c_lflag &= ~(ISIG|ICANON|ECHO|IEXTEN) = ~0x800b
     andl    $~0x800b, 12(%rsp)
     # c_cc[VTIME]=0 (off 22), c_cc[VMIN]=1 (off 23)
@@ -1613,6 +1629,63 @@ _fc_rt_fs_write_file:
     popq    %rbp
     ret
 
+# _fc_rt_fs_append_file(%rdi = path_ptr, %rsi = path_len, %rdx = data_ptr, %rcx = data_len) -> %rax = err
+.global _fc_rt_fs_append_file
+_fc_rt_fs_append_file:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    subq    $4112, %rsp
+    movq    %rdx, %r12
+    movq    %rcx, %r13
+    cmpq    $4095, %rsi
+    ja      .L_fa_err_io
+    leaq    16(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_openat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    $(O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC), %rdx
+    movq    $0644, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_fa_open_err
+    movq    %rax, %r14
+    movq    %r14, %rdi
+    movq    %r12, %rsi
+    movq    %r13, %rdx
+    call    _fc_rt_write_all
+    movq    %rax, %rbx
+    movq    $SYS_close, %rax
+    movq    %r14, %rdi
+    syscall
+    movq    %rbx, %rax
+    jmp     .L_fa_ret
+.L_fa_open_err:
+    cmpq    $-ENOENT, %rax
+    je      .L_fa_notfound
+.L_fa_err_io:
+    movq    $ERR_IO, %rax
+    jmp     .L_fa_ret
+.L_fa_notfound:
+    movq    $ERR_NOTFOUND, %rax
+.L_fa_ret:
+    addq    $4112, %rsp
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
 # _fc_rt_fs_chmod_exec(%rdi = path_ptr, %rsi = path_len) -> void (sets 0755)
 .global _fc_rt_fs_chmod_exec
 _fc_rt_fs_chmod_exec:
@@ -2551,6 +2624,731 @@ _fc_rt_serial_close:
     syscall
     ret
 
+# _fc_rt_fs_exists(%rdi = path_ptr, %rsi = path_len) -> %rax (0/1)
+.global _fc_rt_fs_exists
+_fc_rt_fs_exists:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    subq    $4104, %rsp
+    cmpq    $4095, %rsi
+    ja      .L_fe_no
+    leaq    0(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_faccessat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    xorq    %rdx, %rdx
+    xorq    %r10, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_fe_no
+    movq    $1, %rax
+    jmp     .L_fe_ret
+.L_fe_no:
+    xorq    %rax, %rax
+.L_fe_ret:
+    addq    $4104, %rsp
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_file_size(%rdi = path_ptr, %rsi = path_len) -> (%rax = size_u64, %rdx = err)
+.global _fc_rt_fs_file_size
+_fc_rt_fs_file_size:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    subq    $4256, %rsp       # statbuf[160] at 0(%rsp), cpath[4096] at 160(%rsp)
+    cmpq    $4095, %rsi
+    ja      .L_fsz_err_io
+    leaq    160(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_newfstatat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    %rsp, %rdx
+    xorq    %r10, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_fsz_stat_err
+    # Reject directories so editors do not open dirs as files
+    movl    24(%rsp), %eax
+    andl    $0170000, %eax
+    cmpl    $0040000, %eax
+    je      .L_fsz_err_io
+    movq    48(%rsp), %rax    # st_size (int64 at offset 48 on Linux x86_64)
+    testq   %rax, %rax
+    jge     .L_fsz_ok
+    xorq    %rax, %rax
+.L_fsz_ok:
+    xorq    %rdx, %rdx
+    jmp     .L_fsz_ret
+.L_fsz_stat_err:
+    cmpq    $-ENOENT, %rax
+    je      .L_fsz_notfound
+.L_fsz_err_io:
+    xorq    %rax, %rax
+    movq    $ERR_IO, %rdx
+    jmp     .L_fsz_ret
+.L_fsz_notfound:
+    xorq    %rax, %rax
+    movq    $ERR_NOTFOUND, %rdx
+.L_fsz_ret:
+    addq    $4256, %rsp
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_read_file_at(%rdi = path_ptr, %rsi = path_len, %rdx = offset, %rcx = dst_ptr, %r8 = dst_len)
+# -> (%rax = bytes_read, %rdx = err)
+.global _fc_rt_fs_read_file_at
+_fc_rt_fs_read_file_at:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $4104, %rsp       # cpath[4096] at 0(%rsp)
+    movq    %rdx, %r15        # offset
+    movq    %rcx, %r12        # dst_ptr
+    movq    %r8, %r13         # dst_len
+    cmpq    $4095, %rsi
+    ja      .L_fra_err_io
+    leaq    0(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_openat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    $(O_RDONLY | O_CLOEXEC), %rdx
+    xorq    %r10, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_fra_open_err
+    movq    %rax, %r14        # fd
+    xorq    %rbx, %rbx        # total read = 0
+.L_fra_loop:
+    movq    %r13, %rdx
+    subq    %rbx, %rdx        # rem = dst_len - total
+    jz      .L_fra_done_ok
+    movq    $SYS_pread64, %rax
+    movq    %r14, %rdi
+    leaq    (%r12, %rbx), %rsi
+    movq    %r15, %r10
+    addq    %rbx, %r10        # offset + total
+    syscall
+    cmpq    $-EINTR, %rax
+    je      .L_fra_loop
+    testq   %rax, %rax
+    jl      .L_fra_read_err
+    jz      .L_fra_done_ok
+    addq    %rax, %rbx
+    jmp     .L_fra_loop
+.L_fra_done_ok:
+    movq    $SYS_close, %rax
+    movq    %r14, %rdi
+    syscall
+    movq    %rbx, %rax
+    xorq    %rdx, %rdx
+    jmp     .L_fra_ret
+.L_fra_read_err:
+    movq    $SYS_close, %rax
+    movq    %r14, %rdi
+    syscall
+    movq    %rbx, %rax
+    movq    $ERR_IO, %rdx
+    jmp     .L_fra_ret
+.L_fra_open_err:
+    cmpq    $-ENOENT, %rax
+    je      .L_fra_notfound
+.L_fra_err_io:
+    xorq    %rax, %rax
+    movq    $ERR_IO, %rdx
+    jmp     .L_fra_ret
+.L_fra_notfound:
+    xorq    %rax, %rax
+    movq    $ERR_NOTFOUND, %rdx
+.L_fra_ret:
+    addq    $4104, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_mkdir_all(%rdi = path_ptr, %rsi = path_len) -> %rax = err
+# Creates path and any missing parent directories (mode 0755) via SYS_mkdirat.
+.global _fc_rt_fs_mkdir_all
+_fc_rt_fs_mkdir_all:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    subq    $4104, %rsp       # cpath[4096] at 0(%rsp), 16B aligned
+    testq   %rsi, %rsi
+    jz      .L_ma_ok
+    cmpq    $4095, %rsi
+    ja      .L_ma_err
+    movq    %rsi, %r12        # len
+    movq    %rsp, %rbx        # cpath
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+
+    # Walk segments and create intermediate directories
+    movq    $1, %r13
+.L_ma_loop:
+    cmpq    %r12, %r13
+    jae     .L_ma_final
+    cmpb    $'/', (%rbx, %r13)
+    jne     .L_ma_next
+    movb    $0, (%rbx, %r13)
+    movq    $SYS_mkdirat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    $0755, %rdx
+    syscall
+    movb    $'/', (%rbx, %r13)
+    testq   %rax, %rax
+    jge     .L_ma_next
+    cmpq    $-17, %rax        # -EEXIST
+    jne     .L_ma_err
+.L_ma_next:
+    incq    %r13
+    jmp     .L_ma_loop
+.L_ma_final:
+    movq    $SYS_mkdirat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    $0755, %rdx
+    syscall
+    testq   %rax, %rax
+    jge     .L_ma_ok
+    cmpq    $-17, %rax        # -EEXIST
+    je      .L_ma_ok
+.L_ma_err:
+    movq    $ERR_IO, %rax
+    jmp     .L_ma_ret
+.L_ma_ok:
+    xorq    %rax, %rax
+.L_ma_ret:
+    addq    $4104, %rsp
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_write_file2(%rdi = path_ptr, %rsi = path_len, %rdx = p1_ptr, %rcx = p1_len, %r8 = p2_ptr, %r9 = p2_len) -> %rax = err
+.global _fc_rt_fs_write_file2
+_fc_rt_fs_write_file2:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $4120, %rsp
+    movq    %rdx, %r12
+    movq    %rcx, %r13
+    movq    %r8, 0(%rsp)
+    movq    %r9, 8(%rsp)
+    cmpq    $4095, %rsi
+    ja      .L_fw2_err_io
+    leaq    16(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    $SYS_openat, %rax
+    movq    $AT_FDCWD, %rdi
+    movq    %rbx, %rsi
+    movq    $(O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC), %rdx
+    movq    $0644, %r10
+    syscall
+    testq   %rax, %rax
+    jl      .L_fw2_open_err
+    movq    %rax, %r14
+    movq    %r14, %rdi
+    movq    %r12, %rsi
+    movq    %r13, %rdx
+    call    _fc_rt_write_all
+    testq   %rax, %rax
+    jnz     .L_fw2_close_err
+    movq    %r14, %rdi
+    movq    0(%rsp), %rsi
+    movq    8(%rsp), %rdx
+    call    _fc_rt_write_all
+    testq   %rax, %rax
+    jnz     .L_fw2_close_err
+    movq    $SYS_fdatasync, %rax
+    movq    %r14, %rdi
+    syscall
+    testq   %rax, %rax
+    jge     .L_fw2_sync_ok
+    cmpq    $-EINVAL, %rax
+    je      .L_fw2_sync_ok
+    movq    $ERR_IO, %rax
+    jmp     .L_fw2_close_err
+.L_fw2_sync_ok:
+    xorq    %rax, %rax
+.L_fw2_close_err:
+    movq    %rax, %rbx
+    movq    $SYS_close, %rax
+    movq    %r14, %rdi
+    syscall
+    movq    %rbx, %rax
+    jmp     .L_fw2_ret
+.L_fw2_open_err:
+    cmpq    $-ENOENT, %rax
+    je      .L_fw2_notfound
+.L_fw2_err_io:
+    movq    $ERR_IO, %rax
+    jmp     .L_fw2_ret
+.L_fw2_notfound:
+    movq    $ERR_NOTFOUND, %rax
+.L_fw2_ret:
+    addq    $4120, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_getwd(%rdi = dst_ptr, %rsi = dst_len) -> (%rax = n, %rdx = err)
+.global _fc_rt_getwd
+_fc_rt_getwd:
+    cmpq    $2, %rsi
+    jb      .L_gw_err
+    movq    $SYS_getcwd, %rax
+    syscall
+    testq   %rax, %rax
+    jle     .L_gw_err
+    decq    %rax
+    xorq    %rdx, %rdx
+    ret
+.L_gw_err:
+    xorq    %rax, %rax
+    movq    $ERR_IO, %rdx
+    ret
+
+# _fc_rt_exec_spawn(%rdi = bin_ptr, %rsi = bin_len, %rdx = args_ptr, %rcx = args_len) -> (%rax = handle, %rdx = err)
+# Spawns an interactive child process with piped stdin (write) and non-blocking stdout (read).
+# Handle is 1-based slot index (1..16) into _fc_proc_table.
+.global _fc_rt_exec_spawn
+_fc_rt_exec_spawn:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    # Stack layout (5200B, 16B aligned with 5 extra pushes = 40B -> 5240? 40+5208=5248=16*328):
+    #   0..511:    argv[64]
+    #   512..519:  inPipe[2]  (i32 rd at 512, i32 wr at 516)
+    #   520..527:  outPipe[2] (i32 rd at 520, i32 wr at 524)
+    #   528..1039: bin[512]
+    #   1040..5135: argScratch[4096]
+    #   5136..5143: argScratchPos
+    #   5144..5175: sigaction[32]
+    #   5176..5183: slotIdx
+    subq    $5208, %rsp
+    movq    %rdx, %r12        # args_ptr
+    movq    %rcx, %r13        # args_len
+    movq    $0, 5136(%rsp)
+
+    # Ignore SIGPIPE so writing to a closed child pipe returns EPIPE instead of killing us
+    movq    $1, 5144(%rsp)    # sa_handler = SIG_IGN
+    movq    $0, 5152(%rsp)
+    movq    $0, 5160(%rsp)
+    movq    $0, 5168(%rsp)
+    movq    %rdi, %r14
+    movq    %rsi, %r15
+    movq    $SYS_rt_sigaction, %rax
+    movq    $SIGPIPE, %rdi
+    leaq    5144(%rsp), %rsi
+    xorq    %rdx, %rdx
+    movq    $8, %r10
+    syscall
+    movq    %r14, %rdi
+    movq    %r15, %rsi
+
+    # Find free slot in _fc_proc_table (16 slots x 16 bytes)
+    leaq    _fc_proc_table(%rip), %rax
+    xorq    %rbx, %rbx
+.L_sp_find:
+    cmpq    $16, %rbx
+    jae     .L_sp_err
+    movq    %rbx, %rcx
+    shlq    $4, %rcx
+    cmpl    $0, 12(%rax, %rcx)
+    je      .L_sp_found
+    incq    %rbx
+    jmp     .L_sp_find
+.L_sp_found:
+    movq    %rbx, 5176(%rsp)
+
+    # Copy bin into NUL-terminated buffer at 528(%rsp)
+    cmpq    $500, %rsi
+    ja      .L_sp_err
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    leaq    528(%rsp), %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+
+    # Build argv[0] = bin, argv[1..n] = args
+    leaq    528(%rsp), %rax
+    movq    %rax, 0(%rsp)
+    cmpq    $62, %r13
+    ja      .L_sp_err
+    xorq    %rbx, %rbx
+.L_sp_arg_loop:
+    cmpq    %r13, %rbx
+    jae     .L_sp_arg_done
+    movq    %rbx, %rcx
+    shlq    $4, %rcx
+    movq    (%r12, %rcx), %r14
+    movq    8(%r12, %rcx), %r15
+    movq    5136(%rsp), %rcx
+    leaq    1(%rcx, %r15), %rdx
+    cmpq    $4096, %rdx
+    ja      .L_sp_err
+    movq    %rdx, 5136(%rsp)
+    leaq    1040(%rsp, %rcx), %rax
+    movq    %rax, %rdi
+    movq    %r14, %rsi
+    movq    %r15, %rcx
+    cld
+    rep movsb
+    movb    $0, (%rax, %r15)
+    movq    %rax, 8(%rsp, %rbx, 8)
+    incq    %rbx
+    jmp     .L_sp_arg_loop
+.L_sp_arg_done:
+    movq    $0, 8(%rsp, %r13, 8)
+
+    # Create inPipe and outPipe with O_CLOEXEC
+    movq    $SYS_pipe2, %rax
+    leaq    512(%rsp), %rdi
+    movq    $O_CLOEXEC, %rsi
+    syscall
+    testq   %rax, %rax
+    jl      .L_sp_err
+    movq    $SYS_pipe2, %rax
+    leaq    520(%rsp), %rdi
+    movq    $O_CLOEXEC, %rsi
+    syscall
+    testq   %rax, %rax
+    jl      .L_sp_close_in
+
+    # fork()
+    movq    $SYS_fork, %rax
+    syscall
+    testq   %rax, %rax
+    jl      .L_sp_close_both
+    jnz     .L_sp_parent
+
+    # --- CHILD ---
+    movl    512(%rsp), %edi   # inPipe[0] -> stdin (0)
+    xorq    %rsi, %rsi
+    movq    $SYS_dup2, %rax
+    syscall
+    movl    524(%rsp), %edi   # outPipe[1] -> stdout (1)
+    movq    $1, %rsi
+    movq    $SYS_dup2, %rax
+    syscall
+    movq    $2, %rdi          # close stderr so child doesn't corrupt TUI
+    movq    $SYS_close, %rax
+    syscall
+    movq    $SYS_execve, %rax
+    leaq    528(%rsp), %rdi
+    movq    %rsp, %rsi
+    movq    _fc_rt_envp(%rip), %rdx
+    syscall
+    movq    $127, %rdi
+    movq    $SYS_exit_group, %rax
+    syscall
+
+.L_sp_parent:
+    movq    %rax, %r14        # child pid
+    movl    512(%rsp), %edi   # close inPipe[0]
+    movq    $SYS_close, %rax
+    syscall
+    movl    524(%rsp), %edi   # close outPipe[1]
+    movq    $SYS_close, %rax
+    syscall
+    # Set O_NONBLOCK on outPipe[0]
+    movq    $SYS_fcntl, %rax
+    movl    520(%rsp), %edi
+    movq    $F_SETFL, %rsi
+    movq    $O_NONBLOCK, %rdx
+    syscall
+    # Populate slot in _fc_proc_table
+    movq    5176(%rsp), %rbx
+    movq    %rbx, %rcx
+    shlq    $4, %rcx
+    leaq    _fc_proc_table(%rip), %rax
+    movl    516(%rsp), %edx
+    movl    %edx, 0(%rax, %rcx)   # in_fd
+    movl    520(%rsp), %edx
+    movl    %edx, 4(%rax, %rcx)   # out_fd
+    movl    %r14d, 8(%rax, %rcx)  # pid
+    movl    $1, 12(%rax, %rcx)    # used = 1
+    leaq    1(%rbx), %rax         # 1-based handle
+    xorq    %rdx, %rdx
+    jmp     .L_sp_ret
+
+.L_sp_close_both:
+    movl    520(%rsp), %edi
+    movq    $SYS_close, %rax
+    syscall
+    movl    524(%rsp), %edi
+    movq    $SYS_close, %rax
+    syscall
+.L_sp_close_in:
+    movl    512(%rsp), %edi
+    movq    $SYS_close, %rax
+    syscall
+    movl    516(%rsp), %edi
+    movq    $SYS_close, %rax
+    syscall
+.L_sp_err:
+    xorq    %rax, %rax
+    movq    $ERR_EXEC, %rdx
+.L_sp_ret:
+    addq    $5208, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_proc_write(%rdi = handle, %rsi = data_ptr, %rdx = data_len) -> %rax = err
+.global _fc_rt_proc_write
+_fc_rt_proc_write:
+    testq   %rdi, %rdi
+    jz      .L_pw_closed
+    cmpq    $16, %rdi
+    ja      .L_pw_closed
+    decq    %rdi
+    shlq    $4, %rdi
+    leaq    _fc_proc_table(%rip), %rax
+    cmpl    $0, 12(%rax, %rdi)
+    je      .L_pw_closed
+    movslq  0(%rax, %rdi), %rdi
+    jmp     _fc_rt_write_all
+.L_pw_closed:
+    movq    $ERR_CLOSED, %rax
+    ret
+
+# _fc_rt_proc_read_nb(%rdi = handle, %rsi = dst_ptr, %rdx = dst_len) -> (%rax = n, %rdx = err)
+.global _fc_rt_proc_read_nb
+_fc_rt_proc_read_nb:
+    testq   %rdi, %rdi
+    jz      .L_pr_closed
+    cmpq    $16, %rdi
+    ja      .L_pr_closed
+    decq    %rdi
+    shlq    $4, %rdi
+    leaq    _fc_proc_table(%rip), %rax
+    cmpl    $0, 12(%rax, %rdi)
+    je      .L_pr_closed
+    movslq  4(%rax, %rdi), %rdi
+.L_pr_retry:
+    movq    $SYS_read, %rax
+    syscall
+    cmpq    $-EINTR, %rax
+    je      .L_pr_retry
+    testq   %rax, %rax
+    jg      .L_pr_ok
+    jz      .L_pr_eof
+    cmpq    $-EAGAIN, %rax
+    je      .L_pr_again
+    xorq    %rax, %rax
+    movq    $ERR_IO, %rdx
+    ret
+.L_pr_ok:
+    xorq    %rdx, %rdx
+    ret
+.L_pr_again:
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+    ret
+.L_pr_eof:
+    xorq    %rax, %rax
+    movq    $ERR_EOF, %rdx
+    ret
+.L_pr_closed:
+    xorq    %rax, %rax
+    movq    $ERR_CLOSED, %rdx
+    ret
+
+# _fc_rt_proc_poll(%rdi = handle, %rsi = timeout_ms, %rdx = include_stdin) -> (%rax = stdin_ready, %rdx = proc_ready)
+.global _fc_rt_proc_poll
+_fc_rt_proc_poll:
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    subq    $24, %rsp         # pollfd[2] at 0..15
+    movq    %rsi, %r12        # timeout_ms
+    movq    %rdx, %r13        # include_stdin
+    movq    $-1, %rbx         # proc out_fd (-1 = none)
+    testq   %rdi, %rdi
+    jz      .L_pp_build
+    cmpq    $16, %rdi
+    ja      .L_pp_build
+    decq    %rdi
+    shlq    $4, %rdi
+    leaq    _fc_proc_table(%rip), %rax
+    cmpl    $0, 12(%rax, %rdi)
+    je      .L_pp_build
+    movslq  4(%rax, %rdi), %rbx
+.L_pp_build:
+    xorq    %rsi, %rsi        # nfds = 0
+    testq   %r13, %r13
+    jz      .L_pp_only_proc
+    movl    $0, 0(%rsp)       # stdin fd=0
+    movw    $1, 4(%rsp)       # POLLIN
+    movw    $0, 6(%rsp)
+    movq    $1, %rsi
+    testq   %rbx, %rbx
+    jl      .L_pp_do_poll
+    movl    %ebx, 8(%rsp)
+    movw    $1, 12(%rsp)
+    movw    $0, 14(%rsp)
+    movq    $2, %rsi
+    jmp     .L_pp_do_poll
+.L_pp_only_proc:
+    testq   %rbx, %rbx
+    jl      .L_pp_zero
+    movl    %ebx, 0(%rsp)
+    movw    $1, 4(%rsp)
+    movw    $0, 6(%rsp)
+    movq    $1, %rsi
+.L_pp_do_poll:
+    movq    %rsi, %r8         # save nfds
+.L_pp_retry:
+    movq    $SYS_poll, %rax
+    movq    %rsp, %rdi
+    movq    %r8, %rsi
+    movq    %r12, %rdx
+    syscall
+    cmpq    $-EINTR, %rax
+    je      .L_pp_retry
+    testq   %rax, %rax
+    jle     .L_pp_zero
+    testq   %r13, %r13
+    jz      .L_pp_ret_only_proc
+    xorq    %rax, %rax
+    testw   $1, 6(%rsp)
+    setne   %al
+    xorq    %rdx, %rdx
+    cmpq    $2, %r8
+    jl      .L_pp_done
+    testw   $0x11, 14(%rsp)
+    setne   %dl
+    jmp     .L_pp_done
+.L_pp_ret_only_proc:
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+    testw   $0x11, 6(%rsp)
+    setne   %dl
+    jmp     .L_pp_done
+.L_pp_zero:
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+.L_pp_done:
+    addq    $24, %rsp
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+
+# _fc_rt_proc_close(%rdi = handle) -> %rax = err
+.global _fc_rt_proc_close
+_fc_rt_proc_close:
+    pushq   %rbx
+    pushq   %r12
+    subq    $16, %rsp
+    testq   %rdi, %rdi
+    jz      .L_pc_ok
+    cmpq    $16, %rdi
+    ja      .L_pc_ok
+    decq    %rdi
+    shlq    $4, %rdi
+    leaq    _fc_proc_table(%rip), %rbx
+    addq    %rdi, %rbx
+    cmpl    $0, 12(%rbx)
+    je      .L_pc_ok
+    movl    $0, 12(%rbx)
+    movslq  0(%rbx), %rdi
+    testq   %rdi, %rdi
+    jl      .L_pc_skip_in
+    movq    $SYS_close, %rax
+    syscall
+.L_pc_skip_in:
+    movslq  4(%rbx), %rdi
+    testq   %rdi, %rdi
+    jl      .L_pc_skip_out
+    movq    $SYS_close, %rax
+    syscall
+.L_pc_skip_out:
+    movslq  8(%rbx), %r12     # pid
+    testq   %r12, %r12
+    jle     .L_pc_ok
+    movq    $SYS_kill, %rax
+    movq    %r12, %rdi
+    movq    $SIGTERM, %rsi
+    syscall
+.L_pc_wait:
+    movq    $SYS_wait4, %rax
+    movq    %r12, %rdi
+    movq    %rsp, %rsi
+    xorq    %rdx, %rdx
+    xorq    %r10, %r10
+    syscall
+    cmpq    $-EINTR, %rax
+    je      .L_pc_wait
+.L_pc_ok:
+    xorq    %rax, %rax
+    addq    $16, %rsp
+    popq    %r12
+    popq    %rbx
+    ret
+
 # ---------------------------------------------------------------------------
 # Zero-initialized static runtime storage (.bss)
 .section .bss
@@ -2583,6 +3381,8 @@ _fc_sim_fault_count:    .skip 8
 _fc_hot_seq:            .skip 8
 _fc_term_saved:    .skip 8
 _fc_term_orig:     .skip 64
+.balign 16
+_fc_proc_table:    .skip 256
 .balign 16
 .global _fc_main_tls
 _fc_main_tls:      .skip 64

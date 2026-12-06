@@ -42,6 +42,7 @@ scoped type MemInputs struct {
 type MemAnalyzer struct {
 	memWalkDepth        u32
 	monoMaxStack        [codegen.MaxMonoItems]u64
+	monoMaxAutoSlab     [codegen.MaxMonoItems]u64
 	monoStackCyclic     [codegen.MaxMonoItems]bool
 	monoStackBoundedRec [codegen.MaxMonoItems]bool
 	monoStackIndirect   [codegen.MaxMonoItems]bool
@@ -56,9 +57,11 @@ type MemAnalyzer struct {
 	memSccMembers       [codegen.MaxMonoItems]u32
 	memSccStart         [codegen.MaxMonoItems]u32
 	memSccSize          [codegen.MaxMonoItems]u32
-	memScopeDepth       u32
-	memScopeState       [types.MaxSyms]u8 // 0=unvisited, 1=visiting, 2=done
-	memScopeCache       [types.MaxSyms]ScopePeaks
+	memScopeDepth        u32
+	memScopeState        [types.MaxSyms]u8 // 0=unvisited, 1=visiting, 2=done
+	memScopeEntryDepth   [types.MaxSyms]u32
+	memScopeCache        [types.MaxSyms]ScopePeaks
+	ioFlow              ioFlowState
 }
 
 func memConstU64(in MemInputs, en u32) (u64, bool) {
@@ -106,10 +109,22 @@ type MemReport struct {
 	PeakArenaBytes   u64
 	PeakFiberScopes  u64
 	PeakThreadScopes u64
-	HasDynamicScope  bool
-	EdgeOverflow     bool
-	TotalWorstCase   u64
-	ExactBound       bool
+	HasDynamicScope     bool
+	EdgeOverflow        bool
+	TotalWorstCase      u64
+	ExactBound          bool
+	CacheLineBytes      u64
+	PageSizeBytes       u64
+	L1CacheBytes        u64
+	L2CacheBytes        u64
+	WasteStructCount    u32
+	WasteStructSyms     [4]u32
+	WasteStructSizes    [4]u64
+	WasteStructPads     [4]u64
+	StraddleStructCount u32
+	IOBufs              [MaxIOBufReport]IOBufEntry
+	IOBufCount          u32
+	IOBufIssues         u32
 }
 
 // monoDecreasesBound returns a constant upper bound K for a function whose
@@ -267,10 +282,12 @@ func (ma *MemAnalyzer) memComputeAllWCSE(in MemInputs, mc u32) {
 
 		hasCycle := sz > 1
 		maxExit := u64(0)
+		maxExitSlab := u64(0)
 		exitCyclic := false
 		exitBounded := false
 		sccIndirect := false
 		stepStack := u64(0)
+		stepSlab := u64(0)
 		allBounded := true
 		maxK := u64(0)
 
@@ -313,16 +330,21 @@ func (ma *MemAnalyzer) memComputeAllWCSE(in MemInputs, mc u32) {
 						if cand > maxExit {
 							maxExit = cand
 						}
+						if ma.monoMaxAutoSlab[v] > maxExitSlab {
+							maxExitSlab = ma.monoMaxAutoSlab[v]
+						}
 					}
 				}
 				e = in.Ms.EdgeNext[e]
 			}
 			stepStack += in.Ms.MonoFrameBytes[u] + maxInArg
+			stepSlab += in.Ms.MonoAutoSlabBytes[u]
 		}
 
 		if !hasCycle {
 			u := ma.memSccMembers[st]
 			ma.monoMaxStack[u] = in.Ms.MonoFrameBytes[u] + maxExit
+			ma.monoMaxAutoSlab[u] = in.Ms.MonoAutoSlabBytes[u] + maxExitSlab
 			ma.monoStackCyclic[u] = exitCyclic
 			ma.monoStackBoundedRec[u] = exitBounded
 			ma.monoStackIndirect[u] = sccIndirect
@@ -330,18 +352,22 @@ func (ma *MemAnalyzer) memComputeAllWCSE(in MemInputs, mc u32) {
 			// Every vertex in this recursive SCC carries a constant `decreases(K - v)` bound.
 			// `(maxK + 1) * stepStack + maxExit` is a sound worst-case stack upper bound.
 			sccStack := (maxK+1)*stepStack + maxExit
+			sccSlab := (maxK+1)*stepSlab + maxExitSlab
 			for miIdx := u32(0); miIdx < sz; miIdx++ {
 				u := ma.memSccMembers[st+miIdx]
 				ma.monoMaxStack[u] = sccStack
+				ma.monoMaxAutoSlab[u] = sccSlab
 				ma.monoStackCyclic[u] = exitCyclic
 				ma.monoStackBoundedRec[u] = true
 				ma.monoStackIndirect[u] = sccIndirect
 			}
 		} else {
 			sccStack := stepStack + maxExit
+			sccSlab := stepSlab + maxExitSlab
 			for miIdx := u32(0); miIdx < sz; miIdx++ {
 				u := ma.memSccMembers[st+miIdx]
 				ma.monoMaxStack[u] = sccStack
+				ma.monoMaxAutoSlab[u] = sccSlab
 				ma.monoStackCyclic[u] = true
 				ma.monoStackBoundedRec[u] = exitBounded
 				ma.monoStackIndirect[u] = sccIndirect
@@ -426,8 +452,8 @@ func (ma *MemAnalyzer) memWalkExprPeaks(in MemInputs, en u32) ScopePeaks decreas
 			if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && ci.CalleeSym != 0 && ci.CalleeSym < types.MaxSyms {
 				cst := ma.memScopeState[ci.CalleeSym]
 				if cst == 1 {
-					// Recursive call while inside a live lexical scope can stack scopes unboundedly.
-					if ma.memScopeDepth > 0 {
+					// Recursive call only stacks scopes unboundedly if a scope was opened INSIDE the cycle itself!
+					if ma.memScopeDepth > ma.memScopeEntryDepth[ci.CalleeSym] {
 						p.Dynamic = true
 					}
 				} else if cst == 2 {
@@ -436,6 +462,7 @@ func (ma *MemAnalyzer) memWalkExprPeaks(in MemInputs, en u32) ScopePeaks decreas
 					dn := in.Ts.Syms[ci.CalleeSym].DeclNode
 					if dn != 0 && in.St.Nodes[dn].Kind == syntax.NKFuncDecl && (in.St.Nodes[dn].Flags&1) == 0 && in.St.Nodes[dn].D != 0 {
 						ma.memScopeState[ci.CalleeSym] = 1
+						ma.memScopeEntryDepth[ci.CalleeSym] = ma.memScopeDepth
 						sub := ma.memWalkStmtPeaks(in, in.St.Nodes[dn].D)
 						ma.memScopeCache[ci.CalleeSym] = sub
 						ma.memScopeState[ci.CalleeSym] = 2
@@ -702,6 +729,9 @@ func (ma *MemAnalyzer) AnalyzeProgramMemory(in MemInputs) MemReport decreases(Ma
 			ma.memScopeCache[in.Ts.MainFuncSym] = peaks
 			ma.memScopeState[in.Ts.MainFuncSym] = 2
 			r.PeakArenaBytes = peaks.Arena
+			if in.Ms.HasMain && in.Ms.MainMonoIdx < mc {
+				r.PeakArenaBytes += ma.monoMaxAutoSlab[in.Ms.MainMonoIdx]
+			}
 			r.PeakFiberScopes = peaks.Fiber
 			r.PeakThreadScopes = peaks.Thread
 			r.HasDynamicScope = peaks.Dynamic
@@ -718,7 +748,104 @@ func (ma *MemAnalyzer) AnalyzeProgramMemory(in MemInputs) MemReport decreases(Ma
 	}
 	r.EdgeOverflow = in.Ms.EdgeOverflow
 	r.ExactBound = !r.MainCyclic && !r.MainIndirect && !r.FiberCyclic && !r.HasDynamicScope && !r.FiberOverflow && !r.EdgeOverflow
+
+	// Hardware Cache & Struct Padding Audit (detects internal padding waste > 25% & cache-line straddling)
+	cl, pg, l1, l2 := in.Ts.TargetHardwareProfile()
+	r.CacheLineBytes = cl
+	r.PageSizeBytes = pg
+	r.L1CacheBytes = l1
+	r.L2CacheBytes = l2
+	for si := u32(1); si < sc; si++ {
+		sym := in.Ts.Syms[si]
+		if sym.Kind != types.SymType || sym.TypeID == 0 || sym.TypeID >= in.Ts.TypeCount {
+			continue
+		}
+		// Focus on user-defined root/project structs (skip compiler/std internal generics)
+		if sym.PkgID != in.Ts.RootPkgID {
+			continue
+		}
+		ut := in.Ts.Under(sym.TypeID)
+		if ut >= in.Ts.TypeCount || in.Ts.Types[ut].Kind != types.TKindStruct {
+			continue
+		}
+		stTy := in.Ts.Types[ut]
+		sz, _ := in.Ts.LayoutOf(ut)
+		if sz < 32 {
+			continue
+		}
+		if cl > 1 && sz > cl && sz <= cl*4 && (sz%cl) != 0 {
+			r.StraddleStructCount++
+		}
+		var payload u64 = 0
+		for fi := u32(0); fi < stTy.B; fi++ {
+			f := in.Ts.Fields[stTy.A+fi]
+			fsz, _ := in.Ts.LayoutOf(f.TypeID)
+			payload += fsz
+		}
+		if sz > payload {
+			pad := sz - payload
+			// Flag structs where > 25% of size is alignment padding waste
+			if pad*4 > sz {
+				if r.WasteStructCount < 4 {
+					idx := r.WasteStructCount
+					r.WasteStructSyms[idx] = si
+					r.WasteStructSizes[idx] = sz
+					r.WasteStructPads[idx] = pad
+				}
+				r.WasteStructCount++
+			}
+		}
+	}
+	ma.analyzeIOBufferOptimality(in, &r)
 	return r
+}
+
+// CheckIOBufferOptimality runs the Datalog Class A/B/C audit during `finc build` by default,
+// emitting W3016 whenever a manually-sized buffer violates the hardware syscall/L2 Pareto optimum.
+func (ma *MemAnalyzer) CheckIOBufferOptimality(ps *pool.State, in MemInputs) {
+	var rep MemReport
+	cl, pg, l1, l2 := in.Ts.TargetHardwareProfile()
+	rep.CacheLineBytes = cl
+	rep.PageSizeBytes = pg
+	rep.L1CacheBytes = l1
+	rep.L2CacheBytes = l2
+	ma.analyzeIOBufferOptimality(in, &rep)
+	if rep.IOBufIssues == 0 {
+		return
+	}
+	var fid u32 = 0
+	var off u32 = 0
+	if in.Ts.MainFuncSym != 0 && in.Ts.MainFuncSym < in.Ts.SymCount {
+		fid = in.Ts.Syms[in.Ts.MainFuncSym].FileID
+		off = in.Ts.Syms[in.Ts.MainFuncSym].Off
+	}
+	for i := u32(0); i < rep.IOBufCount && i < MaxIOBufReport; i++ {
+		e := rep.IOBufs[i]
+		if e.Verdict == IOVerdictOK || e.Verdict == IOVerdictElastic {
+			continue
+		}
+		var msg [256]byte
+		pos := pool.BufAppendStr(msg[:], 0, "Datalog I/O-buffer audit: '")
+		if e.ParentStr != 0 {
+			pos = pool.BufAppend(msg[:], pos, ps.StrSlice(e.ParentStr))
+			pos = pool.BufAppendByte(msg[:], pos, '.')
+		}
+		pos = pool.BufAppend(msg[:], pos, ps.StrSlice(e.NameStr))
+		var warnCode u16 = pool.E3016
+		if e.Verdict == IOVerdictUndersized {
+			pos += formatTo(msg[pos:], "' (%d KiB, Class B STREAM) is undersized (high syscall overhead; use [auto]byte or 64-256 KiB)", e.SizeBytes/1024)
+		} else if e.Verdict == IOVerdictOversized {
+			pos += formatTo(msg[pos:], "' (%d KiB, Class B STREAM) exceeds 256 KiB Pareto knee (<1%% syscall gain, evicts L2; use [auto]byte)", e.SizeBytes/1024)
+		} else if e.Verdict == IOVerdictL2Overflow {
+			pos += formatTo(msg[pos:], "' (%d KiB, Class C CACHE) exceeds target L2 (%d KiB — DRAM spill; use [auto]byte)", e.SizeBytes/1024, l2/1024)
+		} else if e.Verdict == IOVerdictStreamCeiling {
+			warnCode = pool.E3017
+			pos += formatTo(msg[pos:], "' (%d KiB) imposes a hard fixed ceiling on external I/O — consider [auto]byte streaming (std/bufio) or std/paged + std/wal", e.SizeBytes/1024)
+		} else if e.Verdict == IOVerdictWasteRisk {
+			pos += formatTo(msg[pos:], "' (%d KiB, Class A SINGLE) exceeds 256 KiB with 0 syscall reduction; use [auto]byte", e.SizeBytes/1024)
+		}
+		ps.AddWarningBytes(warnCode, fid, off, msg[:pos])
+	}
 }
 
 const (

@@ -1,0 +1,84 @@
+package wal
+
+import (
+	"std/paged"
+	"std/testing"
+)
+
+type testPagedStorage struct {
+	CacheBuf [auto]byte
+	WalBuf   [auto]byte
+	Scratch  [auto]byte
+}
+
+func TestPagedWalTwoLayerSpillAndTwoSourceCache(t *testing.T, fs FS, mem Mem) {
+	origPath := "/tmp/finc_std_paged_orig.bin"
+	walPath := "/tmp/finc_std_paged_test.wal"
+	outPath := "/tmp/finc_std_paged_out.bin"
+
+	var st testPagedStorage
+	cache := paged.NewPageCache(st.CacheBuf[:])
+	cache.TuneForL2(mem.L2CacheBytes())
+	t.Assert(cache.ActiveSlots() >= paged.MinSlots, "CPUID-tuned PageCache meets minimum slots")
+
+	w := paged.NewWalLog(st.WalBuf[:])
+	t.Assert(!w.WalActive(), "Layer 1: 0 temp WAL files created initially")
+
+	// Write an 80 KiB origin file on disk
+	var chunk [16384]byte
+	for i := usize(0); i < len(chunk); i++ {
+		chunk[i] = 'O'
+	}
+	chunk[0] = 'S'
+	t.Assert(fs.WriteFile(origPath, chunk[:]) == nil, "write orig page 0")
+	for k := usize(1); k < 5; k++ {
+		t.Assert(fs.AppendFile(origPath, chunk[:]) == nil, "append orig page")
+	}
+
+	// Append > len(st.WalBuf) into WalLog -> triggers lazy Layer-2 disk WAL spill!
+	var wChunk [8192]byte
+	for i := usize(0); i < len(wChunk); i++ {
+		wChunk[i] = 'W'
+	}
+	wChunk[0] = 'X'
+	nChunks := (len(st.WalBuf) / len(wChunk)) + 2
+	var firstOff u64 = 0
+	for c := usize(0); c < nChunks; c++ {
+		off, ok := w.Append(wChunk[:])
+		t.Assert(ok, "append 8 KiB chunk to WalLog")
+		if c == 0 {
+			firstOff = off
+		}
+		if w.WantFlush() {
+			t.Assert(Flush(fs, const []byte(walPath), &w, &cache), "lazy Flush spilled RAM tail to disk WAL")
+		}
+	}
+	t.AssertEqUint(firstOff, 0, "first WAL offset is 0")
+	t.Assert(w.WalActive() && w.DiskLen() > 0, "Layer 2 WAL active after exceeding RAM tail")
+
+	// Fetch both Orig page 0 and WAL page 0 via FetchPages!
+	var keys [2]u64
+	keys[0] = paged.MakeKey(paged.SrcOrig, 0)
+	keys[1] = paged.MakeKey(paged.SrcWal, 0)
+	t.Assert(FetchPages(fs, const []byte(origPath), const []byte(walPath), &cache, keys[:]), "FetchPages loaded both Orig and WAL pages")
+
+	bOrig, okO := cache.ReadByte(paged.SrcOrig, 0)
+	t.Assert(okO && bOrig == 'S', "ReadByte from Orig page 0 == 'S'")
+	bWal, okW := cache.ReadByte(paged.SrcWal, 0)
+	t.Assert(okW && bWal == 'X', "ReadByte from spilled WAL page 0 == 'X'")
+
+	// StreamCopy from WAL -> outPath using auto-sized Scratch
+	t.Assert(fs.WriteFile(outPath, st.Scratch[:0]) == nil, "create outPath")
+	t.Assert(StreamCopy(fs, const []byte(walPath), const []byte(outPath), 0, w.DiskLen(), st.Scratch[:]), "StreamCopy copied full WAL")
+	outSz, szErr := fs.FileSize(outPath)
+	t.Assert(szErr == nil && outSz == w.DiskLen(), "StreamCopy produced exact WAL byte count")
+
+	// O(1) WAL cleanup
+	Cleanup(fs, const []byte(walPath), &w)
+	_, statErr := fs.FileSize(walPath)
+	t.Assert(statErr != nil, "Cleanup removed .wal file in O(1)")
+
+	_ = fs.RemoveAll(origPath)
+	_ = fs.RemoveAll(walPath)
+	_ = fs.RemoveAll(outPath)
+}

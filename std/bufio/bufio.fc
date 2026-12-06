@@ -1,0 +1,301 @@
+// Package bufio provides zero-allocation, unbounded buffered streaming I/O over
+// caller-owned `[auto]byte` buffers (Datalog Class B STREAM):
+//   - `Writer`: sequential buffered file output (zero hard file-size ceiling,
+//     overwrites on first flush via `FS.WriteFile`, then appends via `FS.AppendFile`).
+//   - `Reader`: sequential buffered file input (`FS.ReadFileAt` chunks in O(1) RAM).
+//   - `CopyRange` / `CopyFile`: unbounded streaming file copy in L2-optimal chunks.
+//
+// Unlike `std/wal` (which implements crash-durable write-ahead logging + 2-source
+// random paging), `std/bufio` is strictly for single-pass streaming with zero
+// temporary files.
+package bufio with FS
+
+// Writer buffers sequential writes into caller-owned `buf` (`var buf [auto]byte`)
+// and flushes directly to `path` in L2-optimal chunks without any file-size limit.
+type Writer struct {
+	path    string
+	buf     []byte
+	pos     usize
+	written u64
+	created bool
+}
+
+// NewWriter creates a buffered streaming writer targeting `path`.
+// No disk I/O occurs until the buffer fills or `Flush` is called.
+func NewWriter(path string, buf []byte) Writer {
+	return Writer{
+		path:    path,
+		buf:     buf,
+		pos:     0,
+		written: 0,
+		created: false,
+	}
+}
+
+func (w *Writer) TotalWritten() u64 {
+	return w.written
+}
+
+func (w *Writer) Buffered() usize {
+	return w.pos
+}
+
+func (w *Writer) flushChunk(fs FS, data const []byte) error {
+	var err error = nil
+	if !w.created {
+		err = fs.WriteFile(w.path, data)
+		if err == nil {
+			w.created = true
+		}
+	} else if len(data) > 0 {
+		err = fs.AppendFile(w.path, data)
+	}
+	return err
+}
+
+// Flush writes all currently buffered bytes to disk.
+// On a fresh writer with 0 buffered bytes, creates an empty file cleanly.
+func (w *Writer) Flush(fs FS) error {
+	if w.pos == 0 && w.created {
+		return nil
+	}
+	if err := w.flushChunk(fs, w.buf[:w.pos]); err != nil {
+		return err
+	}
+	w.pos = 0
+	return nil
+}
+
+// Write appends `data` to the buffered stream, flushing automatically whenever
+// the `[auto]byte` buffer fills.
+func (w *Writer) Write(fs FS, data const []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	capLen := len(w.buf)
+	if capLen == 0 {
+		if err := w.flushChunk(fs, data); err != nil {
+			return err
+		}
+		w.written += u64(len(data))
+		return nil
+	}
+	off := usize(0)
+	maxSteps := len(data)
+	for step := usize(0); step < maxSteps && off < len(data); step++ {
+		avail := capLen - w.pos
+		if avail == 0 {
+			if err := w.Flush(fs); err != nil {
+				return err
+			}
+			avail = capLen
+		}
+		rem := len(data) - off
+		n := rem
+		if n > avail {
+			n = avail
+		}
+		_ = copy(w.buf[w.pos:w.pos+n], data[off:off+n])
+		w.pos += n
+		off += n
+		w.written += u64(n)
+		if w.pos == capLen {
+			if err := w.Flush(fs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// WriteByte appends a single byte to the buffered stream.
+func (w *Writer) WriteByte(fs FS, b byte) error {
+	capLen := len(w.buf)
+	if capLen == 0 {
+		var one [1]byte
+		one[0] = b
+		if err := w.flushChunk(fs, one[:]); err != nil {
+			return err
+		}
+		w.written++
+		return nil
+	}
+	if w.pos >= capLen {
+		if err := w.Flush(fs); err != nil {
+			return err
+		}
+	}
+	w.buf[w.pos] = b
+	w.pos++
+	w.written++
+	if w.pos == capLen {
+		return w.Flush(fs)
+	}
+	return nil
+}
+
+// WriteZeros streams `count` zero bytes directly through the writer's buffer
+// (useful for ELF64/PE32+ section alignment without extra stack buffers).
+func (w *Writer) WriteZeros(fs FS, count u64) error {
+	if count == 0 {
+		return nil
+	}
+	capLen := len(w.buf)
+	if capLen == 0 {
+		return ErrIO
+	}
+	var done u64 = 0
+	for step := u64(0); step < count && done < count; step++ {
+		avail := capLen - w.pos
+		if avail == 0 {
+			if err := w.Flush(fs); err != nil {
+				return err
+			}
+			avail = capLen
+		}
+		rem := count - done
+		n := avail
+		if rem < u64(n) {
+			n = usize(rem)
+		}
+		for i := usize(0); i < n; i++ {
+			w.buf[w.pos+i] = 0
+		}
+		w.pos += n
+		done += u64(n)
+		w.written += u64(n)
+		if w.pos == capLen {
+			if err := w.Flush(fs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Reader streams a file sequentially from disk in `len(buf)` chunks (`var buf [auto]byte`)
+// with O(1) RAM and no upper bound on file size.
+type Reader struct {
+	path string
+	buf  []byte
+	off  u64
+	eof  bool
+}
+
+// NewReader creates a sequential streaming reader over `path`.
+func NewReader(path string, buf []byte) Reader {
+	return Reader{
+		path: path,
+		buf:  buf,
+		off:  0,
+		eof:  false,
+	}
+}
+
+func (r *Reader) Offset() u64 {
+	return r.off
+}
+
+func (r *Reader) EOF() bool {
+	return r.eof
+}
+
+// ReadChunk reads up to `len(buf)` bytes at the current offset and advances the cursor.
+// Returns an empty slice (`len(chunk) == 0, nil`) when EOF is reached.
+func (r *Reader) ReadChunk(fs FS) ([]byte, error) {
+	if r.eof || len(r.buf) == 0 {
+		return r.buf[:0], nil
+	}
+	n, err := fs.ReadFileAt(r.path, r.off, r.buf)
+	if err != nil {
+		return r.buf[:0], err
+	}
+	r.off += u64(n)
+	if n == 0 || n < len(r.buf) {
+		r.eof = true
+	}
+	return r.buf[:n], nil
+}
+
+// ReadChunkLimit reads up to `min(limit, len(buf))` bytes.
+func (r *Reader) ReadChunkLimit(fs FS, limit usize) ([]byte, error) {
+	if r.eof || len(r.buf) == 0 || limit == 0 {
+		return r.buf[:0], nil
+	}
+	want := len(r.buf)
+	if limit < want {
+		want = limit
+	}
+	n, err := fs.ReadFileAt(r.path, r.off, r.buf[:want])
+	if err != nil {
+		return r.buf[:0], err
+	}
+	r.off += u64(n)
+	if n == 0 || n < want {
+		r.eof = true
+	}
+	return r.buf[:n], nil
+}
+
+// CopyRange appends `length` bytes from `srcPath[srcOff..srcOff+length)` to `dstPath`
+// in `len(buf)` streaming chunks.
+func CopyRange(fs FS, srcPath string, dstPath string, srcOff u64, length u64, buf []byte) error {
+	if length == 0 {
+		return nil
+	}
+	if len(buf) == 0 {
+		return ErrIO
+	}
+	var done u64 = 0
+	for step := u64(0); step < length && done < length; step++ {
+		rem := length - done
+		want := len(buf)
+		if rem < u64(want) {
+			want = usize(rem)
+		}
+		n, err := fs.ReadFileAt(srcPath, srcOff+done, buf[:want])
+		if err != nil || n == 0 {
+			return ErrIO
+		}
+		if werr := fs.AppendFile(dstPath, buf[:n]); werr != nil {
+			return werr
+		}
+		done += u64(n)
+	}
+	return nil
+}
+
+// CopyFile streams the entire contents of `srcPath` into `dstPath` (overwriting `dstPath`)
+// in `len(buf)` chunks with O(1) RAM and zero file-size ceiling.
+func CopyFile(fs FS, srcPath string, dstPath string, buf []byte) error {
+	if len(buf) == 0 {
+		return ErrIO
+	}
+	sz, serr := fs.FileSize(srcPath)
+	if serr != nil {
+		return serr
+	}
+	r := NewReader(srcPath, buf)
+	first := true
+	maxSteps := sz + 1
+	for step := u64(0); step < maxSteps && !r.EOF(); step++ {
+		chunk, err := r.ReadChunk(fs)
+		if err != nil {
+			return err
+		}
+		if len(chunk) == 0 && !first {
+			break
+		}
+		if first {
+			if werr := fs.WriteFile(dstPath, chunk); werr != nil {
+				return werr
+			}
+			first = false
+		} else if len(chunk) > 0 {
+			if werr := fs.AppendFile(dstPath, chunk); werr != nil {
+				return werr
+			}
+		}
+	}
+	return nil
+}

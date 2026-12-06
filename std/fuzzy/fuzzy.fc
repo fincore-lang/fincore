@@ -1,0 +1,254 @@
+// Package fuzzy provides zero-allocation, Layer-2 provably total fuzzy string
+// and file-path matching, scoring, highlight-position extraction, and top-K ranking
+// (VS Code / fzf style).
+package fuzzy pure
+
+// RankItem pairs a caller-defined item index with its fuzzy match score.
+type RankItem struct {
+	Index u32
+	Score i32
+}
+
+func toLowerASCII(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + 32
+	}
+	return c
+}
+
+func isUpperASCII(c byte) bool {
+	return c >= 'A' && c <= 'Z'
+}
+
+func isLowerASCII(c byte) bool {
+	return c >= 'a' && c <= 'z'
+}
+
+func isWordSep(c byte) bool {
+	return c == '/' || c == '_' || c == '-' || c == '.' || c == ' ' || c == ':'
+}
+
+func isBoundary(text const []byte, idx usize) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := text[idx-1]
+	if isWordSep(prev) {
+		return true
+	}
+	return isUpperASCII(text[idx]) && isLowerASCII(prev)
+}
+
+// Contains reports whether every byte of query appears in text in order (ASCII case-insensitive).
+func Contains(query const []byte, text const []byte) bool {
+	qLen := len(query)
+	tLen := len(text)
+	if qLen == 0 {
+		return true
+	}
+	if qLen > tLen {
+		return false
+	}
+	qi := usize(0)
+	for ti := usize(0); ti < tLen && qi < qLen; ti++ {
+		if toLowerASCII(text[ti]) == toLowerASCII(query[qi]) {
+			qi++
+		}
+	}
+	return qi == qLen
+}
+
+func evalFrom(
+	query const []byte,
+	text const []byte,
+	startIdx usize,
+	pathMode bool,
+	lastSlash usize,
+	hasSlash bool,
+	writePos bool,
+	posOut []usize,
+) (i32, usize, bool) {
+	qLen := len(query)
+	tLen := len(text)
+	if qLen == 0 {
+		return 0, 0, true
+	}
+	if startIdx >= tLen || qLen > tLen-startIdx {
+		return 0, 0, false
+	}
+
+	score := i32(0)
+	if pathMode && hasSlash && startIdx > lastSlash {
+		score += 30
+	}
+
+	qi := usize(0)
+	prevIdx := usize(0)
+	hasPrev := false
+	streak := i32(0)
+	written := usize(0)
+
+	for ti := startIdx; ti < tLen && qi < qLen; ti++ {
+		if toLowerASCII(text[ti]) == toLowerASCII(query[qi]) {
+			if writePos && written < len(posOut) {
+				posOut[written] = ti
+				written++
+			}
+			score += 10
+			if text[ti] == query[qi] {
+				score += 2
+			}
+			if ti == 0 {
+				score += 25
+			} else {
+				prev := text[ti-1]
+				if prev == '/' {
+					score += 28
+				} else if isWordSep(prev) {
+					score += 18
+				} else if isUpperASCII(text[ti]) && isLowerASCII(prev) {
+					score += 15
+				}
+			}
+			if pathMode && hasSlash && ti > lastSlash {
+				score += 6
+			}
+			if hasPrev && ti == prevIdx+1 {
+				streak++
+				bonus := 14 + streak*4
+				if bonus > 36 {
+					bonus = 36
+				}
+				score += bonus
+			} else {
+				streak = 0
+				if hasPrev {
+					gap := i32(ti - prevIdx - 1)
+					if gap > 16 {
+						gap = 16
+					}
+					score -= gap * 2
+				}
+			}
+			prevIdx = ti
+			hasPrev = true
+			qi++
+		}
+	}
+	if qi < qLen {
+		return 0, 0, false
+	}
+	// Slightly prefer shorter, tighter targets
+	score -= i32(tLen / 4)
+	return score, written, true
+}
+
+func matchCore(query const []byte, text const []byte, pathMode bool, writePos bool, posOut []usize) (i32, usize, bool) {
+	qLen := len(query)
+	tLen := len(text)
+	if qLen == 0 {
+		return 0, 0, true
+	}
+	if qLen > tLen {
+		return 0, 0, false
+	}
+
+	lastSlash := usize(0)
+	hasSlash := false
+	if pathMode {
+		for i := usize(0); i < tLen; i++ {
+			if text[i] == '/' {
+				lastSlash = i
+				hasSlash = true
+			}
+		}
+	}
+
+	// Quick reject before evaluating multiple candidate starts
+	if !Contains(query, text) {
+		return 0, 0, false
+	}
+
+	var emptyPos [0]usize
+	q0 := toLowerASCII(query[0])
+	bestScore := i32(-2147483647)
+	bestStart := usize(0)
+	found := false
+	tried := usize(0)
+
+	for i := usize(0); i < tLen && tLen-i >= qLen && tried < 24; i++ {
+		if toLowerASCII(text[i]) != q0 {
+			continue
+		}
+		if found && !isBoundary(text, i) {
+			continue
+		}
+		sc, _, ok := evalFrom(query, text, i, pathMode, lastSlash, hasSlash, false, emptyPos[:])
+		tried++
+		if ok && (!found || sc > bestScore) {
+			bestScore = sc
+			bestStart = i
+			found = true
+		}
+	}
+
+	if !found {
+		return 0, 0, false
+	}
+	if writePos && len(posOut) > 0 {
+		sc, wn, _ := evalFrom(query, text, bestStart, pathMode, lastSlash, hasSlash, true, posOut)
+		return sc, wn, true
+	}
+	return bestScore, 0, true
+}
+
+// Score computes a VS Code / fzf-style fuzzy relevance score for query against text.
+// Evaluates word and camelCase boundaries so e.g. "cur" prefers "Center[Cur]sor".
+func Score(query const []byte, text const []byte) (i32, bool) {
+	var empty [0]usize
+	sc, _, ok := matchCore(query, text, false, false, empty[:])
+	return sc, ok
+}
+
+// ScorePath computes a path-aware fuzzy relevance score that boosts basename and
+// directory-boundary matches (e.g. "prot" cleanly ranks "lsp/[prot]ocol.fc").
+func ScorePath(query const []byte, path const []byte) (i32, bool) {
+	var empty [0]usize
+	sc, _, ok := matchCore(query, path, true, false, empty[:])
+	return sc, ok
+}
+
+// Match scores query against text and writes the matched byte offsets into posOut
+// (for highlighting matched characters in a UI), returning (score, positionsWritten, ok).
+func Match(query const []byte, text const []byte, posOut []usize) (i32, usize, bool) {
+	return matchCore(query, text, false, true, posOut)
+}
+
+// MatchPath scores query against a file path and writes the best-aligned matched
+// byte offsets into posOut, returning (score, positionsWritten, ok).
+func MatchPath(query const []byte, path const []byte, posOut []usize) (i32, usize, bool) {
+	return matchCore(query, path, true, true, posOut)
+}
+
+// InsertTop maintains dst[:*count] sorted in descending Score order (ties preserve
+// insertion order) without allocating memory.
+func InsertTop(dst []RankItem, count *usize, index u32, score i32) {
+	capN := len(dst)
+	if capN == 0 {
+		return
+	}
+	pos := *count
+	if pos >= capN {
+		if score <= dst[capN-1].Score {
+			return
+		}
+		pos = capN - 1
+	} else {
+		*count = pos + 1
+	}
+	for pos > 0 && score > dst[pos-1].Score {
+		dst[pos] = dst[pos-1]
+		pos--
+	}
+	dst[pos] = RankItem{Index: index, Score: score}
+}

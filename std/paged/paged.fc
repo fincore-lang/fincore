@@ -1,0 +1,361 @@
+// Package paged provides 100% pure, Layer-2 Total, zero-GC building blocks for
+// unbounded-scale (multi-GB) FinCore applications with fixed L2-optimal RAM:
+//   - `PageCache`: 2-source (Orig + WAL) LRU page cache, hardware-derived from
+//     `TargetPageSize`/`TargetL2Cache` and runtime-tunable via `Mem.L2CacheBytes()`.
+//   - `WalLog`: 2-layer lazy write-back journal state machine (0 temp files on disk
+//     while edits fit in Layer-1 RAM tail; unlimited GB spill to Layer-2 disk WAL).
+//
+// Zero OS capabilities (`package paged pure`) — pair with `std/wal` for `FS` I/O.
+package paged pure
+
+const (
+	PageSize     usize = 4 * TargetPageSize                         // 16 KiB per page (4x OS page)
+	MinSlots     usize = 4                                          // Correctness floor: 2 Orig + 2 WAL
+	DefaultSlots usize = TargetL2Cache / (2 * PageSize)             // 50% of target L2
+	MaxSlots     usize = (TargetL2Cache/2 + 256*1024) / PageSize    // 24 generic / 48 native (1M L2)
+
+	SrcOrig u8  = 0
+	SrcWal  u8  = 1
+	SrcBit  u64 = 0x8000000000000000
+	OffMask u64 = 0x7FFFFFFFFFFFFFFF
+)
+
+func MakeKey(src u8, pageIdx u64) u64 {
+	if src != SrcOrig {
+		return (pageIdx & OffMask) | SrcBit
+	}
+	return pageIdx & OffMask
+}
+
+func KeySrc(key u64) u8 {
+	if (key & SrcBit) != 0 {
+		return SrcWal
+	}
+	return SrcOrig
+}
+
+func KeyIdx(key u64) u64 {
+	return key & OffMask
+}
+
+// PageSlot tracks one cached 16 KiB page (ordered largest-first: 0% padding waste).
+type PageSlot struct {
+	Key      u64
+	LastTick u64
+	Len      usize
+	Valid    bool
+}
+
+// PageCache is a pure, 2-source (Orig + WAL) LRU cache backed by caller-owned `[auto]byte`.
+type PageCache struct {
+	backing     []byte
+	activeSlots usize
+	slots       [MaxSlots]PageSlot
+	tickSeq     u64
+	lastSlot    usize
+}
+
+func NewPageCache(backing []byte) PageCache {
+	slots := len(backing) / PageSize
+	if slots > DefaultSlots {
+		slots = DefaultSlots
+	}
+	if slots > MaxSlots {
+		slots = MaxSlots
+	}
+	if slots < 1 && len(backing) > 0 {
+		slots = 1
+	}
+	return PageCache{
+		backing:     backing,
+		activeSlots: slots,
+	}
+}
+
+// TuneForL2 adjusts the active LRU slot count to `l2Bytes / 2` inside `[MinSlots..MaxSlots]`,
+// leaving headroom in L2 for the stack and hot data structures.
+func (c *PageCache) TuneForL2(l2Bytes u64) {
+	maxAvail := len(c.backing) / PageSize
+	if maxAvail > MaxSlots {
+		maxAvail = MaxSlots
+	}
+	if maxAvail == 0 {
+		c.activeSlots = 0
+		return
+	}
+	target := usize((l2Bytes / 2) / u64(PageSize))
+	if target < MinSlots {
+		target = MinSlots
+	}
+	if target > maxAvail {
+		target = maxAvail
+	}
+	c.activeSlots = target
+}
+
+func (c const *PageCache) ActiveSlots() usize {
+	return c.activeSlots
+}
+
+func (c const *PageCache) ActiveBytes() usize {
+	return c.activeSlots * PageSize
+}
+
+func (c const *PageCache) CapBytes() usize {
+	return len(c.backing)
+}
+
+func (c *PageCache) Invalidate() {
+	for i := usize(0); i < MaxSlots; i++ {
+		c.slots[i].Valid = false
+		c.slots[i].Len = 0
+		c.slots[i].LastTick = 0
+	}
+	c.tickSeq = 0
+	c.lastSlot = 0
+}
+
+func (c *PageCache) InvalidateSrc(src u8) {
+	for i := usize(0); i < MaxSlots; i++ {
+		if c.slots[i].Valid && KeySrc(c.slots[i].Key) == src {
+			c.slots[i].Valid = false
+			c.slots[i].Len = 0
+		}
+	}
+}
+
+func (c const *PageCache) Lookup(key u64) (usize, bool) {
+	lim := c.activeSlots
+	if lim > MaxSlots {
+		lim = MaxSlots
+	}
+	if c.lastSlot < lim && c.slots[c.lastSlot].Valid && c.slots[c.lastSlot].Key == key {
+		return c.lastSlot, true
+	}
+	for i := usize(0); i < lim; i++ {
+		if c.slots[i].Valid && c.slots[i].Key == key {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (c const *PageCache) HasKey(key u64) bool {
+	_, ok := c.Lookup(key)
+	return ok
+}
+
+func (c const *PageCache) ReadByte(src u8, absOff u64) (byte, bool) {
+	pgIdx := absOff / u64(PageSize)
+	inPg := usize(absOff % u64(PageSize))
+	slot, ok := c.Lookup(MakeKey(src, pgIdx))
+	if !ok || inPg >= c.slots[slot].Len {
+		return 0, false
+	}
+	base := slot * PageSize
+	if base+inPg < len(c.backing) {
+		return c.backing[base+inPg], true
+	}
+	return 0, false
+}
+
+// AllocSlot returns the LRU-evicted (or matching) slot index and its 16 KiB destination slice.
+func (c *PageCache) AllocSlot(key u64) (usize, []byte) {
+	lim := c.activeSlots
+	if lim > MaxSlots {
+		lim = MaxSlots
+	}
+	if lim == 0 || len(c.backing) < PageSize {
+		return 0, c.backing[:0]
+	}
+	if s, ok := c.Lookup(key); ok {
+		base := s * PageSize
+		if base+PageSize <= len(c.backing) {
+			return s, c.backing[base : base+PageSize]
+		}
+	}
+	best := usize(0)
+	var bestTick u64 = 0xFFFFFFFFFFFFFFFF
+	for i := usize(0); i < lim; i++ {
+		if !c.slots[i].Valid {
+			best = i
+			break
+		}
+		if c.slots[i].LastTick < bestTick {
+			bestTick = c.slots[i].LastTick
+			best = i
+		}
+	}
+	base := best * PageSize
+	if base+PageSize > len(c.backing) {
+		return 0, c.backing[:0]
+	}
+	return best, c.backing[base : base+PageSize]
+}
+
+func (c *PageCache) CommitSlot(slot usize, key u64, nRead usize) {
+	if slot >= MaxSlots {
+		return
+	}
+	c.tickSeq++
+	c.slots[slot] = PageSlot{
+		Key:      key,
+		LastTick: c.tickSeq,
+		Len:      nRead,
+		Valid:    true,
+	}
+	c.lastSlot = slot
+}
+
+// RawBacking returns the raw backing slice (e.g. for Layer-1 small-file resident mode).
+func (c *PageCache) RawBacking() []byte {
+	return c.backing
+}
+
+func (c const *PageCache) RawByteAt(off usize) byte {
+	if off < len(c.backing) {
+		return c.backing[off]
+	}
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// WalLog — 2-Layer Lazy Write-Back Journal (0 temp files until RAM tail fills)
+// ---------------------------------------------------------------------------
+
+// WalState holds the pure value-class metadata of a WalLog (zero slices, safe in globals).
+type WalState struct {
+	DiskLen   u64
+	TailLen   usize
+	WalActive bool
+	WantFlush bool
+}
+
+// WalLog maps logical append-only offsets `[0 .. diskLen + tailLen)` across:
+//   - `[0 .. diskLen)`: flushed on disk in `<path>.wal` (served via PageCache `SrcWal`)
+//   - `[diskLen .. diskLen + tailLen)`: hot Layer-1 RAM write-back tail (0 syscalls!)
+type WalLog struct {
+	tail      []byte
+	diskLen   u64
+	tailLen   usize
+	walActive bool
+	wantFlush bool
+}
+
+func NewWalLog(tail []byte) WalLog {
+	return WalLog{tail: tail}
+}
+
+func ResumeWalLog(tail []byte, st WalState) WalLog {
+	tl := st.TailLen
+	if tl > len(tail) {
+		tl = len(tail)
+	}
+	return WalLog{
+		tail:      tail,
+		diskLen:   st.DiskLen,
+		tailLen:   tl,
+		walActive: st.WalActive,
+		wantFlush: st.WantFlush,
+	}
+}
+
+func (w const *WalLog) SaveState() WalState {
+	return WalState{
+		DiskLen:   w.diskLen,
+		TailLen:   w.tailLen,
+		WalActive: w.walActive,
+		WantFlush: w.wantFlush,
+	}
+}
+
+func (w *WalLog) Reset() {
+	w.diskLen = 0
+	w.tailLen = 0
+	w.walActive = false
+	w.wantFlush = false
+}
+
+func (w const *WalLog) DiskLen() u64 {
+	return w.diskLen
+}
+
+func (w const *WalLog) TailLen() usize {
+	return w.tailLen
+}
+
+func (w const *WalLog) TailCap() usize {
+	return len(w.tail)
+}
+
+func (w const *WalLog) TotalLen() u64 {
+	return w.diskLen + u64(w.tailLen)
+}
+
+func (w const *WalLog) WalActive() bool {
+	return w.walActive
+}
+
+func (w const *WalLog) WantFlush() bool {
+	return w.wantFlush
+}
+
+func (w const *WalLog) TailBytes() const []byte {
+	if w.tailLen <= len(w.tail) {
+		return w.tail[:w.tailLen]
+	}
+	return w.tail
+}
+
+// Append writes `data` into the Layer-1 RAM tail and returns its logical 64-bit WAL offset.
+// Sets `WantFlush() == true` once the tail reaches 75% capacity (or cannot fit `data`).
+func (w *WalLog) Append(data const []byte) (u64, bool) {
+	if len(data) == 0 {
+		return w.TotalLen(), true
+	}
+	if w.tailLen+len(data) > len(w.tail) {
+		w.wantFlush = true
+		return 0, false
+	}
+	off := w.diskLen + u64(w.tailLen)
+	for i := usize(0); i < len(data); i++ {
+		w.tail[w.tailLen+i] = data[i]
+	}
+	w.tailLen += len(data)
+	if len(w.tail) > 0 && w.tailLen >= (len(w.tail)*3)/4 {
+		w.wantFlush = true
+	}
+	return off, true
+}
+
+// CommitFlush advances `diskLen` after the I/O driver (`std/wal.Flush`) has durably appended
+// `flushedLen` bytes from `TailBytes()` to the disk WAL file.
+func (w *WalLog) CommitFlush(flushedLen usize) {
+	if flushedLen > w.tailLen {
+		flushedLen = w.tailLen
+	}
+	if flushedLen == 0 {
+		w.wantFlush = false
+		return
+	}
+	rem := w.tailLen - flushedLen
+	for i := usize(0); i < rem; i++ {
+		w.tail[i] = w.tail[flushedLen+i]
+	}
+	w.diskLen += u64(flushedLen)
+	w.tailLen = rem
+	w.walActive = true
+	w.wantFlush = false
+}
+
+// ReadRamByte reads a byte from the Layer-1 RAM tail if `walOff >= diskLen`.
+func (w const *WalLog) ReadRamByte(walOff u64) (byte, bool) {
+	if walOff < w.diskLen {
+		return 0, false
+	}
+	ti := usize(walOff - w.diskLen)
+	if ti < w.tailLen && ti < len(w.tail) {
+		return w.tail[ti], true
+	}
+	return 0, false
+}

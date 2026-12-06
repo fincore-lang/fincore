@@ -12,12 +12,24 @@ import (
 const (
 	ELFBaseVaddr  u64   = 0x400000
 	ELFPageSize   u64   = 0x1000
-	ELFMaxOut     usize = 16 * 1024 * 1024
+	ELFMaxOut     usize = 1 * 1024 * 1024 // 1 MiB for -g/dynamic/tests; static ELF streams directly via std/bufio!
 	ELFMaxNeeded  usize = 64
 	ELFMaxDynSyms usize = 2048
 	ELFMaxDynStr  usize = 65536
 	ELFMaxDbgSyms usize = 16384
 )
+
+type ElfStreamLayout struct {
+	HeaderLen   u64
+	TextOff     u64
+	RoOff       u64
+	DataOff     u64
+	TotalFileSz u64
+}
+
+func (cCtx *Ctx) XDataBytes() const []byte {
+	return cCtx.Cg.X64.xDataBuf[:usize(cCtx.Cg.X64.xDataLen)]
+}
 
 
 func (cCtx *Ctx) elfPutU16(off usize, v u16) {
@@ -594,6 +606,19 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 }
 
 func (cCtx *Ctx) ElfLinkStatic() bool {
+	_, ok := cCtx.elfLinkStaticImpl(false)
+	return ok
+}
+
+// ElfPrepareStaticStream resolves all symbols & relocations and emits ONLY the 4 KiB
+// ELF64 header into `ElfOutBuf[:HeaderLen]` so `cmd/build` can stream arbitrary-size
+// `.text`/`.rodata`/`.data` directly to disk via `std/bufio.Writer` (0 output ceiling!).
+func (cCtx *Ctx) ElfPrepareStaticStream() (ElfStreamLayout, bool) {
+	return cCtx.elfLinkStaticImpl(true)
+}
+
+func (cCtx *Ctx) elfLinkStaticImpl(streamOnly bool) (ElfStreamLayout, bool) {
+	var lay ElfStreamLayout
 	// Layout (all PT_LOAD segments page-aligned with p_vaddr % 0x1000 == p_offset % 0x1000 == 0):
 	//   [0x0000 .. 0x1000)         ELF64 header + 4 program headers (inside RX segment)
 	//   [0x1000 .. textEndOff)     .text   (R-X)
@@ -620,9 +645,9 @@ func (cCtx *Ctx) ElfLinkStatic() bool {
 		dataMemSz = 16
 	}
 	totalFileSz := dataFileOff + cCtx.Cg.X64.xDataLen
-	if usize(totalFileSz) > ELFMaxOut {
+	if !streamOnly && usize(totalFileSz) > ELFMaxOut {
 		cCtx.xSetErr("ELF64 output exceeds buffer limit", 0)
-		return false
+		return lay, false
 	}
 
 	var secVaddr [4]u64
@@ -645,7 +670,7 @@ func (cCtx *Ctx) ElfLinkStatic() bool {
 	entrySym, ok := cCtx.xFindGlobalSym("_start")
 	if !ok || cCtx.Cg.X64.xSyms[entrySym].defined == 0 {
 		cCtx.xSetErr("ELF64 link: undefined entry symbol '_start'", 0)
-		return false
+		return lay, false
 	}
 	entryVaddr := cCtx.Cg.X64.xSyms[entrySym].vaddr
 
@@ -656,7 +681,7 @@ func (cCtx *Ctx) ElfLinkStatic() bool {
 		sym := cCtx.Cg.X64.xSyms[rel.symIdx]
 		if sym.defined == 0 && sym.isWeak == 0 {
 			cCtx.xSetErrSlice("ELF64 link: undefined symbol", cCtx.xSymName(rel.symIdx), 0)
-			return false
+			return lay, false
 		}
 		target := i64(sym.vaddr) + rel.addend
 		patchVaddr := i64(secVaddr[rel.sec] + rel.Off)
@@ -670,8 +695,12 @@ func (cCtx *Ctx) ElfLinkStatic() bool {
 		}
 	}
 
-	// Zero output header & padding regions
-	for i := usize(0); i < usize(totalFileSz); i++ {
+	// Zero output header (& padding regions when materializing in-memory)
+	zeroLen := usize(totalFileSz)
+	if streamOnly {
+		zeroLen = usize(textFileOff)
+	}
+	for i := usize(0); i < zeroLen; i++ {
 		cCtx.Cg.Link.ElfOutBuf[i] = 0
 	}
 
@@ -708,6 +737,18 @@ func (cCtx *Ctx) ElfLinkStatic() bool {
 	// 3: PT_GNU_STACK (PF_R | PF_W = 6) — non-executable stack
 	cCtx.elfWritePhdr(64+3*56, 0x6474e551, 6, 0, 0, 0, 0, 16)
 
+	lay = ElfStreamLayout{
+		HeaderLen:   textFileOff,
+		TextOff:     textFileOff,
+		RoOff:       roFileOff,
+		DataOff:     dataFileOff,
+		TotalFileSz: totalFileSz,
+	}
+	if streamOnly {
+		cCtx.Cg.Link.ElfOutLen = usize(textFileOff)
+		return lay, true
+	}
+
 	// Copy .text, .rodata, .data payloads
 	for i := usize(0); i < usize(cCtx.Cg.X64.XTextLen); i++ {
 		cCtx.Cg.Link.ElfOutBuf[usize(textFileOff)+i] = cCtx.Cg.X64.XTextBuf[i]
@@ -724,7 +765,7 @@ func (cCtx *Ctx) ElfLinkStatic() bool {
 		outLen = cCtx.elfAppendDebugLine(outLen, textVaddr, textFileOff, roVaddr, roFileOff, roFileSz, dataVaddr, dataFileOff, bssVaddr)
 	}
 	cCtx.Cg.Link.ElfOutLen = outLen
-	return true
+	return lay, true
 }
 
 // ---------------------------------------------------------------------------

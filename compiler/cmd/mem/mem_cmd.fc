@@ -15,6 +15,7 @@ import (
 type memCliOpts struct {
 	Budget u64      `flag:"budget" usage:"fail if worst-case RAM exceeds BYTES"`
 	Target [64]byte `flag:"target" usage:"target arch (linux, windows, rp2040)"`
+	Cpu    [64]byte `flag:"cpu" usage:"target CPU cache profile (generic, native, skylake, zen4, apple)"`
 }
 
 func CmdMem(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, cg *codegen.State, ma *analysis.MemAnalyzer, io Stdio, env Env, fs FS) error {
@@ -42,6 +43,10 @@ func CmdMem(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 	}
 	if !cli.ApplyTargetArch(ts, core.ByteArrayTrimNul(opts.Target[:])) {
 		_ = io.WriteStderr(const []byte("finc mem: unknown --target\n"))
+		return ErrIO
+	}
+	if !cli.ApplyCpuProfile(ts, fs, core.ByteArrayTrimNul(opts.Cpu[:])) {
+		_ = io.WriteStderr(const []byte("finc mem: unknown --cpu profile (use generic, native, skylake, zen4, apple)\n"))
 		return ErrIO
 	}
 	budget := opts.Budget
@@ -77,7 +82,7 @@ func CmdMem(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 	}
 	rep := ma.AnalyzeProgramMemory(analysis.MemInputs{St: st, Ts: ts, Ms: &cg.Asm.Mem, MonoItems: cg.Asm.MonoItems[:], MonoCount: cg.Asm.MonoCount, Vals: sem.Vals[:], EmbedUsed: u64(sem.EmbedUsed)})
 
-	var out [2048]byte
+	var out [4096]byte
 	p := usize(0)
 	p += formatTo(out[p:], "=== FinCore Static Memory Certificate ===\n")
 	p += formatTo(out[p:], "Static .bss/.data:       %d bytes\n", rep.BssBytes+rep.DataBytes)
@@ -111,6 +116,74 @@ func CmdMem(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 		p += formatTo(out[p:], "Total Worst-Case RAM:    %d bytes (EXACT STATIC BOUND)\n", rep.TotalWorstCase)
 	} else {
 		p += formatTo(out[p:], "Total Worst-Case RAM:    %d+ bytes (LOWER BOUND; dynamic/recursive/indirect present)\n", rep.TotalWorstCase)
+	}
+	p += formatTo(out[p:], "-----------------------------------------\n")
+	p += formatTo(out[p:], "Hardware Target Profile: CacheLine=%d B | Page=%d B | L1D=%d KiB | L2=%d KiB\n",
+		rep.CacheLineBytes, rep.PageSizeBytes, rep.L1CacheBytes/1024, rep.L2CacheBytes/1024)
+	if rep.L2CacheBytes > 0 {
+		if rep.MainMaxStack <= rep.L1CacheBytes {
+			p += formatTo(out[p:], "Stack Cache Locality:    Fits L1D (%d / %d B)\n", rep.MainMaxStack, rep.L1CacheBytes)
+		} else if rep.MainMaxStack <= rep.L2CacheBytes {
+			p += formatTo(out[p:], "Stack Cache Locality:    Fits L2 (%d / %d B)\n", rep.MainMaxStack, rep.L2CacheBytes)
+		} else {
+			p += formatTo(out[p:], "Stack Cache Locality:    Exceeds L2 (%d > %d B — DRAM spill)\n", rep.MainMaxStack, rep.L2CacheBytes)
+		}
+	}
+	p += formatTo(out[p:], "Struct Layout Audit:     %d wasteful padding (>25%%), %d cache-line straddlers\n",
+		u64(rep.WasteStructCount), u64(rep.StraddleStructCount))
+	for wi := u32(0); wi < rep.WasteStructCount && wi < 4; wi++ {
+		sn := ps.StrSlice(ts.Syms[rep.WasteStructSyms[wi]].NameStr)
+		pct := u64(0)
+		wsz := rep.WasteStructSizes[wi]
+		if wsz != 0 {
+			pct = (rep.WasteStructPads[wi] * 100) / wsz
+		}
+		p += formatTo(out[p:], "  [PAD] struct %s: %d B (%d B padding, %d%% waste — reorder fields largest-first)\n",
+			sn, rep.WasteStructSizes[wi], rep.WasteStructPads[wi], pct)
+	}
+	if rep.IOBufCount > 0 {
+		p += formatTo(out[p:], "Datalog I/O-Buffer Audit: %d buffers analyzed (%d suboptimal)\n",
+			u64(rep.IOBufCount), u64(rep.IOBufIssues))
+		for bi := u32(0); bi < rep.IOBufCount && bi < analysis.MaxIOBufReport && p+200 < len(out); bi++ {
+			e := rep.IOBufs[bi]
+			clsStr := "PURE  "
+			if e.Class == analysis.IOClassSingle {
+				clsStr = "SINGLE"
+			} else if e.Class == analysis.IOClassStream {
+				clsStr = "STREAM"
+			} else if e.Class == analysis.IOClassCache {
+				clsStr = "CACHE "
+			}
+			vStr := "OPTIMAL"
+			if e.Class == analysis.IOClassPure {
+				vStr = "OK (0 I/O syscalls)"
+			} else if e.Class == analysis.IOClassSingle && e.Verdict == analysis.IOVerdictOK {
+				vStr = "OK (fixed frame/proto; scaling saves 0 syscalls)"
+			} else if e.Verdict == analysis.IOVerdictUndersized {
+				vStr = "UNDERSIZED (high syscall overhead; grow to 64-256 KiB)"
+			} else if e.Verdict == analysis.IOVerdictOversized {
+				vStr = "OVERSIZED (<1% syscall gain; wastes RAM / evicts L2)"
+			} else if e.Verdict == analysis.IOVerdictL2Overflow {
+				vStr = "L2-OVERFLOW (exceeds target L2 — DRAM spill)"
+			} else if e.Verdict == analysis.IOVerdictStreamCeiling {
+				vStr = "STREAM-CEILING (fixed cap on external I/O; use [auto]byte + std/bufio or std/paged)"
+			} else if e.Verdict == analysis.IOVerdictWasteRisk {
+				vStr = "WASTE-RISK (0 syscall gain; decouple from L2)"
+			} else if e.Verdict == analysis.IOVerdictElastic {
+				vStr = "ELASTIC (CPUID-tuned to host L2; unused=0 B RSS)"
+			}
+			autoTag := ""
+			if e.AutoSized {
+				autoTag = ", auto"
+			}
+			if e.ParentStr != 0 {
+				p += formatTo(out[p:], "  [%s] %s.%s (%d KiB%s): %s\n",
+					clsStr, ps.StrSlice(e.ParentStr), ps.StrSlice(e.NameStr), e.SizeBytes/1024, autoTag, vStr)
+			} else {
+				p += formatTo(out[p:], "  [%s] %s (%d KiB%s): %s\n",
+					clsStr, ps.StrSlice(e.NameStr), e.SizeBytes/1024, autoTag, vStr)
+			}
+		}
 	}
 	_ = io.WriteStdout(out[:p])
 

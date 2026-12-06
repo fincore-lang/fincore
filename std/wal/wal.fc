@@ -1,0 +1,110 @@
+// Package wal provides thin, capability-checked `FS` I/O drivers for `std/paged`:
+//   - `Flush`: lazy Layer-1 -> Layer-2 spill from `paged.WalLog` to `<walPath>`
+//     (0 temp files created until RAM tail reaches flush mark; unlimited GB edits via `FS.AppendFile`)
+//   - `FetchPages`: 2-source (Orig + WAL) demand paging into `paged.PageCache` via `FS.ReadFileAt`
+//   - `Cleanup`: O(1) WAL removal on commit or clean exit
+//   - `StreamCopy`: bounded streaming copy (`FS.ReadFileAt` -> `FS.AppendFile`)
+package wal with FS
+
+import "std/paged"
+
+// Flush lazily creates `<walPath>` on first spill and appends `w.TailBytes()` via `FS.AppendFile`.
+// Invalidates stale WAL pages in `cache` if provided (`cache != nil`) and advances `w.DiskLen()`.
+func Flush(fs FS, walPath const []byte, w *paged.WalLog, cache *paged.PageCache) bool {
+	if !w.WantFlush() || len(walPath) == 0 {
+		return true
+	}
+	tail := w.TailBytes()
+	if len(tail) == 0 {
+		w.CommitFlush(0)
+		return true
+	}
+	wpStr := string(walPath)
+	var err error = nil
+	if !w.WalActive() {
+		err = fs.WriteFile(wpStr, tail)
+	} else {
+		err = fs.AppendFile(wpStr, tail)
+	}
+	if err != nil {
+		return false
+	}
+	w.CommitFlush(len(tail))
+	if cache != nil {
+		cache.InvalidateSrc(paged.SrcWal)
+	}
+	return true
+}
+
+// FetchPages loads every missing 16 KiB page key in `keys` from either `origPath` (`SrcOrig`)
+// or `walPath` (`SrcWal`) into `cache` via safe `FS.ReadFileAt`.
+func FetchPages(fs FS, origPath const []byte, walPath const []byte, cache *paged.PageCache, keys const []u64) bool {
+	if len(keys) == 0 {
+		return true
+	}
+	origStr := string(origPath)
+	walStr := string(walPath)
+	for i := usize(0); i < len(keys); i++ {
+		key := keys[i]
+		slot, dst := cache.AllocSlot(key)
+		if len(dst) == 0 {
+			return false
+		}
+		pgOff := paged.KeyIdx(key) * u64(paged.PageSize)
+		var nRead usize = 0
+		var err error = nil
+		if paged.KeySrc(key) == paged.SrcWal {
+			if len(walPath) == 0 {
+				return false
+			}
+			nRead, err = fs.ReadFileAt(walStr, pgOff, dst)
+		} else {
+			if len(origPath) == 0 {
+				return false
+			}
+			nRead, err = fs.ReadFileAt(origStr, pgOff, dst)
+		}
+		if err != nil {
+			return false
+		}
+		cache.CommitSlot(slot, key, nRead)
+	}
+	return true
+}
+
+// Cleanup removes the temporary WAL file in O(1) if active.
+func Cleanup(fs FS, walPath const []byte, w *paged.WalLog) {
+	if w.WalActive() && len(walPath) > 0 {
+		_ = fs.RemoveAll(string(walPath))
+	}
+}
+
+// StreamCopy appends `length` bytes from `srcPath[srcOff..srcOff+length)` to `dstPath`
+// in `len(scratch)` chunks (Pareto-optimal streaming I/O with 0 heap allocations).
+func StreamCopy(fs FS, srcPath const []byte, dstPath const []byte, srcOff u64, length u64, scratch []byte) bool {
+	if length == 0 {
+		return true
+	}
+	if len(scratch) == 0 || len(srcPath) == 0 || len(dstPath) == 0 {
+		return false
+	}
+	srcStr := string(srcPath)
+	dstStr := string(dstPath)
+	var done u64 = 0
+	for step := usize(0); step < 65536 && done < length; step++ {
+		rem := length - done
+		want := len(scratch)
+		if u64(want) > rem {
+			want = usize(rem)
+		}
+		nRead, rErr := fs.ReadFileAt(srcStr, srcOff+done, scratch[:want])
+		if rErr != nil || nRead == 0 {
+			return false
+		}
+		if err := fs.AppendFile(dstStr, scratch[:nRead]); err != nil {
+			return false
+		}
+		done += u64(nRead)
+	}
+	return done == length
+}

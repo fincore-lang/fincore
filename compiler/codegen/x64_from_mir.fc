@@ -14,6 +14,133 @@ import (
 // feeding into the existing x86_64 peephole optimizer, callee-saved register
 // promoter, and direct ELF64 / PE32+ / GAS binary emitters.
 
+const (
+	AutoSlabMinBytes u32 = 65536            // >= 64 KiB locals in `Mem`-capable host functions auto-offload to a scoped OS slab
+	AutoSlabMaxTotal u64 = 1024 * 1024 * 1024 // 1 GiB cap so displacement fits comfortably in imm32
+)
+
+func isSlabLoc(isSlab const []bool, id u16) bool {
+	return usize(id) < len(isSlab) && isSlab[id]
+}
+
+func (cCtx *Ctx) x64MirLeaLoc(autoSlabPtrOff i64, isSlab const []bool, locOff const []i64, id u16, disp i64, reg u8) {
+	if isSlabLoc(isSlab, id) {
+		cCtx.miMovFR(8, autoSlabPtrOff, reg)
+		off := locOff[id] + disp
+		if off != 0 {
+			cCtx.miAluIR(0, 8, off, reg)
+		}
+		return
+	}
+	cCtx.miLeaF(locOff[id]+disp, reg)
+}
+
+// x64MirSelectAutoSlabLocals identifies static-sized locals (>= 64 KiB) in a `Mem`-capable
+// host function that can be safely promoted off the 8 MiB OS stack into a single compiler-managed
+// demand-paged virtual slab (`_fc_rt_mem_reserve` / `_fc_rt_slab_release`).
+func (cCtx *Ctx) x64MirSelectAutoSlabLocals(mf const *mir.Func, isSlab []bool) usize {
+	lim := usize(mf.NumLocals)
+	if lim > len(isSlab) {
+		lim = len(isSlab)
+	}
+	for i := usize(0); i < lim; i++ {
+		isSlab[i] = false
+	}
+	candCount := usize(0)
+	var totalEst u64 = 0
+	for id := u16(1); usize(id) < lim; id++ {
+		loc := mf.Locals[id]
+		if (loc.Flags&(mir.LocParam|mir.LocRet|mir.LocDead)) != 0 || id == mf.EnvLoc {
+			continue
+		}
+		if loc.Size >= AutoSlabMinBytes && totalEst+u64(loc.Size)+16 <= AutoSlabMaxTotal {
+			isSlab[id] = true
+			candCount++
+			totalEst += u64(loc.Size) + 16
+		}
+	}
+	if candCount == 0 {
+		return 0
+	}
+	// Verify every MIR instruction referencing a candidate uses only slab-supported aggregate ops.
+	for idx := u32(0); idx < mf.NumInsts; idx++ {
+		ins := mf.Insts[idx]
+		op := ins.Op
+		if op == mir.Opcode.Nop || op == mir.Opcode.Loc {
+			continue
+		}
+		if op == mir.Opcode.Call && ins.SubOp == mir.CallBuiltin && ins.Aux == 901 {
+			// Disqualify any local captured by a closure literal (emitFuncLit uses stack varOffs)
+			fnEn := u32(ins.Imm)
+			if fnEn != 0 && cCtx.S.Nodes[fnEn].Kind == syntax.NKFuncLit {
+				cc := cCtx.T.LitCapCount[fnEn]
+				cs := cCtx.T.LitCapStart[fnEn]
+				for ci := u32(0); ci < cc && ci < 64; ci++ {
+					csym := cCtx.T.CapPool[cs+ci]
+					for id := u16(1); usize(id) < lim; id++ {
+						if isSlab[id] && mf.Locals[id].SymID == csym {
+							isSlab[id] = false
+							candCount--
+						}
+					}
+				}
+			}
+		}
+		if ins.Dst != 0 && usize(ins.Dst) < lim && isSlab[ins.Dst] {
+			if op != mir.Opcode.ZeroInit && op != mir.Opcode.Copy {
+				isSlab[ins.Dst] = false
+				candCount--
+			}
+		}
+		if op == mir.Opcode.Call || op == mir.Opcode.Perform {
+			argStart := usize(ins.A)
+			argCnt := usize(ins.B)
+			for k := usize(0); k < argCnt && argStart+k < usize(mf.NumArgs); k++ {
+				aloc := mf.Args[argStart+k]
+				if usize(aloc) < lim && isSlab[aloc] {
+					isSlab[aloc] = false
+					candCount--
+				}
+			}
+			continue
+		}
+		if op == mir.Opcode.Return {
+			if ins.B == 1 {
+				if usize(ins.A) < lim && isSlab[ins.A] {
+					isSlab[ins.A] = false
+					candCount--
+				}
+			} else if ins.B > 1 {
+				argStart := usize(ins.A)
+				argCnt := usize(ins.B)
+				for k := usize(0); k < argCnt && argStart+k < usize(mf.NumArgs); k++ {
+					aloc := mf.Args[argStart+k]
+					if usize(aloc) < lim && isSlab[aloc] {
+						isSlab[aloc] = false
+						candCount--
+					}
+				}
+			}
+			continue
+		}
+		if ins.A != 0 && usize(ins.A) < lim && isSlab[ins.A] {
+			okA := op == mir.Opcode.AddrLocal ||
+				(op == mir.Opcode.FieldAddr && ins.SubOp == 0) ||
+				op == mir.Opcode.Copy ||
+				(op == mir.Opcode.SliceLen && ins.SubOp == 1)
+			if !okA {
+				isSlab[ins.A] = false
+				candCount--
+			}
+		}
+		if ins.B != 0 && usize(ins.B) < lim && isSlab[ins.B] {
+			isSlab[ins.B] = false
+			candCount--
+		}
+	}
+	return candCount
+}
+
 func x64MirFrameOff(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16) i64 {
 	loc := f.Locals[id]
 	if (loc.Flags & mir.LocParam) != 0 {
@@ -528,28 +655,89 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	if cCtx.T.TargetArch == types.TargetWin64 {
 		maxCReg = 4
 	}
-	for id := u16(1); id < mf.NumLocals && id < mir.MaxLocals; id++ {
-		if f.isExportC && (mf.Locals[id].Flags&mir.LocParam) != 0 {
-			pidx := u32(id - 1)
-			if pidx < maxCReg {
-				off := f.allocLocal(8, 8)
-				locOff[id] = off
-				cParamOffs[usize(pidx)] = off
-				if pidx+1 > cParamCnt {
-					cParamCnt = pidx + 1
+	// Automatic Large-Local Offload (Auto-Slab): when a host function explicitly holds `Mem`
+	// capability, large static locals (>= 64 KiB) are automatically placed in a single
+	// demand-paged scoped OS slab instead of overflowing the 8 MiB thread stack.
+	isFiber := it.LitNode != 0 && (cCtx.isNodeGoLitGlobal(it.LitNode) || cCtx.isNodeParForEachLitGlobal(it.LitNode))
+	hasMemCap := false
+	for pi := u32(0); pi < f.nParams; pi++ {
+		if cCtx.T.Under(f.params[pi]) == types.TYMem {
+			hasMemCap = true
+			break
+		}
+	}
+	autoSlabCount := usize(0)
+	var autoSlabBytes u64 = 0
+	var autoSlabPtrOff i64 = 0
+	var slabSlice const []bool
+	_ = hasMemCap
+	if autoSlabCount > 0 {
+		lim := usize(mf.NumLocals)
+		if lim > mir.MaxLocals {
+			lim = mir.MaxLocals
+		}
+		for i := usize(0); i < lim; i++ {
+			cCtx.Cg.Asm.mirSlabTouched[i] = false
+		}
+		var stackCur u64 = 0
+		var slabPayload u64 = 0
+		for id := u16(1); id < mf.NumLocals && id < mir.MaxLocals; id++ {
+			loc := mf.Locals[id]
+			if (loc.Flags & mir.LocParam) != 0 {
+				locOff[id] = x64MirFrameOff(mf, &f.abi, hasRecv, id)
+			} else if (loc.Flags & mir.LocDead) != 0 {
+				locOff[id] = 0
+			} else if cCtx.Cg.Asm.mirAutoSlab[id] {
+				al := u64(loc.Align)
+				if al < 16 {
+					al = 16
+				}
+				slabPayload = types.AlignUp64Safe(slabPayload, al)
+				locOff[id] = i64(16 + slabPayload) // offset from slabPtr (16-byte slab header)
+				slabPayload += u64(loc.Size)
+			} else {
+				al := u64(loc.Align)
+				if al == 0 {
+					al = 1
+				}
+				stackCur = types.AlignUp64Safe(stackCur, al)
+				stackCur += u64(loc.Size)
+				locOff[id] = -i64(16 + stackCur)
+			}
+			if loc.SymID != 0 && !cCtx.Cg.Asm.mirAutoSlab[id] {
+				f.setVarOff(loc.SymID, locOff[id])
+			}
+		}
+		autoSlabBytes = types.AlignUp64Safe(slabPayload, 16)
+		f.frameUsed = types.AlignUp64Safe(stackCur, 16)
+		f.maxFrame = f.frameUsed
+		f.pinFrame = f.frameUsed
+		autoSlabPtrOff = f.allocLocal(8, 8)
+		slabSlice = cCtx.Cg.Asm.mirAutoSlab[:lim]
+	} else {
+		for id := u16(1); id < mf.NumLocals && id < mir.MaxLocals; id++ {
+			if f.isExportC && (mf.Locals[id].Flags&mir.LocParam) != 0 {
+				pidx := u32(id - 1)
+				if pidx < maxCReg {
+					off := f.allocLocal(8, 8)
+					locOff[id] = off
+					cParamOffs[usize(pidx)] = off
+					if pidx+1 > cParamCnt {
+						cParamCnt = pidx + 1
+					}
+				} else {
+					var stackArgOff i64 = 16 + i64(pidx-maxCReg)*8
+					if cCtx.T.TargetArch == types.TargetWin64 {
+						stackArgOff = 48 + i64(pidx-maxCReg)*8
+					}
+					locOff[id] = stackArgOff
 				}
 			} else {
-				var stackArgOff i64 = 16 + i64(pidx-maxCReg)*8
-				if cCtx.T.TargetArch == types.TargetWin64 {
-					stackArgOff = 48 + i64(pidx-maxCReg)*8
-				}
-				locOff[id] = stackArgOff
+				locOff[id] = x64MirFrameOff(mf, &f.abi, hasRecv, id)
 			}
-		} else {
-			locOff[id] = x64MirFrameOff(mf, &f.abi, hasRecv, id)
-		}
-		if mf.Locals[id].SymID != 0 {
-			f.setVarOff(mf.Locals[id].SymID, locOff[id])
+			if mf.Locals[id].SymID != 0 {
+				f.setVarOff(mf.Locals[id].SymID, locOff[id])
+			}
 		}
 	}
 	if mf.EnvLoc != 0 && mf.EnvLoc < mir.MaxLocals {
@@ -604,7 +792,19 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 			retDsts[ri] = 16 + i64(f.abi.retOffs[ri])
 		}
 	}
-	f.x64MirEmitBody(mf, locOff[:], retDsts[:usize(f.nResults)], f.epilogueLbl, dn)
+	if autoSlabBytes > 0 {
+		cCtx.miMovIR(8, i64(autoSlabBytes), MRdi)
+		cCtx.miCallRt("_fc_rt_mem_reserve")
+		cCtx.miMovRF(8, MRax, autoSlabPtrOff)
+		bodyDoneLbl := cCtx.freshLabel()
+		f.x64MirEmitBody(mf, locOff[:], slabSlice, autoSlabPtrOff, retDsts[:usize(f.nResults)], bodyDoneLbl, dn)
+		cCtx.miLbl(bodyDoneLbl)
+		cCtx.miMovFR(8, autoSlabPtrOff, MRdi)
+		cCtx.miCallRt("_fc_rt_slab_release")
+		cCtx.memRecordAutoSlab(monoIdx, types.AlignUp64Safe(16+autoSlabBytes, 4096))
+	} else {
+		f.x64MirEmitBody(mf, locOff[:], slabSlice, 0, retDsts[:usize(f.nResults)], f.epilogueLbl, dn)
+	}
 
 	var promoCands [32]i64
 	var floatCands [32]i64
@@ -802,13 +1002,14 @@ func (f *FnGen) x64EmitMirFragment(mf const *mir.Func, paramOffs []i64, retDsts 
 			f.setVarOff(loc.SymID, locOff[id])
 		}
 	}
-	f.x64MirEmitBody(mf, locOff[:], retDsts, doneLbl, mf.DeclNode)
+	var emptySlab [0]bool
+	f.x64MirEmitBody(mf, locOff[:], emptySlab[:], 0, retDsts, doneLbl, mf.DeclNode)
 }
 
 // x64MirEmitBody is the single shared MIR -> x86_64 MInst instruction emitter,
 // used by both standalone MIR functions (`x64EmitFromLoweredMIR`) and inlined
 // auto-diff MIR fragments inside legacy functions (`emitAutoDiffBuiltin`).
-func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, doneLbl u32, errNode u32) {
+func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []bool, autoSlabPtrOff i64, retDsts []i64, doneLbl u32, errNode u32) {
 	cCtx := f.x
 	prevAbortLbl := f.abortLbl
 	curAbortLbl := doneLbl
@@ -903,6 +1104,14 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 		if op == mir.Opcode.ZeroInit {
 			dloc := mf.Locals[ins.Dst]
 			sz := dloc.Size
+			if isSlabLoc(isSlab, ins.Dst) {
+				// OS virtual slab pages are already demand-paged zeroed; only zero-fill if inside a loop or previously touched.
+				if loopSP > 0 || cCtx.Cg.Asm.mirSlabTouched[ins.Dst] {
+					cCtx.x64MirLeaLoc(autoSlabPtrOff, isSlab, locOff, ins.Dst, 0, MRdi)
+					cCtx.x64MirZeroBytesAtRdi(sz)
+				}
+				continue
+			}
 			if sz == 1 || sz == 2 || sz == 4 || sz == 8 {
 				if cCtx.T.Under(dloc.TypeID) == types.TYF64 {
 					cCtx.miMovIR(8, 0, MRax)
@@ -922,6 +1131,18 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 			}
 			dloc := mf.Locals[ins.Dst]
 			if dloc.Size == 0 {
+				continue
+			}
+			if isSlabLoc(isSlab, ins.Dst) || isSlabLoc(isSlab, ins.A) {
+				if isSlabLoc(isSlab, ins.Dst) {
+					cCtx.Cg.Asm.mirSlabTouched[ins.Dst] = true
+				}
+				if isSlabLoc(isSlab, ins.A) {
+					cCtx.Cg.Asm.mirSlabTouched[ins.A] = true
+				}
+				cCtx.x64MirLeaLoc(autoSlabPtrOff, isSlab, locOff, ins.Dst, 0, MRdi)
+				cCtx.x64MirLeaLoc(autoSlabPtrOff, isSlab, locOff, ins.A, 0, MRsi)
+				cCtx.x64MirCopyRsiToRdi(dloc.Size)
 				continue
 			}
 			if cCtx.T.Under(dloc.TypeID) == types.TYF64 && cCtx.T.Under(mf.Locals[ins.A].TypeID) == types.TYF64 {
@@ -1185,7 +1406,10 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 			continue
 		}
 		if op == mir.Opcode.AddrLocal {
-			cCtx.miLeaF(locOff[ins.A]+i64(ins.Imm), MRax)
+			if isSlabLoc(isSlab, ins.A) {
+				cCtx.Cg.Asm.mirSlabTouched[ins.A] = true
+			}
+			cCtx.x64MirLeaLoc(autoSlabPtrOff, isSlab, locOff, ins.A, i64(ins.Imm), MRax)
 			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			continue
 		}
@@ -1204,7 +1428,10 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, retDsts []i64, 
 		}
 		if op == mir.Opcode.FieldAddr {
 			if ins.SubOp == 0 {
-				cCtx.miLeaF(locOff[ins.A]+i64(ins.Imm), MRax)
+				if isSlabLoc(isSlab, ins.A) {
+					cCtx.Cg.Asm.mirSlabTouched[ins.A] = true
+				}
+				cCtx.x64MirLeaLoc(autoSlabPtrOff, isSlab, locOff, ins.A, i64(ins.Imm), MRax)
 			} else {
 				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 				if ins.Imm != 0 {

@@ -23,6 +23,7 @@ const (
 	MaxEffOps    = 1024
 	MaxHandles   = 1024
 	MaxDimExprs  = 8192
+	MaxSpecFuncs = 2048
 )
 
 // Fixed pre-allocated Type IDs for basics and builtin resources.
@@ -74,7 +75,8 @@ const (
 	TYSyscall      u32 = 43
 	TYMem          u32 = 44
 	TYSignalOrigin u32 = 45
-	TYFirstDyn     u32 = 46
+	TYProc         u32 = 46
+	TYFirstDyn     u32 = 47
 )
 
 // Type kinds.
@@ -98,6 +100,8 @@ const (
 	TKindTrait     u8 = 16 // a=fieldStart, b=fieldCount (each Field: NameStr=methName, TypeID=TKindSig using SelfSymID)
 	TKindDim       u8 = 17 // a=baseFloatType(TYF64/TYF32), lenVal=packedDimExp (8 x i8 exponents)
 )
+
+const TYFlagAutoSized u16 = 1 // set on TKindArray for `[auto]T` Datalog-synthesized optimal buffers
 
 const SelfSymID u32 = 0xFFFFFFFE
 
@@ -208,6 +212,12 @@ const (
 	BFJvp                 u16 = 83
 	BFGrad                u16 = 84
 	BFStopGrad            u16 = 85
+	BFTypeKind            u16 = 86
+	BFHasMethod           u16 = 87
+	BFFieldRef            u16 = 88
+	BFVariantCount        u16 = 89
+	BFVariantName         u16 = 90
+	BFVariantPayCount     u16 = 91
 )
 
 // Compilation target architectures.
@@ -225,8 +235,11 @@ const (
 
 // State holds all packages, symbols, types, layouts, and resolution tables with zero globals.
 type State struct {
-	TargetArch u8
-	targetPtrSize u64
+	TargetArch         u8
+	HasAutoSizedArrays bool
+	targetPtrSize      u64
+	TargetL1Override u64
+	TargetL2Override u64
 	Pkgs [MaxPkgs]Pkg
 	PkgCount u32
 	PkgFiles [pool.MaxFiles]u32 // fileIDs grouped by package
@@ -307,6 +320,8 @@ type State struct {
 	strDrop        u32
 	BaseDimNames   [8]u32
 	BaseDimCount   u32
+	SpecSyms       [MaxSpecFuncs]u32
+	SpecCount      u32
 }
 
 func (tState *State) SetTargetArch(arch u8) {
@@ -318,6 +333,44 @@ func (tState *State) SetTargetArch(arch u8) {
 	} else {
 		tState.targetPtrSize = 8
 	}
+}
+
+// TargetHardwareProfile returns compile-time baseline hardware constants
+// (cacheLineBytes, pageSizeBytes, l1DataBytes, l2Bytes) for the active target family
+// (with optional --cpu=native overrides for L1/L2).
+func (tState const *State) TargetHardwareProfile() (u64, u64, u64, u64) {
+	var cl u64 = 64
+	var pg u64 = 4096
+	var l1 u64 = 32768
+	var l2 u64 = 262144
+	if tState.TargetArch == TargetAVR {
+		cl = 1
+		pg = 256
+		l1 = 0
+		l2 = 0
+	} else if tState.TargetArch == TargetRP2040 {
+		cl = 32
+		pg = 4096
+		l1 = 0
+		l2 = 0
+	} else if tState.TargetArch == TargetWasm32 || tState.TargetArch == TargetWeb {
+		cl = 64
+		pg = 65536
+		l1 = 32768
+		l2 = 262144
+	} else if tState.TargetArch == TargetSpirv || tState.TargetArch == TargetWGSL {
+		cl = 64
+		pg = 4096
+		l1 = 16384
+		l2 = 0
+	}
+	if tState.TargetL1Override > 0 {
+		l1 = tState.TargetL1Override
+	}
+	if tState.TargetL2Override > 0 {
+		l2 = tState.TargetL2Override
+	}
+	return cl, pg, l1, l2
 }
 
 // Builtin method IDs.
@@ -377,6 +430,22 @@ const (
 	BMMemReserve            u16 = 56
 	BMSlabBytes             u16 = 57
 	BMSlabLen               u16 = 58
+	BMFSRename              u16 = 59
+	BMFSExists              u16 = 60
+	BMFSWriteFile2          u16 = 61
+	BMEnvGetwd              u16 = 62
+	BMExecSpawn             u16 = 63
+	BMProcWrite             u16 = 64
+	BMProcReadNonBlock      u16 = 65
+	BMProcPollRead          u16 = 66
+	BMProcPollWithStdin     u16 = 67
+	BMProcClose             u16 = 68
+	BMFSListDir             u16 = 69
+	BMFSFileSize            u16 = 70
+	BMFSReadFileAt          u16 = 71
+	BMFSMkdirAll            u16 = 72
+	BMFSAppendFile          u16 = 73
+	BMMemL2CacheBytes       u16 = 74
 )
 
 // Call kinds.
@@ -588,7 +657,9 @@ const MaxTypeRecDepth u32 = 128
 
 func (tState *State) TypesInit(ps *pool.State, st *syntax.State) {
 	if tState.targetPtrSize == 0 {
-		tState.SetTargetArch(tState.TargetArch)
+		tState.TargetL1Override = 0
+	tState.TargetL2Override = 0
+	tState.SetTargetArch(tState.TargetArch)
 	}
 	if tState.SymCount > tState.symHighWater {
 		tState.symHighWater = tState.SymCount
@@ -632,6 +703,8 @@ func (tState *State) TypesInit(ps *pool.State, st *syntax.State) {
 	tState.HandleCount = 1 // 0 = none
 	tState.dimExprCount = 1 // 0 = constant (uses Type.lenVal)
 	tState.MainFuncSym = 0
+	tState.SpecCount = 0
+	tState.HasAutoSizedArrays = false
 	tState.layoutCurGen++
 	shw := tState.symDirtyCount
 	if shw > MaxSyms {
@@ -704,6 +777,7 @@ func (tState *State) TypesInit(ps *pool.State, st *syntax.State) {
 	tState.Types[TYSyscall] = Type{Kind: TKindBuiltin, A: TYSyscall}
 	tState.Types[TYMem] = Type{Kind: TKindBuiltin, A: TYMem}
 	tState.Types[TYSignalOrigin] = Type{Kind: TKindBuiltin, A: TYSignalOrigin}
+	tState.Types[TYProc] = Type{Kind: TKindBuiltin, A: TYProc}
 	tState.BaseDimCount = 0
 	for i := usize(0); i < 8; i++ {
 		tState.BaseDimNames[i] = 0
@@ -1968,7 +2042,7 @@ func (tState *State) ClassOf(ty u32) u8 decreases(MaxTypeRecDepth - tState.typeR
 		if ty == TYConn || ty == TYListener || ty == TYCancelFunc {
 			return ClsLinear
 		}
-		if ty == TYFieldCode {
+		if ty == TYFieldCode || ty == TYProc {
 			return ClsValue
 		}
 		return ClsScoped
@@ -2033,7 +2107,7 @@ func (tState *State) IsScalarType(ty u32) bool {
 		return u == TYBool || (u >= TYU8 && u <= TYInt) || u == TYF32 || u == TYF64 || u == TYError || u == TYUntypedInt || u == TYUntypedFloat || u == TYUntypedBool
 	}
 	if t.Kind == TKindBuiltin {
-		return u == TYConn || u == TYScope || u == TYParScope || u == TYSlab
+		return u == TYConn || u == TYScope || u == TYParScope || u == TYSlab || u == TYProc
 	}
 	if t.Kind == TKindEnum && t.C != 0 {
 		return true
@@ -2450,6 +2524,10 @@ func AlignUp64Safe(n u64, align u64) u64 {
 // PrewarmLayouts populates `layoutCacheSz`/`layoutCacheAl`/`fieldOffCache` for
 // every type in one linear pass so concurrent MIR workers (`NewParScope`) can
 // query layouts and struct field offsets with zero mutations to `types.State`.
+func (tState *State) InvalidateLayouts() {
+	tState.layoutCurGen++
+}
+
 func (tState *State) PrewarmLayouts() {
 	tc := tState.TypeCount
 	if tc > MaxTypes {
@@ -2523,7 +2601,7 @@ func (tState *State) layoutOfUncached(ty u32) (u64, u64) decreases(MaxTypeRecDep
 		if u == TYNet || u == TYSignals || u == TYClock || u == TYFS || u == TYEnv || u == TYStdio || u == TYExec || u == TYSyscall || u == TYMem || u == TYFieldCode {
 			return 0, 1
 		}
-		if u == TYConn || u == TYScope || u == TYParScope || u == TYSlab {
+		if u == TYConn || u == TYScope || u == TYParScope || u == TYSlab || u == TYProc {
 			return tState.targetPtrSize, tState.targetPtrSize
 		}
 		if u == TYListener || u == TYCancelFunc {
@@ -2647,6 +2725,9 @@ func (tState *State) StructFieldKindCode(ty u32) u8 {
 	}
 	if k == TKindEnum {
 		return 16
+	}
+	if k == TKindPtr {
+		return 19
 	}
 	return 0
 }
@@ -3011,6 +3092,30 @@ func (tState *State) LookupBuiltinMethod(ps *pool.State, recvTy u32, nameStr u32
 		if pool.SliceEq(s, const []byte("RemoveAll")) {
 			return BMFSRemoveAll
 		}
+		if pool.SliceEq(s, const []byte("Rename")) {
+			return BMFSRename
+		}
+		if pool.SliceEq(s, const []byte("Exists")) {
+			return BMFSExists
+		}
+		if pool.SliceEq(s, const []byte("WriteFile2")) {
+			return BMFSWriteFile2
+		}
+		if pool.SliceEq(s, const []byte("ListDir")) {
+			return BMFSListDir
+		}
+		if pool.SliceEq(s, const []byte("FileSize")) {
+			return BMFSFileSize
+		}
+		if pool.SliceEq(s, const []byte("ReadFileAt")) {
+			return BMFSReadFileAt
+		}
+		if pool.SliceEq(s, const []byte("MkdirAll")) {
+			return BMFSMkdirAll
+		}
+		if pool.SliceEq(s, const []byte("AppendFile")) {
+			return BMFSAppendFile
+		}
 	} else if recvTy == TYEnv {
 		if pool.SliceEq(s, const []byte("ArgsCount")) {
 			return BMEnvArgsCount
@@ -3020,6 +3125,9 @@ func (tState *State) LookupBuiltinMethod(ps *pool.State, recvTy u32, nameStr u32
 		}
 		if pool.SliceEq(s, const []byte("GetEnv")) {
 			return BMEnvGetenv
+		}
+		if pool.SliceEq(s, const []byte("Getwd")) {
+			return BMEnvGetwd
 		}
 	} else if recvTy == TYStdio {
 		if pool.SliceEq(s, const []byte("WriteStdout")) {
@@ -3047,6 +3155,25 @@ func (tState *State) LookupBuiltinMethod(ps *pool.State, recvTy u32, nameStr u32
 		if pool.SliceEq(s, const []byte("Run")) {
 			return BMExecRun
 		}
+		if pool.SliceEq(s, const []byte("Spawn")) {
+			return BMExecSpawn
+		}
+	} else if recvTy == TYProc {
+		if pool.SliceEq(s, const []byte("Write")) {
+			return BMProcWrite
+		}
+		if pool.SliceEq(s, const []byte("ReadNonBlock")) {
+			return BMProcReadNonBlock
+		}
+		if pool.SliceEq(s, const []byte("PollRead")) {
+			return BMProcPollRead
+		}
+		if pool.SliceEq(s, const []byte("PollWithStdin")) {
+			return BMProcPollWithStdin
+		}
+		if pool.SliceEq(s, const []byte("Close")) {
+			return BMProcClose
+		}
 	} else if recvTy == TYSyscall {
 		if pool.SliceEq(s, const []byte("Raw6")) {
 			return BMSyscallRaw6
@@ -3054,6 +3181,9 @@ func (tState *State) LookupBuiltinMethod(ps *pool.State, recvTy u32, nameStr u32
 	} else if recvTy == TYMem {
 		if pool.SliceEq(s, const []byte("Reserve")) {
 			return BMMemReserve
+		}
+		if pool.SliceEq(s, const []byte("L2CacheBytes")) {
+			return BMMemL2CacheBytes
 		}
 	} else if recvTy == TYSlab {
 		if pool.SliceEq(s, const []byte("Bytes")) {
@@ -3267,6 +3397,9 @@ func (tState *State) formatTypeRec(ps *pool.State, ty u32, dst []byte, pos usize
 		}
 		if ty == TYCancelFunc {
 			return pool.BufAppendStr(dst, pos, "CancelFunc")
+		}
+		if ty == TYProc {
+			return pool.BufAppendStr(dst, pos, "Proc")
 		}
 		return pool.BufAppendStr(dst, pos, "<builtin>")
 	}

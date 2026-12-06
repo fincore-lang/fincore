@@ -15,12 +15,31 @@ const (
 	PESecAlign    u64   = 0x1000
 	PEFileAlign   u64   = 0x200
 	PEHeadersSize u64   = 0x400
-	PEMaxOut      usize = 16 * 1024 * 1024
+	PEMaxOut      usize = 256 * 1024 // 256 KiB for tests; full PE32+ executables stream directly via std/bufio!
 	PEMaxDLLs     usize = 16
 	PEMaxImports  usize = 256
 	PEMaxRelocBuf usize = 262144
 	PEMaxAbs64    usize = 65536
 )
+
+type PeStreamLayout struct {
+	HeaderLen   u64
+	TextRawOff  u64
+	RdataRawOff u64
+	IdataRelOff u64
+	DataRawOff  u64
+	RelocRawOff u64
+	TotalFileSz u64
+	HasReloc    bool
+}
+
+func (cCtx *Ctx) PeIdataBytes() const []byte {
+	return cCtx.Cg.Link.peIdataBuf[:usize(cCtx.Cg.Link.peIdataLen)]
+}
+
+func (cCtx *Ctx) PeRelocBytes() const []byte {
+	return cCtx.Cg.Link.peRelocBuf[:usize(cCtx.Cg.Link.peRelocLen)]
+}
 
 type PEImport struct {
 	symIdx  u32
@@ -334,6 +353,19 @@ func (cCtx *Ctx) peWriteSecHdr(off usize, name string, virtSz u32, virtAddr u32,
 }
 
 func (cCtx *Ctx) PeLinkExe() bool {
+	_, ok := cCtx.peLinkExeImpl(false)
+	return ok
+}
+
+// PePrepareExeStream resolves all imports/relocations and emits ONLY the 1 KiB PE32+
+// header into `PeOutBuf[:HeaderLen]` so `cmd/build` can stream arbitrary-size `.exe`
+// payloads directly to disk via `std/bufio.Writer` (0 output ceiling!).
+func (cCtx *Ctx) PePrepareExeStream() (PeStreamLayout, bool) {
+	return cCtx.peLinkExeImpl(true)
+}
+
+func (cCtx *Ctx) peLinkExeImpl(streamOnly bool) (PeStreamLayout, bool) {
+	var lay PeStreamLayout
 	cCtx.peCollectImports()
 
 	// 1. Section virtual layout (4 sections: .text, .rdata, .data, .reloc)
@@ -385,7 +417,7 @@ func (cCtx *Ctx) PeLinkExe() bool {
 	entrySym, ok := cCtx.xFindGlobalSym("_start")
 	if !ok || cCtx.Cg.X64.xSyms[entrySym].defined == 0 {
 		cCtx.xSetErr("PE32+ link: undefined entry symbol '_start'", 0)
-		return false
+		return lay, false
 	}
 	entryRVA := cCtx.Cg.X64.xSyms[entrySym].vaddr - PEImageBase
 
@@ -397,7 +429,7 @@ func (cCtx *Ctx) PeLinkExe() bool {
 		sym := cCtx.Cg.X64.xSyms[rel.symIdx]
 		if sym.defined == 0 && sym.isWeak == 0 {
 			cCtx.xSetErrSlice("PE32+ link: undefined symbol", cCtx.xSymName(rel.symIdx), 0)
-			return false
+			return lay, false
 		}
 		target := i64(sym.vaddr) + rel.addend
 		patchRVA := secRVA[rel.sec] + rel.Off
@@ -431,13 +463,17 @@ func (cCtx *Ctx) PeLinkExe() bool {
 		totalFileSz = relocRawOff + relocRawSz
 		sizeOfImage = types.AlignUp64Safe(relocRVA+relocVirtSz, PESecAlign)
 	}
-	if usize(totalFileSz) > PEMaxOut {
+	if !streamOnly && usize(totalFileSz) > PEMaxOut {
 		cCtx.xSetErr("PE32+ output exceeds buffer limit", 0)
-		return false
+		return lay, false
 	}
 
-	// Zero output buffer
-	for i := usize(0); i < usize(totalFileSz); i++ {
+	// Zero output header (& padding regions when materializing in-memory)
+	zeroLen := usize(totalFileSz)
+	if streamOnly {
+		zeroLen = usize(PEHeadersSize)
+	}
+	for i := usize(0); i < zeroLen; i++ {
 		cCtx.Cg.Link.PeOutBuf[i] = 0
 	}
 
@@ -493,7 +529,7 @@ func (cCtx *Ctx) PeLinkExe() bool {
 	pePutU16(cCtx.Cg.Link.PeOutBuf[:], opt+68, 3)      // Subsystem: WINDOWS_CUI (Console)
 	pePutU16(cCtx.Cg.Link.PeOutBuf[:], opt+70, 0x8160) // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
 	pePutU64(cCtx.Cg.Link.PeOutBuf[:], opt+72, 0x800000) // SizeOfStackReserve (8 MiB)
-	pePutU64(cCtx.Cg.Link.PeOutBuf[:], opt+80, 0x100000) // SizeOfStackCommit (1 MiB)
+	pePutU64(cCtx.Cg.Link.PeOutBuf[:], opt+80, 0x400000) // SizeOfStackCommit (4 MiB — safe static stack frames without _chkstk)
 	pePutU64(cCtx.Cg.Link.PeOutBuf[:], opt+88, 0x100000) // SizeOfHeapReserve (1 MiB)
 	pePutU64(cCtx.Cg.Link.PeOutBuf[:], opt+96, 0x1000)   // SizeOfHeapCommit (4 KiB)
 	pePutU32(cCtx.Cg.Link.PeOutBuf[:], opt+104, 0)       // LoaderFlags
@@ -535,6 +571,21 @@ func (cCtx *Ctx) PeLinkExe() bool {
 		cCtx.peWriteSecHdr(sh+3*40, ".reloc", u32(relocVirtSz), u32(relocRVA), u32(relocRawSz), u32(relocRawOff), 0x42000040)
 	}
 
+	lay = PeStreamLayout{
+		HeaderLen:   PEHeadersSize,
+		TextRawOff:  textRawOff,
+		RdataRawOff: rdataRawOff,
+		IdataRelOff: idataRelOff,
+		DataRawOff:  dataRawOff,
+		RelocRawOff: relocRawOff,
+		TotalFileSz: totalFileSz,
+		HasReloc:    hasReloc,
+	}
+	if streamOnly {
+		cCtx.Cg.Link.PeOutLen = usize(PEHeadersSize)
+		return lay, true
+	}
+
 	// 10. Copy section payloads
 	for i := usize(0); i < usize(cCtx.Cg.X64.XTextLen); i++ {
 		cCtx.Cg.Link.PeOutBuf[usize(textRawOff)+i] = cCtx.Cg.X64.XTextBuf[i]
@@ -555,5 +606,5 @@ func (cCtx *Ctx) PeLinkExe() bool {
 	}
 
 	cCtx.Cg.Link.PeOutLen = usize(totalFileSz)
-	return true
+	return lay, true
 }

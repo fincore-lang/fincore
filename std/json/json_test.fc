@@ -71,3 +71,142 @@ func TestUnmarshalTaggedStructIgnoresUntagged(t *testing.T) {
 	t.AssertEqUint(m.Internal, 7, "non-json field untouched by UnmarshalTaggedStruct")
 	t.AssertEqStr(core.ByteArrayTrimNul(m.Note[:]), "hello", "json-tagged field decoded")
 }
+
+scoped type splitText struct {
+	part1 const []byte
+	part2 const []byte
+}
+
+func (s const *splitText) MarshalJSON(w *Writer) {
+	w.BeginString()
+	w.WriteStringPart(s.part1)
+	w.WriteStringPart(s.part2)
+	w.EndString()
+}
+
+type emptyCaps struct{}
+
+scoped type lspInitParams struct {
+	processId    core.Option[i64]
+	rootUri      const []byte
+	capabilities emptyCaps
+}
+
+scoped type lspInitReq struct {
+	jsonrpc string
+	id      i64
+	method  string
+	params  lspInitParams
+}
+
+scoped type contentChange struct {
+	text splitText
+}
+
+scoped type didChangeParams struct {
+	version        u64
+	contentChanges const []contentChange
+}
+
+type casingCfg struct {
+	ContentType string
+	MaxRetries  u32
+	HTTPPort    u16
+}
+
+func TestMarshalNestedStructsAndCustomMethod(t *testing.T) {
+	var buf [1024]byte
+	w := NewWriter(buf[:])
+	req := lspInitReq{
+		jsonrpc: "2.0",
+		id:      1,
+		method:  "initialize",
+		params: lspInitParams{
+			processId:    core.Option[i64].None,
+			rootUri:      const []byte("file:///tmp/proj"),
+			capabilities: emptyCaps{},
+		},
+	}
+	Marshal(&w, &req)
+	t.Assert(!w.Overflowed(), "no overflow")
+	t.AssertEqStr(w.Bytes(), `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":"file:///tmp/proj","capabilities":{}}}`, "nested struct + Option.None + empty struct")
+
+	// Option.Some + slice of structs with custom MarshalJSON (two-part GapBuf streaming!)
+	w.Reset()
+	var changes [1]contentChange
+	changes[0] = contentChange{text: splitText{part1: const []byte("line1\n"), part2: const []byte("line2\"ok\"")}}
+	dc := didChangeParams{version: 3, contentChanges: changes[:]}
+	Marshal(&w, &dc)
+	t.AssertEqStr(w.Bytes(), `{"version":3,"contentChanges":[{"text":"line1\nline2\"ok\""}]}`, "slice of structs + custom MarshalJSON streaming")
+
+	// Option.Some
+	w.Reset()
+	optVal := core.Option[i64].Some(42)
+	Marshal(&w, &optVal)
+	t.AssertEqStr(w.Bytes(), "42", "Option.Some marshals payload")
+
+	// Casing policies without touching the struct definition!
+	cfg := casingCfg{ContentType: "application/json", MaxRetries: 3, HTTPPort: 8080}
+	w.Reset()
+	MarshalCamel(&w, &cfg)
+	t.AssertEqStr(w.Bytes(), `{"contentType":"application/json","maxRetries":3,"httpPort":8080}`, "MarshalCamel")
+	w.Reset()
+	MarshalSnake(&w, &cfg)
+	t.AssertEqStr(w.Bytes(), `{"content_type":"application/json","max_retries":3,"http_port":8080}`, "MarshalSnake")
+	w.Reset()
+	MarshalKebab(&w, &cfg)
+	t.AssertEqStr(w.Bytes(), `{"content-type":"application/json","max-retries":3,"http-port":8080}`, "MarshalKebab")
+}
+
+func TestRFC8259EscapingAndIterators(t *testing.T) {
+	// Control chars < 0x20 must be escaped per RFC 8259
+	var raw [6]byte
+	raw[0] = 'a'
+	raw[1] = 0x00
+	raw[2] = '\b'
+	raw[3] = '\f'
+	raw[4] = 0x1b
+	raw[5] = 'z'
+	var buf [128]byte
+	w := NewWriter(buf[:])
+	w.StrBytes(raw[:])
+	t.AssertEqStr(w.Bytes(), `"a\u0000\b\f\u001bz"`, "RFC 8259 control-char escaping")
+
+	// Unescape \uXXXX (1-byte, 2-byte, 3-byte UTF-8) + \b + \f
+	var dec [64]byte
+	dn, dok := UnescapeIntoChecked(dec[:], const []byte(`hi\b\f\u001b\u00e9\u20ac`))
+	t.Assert(dok, "UnescapeIntoChecked ok")
+	t.AssertEqUint(u64(dn), 10, "decoded UTF-8 byte length (2+1+1+1+2+3=10)")
+	t.Assert(dec[2] == '\b' && dec[3] == '\f' && dec[4] == 0x1b, "control chars decoded")
+	t.Assert(dec[5] == 0xc3 && dec[6] == 0xa9, "U+00E9 UTF-8 decoded")
+	t.Assert(dec[7] == 0xe2 && dec[8] == 0x82 && dec[9] == 0xac, "U+20AC UTF-8 decoded")
+
+	// ArrayIter over nested objects with braces inside strings
+	arr := const []byte(`[{"msg":"{a}"},{"msg":"[b]"},42]`)
+	it := NewArrayIter(arr)
+	e0, ok0 := it.Next()
+	t.Assert(ok0, "elem 0 ok")
+	t.AssertEqStr(e0, `{"msg":"{a}"}`, "elem 0 exact")
+	e1, ok1 := it.Next()
+	t.Assert(ok1, "elem 1 ok")
+	t.AssertEqStr(e1, `{"msg":"[b]"}`, "elem 1 exact")
+	e2, ok2 := it.Next()
+	t.Assert(ok2, "elem 2 ok")
+	t.AssertEqStr(e2, `42`, "elem 2 exact")
+	_, ok3 := it.Next()
+	t.Assert(!ok3, "end of array")
+
+	// ObjectIter
+	obj := const []byte(`{"a":1,"b":"two"}`)
+	oit := NewObjectIter(obj)
+	k0, v0, ook0 := oit.Next()
+	t.Assert(ook0, "field 0 ok")
+	t.AssertEqStr(k0, "a", "key 0")
+	t.AssertEqStr(v0, "1", "val 0")
+	k1, v1, ook1 := oit.Next()
+	t.Assert(ook1, "field 1 ok")
+	t.AssertEqStr(k1, "b", "key 1")
+	t.AssertEqStr(v1, `"two"`, "val 1")
+	_, _, ook2 := oit.Next()
+	t.Assert(!ook2, "end of object")
+}

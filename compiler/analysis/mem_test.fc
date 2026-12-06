@@ -212,3 +212,208 @@ func TestWCSEMemSlabScope(t *testing.T) {
 	t.Assert(rep2.HasDynamicScope, "recursive Mem.Reserve inside live scope marks HasDynamicScope")
 	t.Assert(!rep2.ExactBound, "recursive Mem.Reserve cannot claim ExactBound")
 }
+
+func TestTargetHardwareConstantsAndPaddingAudit(t *testing.T) {
+	// Verify TargetCacheLine / TargetPageSize / TargetL1Cache / TargetL2Cache work in consts
+	// and MemReport detects wasteful struct padding (>25% waste).
+	src := "package main\n" +
+		"const (\n" +
+		"    NodeSz usize = 8 * TargetCacheLine\n" +
+		"    PageSz usize = 4 * TargetPageSize\n" +
+		")\n" +
+		"type Wasteful struct {\n" +
+		"    a byte\n" +
+		"    b u64\n" +
+		"    c byte\n" +
+		"    d u64\n" +
+		"    e byte\n" +
+		"    f u64\n" +
+		"}\n" +
+		"func main() {\n" +
+		"    var w Wasteful\n" +
+		"    var n [NodeSz]byte\n" +
+		"    n[0] = byte(PageSz & 0xFF)\n" +
+		"    w.a = n[0]\n" +
+		"    _ = w.a\n" +
+		"}\n"
+	rep := runMemAnalysisOnSrc(t, "hw_pad_audit.fc", src)
+	t.Assert(!store.P.HasErrors(), "TargetCacheLine/TargetPageSize compile cleanly")
+	t.AssertEqUint(rep.CacheLineBytes, 64, "x86_64 baseline CacheLine == 64 B")
+	t.AssertEqUint(rep.PageSizeBytes, 4096, "x86_64 baseline PageSize == 4096 B")
+	t.AssertEqUint(rep.L1CacheBytes, 32768, "x86_64 baseline L1 == 32 KiB")
+	t.AssertEqUint(rep.L2CacheBytes, 262144, "x86_64 baseline L2 == 256 KiB")
+	t.AssertEqUint(u64(rep.WasteStructCount), 1, "padding audit caught Wasteful struct (>25% padding)")
+}
+
+func TestDatalogIOBufferOptimalityAudit(t *testing.T) {
+	// Verify interprocedural Datalog Syscall-vs-RAM classification across all 4 classes:
+	//   - tinyStream (8 KiB)   -> STREAM + UNDERSIZED
+	//   - optStream  (128 KiB) -> STREAM + OPTIMAL
+	//   - bigStream  (512 KiB) -> STREAM + OVERSIZED
+	//   - bigFrame   (512 KiB) -> SINGLE + WASTE-RISK
+	//   - pagePool   (512 KiB) -> CACHE  + L2-OVERFLOW (exceeds 256 KiB generic L2)
+	//   - pureTable  (32 KiB)  -> PURE   + OK
+	src := "package main with FS, Stdio, Mem\n" +
+		"func streamCopy(fs FS, buf []byte) {\n" +
+		"    for i := usize(0); i < 4; i++ {\n" +
+		"        _, _ = fs.ReadFileAt(\"in.bin\", u64(i)*u64(len(buf)), buf)\n" +
+		"    }\n" +
+		"}\n" +
+		"func loadSlot(fs FS, pool []byte, slot usize) {\n" +
+		"    base := slot * 16384\n" +
+		"    for i := usize(0); i < 2; i++ {\n" +
+		"        _, _ = fs.ReadFileAt(\"in.bin\", 0, pool[base:base+16384])\n" +
+		"    }\n" +
+		"}\n" +
+		"func sendFrame(io Stdio, frame const []byte) {\n" +
+		"    _ = io.WriteStdout(frame)\n" +
+		"}\n" +
+		"func main(fs FS, io Stdio, mem Mem) {\n" +
+		"    _ = mem\n" +
+		"    var tinyStream [8192]byte\n" +
+		"    var optStream [131072]byte\n" +
+		"    var bigStream [524288]byte\n" +
+		"    var bigFrame [524288]byte\n" +
+		"    var pagePool [524288]byte\n" +
+		"    var pureTable [32768]byte\n" +
+		"    streamCopy(fs, tinyStream[:])\n" +
+		"    streamCopy(fs, optStream[:])\n" +
+		"    streamCopy(fs, bigStream[:])\n" +
+		"    sendFrame(io, bigFrame[:])\n" +
+		"    loadSlot(fs, pagePool[:], 1)\n" +
+		"    pureTable[0] = 1\n" +
+		"    _ = pureTable[0]\n" +
+		"}\n"
+	rep := runMemAnalysisOnSrc(t, "io_opt_audit.fc", src)
+	t.Assert(!store.P.HasErrors(), "io_opt sample compiled cleanly")
+	t.AssertEqUint(u64(rep.IOBufCount), 6, "all 6 static buffers tracked")
+	t.AssertEqUint(u64(rep.IOBufIssues), 4, "4 suboptimal buffers detected (undersized, oversized, waste-risk, l2-overflow)")
+
+	t.AssertEqUint(u64(rep.IOBufs[0].Class), u64(IOClassStream), "tinyStream is STREAM")
+	t.AssertEqUint(u64(rep.IOBufs[0].Verdict), u64(IOVerdictUndersized), "tinyStream 8 KiB is UNDERSIZED")
+
+	t.AssertEqUint(u64(rep.IOBufs[1].Class), u64(IOClassStream), "optStream is STREAM")
+	t.AssertEqUint(u64(rep.IOBufs[1].Verdict), u64(IOVerdictOK), "optStream 128 KiB is OPTIMAL")
+
+	t.AssertEqUint(u64(rep.IOBufs[2].Class), u64(IOClassStream), "bigStream is STREAM")
+	t.AssertEqUint(u64(rep.IOBufs[2].Verdict), u64(IOVerdictOversized), "bigStream 512 KiB is OVERSIZED")
+
+	t.AssertEqUint(u64(rep.IOBufs[3].Class), u64(IOClassSingle), "bigFrame is SINGLE")
+	t.AssertEqUint(u64(rep.IOBufs[3].Verdict), u64(IOVerdictWasteRisk), "bigFrame 512 KiB is WASTE-RISK")
+
+	t.AssertEqUint(u64(rep.IOBufs[4].Class), u64(IOClassCache), "pagePool is CACHE")
+	t.AssertEqUint(u64(rep.IOBufs[4].Verdict), u64(IOVerdictL2Overflow), "pagePool 512 KiB > 256 KiB L2 is L2-OVERFLOW")
+
+	t.AssertEqUint(u64(rep.IOBufs[5].Class), u64(IOClassPure), "pureTable is PURE")
+	t.AssertEqUint(u64(rep.IOBufs[5].Verdict), u64(IOVerdictOK), "pureTable is OK")
+}
+
+func TestAutoSizedBufferDatalogSynthesis(t *testing.T) {
+	// Verify `[auto]byte` buffers are AUTOMATICALLY synthesized to hardware-optimal sizes
+	// by the compiler's Datalog pass before codegen (zero manual buffer constants, 0 suboptimal)!
+	src := "package main with FS, Stdio, Mem\n" +
+		"type Storage struct {\n" +
+		"    PagePool [auto]byte\n" +
+		"    WalTail  [auto]byte\n" +
+		"    PureWork [auto]byte\n" +
+		"}\n" +
+		"func streamRead(fs FS, buf []byte) {\n" +
+		"    for i := usize(0); i < 4; i++ {\n" +
+		"        _, _ = fs.ReadFileAt(\"a.bin\", u64(i)*u64(len(buf)), buf)\n" +
+		"    }\n" +
+		"}\n" +
+		"func flushTail(fs FS, tail const []byte) {\n" +
+		"    _ = fs.AppendFile(\"a.wal\", tail)\n" +
+		"}\n" +
+		"func loadPage(fs FS, pool []byte, slot usize) {\n" +
+		"    base := slot * 16384\n" +
+		"    for i := usize(0); i < 2; i++ {\n" +
+		"        _, _ = fs.ReadFileAt(\"a.bin\", 0, pool[base:base+16384])\n" +
+		"    }\n" +
+		"}\n" +
+		"func main(fs FS, io Stdio, mem Mem) {\n" +
+		"    _ = mem.L2CacheBytes()\n" +
+		"    var st Storage\n" +
+		"    var frame [auto]byte\n" +
+		"    var scratch [auto]byte\n" +
+		"    loadPage(fs, st.PagePool[:], 1)\n" +
+		"    flushTail(fs, st.WalTail[:])\n" +
+		"    streamRead(fs, scratch[:])\n" +
+		"    _ = io.WriteStdout(frame[:])\n" +
+		"    st.PureWork[0] = byte(len(frame) & 0xFF)\n" +
+		"    _ = st.PureWork[0]\n" +
+		"}\n"
+	rep := runMemAnalysisOnSrc(t, "auto_buf_synth.fc", src)
+	t.Assert(!store.P.HasErrors(), "[auto]byte program compiled cleanly")
+	t.AssertEqUint(u64(rep.IOBufCount), 5, "all 5 [auto]byte buffers tracked")
+	t.AssertEqUint(u64(rep.IOBufIssues), 0, "compiler synthesized 0 suboptimal buffers automatically!")
+
+	// On generic x86_64 (L2=256 KiB) with CPUID:
+	//   st.PagePool -> CACHE  384 KiB (elastic CPUID ceiling)
+	//   st.WalTail  -> STREAM 64 KiB  (L2/4 write-back tail)
+	//   st.PureWork -> PURE   64 KiB
+	//   frame       -> SINGLE 128 KiB (Stdio frame)
+	//   scratch     -> STREAM 256 KiB (Pareto knee)
+	t.Assert(rep.IOBufs[0].AutoSized && rep.IOBufs[0].Class == IOClassCache, "st.PagePool auto-synthesized as CACHE")
+	t.AssertEqUint(rep.IOBufs[0].SizeBytes, 384*1024, "st.PagePool == 384 KiB on generic L2=256K")
+
+	t.Assert(rep.IOBufs[1].AutoSized && rep.IOBufs[1].Class == IOClassStream, "st.WalTail auto-synthesized as STREAM")
+	t.AssertEqUint(rep.IOBufs[1].SizeBytes, 64*1024, "st.WalTail == 64 KiB on generic L2=256K")
+
+	t.Assert(rep.IOBufs[2].AutoSized && rep.IOBufs[2].Class == IOClassPure, "st.PureWork auto-synthesized as PURE")
+	t.AssertEqUint(rep.IOBufs[2].SizeBytes, 64*1024, "st.PureWork == 64 KiB")
+
+	t.Assert(rep.IOBufs[3].AutoSized && rep.IOBufs[3].Class == IOClassSingle, "frame auto-synthesized as SINGLE")
+	t.AssertEqUint(rep.IOBufs[3].SizeBytes, 128*1024, "frame == 128 KiB (Stdio)")
+
+	t.Assert(rep.IOBufs[4].AutoSized && rep.IOBufs[4].Class == IOClassStream, "scratch auto-synthesized as STREAM")
+	t.AssertEqUint(rep.IOBufs[4].SizeBytes, 256*1024, "scratch == 256 KiB Pareto knee")
+}
+
+func TestDatalogStreamingCeilingWarningW3017(t *testing.T) {
+	// Verify Datalog W3017 catches a large fixed-size package-level buffer reading
+	// external FS data (`var rawFile [1048576]byte`), while staying silent on small
+	// protocol buffers (`[64]byte`) and `[auto]byte` streaming readers!
+	src := "package main with FS, Globals\n" +
+		"var rawFile [1048576]byte\n" +
+		"func main(fs FS) {\n" +
+		"    var protoHdr [64]byte\n" +
+		"    var streamBuf [auto]byte\n" +
+		"    _, _ = fs.ReadFileInto(\"hdr.bin\", protoHdr[:])\n" +
+		"    _, _ = fs.ReadFileInto(\"huge.txt\", rawFile[:])\n" +
+		"    var off u64 = 0\n" +
+		"    _, _ = fs.ReadFileAt(\"stream.bin\", off, streamBuf[:])\n" +
+		"}\n"
+	rep := runMemAnalysisOnSrc(t, "stream_ceiling_w3017.fc", src)
+	t.Assert(!store.P.HasErrors(), "w3017 sample compiled cleanly")
+	t.AssertEqUint(u64(rep.IOBufIssues), 1, "exactly 1 suboptimal buffer (rawFile 1 MiB ceiling)")
+	foundCeiling := false
+	foundStreamOpt := false
+	for i := u32(0); i < rep.IOBufCount; i++ {
+		e := rep.IOBufs[i]
+		if e.Verdict == IOVerdictStreamCeiling && e.SizeBytes == 1048576 {
+			foundCeiling = true
+		}
+		if e.AutoSized && e.Class == IOClassStream && e.Verdict == IOVerdictOK {
+			foundStreamOpt = true
+		}
+	}
+	t.Assert(foundCeiling, "rawFile 1 MiB flagged as IOVerdictStreamCeiling (W3017)")
+	t.Assert(foundStreamOpt, "streamBuf [auto]byte synthesized as optimal STREAM (0 warnings)")
+
+	// Confirm CheckIOBufferOptimality emits W3017 specifically
+	in := MemInputs{
+		St: &store.S, Ts: &store.T, Ms: &store.Cg.Asm.Mem,
+		MonoItems: store.Cg.Asm.MonoItems[:], MonoCount: store.Cg.Asm.MonoCount,
+		Vals: store.Sem.Vals[:], EmbedUsed: u64(store.Sem.EmbedUsed),
+	}
+	prevDiags := store.P.DiagCount
+	testMemAn.CheckIOBufferOptimality(&store.P, in)
+	sawW3017 := false
+	for di := prevDiags; di < store.P.DiagCount; di++ {
+		if store.P.Diags[di].Code == pool.E3017 {
+			sawW3017 = true
+		}
+	}
+	t.Assert(sawW3017, "CheckIOBufferOptimality emitted W3017")
+}

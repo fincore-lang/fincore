@@ -601,6 +601,30 @@ _fc_rt_slab_release:
 .L_wsr_done:
     ret
 
+# _fc_rt_mem_l2_bytes() -> %rax = per-core L2 cache size in bytes via x86_64 CPUID (0 syscalls)
+.global _fc_rt_mem_l2_bytes
+_fc_rt_mem_l2_bytes:
+    pushq   %rbx
+    movl    $0x80000000, %eax
+    .byte   0x0f, 0xa2
+    cmpl    $0x80000006, %eax
+    jb      .L_wl2_fallback
+    movl    $0x80000006, %eax
+    .byte   0x0f, 0xa2
+    shrl    $16, %ecx
+    movl    %ecx, %eax
+    shlq    $10, %rax
+    cmpq    $65536, %rax
+    jb      .L_wl2_fallback
+    cmpq    $67108864, %rax
+    ja      .L_wl2_fallback
+    popq    %rbx
+    ret
+.L_wl2_fallback:
+    movq    $262144, %rax
+    popq    %rbx
+    ret
+
 .section .rodata
 .L_scope_oom: .ascii "panic: scope VirtualAlloc OOM"
 .L_slab_oom:  .ascii "panic: slab VirtualAlloc OOM"

@@ -13,7 +13,7 @@ const MaxResolveDepth u32 = 256
 // and type-expression resolver.
 
 const (
-	MaxUniSyms     = 128
+	MaxUniSyms     = 256
 	MaxFileImps    = 2048
 	PkgSymHashSize = 16384
 	PkgSymHashMask = PkgSymHashSize - 1
@@ -74,6 +74,7 @@ func (sCtx *Ctx) ResolveInit(env Env) {
 	}
 	for si := u32(0); si < limSym; si++ {
 		sCtx.Sem.symFnRef[si] = false
+		sCtx.Sem.symComptimeSpec[si] = 0
 	}
 	sCtx.Sem.symFnRefDirty = 0
 	sCtx.Sem.UniSymCount = 0
@@ -85,6 +86,10 @@ func (sCtx *Ctx) ResolveInit(env Env) {
 	}
 	sCtx.Sem.pkgSymHashDirtyCount = 0
 	sCtx.Sem.FileImportCount = 0
+	sCtx.Sem.SpecCacheCount = 0
+	sCtx.Sem.activeTPCount = 0
+	sCtx.Sem.specDepth = 0
+	sCtx.Sem.cloneDepth = 0
 	sCtx.Sem.devRootLen = 0
 	if dr, ok := env.GetEnv("FINC_DEV_ROOT"); ok && len(dr) > 0 && len(dr) <= len(sCtx.Sem.devRootBuf) {
 		for i := usize(0); i < len(dr); i++ {
@@ -103,6 +108,9 @@ func (sCtx *Ctx) addSym(s types.Sym) u32 {
 	id := sCtx.T.SymCount
 	sCtx.T.SymCount++
 	sCtx.T.Syms[id] = s
+	if id >= sCtx.Sem.symFnRefDirty {
+		sCtx.Sem.symFnRefDirty = id + 1
+	}
 	return id
 }
 
@@ -147,6 +155,20 @@ func (sCtx *Ctx) addUniBuiltin(name string, bid u16) {
 }
 
 func (sCtx *Ctx) InitUniverse() {
+	limSym := sCtx.Sem.symFnRefDirty
+	if sCtx.T.SymCount > limSym {
+		limSym = sCtx.T.SymCount
+	}
+	if limSym > types.MaxSyms {
+		limSym = types.MaxSyms
+	}
+	for si := u32(0); si < limSym; si++ {
+		sCtx.Sem.symComptimeSpec[si] = 0
+	}
+	sCtx.Sem.SpecCacheCount = 0
+	sCtx.Sem.activeTPCount = 0
+	sCtx.Sem.specDepth = 0
+	sCtx.Sem.cloneDepth = 0
 	// Basic types
 	sCtx.addUniType("bool", types.TYBool)
 	sCtx.addUniType("u8", types.TYU8)
@@ -191,6 +213,7 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniType("ExitStatus", types.TYExitStatus)
 	sCtx.addUniType("Atomic", types.TYAtomicOrigin)
 	sCtx.addUniType("Signal", types.TYSignalOrigin)
+	sCtx.addUniType("Proc", types.TYProc)
 
 	// Predeclared error sentinels
 	sCtx.addUniConst("ErrEOF", types.TYError, sCtx.makeErrVal(types.ErrIDEOF), false)
@@ -214,6 +237,21 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniConst("Hour", types.TYUntypedInt, sCtx.makeIntVal(3600_000_000_000, false, types.TYUntypedInt), true)
 	sCtx.addUniConst("SIGINT", types.TYU32, sCtx.makeIntVal(2, false, types.TYU32), false)
 	sCtx.addUniConst("SIGTERM", types.TYU32, sCtx.makeIntVal(15, false, types.TYU32), false)
+
+	// Compile-time target hardware constants (baseline for target family; overridable via --cpu=native)
+	cl, pg, l1, l2 := sCtx.T.TargetHardwareProfile()
+	vCL := sCtx.makeIntVal(cl, false, types.TYUntypedInt)
+	vPG := sCtx.makeIntVal(pg, false, types.TYUntypedInt)
+	vL1 := sCtx.makeIntVal(l1, false, types.TYUntypedInt)
+	vL2 := sCtx.makeIntVal(l2, false, types.TYUntypedInt)
+	sCtx.Sem.targetValIDs[0] = vCL
+	sCtx.Sem.targetValIDs[1] = vPG
+	sCtx.Sem.targetValIDs[2] = vL1
+	sCtx.Sem.targetValIDs[3] = vL2
+	sCtx.addUniConst("TargetCacheLine", types.TYUntypedInt, vCL, true)
+	sCtx.addUniConst("TargetPageSize", types.TYUntypedInt, vPG, true)
+	sCtx.addUniConst("TargetL1Cache", types.TYUntypedInt, vL1, true)
+	sCtx.addUniConst("TargetL2Cache", types.TYUntypedInt, vL2, true)
 
 	// Builtin functions
 	sCtx.addUniBuiltin("len", types.BFLen)
@@ -297,6 +335,12 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniBuiltin("fieldWriteElemBytes", types.BFFieldWriteElemBytes)
 	sCtx.addUniBuiltin("fieldGetElemF64", types.BFFieldGetElemF64)
 	sCtx.addUniBuiltin("fieldSetElemF64", types.BFFieldSetElemF64)
+	sCtx.addUniBuiltin("typeKind", types.BFTypeKind)
+	sCtx.addUniBuiltin("hasMethod", types.BFHasMethod)
+	sCtx.addUniBuiltin("fieldRef", types.BFFieldRef)
+	sCtx.addUniBuiltin("variantCount", types.BFVariantCount)
+	sCtx.addUniBuiltin("variantName", types.BFVariantName)
+	sCtx.addUniBuiltin("variantPayCount", types.BFVariantPayCount)
 }
 
 func (sCtx *Ctx) lookupUniverse(nameStr u32) u32 {
@@ -381,7 +425,24 @@ func (s const *State) LookupFileImportByName(ps *pool.State, fileID u32, alias c
 // ---------------------------------------------------------------------------
 // Multi-package loader (loads root + transitive imports in topological order)
 
+func (sCtx *Ctx) SyncTargetConstants() {
+	cl, pg, l1, l2 := sCtx.T.TargetHardwareProfile()
+	if sCtx.Sem.targetValIDs[0] != 0 {
+		sCtx.Sem.Vals[sCtx.Sem.targetValIDs[0]].U64Val = cl
+	}
+	if sCtx.Sem.targetValIDs[1] != 0 {
+		sCtx.Sem.Vals[sCtx.Sem.targetValIDs[1]].U64Val = pg
+	}
+	if sCtx.Sem.targetValIDs[2] != 0 {
+		sCtx.Sem.Vals[sCtx.Sem.targetValIDs[2]].U64Val = l1
+	}
+	if sCtx.Sem.targetValIDs[3] != 0 {
+		sCtx.Sem.Vals[sCtx.Sem.targetValIDs[3]].U64Val = l2
+	}
+}
+
 func (sCtx *Ctx) LoadProgram(fs FS, target const []byte) error decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
+	sCtx.SyncTargetConstants()
 	sCtx.loadModuleForTarget(fs, target)
 	if sCtx.Sem.modLockErr {
 		sCtx.P.AddDiagStr(pool.E2001, 0, 0, string(sCtx.Sem.modLockErrMsg[:sCtx.Sem.modLockErrLen]))
@@ -441,10 +502,19 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 			return pid, nil
 		}
 		arch := bundle.StdArchive()
+		batchStart := usize(0)
 		for i := usize(0); i < nEmb; i++ {
 			e := entries[i]
 			pSlice := arch[usize(e.PathOff) : usize(e.PathOff)+usize(e.PathLen)]
 			data := arch[usize(e.DataOff) : usize(e.DataOff)+usize(e.DataLen)]
+			if usize(sCtx.P.SrcUsed)+len(data)+64 > pool.MaxSrcBytes && nf > batchStart {
+				sCtx.S.LexFilesParallel(sCtx.P, localFids[batchStart:nf])
+				for bi := batchStart; bi < nf; bi++ {
+					_ = sCtx.S.ParseFile(sCtx.P, localFids[bi])
+				}
+				batchStart = nf
+			}
+			sCtx.evictParsedSourcesIfNeeded(len(data) + 64)
 			res := syntax.EvalSourceTargetHeader(data)
 			if !res.Ok {
 				fid := sCtx.loadMemSource(pSlice, data)?
@@ -460,9 +530,11 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 				nf++
 			}
 		}
-		sCtx.S.LexFilesParallel(sCtx.P, localFids[:nf])
-		for i := usize(0); i < nf; i++ {
-			_ = sCtx.S.ParseFile(sCtx.P, localFids[i])
+		if nf > batchStart {
+			sCtx.S.LexFilesParallel(sCtx.P, localFids[batchStart:nf])
+			for i := batchStart; i < nf; i++ {
+				_ = sCtx.S.ParseFile(sCtx.P, localFids[i])
+			}
 		}
 	} else {
 		// Resolve filesystem directory for imported package
@@ -496,10 +568,12 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 		}
 
 		if fs.IsDir(string(dirBuf[:dirLen])) {
+			sCtx.evictParsedSourcesIfNeeded(262144)
 			var names [64]string
 			var nameBuf [4096]byte
 			n := fs.ListSourceFiles(string(dirBuf[:dirLen]), names[:], nameBuf[:])?
 			var fpBuf [512]byte
+			batchStart := usize(0)
 			for i := usize(0); i < n; i++ {
 				if isTestSourceName(names[i]) && !(sCtx.Sem.TestMode && isRoot) {
 					continue
@@ -509,6 +583,16 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 					p = pool.BufAppendByte(fpBuf[:], p, '/')
 				}
 				p = pool.BufAppendStr(fpBuf[:], p, names[i])
+				if fsz, szErr := fs.FileSize(string(fpBuf[:p])); szErr == nil {
+					if usize(sCtx.P.SrcUsed)+usize(fsz)+64 > pool.MaxSrcBytes && nf > batchStart {
+						sCtx.S.LexFilesParallel(sCtx.P, localFids[batchStart:nf])
+						for bi := batchStart; bi < nf; bi++ {
+							_ = sCtx.S.ParseFile(sCtx.P, localFids[bi])
+						}
+						batchStart = nf
+						sCtx.evictParsedSourcesIfNeeded(usize(fsz) + 64)
+					}
+				}
 				fid, inc := sCtx.loadFileIfTargetMatches(fs, fpBuf[:p])?
 				if !inc {
 					continue
@@ -519,13 +603,23 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 				}
 			}
 			if sCtx.Sem.TestMode && isRoot && sCtx.Sem.TestHarnessLen > 0 && nf < len(localFids) {
+				if usize(sCtx.P.SrcUsed)+sCtx.Sem.TestHarnessLen+64 > pool.MaxSrcBytes && nf > batchStart {
+					sCtx.S.LexFilesParallel(sCtx.P, localFids[batchStart:nf])
+					for bi := batchStart; bi < nf; bi++ {
+						_ = sCtx.S.ParseFile(sCtx.P, localFids[bi])
+					}
+					batchStart = nf
+					sCtx.evictParsedSourcesIfNeeded(sCtx.Sem.TestHarnessLen + 64)
+				}
 				hfid := sCtx.loadMemSource(const []byte("_finc_testmain.fc"), sCtx.Sem.TestHarnessBuf[:sCtx.Sem.TestHarnessLen])?
 				localFids[nf] = hfid
 				nf++
 			}
-			sCtx.S.LexFilesParallel(sCtx.P, localFids[:nf])
-			for i := usize(0); i < nf; i++ {
-				_ = sCtx.S.ParseFile(sCtx.P, localFids[i])
+			if nf > batchStart {
+				sCtx.S.LexFilesParallel(sCtx.P, localFids[batchStart:nf])
+				for i := batchStart; i < nf; i++ {
+					_ = sCtx.S.ParseFile(sCtx.P, localFids[i])
+				}
 			}
 		} else {
 			fid := sCtx.loadAndParseFile(fs, dirBuf[:dirLen])?
@@ -585,6 +679,62 @@ func IsStdImport(path const []byte) bool {
 	return len(path) >= 4 && path[0] == 's' && path[1] == 't' && path[2] == 'd' && path[3] == '/'
 }
 
+func fnv64Bytes(data const []byte) u64 {
+	var h u64 = 14695981039346656037
+	for i := usize(0); i < len(data); i++ {
+		h = (h ^ u64(data[i])) * 1099511628211
+	}
+	return h
+}
+
+// evictParsedSourcesIfNeeded hashes and discards already-parsed source bytes from the
+// 1 MiB hot `SrcBuf` window, allowing unbounded project source size with ZERO temp files
+// and ZERO disk writes (diagnostic error lines are re-read lazily from the original `.fc` file).
+func (sCtx *Ctx) evictParsedSourcesIfNeeded(needBytes usize) {
+	if usize(sCtx.P.SrcUsed)+needBytes <= pool.MaxSrcBytes {
+		return
+	}
+	fc := sCtx.P.FileCount
+	if fc > pool.MaxFiles {
+		fc = pool.MaxFiles
+	}
+	// 1. Hash and evict every already-parsed file (`AstNode != 0`)
+	for fid := u32(0); fid < fc; fid++ {
+		f := &sCtx.P.Files[fid]
+		if f.SrcEvicted || f.AstNode == 0 {
+			continue
+		}
+		so := usize(f.SrcOff)
+		sl := usize(f.SrcLen)
+		if so+sl > pool.MaxSrcBytes {
+			continue
+		}
+		f.SrcHash = fnv64Bytes(sCtx.P.SrcBuf[so : so+sl])
+		f.SrcEvicted = true
+	}
+	// 2. Compact any still-unparsed files of the active package down to offset 0 of SrcBuf
+	newUsed := usize(0)
+	for fid := u32(0); fid < fc; fid++ {
+		f := &sCtx.P.Files[fid]
+		if f.SrcEvicted {
+			continue
+		}
+		so := usize(f.SrcOff)
+		sl := usize(f.SrcLen)
+		if so+sl > pool.MaxSrcBytes {
+			continue
+		}
+		if so != newUsed {
+			for k := usize(0); k < sl; k++ {
+				sCtx.P.SrcBuf[newUsed+k] = sCtx.P.SrcBuf[so+k]
+			}
+			f.SrcOff = u32(newUsed)
+		}
+		newUsed += sl
+	}
+	sCtx.P.SrcUsed = u32(newUsed)
+}
+
 func (sCtx *Ctx) loadFileIfTargetMatches(fs FS, path []byte) (u32, bool, error) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
 	if ov, ok := sCtx.P.LookupOverlay(path); ok {
 		res := syntax.EvalSourceTargetHeader(ov)
@@ -598,6 +748,9 @@ func (sCtx *Ctx) loadFileIfTargetMatches(fs FS, path []byte) (u32, bool, error) 
 		}
 		fid := sCtx.loadMemSource(path, ov)?
 		return fid, true, nil
+	}
+	if fsz, szErr := fs.FileSize(string(path)); szErr == nil {
+		sCtx.evictParsedSourcesIfNeeded(usize(fsz) + 64)
 	}
 	off := sCtx.P.SrcUsed
 	if usize(off) >= pool.MaxSrcBytes {
@@ -622,6 +775,9 @@ func (sCtx *Ctx) loadFileIfTargetMatches(fs FS, path []byte) (u32, bool, error) 
 func (sCtx *Ctx) loadFileSource(fs FS, path []byte) (u32, error) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
 	if ov, ok := sCtx.P.LookupOverlay(path); ok {
 		return sCtx.loadMemSource(path, ov)
+	}
+	if fsz, szErr := fs.FileSize(string(path)); szErr == nil {
+		sCtx.evictParsedSourcesIfNeeded(usize(fsz) + 64)
 	}
 	off := sCtx.P.SrcUsed
 	if usize(off) >= pool.MaxSrcBytes {
@@ -910,6 +1066,7 @@ func (sCtx *Ctx) pushTypeParam(tpNode u32, pkgID u32) u32 decreases(MaxResolveDe
 	sCtx.T.NodeType[tpNode] = ty
 	if sCtx.Sem.activeTPCount < 32 {
 		sCtx.Sem.activeTPSyms[sCtx.Sem.activeTPCount] = s
+		sCtx.Sem.activeTPVals[sCtx.Sem.activeTPCount] = 0
 		sCtx.Sem.activeTPCount++
 	}
 	return s
@@ -930,6 +1087,26 @@ func (sCtx *Ctx) lookupActiveTP(nameStr u32) u32 {
 		}
 	}
 	return 0
+}
+
+func (sCtx *Ctx) lookupActiveTPSubst(nameStr u32) (u32, bool) {
+	if sCtx.Sem.activeTPCount == 0 {
+		return 0, false
+	}
+	i := sCtx.Sem.activeTPCount
+	for step := u32(0); step < 32; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		if sCtx.T.Syms[sCtx.Sem.activeTPSyms[i]].NameStr == nameStr {
+			if sCtx.Sem.activeTPVals[i] != 0 {
+				return sCtx.Sem.activeTPVals[i], true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 func (sCtx *Ctx) ResolvePkgSignatures(pkgID u32) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
@@ -1131,6 +1308,7 @@ func (sCtx *Ctx) resolveTypeDeclSym(sym u32) decreases(MaxResolveDepth - sCtx.Se
 	for i := u32(0); i < tpCnt; i++ {
 		if sCtx.Sem.activeTPCount < 32 {
 			sCtx.Sem.activeTPSyms[sCtx.Sem.activeTPCount] = sCtx.T.TypeList[sCtx.T.Syms[sym].Extra+i]
+			sCtx.Sem.activeTPVals[sCtx.Sem.activeTPCount] = 0
 			sCtx.Sem.activeTPCount++
 		}
 	}
@@ -1164,6 +1342,7 @@ func (sCtx *Ctx) resolveEffectDeclSym(sym u32) decreases(MaxResolveDepth - sCtx.
 	for i := u32(0); i < tpCnt; i++ {
 		if sCtx.Sem.activeTPCount < 32 {
 			sCtx.Sem.activeTPSyms[sCtx.Sem.activeTPCount] = sCtx.T.TypeList[sCtx.T.Syms[sym].Extra+i]
+			sCtx.Sem.activeTPVals[sCtx.Sem.activeTPCount] = 0
 			sCtx.Sem.activeTPCount++
 		}
 	}
@@ -1247,6 +1426,7 @@ func (sCtx *Ctx) resolveRecvArg(pkgID u32, an u32, origTP u32, allTPs []u32, nTP
 		sCtx.T.NodeType[an] = tpTy
 		if sCtx.Sem.activeTPCount < 32 {
 			sCtx.Sem.activeTPSyms[sCtx.Sem.activeTPCount] = tpSym
+			sCtx.Sem.activeTPVals[sCtx.Sem.activeTPCount] = 0
 			sCtx.Sem.activeTPCount++
 		}
 		idx := *nTP
@@ -1523,13 +1703,33 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 		res = sCtx.T.NewType(types.Type{Kind: types.TKindSlice, Flags: n.Flags, A: sCtx.resolveTypeNode(pkgID, n.A)})
 	} else if n.Kind == syntax.NKTypeArray {
 		elem := sCtx.resolveTypeNode(pkgID, n.B)
-		// Resolve symbolic QTT 0-multiplicity dimension expression (`[N]T`, `[m + n]T`, `[n * 2]T`)!
-		dimID, dimVal, dimOk := sCtx.resolveDimExpr(pkgID, n.A)
-		if dimOk {
-			res = sCtx.T.NewType(types.Type{Kind: types.TKindArray, A: elem, B: dimID, LenVal: dimVal})
+		if n.A != 0 && sCtx.S.Nodes[n.A].Kind == syntax.NKIdent && pool.SliceEq(sCtx.P.StrSlice(sCtx.S.Nodes[n.A].A), const []byte("auto")) {
+			_, pg, _, _ := sCtx.T.TargetHardwareProfile()
+			if pg == 0 {
+				pg = 4096
+			}
+			elemSz, _ := sCtx.T.LayoutOf(elem)
+			if elemSz == 0 {
+				elemSz = 1
+			}
+			var initLen u64 = pg * 16
+			if elemSz != 0 {
+				initLen = (pg * 16) / elemSz
+			}
+			if initLen == 0 {
+				initLen = 1
+			}
+			res = sCtx.T.NewType(types.Type{Kind: types.TKindArray, Flags: types.TYFlagAutoSized, A: elem, B: 0, LenVal: initLen})
+			sCtx.T.HasAutoSizedArrays = true
 		} else {
-			sCtx.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "array length must be a constant or indexed dimension expression")
-			res = sCtx.T.MakeArrayType(elem, 0)
+			// Resolve symbolic QTT 0-multiplicity dimension expression (`[N]T`, `[m + n]T`, `[n * 2]T`)!
+			dimID, dimVal, dimOk := sCtx.resolveDimExpr(pkgID, n.A)
+			if dimOk {
+				res = sCtx.T.NewType(types.Type{Kind: types.TKindArray, A: elem, B: dimID, LenVal: dimVal})
+			} else {
+				sCtx.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "array length must be a constant or indexed dimension expression")
+				res = sCtx.T.MakeArrayType(elem, 0)
+			}
 		}
 	} else if n.Kind == syntax.NKTypeStruct {
 		var fbuf [128]types.Field
@@ -1685,6 +1885,10 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 				}
 			}
 		} else {
+			if concreteTy, ok := sCtx.lookupActiveTPSubst(n.B); ok {
+				sCtx.T.NodeType[tn] = concreteTy
+				return concreteTy
+			}
 			sym = sCtx.lookupActiveTP(n.B)
 			if sym == 0 {
 				sym = sCtx.lookupPkgOrUniverse(pkgID, n.B)
@@ -1802,6 +2006,9 @@ func (sCtx *Ctx) resolveExprAsType(pkgID u32, en u32) u32 decreases(MaxResolveDe
 		return sCtx.resolveTypeNode(pkgID, n.A)
 	}
 	if n.Kind == syntax.NKIdent {
+		if concreteTy, ok := sCtx.lookupActiveTPSubst(n.A); ok {
+			return concreteTy
+		}
 		sym := sCtx.lookupActiveTP(n.A)
 		if sym == 0 {
 			sym = sCtx.lookupPkgOrUniverse(pkgID, n.A)

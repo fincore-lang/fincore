@@ -486,14 +486,32 @@ _fc_rt_term_raw:
     pushq   %rbp
     movq    %rsp, %rbp
     subq    $48, %rsp
+    # Enable UTF-8 console input/output code pages (CP_UTF8 = 65001)
+    movl    $65001, %ecx
+    call    *__imp_SetConsoleOutputCP(%rip)
+    movl    $65001, %ecx
+    call    *__imp_SetConsoleCP(%rip)
+    # Configure stdin for raw ANSI/VT100 input (Windows Terminal / ConPTY / ConHost)
     movq    _fc_win_stdin(%rip), %rcx
     leaq    _fc_term_orig(%rip), %rdx
     call    *__imp_GetConsoleMode(%rip)
     testl   %eax, %eax
-    jz      .L_tr_ok
+    jz      .L_tr_out
     movl    _fc_term_orig(%rip), %edx
-    andl    $-7, %edx               # clear ENABLE_PROCESSED_INPUT|ENABLE_LINE_INPUT|ENABLE_ECHO_INPUT
+    andl    $0xFFFFFFB8, %edx       # clear PROCESSED_INPUT(1)|LINE_INPUT(2)|ECHO_INPUT(4)|QUICK_EDIT(0x40)
+    orl     $0x0280, %edx           # set ENABLE_VIRTUAL_TERMINAL_INPUT(0x200)|ENABLE_EXTENDED_FLAGS(0x80)
     movq    _fc_win_stdin(%rip), %rcx
+    call    *__imp_SetConsoleMode(%rip)
+.L_tr_out:
+    # Enable ANSI/TrueColor VT100 escape sequences on stdout
+    movq    _fc_win_stdout(%rip), %rcx
+    leaq    _fc_term_out_orig(%rip), %rdx
+    call    *__imp_GetConsoleMode(%rip)
+    testl   %eax, %eax
+    jz      .L_tr_ok
+    movl    _fc_term_out_orig(%rip), %edx
+    orl     $0x000C, %edx           # ENABLE_VIRTUAL_TERMINAL_PROCESSING(4)|DISABLE_NEWLINE_AUTO_RETURN(8)
+    movq    _fc_win_stdout(%rip), %rcx
     call    *__imp_SetConsoleMode(%rip)
 .L_tr_ok:
     xorq    %rax, %rax
@@ -508,6 +526,9 @@ _fc_rt_term_restore:
     subq    $48, %rsp
     movq    _fc_win_stdin(%rip), %rcx
     movl    _fc_term_orig(%rip), %edx
+    call    *__imp_SetConsoleMode(%rip)
+    movq    _fc_win_stdout(%rip), %rcx
+    movl    _fc_term_out_orig(%rip), %edx
     call    *__imp_SetConsoleMode(%rip)
     addq    $48, %rsp
     popq    %rbp
@@ -1286,6 +1307,61 @@ _fc_rt_fs_write_file:
     popq    %rbp
     ret
 
+# _fc_rt_fs_append_file(%rdi = path_ptr, %rsi = path_len, %rdx = data_ptr, %rcx = data_len) -> %rax = err
+.global _fc_rt_fs_append_file
+_fc_rt_fs_append_file:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    subq    $4096, %rsp
+    testb   $0, (%rsp)
+    subq    $80, %rsp
+    movq    %rdx, %r12              # data_ptr
+    movq    %rcx, %r13              # data_len
+    cmpq    $4095, %rsi
+    ja      .L_af_io
+    leaq    64(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+
+    movq    %rbx, %rcx
+    movl    $4, %edx                # FILE_APPEND_DATA (0x00000004)
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    movq    $4, 32(%rsp)            # OPEN_ALWAYS (4)
+    movq    $FILE_ATTRIBUTE_NORMAL, 40(%rsp)
+    movq    $0, 48(%rsp)
+    call    *__imp_CreateFileA(%rip)
+    cmpq    $INVALID_HANDLE, %rax
+    je      .L_af_io
+    movq    %rax, %r14
+    movq    %r14, %rdi
+    movq    %r12, %rsi
+    movq    %r13, %rdx
+    call    .L_win_write_all
+    movq    %rax, %rbx
+    movq    %r14, %rcx
+    call    *__imp_CloseHandle(%rip)
+    movq    %rbx, %rax
+    jmp     .L_af_ret
+.L_af_io:
+    movq    $ERR_IO, %rax
+.L_af_ret:
+    addq    $4176, %rsp
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
 # _fc_rt_fs_chmod_exec — no-op on Windows (.exe executability is by extension)
 .global _fc_rt_fs_chmod_exec
 _fc_rt_fs_chmod_exec:
@@ -1363,7 +1439,9 @@ _fc_rt_fs_is_dir:
     pushq   %rbp
     movq    %rsp, %rbp
     pushq   %rbx
-    subq    $4136, %rsp
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $40, %rsp
     cmpq    $4095, %rsi
     ja      .L_id_no
     leaq    32(%rsp), %rbx
@@ -1502,7 +1580,9 @@ _fc_rt_fs_list_entries:
     pushq   %r13
     pushq   %r14
     pushq   %r15
-    subq    $4520, %rsp
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $424, %rsp
     movq    %rdx, %r12              # dst_ptr
     movq    %rcx, %r13              # dst_cap
     xorq    %r15, %r15              # written = 0
@@ -1645,7 +1725,9 @@ _fc_rt_fs_remove_all:
     pushq   %rbp
     movq    %rsp, %rbp
     pushq   %rbx
-    subq    $4136, %rsp
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $40, %rsp
     cmpq    $4095, %rsi
     ja      .L_ra_err
     leaq    32(%rsp), %rbx
@@ -1770,6 +1852,796 @@ _fc_rt_exec_run:
     popq    %rbp
     ret
 
+# ---------------------------------------------------------------------------
+# Safe FS, Env, and Exec/Proc capabilities on Windows x86_64 (100% kernel32.dll)
+
+# _fc_rt_fs_exists(%rdi = path_ptr, %rsi = path_len) -> %rax (0/1)
+.global _fc_rt_fs_exists
+_fc_rt_fs_exists:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $40, %rsp               # 1 push + 4136 = 16B aligned; cpath at 32(%rsp)
+    cmpq    $4095, %rsi
+    ja      .L_fe_no
+    leaq    32(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+    movq    %rbx, %rcx
+    call    *__imp_GetFileAttributesA(%rip)
+    cmpl    $-1, %eax
+    setne   %al
+    movzbq  %al, %rax
+    jmp     .L_fe_ret
+.L_fe_no:
+    xorq    %rax, %rax
+.L_fe_ret:
+    addq    $4136, %rsp
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_write_file2(%rdi=path_ptr, %rsi=path_len, %rdx=p1_ptr, %rcx=p1_len, %r8=p2_ptr, %r9=p2_len) -> %rax=err
+.global _fc_rt_fs_write_file2
+_fc_rt_fs_write_file2:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $88, %rsp               # 5 pushes (40B) + 4184B = 16B aligned
+    movq    %rdx, %r12              # p1_ptr
+    movq    %rcx, %r13              # p1_len
+    movq    %r8, 64(%rsp)           # p2_ptr
+    movq    %r9, 72(%rsp)           # p2_len
+    cmpq    $4095, %rsi
+    ja      .L_fw2_io
+    leaq    80(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+
+    movq    %rbx, %rcx
+    movl    $GENERIC_WRITE, %edx
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    movq    $CREATE_ALWAYS, 32(%rsp)
+    movq    $FILE_ATTRIBUTE_NORMAL, 40(%rsp)
+    movq    $0, 48(%rsp)
+    call    *__imp_CreateFileA(%rip)
+    cmpq    $INVALID_HANDLE, %rax
+    je      .L_fw2_io
+    movq    %rax, %r14
+
+    movq    %r14, %rdi
+    movq    %r12, %rsi
+    movq    %r13, %rdx
+    call    .L_win_write_all
+    testq   %rax, %rax
+    jnz     .L_fw2_close_err
+
+    movq    %r14, %rdi
+    movq    64(%rsp), %rsi
+    movq    72(%rsp), %rdx
+    call    .L_win_write_all
+    testq   %rax, %rax
+    jnz     .L_fw2_close_err
+
+    movq    %r14, %rcx
+    call    *__imp_FlushFileBuffers(%rip)
+    movq    %r14, %rcx
+    call    *__imp_CloseHandle(%rip)
+    xorq    %rax, %rax
+    jmp     .L_fw2_ret
+.L_fw2_close_err:
+    movq    %rax, %r15
+    movq    %r14, %rcx
+    call    *__imp_CloseHandle(%rip)
+    movq    %r15, %rax
+    jmp     .L_fw2_ret
+.L_fw2_io:
+    movq    $ERR_IO, %rax
+.L_fw2_ret:
+    addq    $4184, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_getwd(%rdi = dst_ptr, %rsi = dst_cap) -> (%rax = len, %rdx = err)
+.global _fc_rt_getwd
+_fc_rt_getwd:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    subq    $40, %rsp               # 1 push + 40B = 16B aligned
+    movq    %rsi, %rbx
+    testq   %rbx, %rbx
+    jz      .L_wd_err
+    movl    %ebx, %ecx              # nBufferLength
+    movq    %rdi, %rdx              # lpBuffer
+    call    *__imp_GetCurrentDirectoryA(%rip)
+    testl   %eax, %eax
+    jz      .L_wd_err
+    movl    %eax, %eax
+    cmpq    %rbx, %rax
+    jae     .L_wd_err
+    xorq    %rdx, %rdx
+    jmp     .L_wd_ret
+.L_wd_err:
+    xorq    %rax, %rax
+    movq    $ERR_IO, %rdx
+.L_wd_ret:
+    addq    $40, %rsp
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_file_size(%rdi = path_ptr, %rsi = path_len) -> (%rax = size_u64, %rdx = err)
+.global _fc_rt_fs_file_size
+_fc_rt_fs_file_size:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r14
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $80, %rsp               # 2 pushes (16B) + 4176B = 16B aligned; cpath at 72(%rsp), size at 56(%rsp)
+    cmpq    $4095, %rsi
+    ja      .L_fsz_io
+    leaq    72(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+
+    movq    %rbx, %rcx
+    call    *__imp_GetFileAttributesA(%rip)
+    cmpl    $-1, %eax
+    je      .L_fsz_nf
+    andl    $FILE_ATTRIBUTE_DIRECTORY, %eax
+    jnz     .L_fsz_io
+
+    movq    %rbx, %rcx
+    movl    $GENERIC_READ, %edx
+    movl    $(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE), %r8d
+    xorq    %r9, %r9
+    movq    $OPEN_EXISTING, 32(%rsp)
+    movq    $FILE_ATTRIBUTE_NORMAL, 40(%rsp)
+    movq    $0, 48(%rsp)
+    call    *__imp_CreateFileA(%rip)
+    cmpq    $INVALID_HANDLE, %rax
+    je      .L_fsz_io
+    movq    %rax, %r14
+
+    movq    $0, 56(%rsp)
+    movq    %r14, %rcx
+    leaq    56(%rsp), %rdx
+    call    *__imp_GetFileSizeEx(%rip)
+    movl    %eax, %ebx
+    movq    %r14, %rcx
+    call    *__imp_CloseHandle(%rip)
+    testl   %ebx, %ebx
+    jz      .L_fsz_io
+    movq    56(%rsp), %rax
+    xorq    %rdx, %rdx
+    jmp     .L_fsz_ret
+.L_fsz_nf:
+    xorq    %rax, %rax
+    movq    $ERR_NOTFOUND, %rdx
+    jmp     .L_fsz_ret
+.L_fsz_io:
+    xorq    %rax, %rax
+    movq    $ERR_IO, %rdx
+.L_fsz_ret:
+    addq    $4176, %rsp
+    popq    %r14
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_read_file_at(%rdi=path_ptr, %rsi=path_len, %rdx=offset, %rcx=dst_ptr, %r8=dst_len)
+# -> (%rax = bytes_read, %rdx = err)
+.global _fc_rt_fs_read_file_at
+_fc_rt_fs_read_file_at:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $88, %rsp               # 5 pushes (40B) + 4184B = 16B aligned
+    movq    %rdx, %r15              # offset
+    movq    %rcx, %r12              # dst_ptr
+    movq    %r8, %r13               # dst_len
+    cmpq    $4095, %rsi
+    ja      .L_fra_io
+    leaq    80(%rsp), %rbx
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+
+    movq    %rbx, %rcx
+    movl    $GENERIC_READ, %edx
+    movl    $(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE), %r8d
+    xorq    %r9, %r9
+    movq    $OPEN_EXISTING, 32(%rsp)
+    movq    $FILE_ATTRIBUTE_NORMAL, 40(%rsp)
+    movq    $0, 48(%rsp)
+    call    *__imp_CreateFileA(%rip)
+    cmpq    $INVALID_HANDLE, %rax
+    je      .L_fra_nf
+    movq    %rax, %r14
+
+    # SetFilePointerEx(hFile, offset, NULL, FILE_BEGIN = 0)
+    movq    %r14, %rcx
+    movq    %r15, %rdx
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    call    *__imp_SetFilePointerEx(%rip)
+    testl   %eax, %eax
+    jz      .L_fra_close_io
+
+    xorq    %rbx, %rbx              # total read
+.L_fra_loop:
+    movq    %r13, %r8
+    subq    %rbx, %r8
+    jz      .L_fra_close_ok
+    movl    $0, 64(%rsp)
+    movq    %r14, %rcx
+    leaq    (%r12, %rbx), %rdx
+    leaq    64(%rsp), %r9
+    movq    $0, 32(%rsp)
+    call    *__imp_ReadFile(%rip)
+    testl   %eax, %eax
+    jz      .L_fra_close_io
+    movl    64(%rsp), %eax
+    testl   %eax, %eax
+    jz      .L_fra_close_ok
+    movl    %eax, %eax
+    addq    %rax, %rbx
+    jmp     .L_fra_loop
+.L_fra_close_ok:
+    movq    %r14, %rcx
+    call    *__imp_CloseHandle(%rip)
+    movq    %rbx, %rax
+    xorq    %rdx, %rdx
+    jmp     .L_fra_ret
+.L_fra_close_io:
+    movq    %r14, %rcx
+    call    *__imp_CloseHandle(%rip)
+.L_fra_io:
+    xorq    %rax, %rax
+    movq    $ERR_IO, %rdx
+    jmp     .L_fra_ret
+.L_fra_nf:
+    xorq    %rax, %rax
+    movq    $ERR_NOTFOUND, %rdx
+.L_fra_ret:
+    addq    $4184, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_exec_spawn(%rdi=bin_ptr, %rsi=bin_len, %rdx=args_ptr, %rcx=args_len) -> (%rax=handle, %rdx=err)
+# Spawns child process with redirected stdin/stdout pipes stored in _fc_win_proc_table[0..7].
+.global _fc_rt_exec_spawn
+_fc_rt_exec_spawn:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $312, %rsp              # 5 pushes (40B) + 4408B = 16B aligned
+    # Stack layout:
+    #   0..31:   shadow space
+    #   32..79:  CreateProcessA stack args (args 5..10)
+    #   80..103: SECURITY_ATTRIBUTES (24B: nLength=24, lpSD=0, bInherit=1)
+    #   104..135: pipes: 104=inR, 112=inW, 120=outR, 128=outW
+    #   136..239: STARTUPINFOA (104B)
+    #   240..263: PROCESS_INFORMATION (24B: hProcess, hThread, dwPID, dwTID)
+    #   272..4367: cmdline[4096]
+    movq    %rdx, %r12              # args_ptr
+    movq    %rcx, %r13              # args_len
+
+    # Find free slot in _fc_win_proc_table (8 slots * 32B)
+    leaq    _fc_win_proc_table(%rip), %r15
+    xorq    %r14, %r14
+.L_sp_find:
+    cmpq    $8, %r14
+    jae     .L_sp_fail
+    movq    %r14, %rax
+    shlq    $5, %rax
+    cmpq    $0, (%r15, %rax)
+    je      .L_sp_got_slot
+    incq    %r14
+    jmp     .L_sp_find
+.L_sp_got_slot:
+    # Build command line: "\"<bin>\" arg0 arg1 ..."
+    leaq    272(%rsp), %rbx
+    movb    $'"', (%rbx)
+    incq    %rbx
+    movq    %rsi, %rcx
+    cmpq    $3800, %rcx
+    ja      .L_sp_fail
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $'"', (%rdi)
+    incq    %rdi
+    xorq    %rbx, %rbx
+.L_sp_args:
+    cmpq    %r13, %rbx
+    jae     .L_sp_args_done
+    movb    $' ', (%rdi)
+    incq    %rdi
+    movq    %rbx, %rax
+    shlq    $4, %rax
+    movq    (%r12, %rax), %rsi
+    movq    8(%r12, %rax), %rcx
+    cld
+    rep movsb
+    incq    %rbx
+    jmp     .L_sp_args
+.L_sp_args_done:
+    movb    $0, (%rdi)
+
+    # SECURITY_ATTRIBUTES { nLength: 24, lpSecurityDescriptor: NULL, bInheritHandle: TRUE }
+    movl    $24, 80(%rsp)
+    movl    $0, 84(%rsp)
+    movq    $0, 88(%rsp)
+    movl    $1, 96(%rsp)
+    movl    $0, 100(%rsp)
+
+    # CreatePipe(&inR, &inW, &sa, 0)
+    leaq    104(%rsp), %rcx
+    leaq    112(%rsp), %rdx
+    leaq    80(%rsp), %r8
+    xorq    %r9, %r9
+    call    *__imp_CreatePipe(%rip)
+    testl   %eax, %eax
+    jz      .L_sp_fail
+
+    # CreatePipe(&outR, &outW, &sa, 0)
+    leaq    120(%rsp), %rcx
+    leaq    128(%rsp), %rdx
+    leaq    80(%rsp), %r8
+    xorq    %r9, %r9
+    call    *__imp_CreatePipe(%rip)
+    testl   %eax, %eax
+    jz      .L_sp_close_in
+
+    # Ensure parent ends (inW, outR) are NOT inherited by child
+    movq    112(%rsp), %rcx
+    movl    $1, %edx                # HANDLE_FLAG_INHERIT
+    xorl    %r8d, %r8d
+    call    *__imp_SetHandleInformation(%rip)
+    movq    120(%rsp), %rcx
+    movl    $1, %edx
+    xorl    %r8d, %r8d
+    call    *__imp_SetHandleInformation(%rip)
+
+    # Zero STARTUPINFOA (104B at 136(%rsp)) + PROCESS_INFORMATION (24B at 240(%rsp))
+    leaq    136(%rsp), %rdi
+    xorl    %eax, %eax
+    movq    $16, %rcx
+    cld
+    rep stosq
+    movl    $104, 136(%rsp)         # si.cb = 104
+    movl    $0x100, 196(%rsp)       # si.dwFlags = STARTF_USESTDHANDLES (offset 60)
+    movq    104(%rsp), %rax
+    movq    %rax, 216(%rsp)         # si.hStdInput = inR (offset 80)
+    movq    128(%rsp), %rax
+    movq    %rax, 224(%rsp)         # si.hStdOutput = outW (offset 88)
+    movq    _fc_win_stderr(%rip), %rax
+    movq    %rax, 232(%rsp)         # si.hStdError (offset 96)
+
+    # CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)
+    xorq    %rcx, %rcx
+    leaq    272(%rsp), %rdx
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    movq    $1, 32(%rsp)            # bInheritHandles = TRUE
+    movq    $0, 40(%rsp)            # dwCreationFlags = 0
+    movq    $0, 48(%rsp)            # lpEnvironment = NULL
+    movq    $0, 56(%rsp)            # lpCurrentDirectory = NULL
+    leaq    136(%rsp), %rax
+    movq    %rax, 64(%rsp)          # lpStartupInfo
+    leaq    240(%rsp), %rax
+    movq    %rax, 72(%rsp)          # lpProcessInformation
+    call    *__imp_CreateProcessA(%rip)
+    testl   %eax, %eax
+    jz      .L_sp_close_all
+
+    # Close child-side pipe ends and child thread handle
+    movq    104(%rsp), %rcx
+    call    *__imp_CloseHandle(%rip)
+    movq    128(%rsp), %rcx
+    call    *__imp_CloseHandle(%rip)
+    movq    248(%rsp), %rcx         # pi.hThread
+    call    *__imp_CloseHandle(%rip)
+
+    # Store (hProcess, inW, outR) into slot r14
+    movq    %r14, %rax
+    shlq    $5, %rax
+    movq    240(%rsp), %rcx         # hProcess
+    movq    %rcx, 0(%r15, %rax)
+    movq    112(%rsp), %rcx         # inW
+    movq    %rcx, 8(%r15, %rax)
+    movq    120(%rsp), %rcx         # outR
+    movq    %rcx, 16(%r15, %rax)
+
+    leaq    1(%r14), %rax           # 1-based Proc handle
+    xorq    %rdx, %rdx
+    jmp     .L_sp_ret
+.L_sp_close_all:
+    movq    120(%rsp), %rcx
+    call    *__imp_CloseHandle(%rip)
+    movq    128(%rsp), %rcx
+    call    *__imp_CloseHandle(%rip)
+.L_sp_close_in:
+    movq    104(%rsp), %rcx
+    call    *__imp_CloseHandle(%rip)
+    movq    112(%rsp), %rcx
+    call    *__imp_CloseHandle(%rip)
+.L_sp_fail:
+    xorq    %rax, %rax
+    movq    $ERR_EXEC, %rdx
+.L_sp_ret:
+    addq    $4408, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_proc_write(%rdi = handle, %rsi = ptr, %rdx = len) -> %rax = err
+.global _fc_rt_proc_write
+_fc_rt_proc_write:
+    cmpq    $1, %rdi
+    jb      .L_pw_closed
+    cmpq    $8, %rdi
+    ja      .L_pw_closed
+    decq    %rdi
+    shlq    $5, %rdi
+    leaq    _fc_win_proc_table(%rip), %rax
+    movq    8(%rax, %rdi), %rcx     # hStdinW
+    testq   %rcx, %rcx
+    jz      .L_pw_closed
+    movq    %rcx, %rdi
+    jmp     .L_win_write_all
+.L_pw_closed:
+    movq    $ERR_CLOSED, %rax
+    ret
+
+# _fc_rt_proc_read_nb(%rdi = handle, %rsi = dst_ptr, %rdx = dst_cap) -> (%rax = n, %rdx = err)
+.global _fc_rt_proc_read_nb
+_fc_rt_proc_read_nb:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    subq    $72, %rsp               # 3 pushes (24B) + 72B = 16B aligned
+    cmpq    $1, %rdi
+    jb      .L_pr_closed
+    cmpq    $8, %rdi
+    ja      .L_pr_closed
+    decq    %rdi
+    shlq    $5, %rdi
+    leaq    _fc_win_proc_table(%rip), %rax
+    movq    16(%rax, %rdi), %rbx    # hStdoutR
+    testq   %rbx, %rbx
+    jz      .L_pr_closed
+    movq    %rsi, %r12              # dst_ptr
+    movq    %rdx, %r13              # dst_cap
+    testq   %r13, %r13
+    jz      .L_pr_zero
+
+    # PeekNamedPipe(hStdoutR, NULL, 0, NULL, &avail, NULL)
+    movl    $0, 56(%rsp)
+    movq    %rbx, %rcx
+    xorq    %rdx, %rdx
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    leaq    56(%rsp), %rax
+    movq    %rax, 32(%rsp)
+    movq    $0, 40(%rsp)
+    call    *__imp_PeekNamedPipe(%rip)
+    testl   %eax, %eax
+    jz      .L_pr_eof
+    movl    56(%rsp), %eax
+    testl   %eax, %eax
+    jz      .L_pr_zero
+    movl    %eax, %eax
+    cmpq    %r13, %rax
+    jbe     .L_pr_do_read
+    movq    %r13, %rax
+.L_pr_do_read:
+    movl    $0, 60(%rsp)
+    movq    %rbx, %rcx
+    movq    %r12, %rdx
+    movq    %rax, %r8
+    leaq    60(%rsp), %r9
+    movq    $0, 32(%rsp)
+    call    *__imp_ReadFile(%rip)
+    testl   %eax, %eax
+    jz      .L_pr_eof
+    movl    60(%rsp), %eax
+    movl    %eax, %eax
+    xorq    %rdx, %rdx
+    jmp     .L_pr_ret
+.L_pr_zero:
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+    jmp     .L_pr_ret
+.L_pr_eof:
+    xorq    %rax, %rax
+    movq    $ERR_EOF, %rdx
+    jmp     .L_pr_ret
+.L_pr_closed:
+    xorq    %rax, %rax
+    movq    $ERR_CLOSED, %rdx
+.L_pr_ret:
+    addq    $72, %rsp
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_proc_poll(%rdi = handle, %rsi = timeout_ms, %rdx = with_stdin) -> (%rax = in_ready, %rdx = proc_ready)
+.global _fc_rt_proc_poll
+_fc_rt_proc_poll:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    subq    $64, %rsp               # 4 pushes (32B) + 64B = 16B aligned
+    xorq    %rbx, %rbx              # hStdoutR (0 if invalid)
+    cmpq    $1, %rdi
+    jb      .L_pp_no_proc
+    cmpq    $8, %rdi
+    ja      .L_pp_no_proc
+    decq    %rdi
+    shlq    $5, %rdi
+    leaq    _fc_win_proc_table(%rip), %rax
+    movq    16(%rax, %rdi), %rbx
+.L_pp_no_proc:
+    movq    %rsi, %r12              # remaining timeout_ms
+    movq    %rdx, %r13              # with_stdin
+.L_pp_loop:
+    xorq    %r14, %r14              # bit0 = in_ready, bit1 = proc_ready
+    # 1. Check pipe availability non-blocking via PeekNamedPipe
+    testq   %rbx, %rbx
+    jz      .L_pp_chk_in
+    movl    $0, 56(%rsp)
+    movq    %rbx, %rcx
+    xorq    %rdx, %rdx
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    leaq    56(%rsp), %rax
+    movq    %rax, 32(%rsp)
+    movq    $0, 40(%rsp)
+    call    *__imp_PeekNamedPipe(%rip)
+    testl   %eax, %eax
+    jz      .L_pp_proc_rdy          # broken pipe -> wake caller to observe EOF
+    cmpl    $0, 56(%rsp)
+    je      .L_pp_chk_in
+.L_pp_proc_rdy:
+    orq     $2, %r14
+.L_pp_chk_in:
+    # 2. Check stdin (WaitForSingleObject with 0ms if proc already ready, else min(rem, 10ms))
+    testq   %r13, %r13
+    jz      .L_pp_after_in
+    xorq    %rdx, %rdx
+    testq   %r14, %r14
+    jnz     .L_pp_wait_in
+    movq    %r12, %rdx
+    cmpq    $10, %rdx
+    jbe     .L_pp_wait_in
+    movq    $10, %rdx
+.L_pp_wait_in:
+    subq    %rdx, %r12
+    movq    _fc_win_stdin(%rip), %rcx
+    call    *__imp_WaitForSingleObject(%rip)
+    cmpl    $WAIT_OBJECT_0, %eax
+    jne     .L_pp_after_in
+    orq     $1, %r14
+.L_pp_after_in:
+    testq   %r14, %r14
+    jnz     .L_pp_done
+    testq   %r12, %r12
+    jz      .L_pp_done
+    # If with_stdin == 0, sleep up to 10ms before next PeekNamedPipe
+    testq   %r13, %r13
+    jnz     .L_pp_loop
+    movq    %r12, %rcx
+    cmpq    $10, %rcx
+    jbe     .L_pp_sleep
+    movq    $10, %rcx
+.L_pp_sleep:
+    subq    %rcx, %r12
+    call    *__imp_Sleep(%rip)
+    jmp     .L_pp_loop
+.L_pp_done:
+    movq    %r14, %rax
+    andq    $1, %rax
+    movq    %r14, %rdx
+    shrq    $1, %rdx
+    addq    $64, %rsp
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_proc_close(%rdi = handle)
+.global _fc_rt_proc_close
+_fc_rt_proc_close:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    subq    $40, %rsp               # 1 push + 40B = 16B aligned
+    cmpq    $1, %rdi
+    jb      .L_pc_ret
+    cmpq    $8, %rdi
+    ja      .L_pc_ret
+    decq    %rdi
+    shlq    $5, %rdi
+    leaq    _fc_win_proc_table(%rip), %rbx
+    addq    %rdi, %rbx
+    movq    8(%rbx), %rcx
+    testq   %rcx, %rcx
+    jz      .L_pc_c2
+    movq    $0, 8(%rbx)
+    call    *__imp_CloseHandle(%rip)
+.L_pc_c2:
+    movq    16(%rbx), %rcx
+    testq   %rcx, %rcx
+    jz      .L_pc_c3
+    movq    $0, 16(%rbx)
+    call    *__imp_CloseHandle(%rip)
+.L_pc_c3:
+    movq    0(%rbx), %rcx
+    testq   %rcx, %rcx
+    jz      .L_pc_ret
+    movq    $0, 0(%rbx)
+    pushq   %rcx
+    subq    $40, %rsp
+    xorl    %edx, %edx
+    call    *__imp_TerminateProcess(%rip)
+    addq    $40, %rsp
+    popq    %rcx
+    call    *__imp_CloseHandle(%rip)
+.L_pc_ret:
+    addq    $40, %rsp
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# _fc_rt_fs_mkdir_all(%rdi = path_ptr, %rsi = path_len) -> %rax = err
+.global _fc_rt_fs_mkdir_all
+_fc_rt_fs_mkdir_all:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    subq    $4096, %rsp
+    movq    $0, 0(%rsp)
+    subq    $48, %rsp               # 4 pushes (32B) + 4144B = 16B aligned; cpath at 32(%rsp)
+    testq   %rsi, %rsi
+    jz      .L_wma_ok
+    cmpq    $4095, %rsi
+    ja      .L_wma_err
+    movq    %rsi, %r12              # len
+    leaq    32(%rsp), %rbx          # cpath
+    movq    %rsi, %rcx
+    movq    %rdi, %rsi
+    movq    %rbx, %rdi
+    cld
+    rep movsb
+    movb    $0, (%rdi)
+
+    movq    $1, %r13
+.L_wma_loop:
+    cmpq    %r12, %r13
+    jae     .L_wma_final
+    movzbl  (%rbx, %r13), %r14d
+    cmpl    $'/', %r14d
+    je      .L_wma_sep
+    cmpl    $'\\', %r14d
+    jne     .L_wma_next
+.L_wma_sep:
+    # Skip drive root like "C:/" or "C:\"
+    cmpq    $2, %r13
+    jne     .L_wma_mk_seg
+    cmpb    $':', 1(%rbx)
+    je      .L_wma_next
+.L_wma_mk_seg:
+    movb    $0, (%rbx, %r13)
+    movq    %rbx, %rcx
+    xorq    %rdx, %rdx
+    call    *__imp_CreateDirectoryA(%rip)
+    testl   %eax, %eax
+    jnz     .L_wma_restore
+    movq    %rbx, %rcx
+    call    *__imp_GetFileAttributesA(%rip)
+    cmpl    $-1, %eax
+    je      .L_wma_err
+    andl    $FILE_ATTRIBUTE_DIRECTORY, %eax
+    jz      .L_wma_err
+.L_wma_restore:
+    movb    %r14b, (%rbx, %r13)
+.L_wma_next:
+    incq    %r13
+    jmp     .L_wma_loop
+.L_wma_final:
+    movq    %rbx, %rcx
+    xorq    %rdx, %rdx
+    call    *__imp_CreateDirectoryA(%rip)
+    testl   %eax, %eax
+    jnz     .L_wma_ok
+    movq    %rbx, %rcx
+    call    *__imp_GetFileAttributesA(%rip)
+    cmpl    $-1, %eax
+    je      .L_wma_err
+    andl    $FILE_ATTRIBUTE_DIRECTORY, %eax
+    jnz     .L_wma_ok
+.L_wma_err:
+    movq    $ERR_IO, %rax
+    jmp     .L_wma_ret
+.L_wma_ok:
+    xorq    %rax, %rax
+.L_wma_ret:
+    addq    $4144, %rsp
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
 .section .rodata
 .L_panic_prefix: .ascii "panic: "
 .L_panic_bounds: .ascii "index out of bounds"
@@ -1805,6 +2677,9 @@ _fc_win_qpc_freq:      .skip 8
 _fc_win_argv_ptr:      .skip (MAX_WIN_ARGS * 8)
 _fc_win_argv_len:      .skip (MAX_WIN_ARGS * 8)
 _fc_term_orig:         .skip 8
+_fc_term_out_orig:     .skip 8
+.balign 16
+_fc_win_proc_table:    .skip 256
 .global _fc_sim_active
 _fc_sim_active:        .skip 8
 _fc_sim_mono_ns:       .skip 8
