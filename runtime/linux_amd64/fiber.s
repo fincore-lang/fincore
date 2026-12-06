@@ -99,7 +99,8 @@
 #   +64:  wait_deadline   (u64)
 #   +72:  wake_err        (u64)
 #   +80:  in_epoll        (u32)
-#   +84:  wait_kind       (u32: 0=yield, 1=io, 2=sleep)
+#   +84:  wait_kind       (u32: 0=yield, 1=io, 2=sleep, 3=park)
+#   +88:  wait_flag_ptr   (u64: *u8 flag pointer for wait_kind=3)
 
 # Worker TLS offsets (pointed to by %fs):
 #   %fs:0:  cur_fiber     (u64)
@@ -461,6 +462,32 @@ _fc_rt_fscope_new:
     # Commit WAIT state under lock and arm epoll_ctl (if wait_fd >= 0)
     movq    %rbx, %rdi
     call    .L_fs_lock
+    # If wait_kind == 3 (park on *u8 flag), re-check flag under lock to prevent lost wakeups!
+    cmpl    $3, 84(%r14)
+    jne     .L_w_commit_wait
+    movq    88(%r14), %rcx
+    testq   %rcx, %rcx
+    jz      .L_w_commit_wait
+    cmpb    $0, (%rcx)
+    je      .L_w_commit_wait
+    # Already signalled -> requeue immediately under the lock we already hold!
+    movq    $0, 72(%r14)
+    movl    $FIBER_STATE_READY, 40(%r14)
+    movl    68(%rbx), %ecx
+    movq    88(%rbx), %rdx
+    movl    %r13d, (%rdx, %rcx, 4)
+    incl    %ecx
+    cmpl    0(%rbx), %ecx
+    jb      .L_w_pk_rq_ok
+    xorl    %ecx, %ecx
+.L_w_pk_rq_ok:
+    movl    %ecx, 68(%rbx)
+    incl    60(%rbx)
+    incl    56(%rbx)
+    movq    %rbx, %rdi
+    call    .L_fs_unlock
+    jmp     .L_w_loop
+.L_w_commit_wait:
     movl    $FIBER_STATE_WAIT, 40(%r14)
     incl    116(%rbx)           # wait_count++
     movl    48(%r14), %edx      # wait_fd
@@ -492,6 +519,16 @@ _fc_rt_fscope_new:
     # Check if ctx got cancelled right as we registered!
     movq    %rbx, %rdi
     call    .L_fs_unlock
+    # If this fiber has a deadline and another worker is currently in epoll_wait (possibly timeout=-1),
+    # wake the poller so it recomputes min_deadline!
+    cmpq    $0, 64(%r14)
+    je      .L_w_park_chk_ctx
+    cmpl    $0, 52(%rbx)
+    je      .L_w_park_chk_ctx
+    movq    %rbx, %rdi
+    call    .L_fs_wake_efd
+    jmp     .L_w_loop
+.L_w_park_chk_ctx:
     movq    56(%r14), %rdi
     movq    64(%r14), %rsi
     call    _fc_rt_ctx_err
@@ -595,6 +632,17 @@ _fc_rt_fscope_new:
     addq    72(%rbx), %rax      # rax = &fibers[rcx]
     cmpl    $FIBER_STATE_WAIT, 40(%rax)
     jne     .L_p_scan_next
+    # Check wait_kind == 3 (parked on *u8 flag)
+    cmpl    $3, 84(%rax)
+    jne     .L_p_chk_ctx
+    movq    88(%rax), %rdi
+    testq   %rdi, %rdi
+    jz      .L_p_chk_ctx
+    cmpb    $0, (%rdi)
+    je      .L_p_chk_ctx
+    xorq    %rdx, %rdx
+    jmp     .L_p_wake_scanned
+.L_p_chk_ctx:
     # Check ctx cancelled
     movq    56(%rax), %rdi      # wait_ctx_state
     testq   %rdi, %rdi
@@ -916,6 +964,190 @@ _fc_rt_fiber_yield:
     movl    $0, 84(%rax)        # wait_kind = 0 (requeue immediately)
     call    .L_fiber_switch_out
 .L_fy_noop:
+    ret
+
+# _fc_rt_fiber_park(%rdi = flag_ptr *u8, %rsi = dur_ns u64)
+# Parks current fiber in FIBER_STATE_WAIT (wait_kind=3) until *flag_ptr != 0 or dur_ns elapses.
+.global _fc_rt_fiber_park
+_fc_rt_fiber_park:
+    testq   %rdi, %rdi
+    jz      .L_fp_ret
+    cmpb    $0, (%rdi)
+    jne     .L_fp_ret
+    cmpq    $0, _fc_fiber_runtime_active(%rip)
+    je      .L_fp_nonfiber
+    movq    %fs:0, %rax
+    testq   %rax, %rax
+    jz      .L_fp_nonfiber
+    pushq   %rbx
+    pushq   %r12
+    movq    %rdi, %rbx          # flag_ptr
+    movq    %rsi, %r12          # dur_ns
+    xorq    %rax, %rax          # deadline = 0 (no timeout)
+    testq   %r12, %r12
+    jz      .L_fp_do_park
+    call    _fc_rt_clock_now
+    addq    %r12, %rax
+.L_fp_do_park:
+    movq    %fs:0, %rcx
+    movl    $-1,  48(%rcx)      # wait_fd = -1
+    movl    $0,   52(%rcx)
+    movq    $0,   56(%rcx)      # wait_ctx_state = 0
+    movq    %rax, 64(%rcx)      # wait_deadline
+    movq    $0,   72(%rcx)      # wake_err = 0
+    movl    $3,   84(%rcx)      # wait_kind = 3 (park)
+    movq    %rbx, 88(%rcx)      # wait_flag_ptr
+    call    .L_fiber_switch_out
+    popq    %r12
+    popq    %rbx
+.L_fp_ret:
+    ret
+.L_fp_nonfiber:
+    # Outside FiberScope (e.g. main thread): poll *flag_ptr with 50us nanosleep until set or timeout
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    subq    $16, %rsp           # struct timespec {0, 50000}
+    movq    %rdi, %rbx          # flag_ptr
+    movq    %rsi, %r12          # dur_ns
+    xorq    %r13, %r13          # deadline = 0
+    testq   %r12, %r12
+    jz      .L_fp_nf_loop
+    call    _fc_rt_clock_now
+    addq    %r12, %rax
+    movq    %rax, %r13
+.L_fp_nf_loop:
+    cmpb    $0, (%rbx)
+    jne     .L_fp_nf_done
+    testq   %r13, %r13
+    jz      .L_fp_nf_sleep
+    call    _fc_rt_clock_now
+    cmpq    %r13, %rax
+    jae     .L_fp_nf_done
+.L_fp_nf_sleep:
+    movq    $0, 0(%rsp)
+    movq    $50000, 8(%rsp)     # 50 us
+    movq    $35, %rax           # SYS_nanosleep
+    movq    %rsp, %rdi
+    xorq    %rsi, %rsi
+    syscall
+    jmp     .L_fp_nf_loop
+.L_fp_nf_done:
+    addq    $16, %rsp
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+
+# _fc_rt_fiber_wake(%rdi = flag_ptr *u8)
+# Wakes all fibers across active FiberScopes parked on flag_ptr (wait_kind == 3).
+.global _fc_rt_fiber_wake
+_fc_rt_fiber_wake:
+    testq   %rdi, %rdi
+    jz      .L_fw_ret
+    cmpq    $0, _fc_fiber_runtime_active(%rip)
+    je      .L_fw_ret
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    movq    %rdi, %r15          # flag_ptr
+    xorq    %r12, %r12          # reg index i = 0
+.L_fw_reg_loop:
+    cmpq    $MAX_REG_FSCOPES, %r12
+    jae     .L_fw_done
+    leaq    _fc_fscope_reg(%rip), %rax
+    movq    (%rax, %r12, 8), %rbx
+    testq   %rbx, %rbx
+    jz      .L_fw_reg_next
+    cmpl    $0, 116(%rbx)       # wait_count == 0? fast skip!
+    je      .L_fw_reg_next
+    movq    %rbx, %rdi
+    call    .L_fs_lock
+    xorq    %r14, %r14          # woke = 0
+    movl    120(%rbx), %r13d    # high_water
+    xorq    %rcx, %rcx          # slot = 0
+.L_fw_slot_loop:
+    cmpq    %r13, %rcx
+    jae     .L_fw_slot_done
+    movq    %rcx, %rax
+    shlq    $7, %rax
+    addq    72(%rbx), %rax      # &fibers[slot]
+    cmpl    $FIBER_STATE_WAIT, 40(%rax)
+    jne     .L_fw_slot_next
+    cmpl    $3, 84(%rax)
+    jne     .L_fw_slot_next
+    cmpq    %r15, 88(%rax)
+    jne     .L_fw_slot_next
+    # Wake this fiber!
+    movq    $0, 72(%rax)
+    movl    $FIBER_STATE_READY, 40(%rax)
+    decl    116(%rbx)
+    movl    68(%rbx), %edi      # ready_tail
+    movq    88(%rbx), %rsi
+    movl    %ecx, (%rsi, %rdi, 4)
+    incl    %edi
+    cmpl    0(%rbx), %edi
+    jb      .L_fw_rq_ok
+    xorl    %edi, %edi
+.L_fw_rq_ok:
+    movl    %edi, 68(%rbx)
+    incl    60(%rbx)
+    incl    56(%rbx)
+    incq    %r14
+.L_fw_slot_next:
+    incq    %rcx
+    jmp     .L_fw_slot_loop
+.L_fw_slot_done:
+    movq    %rbx, %rdi
+    call    .L_fs_unlock
+    testq   %r14, %r14
+    jz      .L_fw_reg_next
+    movq    $SYS_futex, %rax
+    leaq    56(%rbx), %rdi
+    movq    $FUTEX_WAKE_PRIVATE, %rsi
+    movq    $0x7fffffff, %rdx
+    syscall
+    movq    %rbx, %rdi
+    call    .L_fs_wake_efd
+.L_fw_reg_next:
+    incq    %r12
+    jmp     .L_fw_reg_loop
+.L_fw_done:
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+.L_fw_ret:
+    ret
+
+# _fc_rt_select_park(%rdi = spins)
+# Fast cooperative yield for first 4 polls (zero latency under load), then 200us
+# epoll/nanosleep park so idle `select` loops consume ~0% CPU instead of 100%!
+.global _fc_rt_select_park
+_fc_rt_select_park:
+    cmpq    $4, %rdi
+    jb      _fc_rt_fiber_yield
+    cmpq    $0, _fc_fiber_runtime_active(%rip)
+    je      .L_sp_nonfiber
+    movq    %fs:0, %rax
+    testq   %rax, %rax
+    jz      .L_sp_nonfiber
+    xorq    %rdi, %rdi
+    xorq    %rsi, %rsi
+    movq    $200000, %rdx       # 200 us true fiber sleep (epoll_wait)
+    jmp     _fc_rt_fiber_sleep
+.L_sp_nonfiber:
+    subq    $16, %rsp
+    movq    $0, 0(%rsp)
+    movq    $200000, 8(%rsp)
+    movq    $35, %rax           # SYS_nanosleep
+    movq    %rsp, %rdi
+    xorq    %rsi, %rsi
+    syscall
+    addq    $16, %rsp
     ret
 
 # _fc_rt_select_rr(%rdi = nArms) -> %rax = fair round-robin start index in [0, nArms)

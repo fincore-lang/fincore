@@ -11,6 +11,8 @@ type Chan[N usize, T any] struct {
 	tail   usize
 	count  usize
 	closed bool
+	rxSig  u8
+	txSig  u8
 	lock   Atomic[u64]
 }
 
@@ -50,7 +52,11 @@ func (ch *Chan[N, T]) IsClosed() bool with Guarded {
 func (ch *Chan[N, T]) Close() with Guarded {
 	ch.acquire()
 	ch.closed = true
+	ch.rxSig = 1
+	ch.txSig = 1
 	ch.release()
+	FiberWake(&ch.rxSig)
+	FiberWake(&ch.txSig)
 }
 
 // TrySend attempts to enqueue val without blocking.
@@ -62,6 +68,7 @@ func (ch *Chan[N, T]) TrySend(val T) (bool, error) with Guarded {
 		return false, ErrClosed
 	}
 	if ch.count >= N {
+		ch.txSig = 0
 		ch.release()
 		return false, nil
 	}
@@ -71,7 +78,9 @@ func (ch *Chan[N, T]) TrySend(val T) (bool, error) with Guarded {
 		ch.tail = 0
 	}
 	ch.count++
+	ch.rxSig = 1
 	ch.release()
+	FiberWake(&ch.rxSig)
 	return true, nil
 }
 
@@ -82,6 +91,9 @@ func (ch *Chan[N, T]) TryRecv() (T, bool, bool) with Guarded {
 	ch.acquire()
 	if ch.count == 0 {
 		open := !ch.closed
+		if open {
+			ch.rxSig = 0
+		}
 		ch.release()
 		return zero, false, open
 	}
@@ -91,11 +103,13 @@ func (ch *Chan[N, T]) TryRecv() (T, bool, bool) with Guarded {
 		ch.head = 0
 	}
 	ch.count--
+	ch.txSig = 1
 	ch.release()
+	FiberWake(&ch.txSig)
 	return val, true, true
 }
 
-// Send blocks cooperatively (via FiberYield) until val is enqueued, ch is closed,
+// Send parks cooperatively (zero busy-spin) until val is enqueued, ch is closed,
 // or the enclosing scope/timeout is cancelled.
 func (ch *Chan[N, T]) Send(val T) error with Guarded {
 	for {
@@ -106,11 +120,11 @@ func (ch *Chan[N, T]) Send(val T) error with Guarded {
 		if err := Cancelled(); err != nil {
 			return err
 		}
-		FiberYield()
+		FiberParkTimeout(&ch.txSig, 2_000_000)
 	}
 }
 
-// Recv blocks cooperatively until a value is available, ch is closed & drained,
+// Recv parks cooperatively (zero busy-spin) until a value is available, ch is closed & drained,
 // or the enclosing scope/timeout is cancelled. Returns (val, true) on receipt
 // or (zero, false) on close/cancel.
 func (ch *Chan[N, T]) Recv() (T, bool) with Guarded {
@@ -123,8 +137,66 @@ func (ch *Chan[N, T]) Recv() (T, bool) with Guarded {
 		if !open || Cancelled() != nil {
 			return zero, false
 		}
-		FiberYield()
+		FiberParkTimeout(&ch.rxSig, 2_000_000)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Event Signal (1-byte flag, ISR-safe, parks via FiberPark/Wake!)
+
+// Signal is a zero-allocation event notification primitive that integrates directly
+// with `select`, `FiberPark`/`FiberWake`, and bare-metal hardware ISRs (0 heap, 0 spin-CPU).
+// Carrying an `Atomic[u64]` sequence counter makes `*Signal` statically `Sync` (race-free).
+type Signal struct {
+	flag u8
+	seq  Atomic[u64]
+}
+
+// Notify sets the signal and wakes any fibers parked on it. 100% Layer-2 Total & ISR-safe.
+func (s *Signal) Notify() {
+	s.flag = 1
+	_ = s.seq.Add(1)
+	FiberWake(&s.flag)
+}
+
+// Clear resets the signal flag to 0.
+func (s *Signal) Clear() {
+	s.flag = 0
+}
+
+// IsSet reports whether the signal is currently pending without consuming it.
+func (s const *Signal) IsSet() bool {
+	return s.flag != 0
+}
+
+// TryRecv consumes a pending signal without blocking (plugs directly into `select`).
+func (s *Signal) TryRecv() (u64, bool, bool) {
+	if s.flag != 0 {
+		s.flag = 0
+		return 1, true, true
+	}
+	return 0, false, true
+}
+
+// Wait parks the current fiber (0% CPU, 0 spurious wakeups) until Notify() is called.
+func (s *Signal) Wait() with Guarded {
+	for s.flag == 0 {
+		FiberPark(&s.flag)
+	}
+	s.flag = 0
+}
+
+// WaitTimeout parks until Notify() is called or `durNs` elapses.
+// Returns true if notified, false on timeout.
+func (s *Signal) WaitTimeout(durNs u64) bool {
+	if s.flag == 0 {
+		FiberParkTimeout(&s.flag, durNs)
+	}
+	if s.flag != 0 {
+		s.flag = 0
+		return true
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

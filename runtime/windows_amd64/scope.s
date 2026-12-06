@@ -510,6 +510,18 @@ _fc_rt_fiber_sleep:
 _fc_rt_fiber_yield:
     ret
 
+.global _fc_rt_fiber_park
+_fc_rt_fiber_park:
+    ret
+
+.global _fc_rt_fiber_wake
+_fc_rt_fiber_wake:
+    ret
+
+.global _fc_rt_select_park
+_fc_rt_select_park:
+    ret
+
 .global _fc_rt_select_rr
 _fc_rt_select_rr:
     testq   %rdi, %rdi

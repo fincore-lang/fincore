@@ -159,6 +159,7 @@ func (cCtx *Ctx) avrIcall() { cCtx.avrEmit16(0x9509) }
 func (cCtx *Ctx) AvrCli() { cCtx.avrEmit16(0x94F8) }
 func (cCtx *Ctx) AvrSei() { cCtx.avrEmit16(0x9478) }
 func (cCtx *Ctx) avrWdr() { cCtx.avrEmit16(0x95A8) }
+func (cCtx *Ctx) avrSleep() { cCtx.avrEmit16(0x9588) }
 
 // Helper: encode 2-register 5-bit d,r form: base | ((r&0x10)<<5) | ((d&0x1F)<<4) | (r&0x0F)
 func (cCtx *Ctx) avrOpDR(base u16, d u8, r u8) {
@@ -444,6 +445,8 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.Cg.Avr.avrLblFiberTramp = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblFiberExit = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblFiberJoin = cCtx.avrNewLabel()
+	cCtx.Cg.Avr.avrLblFiberPark = cCtx.avrNewLabel()
+	cCtx.Cg.Avr.avrLblFiberParkTimeout = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblSleepMs = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblDataFlashSrc = cCtx.avrNewLabel()
 
@@ -462,6 +465,8 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 		cCtx.Cg.Avr.avrFiberStAddr = cCtx.avrAllocBss(nf)
 		cCtx.Cg.Avr.avrFiberCurAddr = cCtx.avrAllocBss(1)
 		cCtx.Cg.Avr.avrFiberActAddr = cCtx.avrAllocBss(1)
+		cCtx.Cg.Avr.avrFiberWakeAddr = cCtx.avrAllocBss(nf * 4)
+		cCtx.Cg.Avr.avrFiberWaitAddr = cCtx.avrAllocBss(nf * 2)
 	}
 
 	// 1. ATmega32U4 Interrupt Vector Table (43 * 4 = 172 bytes at Flash 0x0000)
@@ -572,6 +577,10 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrSts(AVRSfrTCCR0B, AR16)
 	cCtx.AvrLdi(AR16, 0x01)
 	cCtx.avrSts(AVRSfrTIMSK0, AR16)
+
+	// Configure SMCR (I/O 0x33) = Idle sleep mode (SE=1, SM=000) so hardware SLEEP wakes on Timer0/USB IRQ!
+	cCtx.AvrLdi(AR16, 0x01)
+	cCtx.AvrOut(0x33, AR16)
 
 	// Enable global interrupts
 	cCtx.AvrSei()
@@ -703,59 +712,161 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.AvrRet()
 
 	// 8. Runtime helper: Cooperative SleepMs(r22..r25 = ms)
-	//    Reads atomic avrTicks, computes deadline = start + ms, yields in loop until reached!
+	//    When fibers are enabled: parks current fiber in state 4 (Sleeping) with wakeAt = avrTicks + ms,
+	//    eliminating all busy context-switches while sleeping!
+	//    When single-fiber: sleeps CPU in hardware Idle mode (`SLEEP`) until Timer0 tick reaches deadline.
 	if cCtx.Cg.Avr.AvrFiberEnabled || cCtx.Cg.Avr.avrNeedSleepMs {
 		cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblSleepMs)
-		cCtx.AvrPush(AR2)
-		cCtx.AvrPush(AR3)
-		cCtx.AvrPush(AR4)
-		cCtx.AvrPush(AR5)
-		// Read start = avrTicks atomically into r2..r5
-		cCtx.AvrCli()
-		cCtx.avrLds(AR2, cCtx.Cg.Avr.avrTicksAddr)
-		cCtx.avrLds(AR3, cCtx.Cg.Avr.avrTicksAddr+1)
-		cCtx.avrLds(AR4, cCtx.Cg.Avr.avrTicksAddr+2)
-		cCtx.avrLds(AR5, cCtx.Cg.Avr.avrTicksAddr+3)
-		cCtx.AvrSei()
-		// deadline = start + ms
-		cCtx.avrAdd(AR2, AR22)
-		cCtx.avrAdc(AR3, AR23)
-		cCtx.avrAdc(AR4, AR24)
-		cCtx.avrAdc(AR5, AR25)
-		sleepLoop := cCtx.avrNewLabel()
-		sleepDone := cCtx.avrNewLabel()
-		cCtx.avrBindLabel(sleepLoop)
-		// now = avrTicks into r18..r21
-		cCtx.AvrCli()
-		cCtx.avrLds(AR18, cCtx.Cg.Avr.avrTicksAddr)
-		cCtx.avrLds(AR19, cCtx.Cg.Avr.avrTicksAddr+1)
-		cCtx.avrLds(AR20, cCtx.Cg.Avr.avrTicksAddr+2)
-		cCtx.avrLds(AR21, cCtx.Cg.Avr.avrTicksAddr+3)
-		cCtx.AvrSei()
-		// Check (now - deadline) >= 0 (signed wrap-safe comparison!)
-		cCtx.avrSub(AR18, AR2)
-		cCtx.avrSbc(AR19, AR3)
-		cCtx.avrSbc(AR20, AR4)
-		cCtx.avrSbc(AR21, AR5)
-		cCtx.avrBrge(sleepDone)
 		if cCtx.Cg.Avr.AvrFiberEnabled {
-			cCtx.avrCall(cCtx.Cg.Avr.avrLblFiberYield)
+			// Read now = avrTicks atomically into r18..r21, compute wakeAt = now + ms
+			cCtx.AvrCli()
+			cCtx.avrLds(AR18, cCtx.Cg.Avr.avrTicksAddr)
+			cCtx.avrLds(AR19, cCtx.Cg.Avr.avrTicksAddr+1)
+			cCtx.avrLds(AR20, cCtx.Cg.Avr.avrTicksAddr+2)
+			cCtx.avrLds(AR21, cCtx.Cg.Avr.avrTicksAddr+3)
+			cCtx.AvrSei()
+			cCtx.avrAdd(AR18, AR22)
+			cCtx.avrAdc(AR19, AR23)
+			cCtx.avrAdc(AR20, AR24)
+			cCtx.avrAdc(AR21, AR25)
+			// Store wakeAt into avrFiberWakeAddr[cur * 4]
+			cCtx.avrLds(AR16, cCtx.Cg.Avr.avrFiberCurAddr)
+			cCtx.avrMov(AR17, AR16)
+			cCtx.avrLsl(AR17)
+			cCtx.avrLsl(AR17) // cur * 4
+			cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberWakeAddr)
+			cCtx.avrAdd(AR30, AR17)
+			cCtx.avrAdc(AR31, AR1)
+			cCtx.avrStZInc(AR18)
+			cCtx.avrStZInc(AR19)
+			cCtx.avrStZInc(AR20)
+			cCtx.avrStZ(AR21)
+			// Mark fiberState[cur] = 4 (Sleeping) and tail-jump into scheduler!
+			cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr)
+			cCtx.avrAdd(AR30, AR16)
+			cCtx.avrAdc(AR31, AR1)
+			cCtx.AvrLdi(AR18, 4)
+			cCtx.avrStZ(AR18)
+			cCtx.avrJmp(cCtx.Cg.Avr.avrLblFiberYield)
+		} else {
+			cCtx.AvrPush(AR2)
+			cCtx.AvrPush(AR3)
+			cCtx.AvrPush(AR4)
+			cCtx.AvrPush(AR5)
+			cCtx.AvrCli()
+			cCtx.avrLds(AR2, cCtx.Cg.Avr.avrTicksAddr)
+			cCtx.avrLds(AR3, cCtx.Cg.Avr.avrTicksAddr+1)
+			cCtx.avrLds(AR4, cCtx.Cg.Avr.avrTicksAddr+2)
+			cCtx.avrLds(AR5, cCtx.Cg.Avr.avrTicksAddr+3)
+			cCtx.AvrSei()
+			cCtx.avrAdd(AR2, AR22)
+			cCtx.avrAdc(AR3, AR23)
+			cCtx.avrAdc(AR4, AR24)
+			cCtx.avrAdc(AR5, AR25)
+			sleepLoop := cCtx.avrNewLabel()
+			sleepDone := cCtx.avrNewLabel()
+			cCtx.avrBindLabel(sleepLoop)
+			cCtx.AvrCli()
+			cCtx.avrLds(AR18, cCtx.Cg.Avr.avrTicksAddr)
+			cCtx.avrLds(AR19, cCtx.Cg.Avr.avrTicksAddr+1)
+			cCtx.avrLds(AR20, cCtx.Cg.Avr.avrTicksAddr+2)
+			cCtx.avrLds(AR21, cCtx.Cg.Avr.avrTicksAddr+3)
+			cCtx.AvrSei()
+			cCtx.avrSub(AR18, AR2)
+			cCtx.avrSbc(AR19, AR3)
+			cCtx.avrSbc(AR20, AR4)
+			cCtx.avrSbc(AR21, AR5)
+			cCtx.avrBrge(sleepDone)
+			cCtx.avrSleep()
+			cCtx.avrRjmp(sleepLoop)
+			cCtx.avrBindLabel(sleepDone)
+			cCtx.AvrPop(AR5)
+			cCtx.AvrPop(AR4)
+			cCtx.AvrPop(AR3)
+			cCtx.AvrPop(AR2)
+			cCtx.AvrRet()
 		}
-		cCtx.avrRjmp(sleepLoop)
-		cCtx.avrBindLabel(sleepDone)
-		cCtx.AvrPop(AR5)
-		cCtx.AvrPop(AR4)
-		cCtx.AvrPop(AR3)
-		cCtx.AvrPop(AR2)
-		cCtx.AvrRet()
 	}
 
 	if !cCtx.Cg.Avr.AvrFiberEnabled {
 		return
 	}
 
-	// 9. Cooperative AVR Fiber Scheduler!
-	//    avrFiberYield(): saves R2..R17 + R28:R29 (18 bytes), switches SP to next ready fiber.
+	// 8b. avrFiberPark(r22:r23 = *u8 waitPtr): parks in state 5 (Blocked) until *waitPtr != 0.
+	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblFiberPark)
+	cCtx.avrMovw(AR30, AR22)
+	cCtx.avrLdZ(AR16)
+	cCtx.avrTst(AR16)
+	fpDone := cCtx.avrNewLabel()
+	cCtx.avrBrne(fpDone)
+	cCtx.avrLds(AR16, cCtx.Cg.Avr.avrFiberCurAddr)
+	cCtx.avrMov(AR17, AR16)
+	cCtx.avrLsl(AR17) // cur * 2
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberWaitAddr)
+	cCtx.avrAdd(AR30, AR17)
+	cCtx.avrAdc(AR31, AR1)
+	cCtx.avrStZInc(AR22)
+	cCtx.avrStZ(AR23)
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr)
+	cCtx.avrAdd(AR30, AR16)
+	cCtx.avrAdc(AR31, AR1)
+	cCtx.AvrLdi(AR18, 5) // Blocked
+	cCtx.avrStZ(AR18)
+	cCtx.avrJmp(cCtx.Cg.Avr.avrLblFiberYield)
+	cCtx.avrBindLabel(fpDone)
+	cCtx.AvrRet()
+
+	// 8c. avrFiberParkTimeout(r22:r23 = *u8 waitPtr, r18..r21 = ms):
+	//     parks in state 6 (BlockedTimeout) until *waitPtr != 0 OR avrTicks >= wakeAt.
+	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblFiberParkTimeout)
+	cCtx.avrMovw(AR30, AR22)
+	cCtx.avrLdZ(AR16)
+	cCtx.avrTst(AR16)
+	fptDone := cCtx.avrNewLabel()
+	cCtx.avrBrne(fptDone)
+	cCtx.avrLds(AR16, cCtx.Cg.Avr.avrFiberCurAddr)
+	// Store waitPtr in avrFiberWaitAddr[cur * 2]
+	cCtx.avrMov(AR17, AR16)
+	cCtx.avrLsl(AR17)
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberWaitAddr)
+	cCtx.avrAdd(AR30, AR17)
+	cCtx.avrAdc(AR31, AR1)
+	cCtx.avrStZInc(AR22)
+	cCtx.avrStZ(AR23)
+	// Read avrTicks atomically into r22..r25, add r18..r21 (ms) -> wakeAt
+	cCtx.AvrCli()
+	cCtx.avrLds(AR22, cCtx.Cg.Avr.avrTicksAddr)
+	cCtx.avrLds(AR23, cCtx.Cg.Avr.avrTicksAddr+1)
+	cCtx.avrLds(AR24, cCtx.Cg.Avr.avrTicksAddr+2)
+	cCtx.avrLds(AR25, cCtx.Cg.Avr.avrTicksAddr+3)
+	cCtx.AvrSei()
+	cCtx.avrAdd(AR22, AR18)
+	cCtx.avrAdc(AR23, AR19)
+	cCtx.avrAdc(AR24, AR20)
+	cCtx.avrAdc(AR25, AR21)
+	// Store wakeAt in avrFiberWakeAddr[cur * 4]
+	cCtx.avrLsl(AR17) // cur * 4
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberWakeAddr)
+	cCtx.avrAdd(AR30, AR17)
+	cCtx.avrAdc(AR31, AR1)
+	cCtx.avrStZInc(AR22)
+	cCtx.avrStZInc(AR23)
+	cCtx.avrStZInc(AR24)
+	cCtx.avrStZ(AR25)
+	// Mark fiberState[cur] = 6 (BlockedTimeout) and yield
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr)
+	cCtx.avrAdd(AR30, AR16)
+	cCtx.avrAdc(AR31, AR1)
+	cCtx.AvrLdi(AR18, 6)
+	cCtx.avrStZ(AR18)
+	cCtx.avrJmp(cCtx.Cg.Avr.avrLblFiberYield)
+	cCtx.avrBindLabel(fptDone)
+	cCtx.AvrRet()
+
+	// 9. Event-Driven Cooperative AVR Fiber Scheduler!
+	//    avrFiberYield(): saves R2..R17 + R28:R29 (18 bytes), switches SP to next Ready,
+	//    timer-woken (state 4/6), or signal-woken (state 5/6) fiber. If all fibers are
+	//    Sleeping/Blocked, executes hardware `SLEEP` (Idle mode) until next Timer0/USB IRQ!
 	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblFiberYield)
 	for r := u8(2); r <= 17; r++ {
 		cCtx.AvrPush(r)
@@ -776,7 +887,8 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrStZInc(AR18)
 	cCtx.avrStZ(AR19)
 
-	// If fiberState[cur] == 2 (Running), set it back to 1 (Ready)
+	// If fiberState[cur] == 2 (Running), set it back to 1 (Ready).
+	// Sleeping(4), Blocked(5), BlockedTimeout(6), Done(3) keep their state!
 	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr)
 	cCtx.avrAdd(AR30, AR16)
 	cCtx.avrAdc(AR31, AR1)
@@ -788,9 +900,15 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrStZ(AR18)
 	cCtx.avrBindLabel(fyNotRun)
 
-	// Round-robin scan next = (cur + 1) % avrMaxFibers for state == 1 (Ready)
+	// Round-robin scan next = (cur + 1) % avrMaxFibers; r20 counts remaining slots before SLEEP.
+	fyRestartScan := cCtx.avrNewLabel()
 	fyScan := cCtx.avrNewLabel()
+	fyChkBlocked := cCtx.avrNewLabel()
+	fyChkSleep := cCtx.avrNewLabel()
+	fyNext := cCtx.avrNewLabel()
 	fyFound := cCtx.avrNewLabel()
+	cCtx.avrBindLabel(fyRestartScan)
+	cCtx.AvrLdi(AR20, u8(cCtx.Cg.Avr.avrMaxFibers))
 	cCtx.avrBindLabel(fyScan)
 	cCtx.avrInc(AR16)
 	cCtx.avrCpi(AR16, u8(cCtx.Cg.Avr.avrMaxFibers))
@@ -802,12 +920,69 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrAdd(AR30, AR16)
 	cCtx.avrAdc(AR31, AR1)
 	cCtx.avrLdZ(AR18)
-	cCtx.avrCpi(AR18, 1)
+	cCtx.avrCpi(AR18, 1) // Ready?
 	cCtx.avrBreq(fyFound)
-	cCtx.avrRjmp(fyScan)
+	cCtx.avrCpi(AR18, 4) // Sleeping?
+	cCtx.avrBreq(fyChkSleep)
+	cCtx.avrCpi(AR18, 5) // Blocked?
+	cCtx.avrBreq(fyChkBlocked)
+	cCtx.avrCpi(AR18, 6) // BlockedTimeout?
+	cCtx.avrBrne(fyNext)
+
+	// State 5 or 6: check *(u8*)avrFiberWaitAddr[r16 * 2] != 0
+	cCtx.avrBindLabel(fyChkBlocked)
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberWaitAddr)
+	cCtx.avrMov(AR17, AR16)
+	cCtx.avrLsl(AR17)
+	cCtx.avrAdd(AR30, AR17)
+	cCtx.avrAdc(AR31, AR1)
+	cCtx.avrLdZInc(AR22)
+	cCtx.avrLdZ(AR23)
+	cCtx.avrMovw(AR30, AR22)
+	cCtx.avrLdZ(AR19)
+	cCtx.avrTst(AR19)
+	cCtx.avrBrne(fyFound)
+	// If state == 5 (no timeout), not ready yet
+	cCtx.avrCpi(AR18, 5)
+	cCtx.avrBreq(fyNext)
+
+	// State 4 or 6: check i32(avrTicks - avrFiberWakeAddr[r16 * 4]) >= 0
+	cCtx.avrBindLabel(fyChkSleep)
+	cCtx.AvrCli()
+	cCtx.avrLds(AR22, cCtx.Cg.Avr.avrTicksAddr)
+	cCtx.avrLds(AR23, cCtx.Cg.Avr.avrTicksAddr+1)
+	cCtx.avrLds(AR24, cCtx.Cg.Avr.avrTicksAddr+2)
+	cCtx.avrLds(AR25, cCtx.Cg.Avr.avrTicksAddr+3)
+	cCtx.AvrSei()
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberWakeAddr)
+	cCtx.avrMov(AR17, AR16)
+	cCtx.avrLsl(AR17)
+	cCtx.avrLsl(AR17)
+	cCtx.avrAdd(AR30, AR17)
+	cCtx.avrAdc(AR31, AR1)
+	cCtx.avrLdZInc(AR18)
+	cCtx.avrSub(AR22, AR18)
+	cCtx.avrLdZInc(AR18)
+	cCtx.avrSbc(AR23, AR18)
+	cCtx.avrLdZInc(AR18)
+	cCtx.avrSbc(AR24, AR18)
+	cCtx.avrLdZ(AR18)
+	cCtx.avrSbc(AR25, AR18)
+	cCtx.avrBrge(fyFound)
+
+	cCtx.avrBindLabel(fyNext)
+	cCtx.avrDec(AR20)
+	cCtx.avrBrne(fyScan)
+	// Full lap with ZERO ready fibers -> enter hardware Idle SLEEP until Timer0/USB IRQ!
+	cCtx.AvrSei()
+	cCtx.avrSleep()
+	cCtx.avrRjmp(fyRestartScan)
 
 	// Switch to fiber `r16`!
 	cCtx.avrBindLabel(fyFound)
+	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr)
+	cCtx.avrAdd(AR30, AR16)
+	cCtx.avrAdc(AR31, AR1)
 	cCtx.AvrLdi(AR18, 2) // Running
 	cCtx.avrStZ(AR18)
 
@@ -841,7 +1016,8 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrIcall()
 	// Fall through into avrFiberExit!
 
-	// 11. avrFiberExit: mark current fiber Done(3), decrement fiberActive, yield forever.
+	// 11. avrFiberExit: mark current fiber Done(3), decrement fiberActive.
+	//     If fiberActive reaches 0 and slot 0 is Joining(7), wake slot 0 to Ready(1)!
 	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblFiberExit)
 	cCtx.avrLds(AR16, cCtx.Cg.Avr.avrFiberCurAddr)
 	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr)
@@ -852,18 +1028,27 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrLds(AR18, cCtx.Cg.Avr.avrFiberActAddr)
 	cCtx.avrDec(AR18)
 	cCtx.avrSts(cCtx.Cg.Avr.avrFiberActAddr, AR18)
+	cCtx.avrTst(AR18)
+	feNotLast := cCtx.avrNewLabel()
+	cCtx.avrBrne(feNotLast)
+	cCtx.avrLds(AR18, cCtx.Cg.Avr.avrFiberStAddr) // slot 0 state
+	cCtx.avrCpi(AR18, 7) // Joining?
+	cCtx.avrBrne(feNotLast)
+	cCtx.AvrLdi(AR18, 1) // Ready!
+	cCtx.avrSts(cCtx.Cg.Avr.avrFiberStAddr, AR18)
+	cCtx.avrBindLabel(feNotLast)
 	cCtx.avrJmp(cCtx.Cg.Avr.avrLblFiberYield)
 
-	// 12. avrFiberJoin(): yields until avrFiberAct == 0, then clears Done(3) slots to Free(0).
+	// 12. avrFiberJoin(): parks main fiber (slot 0) in state 7 (Joining) until last worker exits
+	//     (zero busy-polling -> allows CPU to enter hardware SLEEP when all workers sleep!).
 	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblFiberJoin)
-	fjLoop := cCtx.avrNewLabel()
 	fjClean := cCtx.avrNewLabel()
-	cCtx.avrBindLabel(fjLoop)
 	cCtx.avrLds(AR16, cCtx.Cg.Avr.avrFiberActAddr)
 	cCtx.avrTst(AR16)
 	cCtx.avrBreq(fjClean)
+	cCtx.AvrLdi(AR18, 7) // Joining (woken by avrFiberExit when avrFiberAct == 0)
+	cCtx.avrSts(cCtx.Cg.Avr.avrFiberStAddr, AR18)
 	cCtx.avrCall(cCtx.Cg.Avr.avrLblFiberYield)
-	cCtx.avrRjmp(fjLoop)
 	cCtx.avrBindLabel(fjClean)
 	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr+1)
 	cCtx.AvrLdi(AR16, u8(cCtx.Cg.Avr.avrMaxFibers-1))
