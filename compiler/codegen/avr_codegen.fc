@@ -849,6 +849,35 @@ func (f *AvrFnGen) emitScalarToA(en u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.
 		return
 	}
 	if k == syntax.NKIdent || k == syntax.NKSelector || k == syntax.NKIndex {
+		// Flash PROGMEM LPM fast-path: indexing a compile-time constant string `constStr[i]`
+		// reads directly from AVR Flash via LPM (1:1 Flash bytes, 0 B SRAM!).
+		if k == syntax.NKIndex {
+			svid := f.x.T.NodeVal[n.A]
+			if svid != 0 && f.x.Sem.Vals[svid].Kind == sema.VKStr {
+				bs := f.x.P.StrSlice(f.x.Sem.Vals[svid].A)
+				idxExpr := f.x.S.ListPool[n.B]
+				ivid := f.x.T.NodeVal[idxExpr]
+				if ivid != 0 && f.x.Sem.Vals[ivid].Kind == sema.VKInt {
+					ci := usize(f.x.Sem.Vals[ivid].U64Val)
+					var bv u32 = 0
+					if ci < len(bs) {
+						bv = u32(bs[ci])
+					}
+					f.x.avrLdi32(AR22, bv)
+					return
+				}
+				lbl := f.x.avrAddRodata(bs)
+				f.emitScalarToA(idxExpr)
+				f.x.avrLdiByteAddr(AR30, AR31, lbl)
+				f.x.avrAdd(AR30, AR22)
+				f.x.avrAdc(AR31, AR23)
+				f.x.avrLpmZ(AR22)
+				f.x.avrClr(AR23)
+				f.x.avrClr(AR24)
+				f.x.avrClr(AR25)
+				return
+			}
+		}
 		sz, _ := f.x.T.LayoutOf(ty)
 		if sz == 0 {
 			f.x.avrLdi32(AR22, 0)
@@ -1221,12 +1250,13 @@ func (cCtx *Ctx) avrEmitEmbedToSlot(eid u32, dstOff u32, dstIsArg bool, hasDst b
 	}
 	addr := cCtx.Cg.Avr.avrEmbedAddr[idx]
 	if em.Length > 0 && em.Length <= 1024 {
-		cCtx.avrLdi16(AR30, AR31, addr)
 		eoff := usize(em.Off)
-		for bi := usize(0); bi < usize(em.Length); bi++ {
-			cCtx.AvrLdi(AR16, cCtx.Sem.EmbedData[eoff+bi])
-			cCtx.avrStZInc(AR16)
-		}
+		lbl := cCtx.avrAddRodata(cCtx.Sem.EmbedData[eoff : eoff+usize(em.Length)])
+		cCtx.Cg.Avr.avrNeedFlashMemcpy = true
+		cCtx.avrLdiByteAddr(AR30, AR31, lbl)
+		cCtx.avrLdi16(AR26, AR27, addr)
+		cCtx.avrLdi16(AR24, AR25, u16(em.Length))
+		cCtx.avrCall(cCtx.Cg.Avr.avrLblFlashMemcpy)
 	}
 	if hasDst {
 		cCtx.avrLdi32(AR22, u32(addr))
@@ -1598,7 +1628,11 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		bid := ci.BuiltinID
 		if bid == types.BFMMIORead8 {
 			if caddr, ok := f.x.avrConstAddr16(f.x.S.ListPool[n.B]); ok {
-				f.x.avrLds(AR22, caddr)
+				if caddr >= 0x20 && caddr <= 0x5F {
+					f.x.AvrIn(AR22, u8(caddr-0x20))
+				} else {
+					f.x.avrLds(AR22, caddr)
+				}
 			} else {
 				f.emitScalarToA(f.x.S.ListPool[n.B])
 				f.x.avrMovw(AR30, AR22)
@@ -1614,8 +1648,24 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		}
 		if bid == types.BFMMIOWrite8 {
 			if caddr, ok := f.x.avrConstAddr16(f.x.S.ListPool[n.B]); ok {
-				f.emitScalarToA(f.x.S.ListPool[n.B+1])
-				f.x.avrSts(caddr, AR22)
+				valNode := f.x.S.ListPool[n.B+1]
+				vreg := AR22
+				vvid := f.x.T.NodeVal[valNode]
+				if vvid != 0 && f.x.Sem.Vals[vvid].Kind == sema.VKInt {
+					bv := u8(f.x.Sem.Vals[vvid].U64Val & 0xFF)
+					if bv == 0 {
+						vreg = AR1
+					} else {
+						f.x.AvrLdi(AR22, bv)
+					}
+				} else {
+					f.emitScalarToA(valNode)
+				}
+				if caddr >= 0x20 && caddr <= 0x5F {
+					f.x.AvrOut(u8(caddr-0x20), vreg)
+				} else {
+					f.x.avrSts(caddr, vreg)
+				}
 			} else {
 				f.emitScalarToA(f.x.S.ListPool[n.B])
 				f.x.AvrPush(AR22)
@@ -1706,6 +1756,16 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 			if n.C >= 2 {
 				fnArg = f.x.S.ListPool[n.B+1]
 			}
+			if f.x.S.Nodes[fnArg].Kind == syntax.NKFuncLit {
+				smi := f.x.requestLit(fnArg, f.tpSyms[:usize(f.nTP)], f.targs[:usize(f.nTP)])
+				f.x.avrRecordSpawnedMono(smi)
+			} else if f.x.S.Nodes[fnArg].Kind == syntax.NKIdent && f.x.T.NodeSym[fnArg] != 0 && f.x.T.Syms[f.x.T.NodeSym[fnArg]].Kind == types.SymFunc {
+				var emptyTA [0]u32
+				smi := f.x.requestFunc(f.x.T.NodeSym[fnArg], emptyTA[:])
+				f.x.avrRecordSpawnedMono(smi)
+			} else {
+				f.x.Cg.Avr.avrMonoHasIndirect[f.monoIdx] = true
+			}
 			fnOff := f.allocLocal(4)
 			f.emitExprToSlot(fnArg, fnOff, false, f.typeOf(fnArg))
 			f.x.avrLeaSlotToZ(fnOff, false)
@@ -1734,7 +1794,7 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 			return
 		}
 		if bm == types.BMClockSleep {
-			f.x.Cg.Avr.AvrFiberEnabled = true
+			f.x.Cg.Avr.avrNeedSleepMs = true
 			durNode := f.x.S.ListPool[n.B]
 			// Constant-folded nanosecond duration -> exact ms immediately without runtime division!
 			dvid := f.x.T.NodeVal[durNode]
@@ -1791,6 +1851,7 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 			rtypes[i] = f.subst(f.x.T.TypeList[sig.C+i])
 		}
 		cabi := f.x.avrComputeCallABI(rty, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+		f.x.avrRecordMonoCall(f.monoIdx, mi, u32(cabi.totalSize))
 
 		// Fast path for 1-arg void direct function calls with scalar arg (PUSH arg directly!)
 		if ci.Kind == types.CKFunc && sig.B == 1 && n.C == 1 && sig.D == 0 {
@@ -1800,15 +1861,27 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 				tot1 := u32(cabi.totalSize)
 				asz, _ := f.x.T.LayoutOf(ptypes[0])
 				if tot1 == u32(asz) && cabi.argOffs[0] == 0 && (asz == 1 || asz == 2 || asz == 4) {
-					f.emitScalarToA(f.x.S.ListPool[n.B])
-					if asz == 4 {
-						f.x.AvrPush(AR25)
-						f.x.AvrPush(AR24)
+					arg0 := f.x.S.ListPool[n.B]
+					a0vid := f.x.T.NodeVal[arg0]
+					if a0vid != 0 && f.x.Sem.Vals[a0vid].Kind == sema.VKInt && asz <= 2 {
+						kv := f.x.Sem.Vals[a0vid].U64Val
+						if asz == 2 {
+							f.x.AvrLdi(AR23, u8((kv>>8)&0xFF))
+							f.x.AvrPush(AR23)
+						}
+						f.x.AvrLdi(AR22, u8(kv&0xFF))
+						f.x.AvrPush(AR22)
+					} else {
+						f.emitScalarToA(arg0)
+						if asz == 4 {
+							f.x.AvrPush(AR25)
+							f.x.AvrPush(AR24)
+						}
+						if asz >= 2 {
+							f.x.AvrPush(AR23)
+						}
+						f.x.AvrPush(AR22)
 					}
-					if asz >= 2 {
-						f.x.AvrPush(AR23)
-					}
-					f.x.AvrPush(AR22)
 					f.x.avrCall(calleeLbl)
 					f.x.avrAddSP(tot1)
 					return
@@ -1958,6 +2031,7 @@ func (f *AvrFnGen) emitAllDefers() decreases(MaxCodegenDepth - f.x.Cg.Asm.codege
 					rtypes[ri] = f.subst(f.x.T.TypeList[sig.C+ri])
 				}
 				cabi := f.x.avrComputeCallABI(rty, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+				f.x.avrRecordMonoCall(f.monoIdx, mi, u32(cabi.totalSize))
 				tot := u32(cabi.totalSize)
 				if tot > 0 {
 					f.x.avrSubSP(tot)
@@ -2283,8 +2357,9 @@ func (f *AvrFnGen) emitSelect(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.cod
 			f.emitStmt(defArm.D)
 		}
 	} else {
-		f.x.Cg.Avr.AvrFiberEnabled = true
-		f.x.avrCall(f.x.Cg.Avr.avrLblFiberYield)
+		if f.x.Cg.Avr.AvrFiberEnabled {
+			f.x.avrCall(f.x.Cg.Avr.avrLblFiberYield)
+		}
 		f.x.avrJmp(pollLbl)
 	}
 	f.x.avrBindLabel(doneLbl)
@@ -2842,7 +2917,94 @@ func (f *AvrFnGen) emitCallOrDiscard(en u32) decreases(MaxCodegenDepth - f.x.Cg.
 // ---------------------------------------------------------------------------
 // Function & Program Codegen
 
+func (cCtx *Ctx) avrRecordSpawnedMono(mi u32) {
+	for i := u32(0); i < cCtx.Cg.Avr.avrSpawnedCount; i++ {
+		if cCtx.Cg.Avr.avrSpawnedMonos[i] == mi {
+			return
+		}
+	}
+	if usize(cCtx.Cg.Avr.avrSpawnedCount) < len(cCtx.Cg.Avr.avrSpawnedMonos) {
+		cCtx.Cg.Avr.avrSpawnedMonos[cCtx.Cg.Avr.avrSpawnedCount] = mi
+		cCtx.Cg.Avr.avrSpawnedCount++
+	}
+}
+
+func (cCtx *Ctx) avrRecordMonoCall(callerMi u32, calleeMi u32, callArgBytes u32) {
+	if usize(callerMi) >= MaxMonoItems {
+		return
+	}
+	if callArgBytes > cCtx.Cg.Avr.avrMonoMaxCallArg[callerMi] {
+		cCtx.Cg.Avr.avrMonoMaxCallArg[callerMi] = callArgBytes
+	}
+	start := cCtx.Cg.Avr.avrMonoCallStart[callerMi]
+	cnt := u32(cCtx.Cg.Avr.avrMonoCallCount[callerMi])
+	for i := u32(0); i < cnt; i++ {
+		if cCtx.Cg.Avr.avrMonoCallEdges[start+i] == calleeMi {
+			return
+		}
+	}
+	if usize(cCtx.Cg.Avr.avrMonoCallEdgeCount) < len(cCtx.Cg.Avr.avrMonoCallEdges) && cnt < 65535 {
+		cCtx.Cg.Avr.avrMonoCallEdges[cCtx.Cg.Avr.avrMonoCallEdgeCount] = calleeMi
+		cCtx.Cg.Avr.avrMonoCallEdgeCount++
+		cCtx.Cg.Avr.avrMonoCallCount[callerMi]++
+	}
+}
+
+func (cCtx *Ctx) avrMonoWCSE(mi u32, depth u32) u32 decreases(depth) {
+	if depth == 0 || usize(mi) >= MaxMonoItems || cCtx.Cg.Avr.avrMonoHasIndirect[mi] {
+		return AVRFiberStackSz
+	}
+	// Self stack = local frame + saved regs/ret PC (10 B) + outgoing call args
+	self := cCtx.Cg.Avr.avrMonoFrame[mi] + cCtx.Cg.Avr.avrMonoMaxCallArg[mi] + 10
+	start := cCtx.Cg.Avr.avrMonoCallStart[mi]
+	cnt := u32(cCtx.Cg.Avr.avrMonoCallCount[mi])
+	var maxChild u32 = 0
+	for i := u32(0); i < cnt; i++ {
+		cmi := cCtx.Cg.Avr.avrMonoCallEdges[start+i]
+		cs := cCtx.avrMonoWCSE(cmi, depth-1)
+		if cs > maxChild {
+			maxChild = cs
+		}
+	}
+	tot := self + maxChild
+	if tot > AVRFiberStackSz {
+		return AVRFiberStackSz
+	}
+	return tot
+}
+
+func (cCtx *Ctx) avrComputeWorkerStackSz() u32 {
+	if cCtx.Cg.Avr.avrSpawnedCount == 0 {
+		return AVRFiberStackSz
+	}
+	var worst u32 = 0
+	for i := u32(0); i < cCtx.Cg.Avr.avrSpawnedCount; i++ {
+		s := cCtx.avrMonoWCSE(cCtx.Cg.Avr.avrSpawnedMonos[i], 16)
+		if s > worst {
+			worst = s
+		}
+	}
+	// Add 20 B yield context + 12 B Timer0 ISR + 16 B runtime/trampoline headroom
+	need := worst + 48
+	// Round up to multiple of 16 bytes
+	need = (need + 15) & ^u32(15)
+	if need < 80 {
+		need = 80
+	}
+	if need > AVRFiberStackSz {
+		need = AVRFiberStackSz
+	}
+	return need
+}
+
 func (cCtx *Ctx) avrEmitMonoFunc(mi u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	if usize(mi) < MaxMonoItems {
+		cCtx.Cg.Avr.avrMonoCallStart[mi] = cCtx.Cg.Avr.avrMonoCallEdgeCount
+		cCtx.Cg.Avr.avrMonoCallCount[mi] = 0
+		cCtx.Cg.Avr.avrMonoMaxCallArg[mi] = 0
+		cCtx.Cg.Avr.avrMonoFrame[mi] = 0
+		cCtx.Cg.Avr.avrMonoHasIndirect[mi] = false
+	}
 	if cCtx.avrTryEmitFromMIR(mi) {
 		return
 	}
@@ -2992,6 +3154,9 @@ func (cCtx *Ctx) avrEmitMonoFunc(mi u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm
 	cCtx.AvrPop(AR14)
 	cCtx.AvrRet()
 
+	if usize(mi) < MaxMonoItems {
+		cCtx.Cg.Avr.avrMonoFrame[mi] = frameBytes
+	}
 	cCtx.Cg.Avr.avrStaticStack += frameBytes + 16
 }
 
@@ -3025,11 +3190,49 @@ func (cCtx *Ctx) GenerateAVR() bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.code
 	mainMono := cCtx.requestFunc(cCtx.T.MainFuncSym, emptyTA[:])
 	mainLbl := cCtx.avrGetMonoLbl(mainMono)
 
-	for ci := u32(1); ci < cCtx.T.CallCount; ci++ {
-		if cCtx.T.Calls[ci].Kind == types.CKBuiltin && cCtx.T.Calls[ci].BuiltinID == types.BFNewFiberScope {
+	var maxWorkers u32 = 0
+	hasDynamicScope := false
+	for nid := u32(1); nid < cCtx.S.NodeCount; nid++ {
+		nd := cCtx.S.Nodes[nid]
+		if nd.Kind == syntax.NKScope {
 			cCtx.Cg.Avr.AvrFiberEnabled = true
-			break
+		} else if nd.Kind == syntax.NKCall && cCtx.T.NodeCall[nid] != 0 {
+			ci := cCtx.T.Calls[cCtx.T.NodeCall[nid]]
+			if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFNewFiberScope {
+				cCtx.Cg.Avr.AvrFiberEnabled = true
+				if nd.C >= 2 {
+					arg1 := cCtx.S.ListPool[nd.B+1]
+					v1 := cCtx.T.NodeVal[arg1]
+					if v1 != 0 && cCtx.Sem.Vals[v1].Kind == sema.VKInt && cCtx.Sem.Vals[v1].U64Val > 0 {
+						k := u32(cCtx.Sem.Vals[v1].U64Val)
+						if k > maxWorkers {
+							maxWorkers = k
+						}
+					} else {
+						hasDynamicScope = true
+					}
+				} else {
+					hasDynamicScope = true
+				}
+			} else if ci.Kind == types.CKBuiltinMeth {
+				if ci.BuiltinID == types.BMScopeGo || ci.BuiltinID == types.BMScopeSpawn {
+					cCtx.Cg.Avr.AvrFiberEnabled = true
+				} else if ci.BuiltinID == types.BMClockSleep {
+					cCtx.Cg.Avr.avrNeedSleepMs = true
+				}
+			}
 		}
+	}
+	if cCtx.Cg.Avr.AvrFiberEnabled {
+		if hasDynamicScope || maxWorkers == 0 {
+			maxWorkers = 4
+		}
+		if maxWorkers > AVRMaxFibers-1 {
+			maxWorkers = AVRMaxFibers - 1
+		}
+		cCtx.Cg.Avr.avrMaxFibers = 1 + maxWorkers
+	} else {
+		cCtx.Cg.Avr.avrMaxFibers = 1
 	}
 	cCtx.avrEmitVectorTableAndRuntime(mainLbl)
 
@@ -3046,11 +3249,14 @@ func (cCtx *Ctx) GenerateAVR() bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.code
 	}
 
 	if cCtx.Cg.Avr.AvrFiberEnabled {
-		cCtx.Cg.Avr.avrFiberStkBase = cCtx.avrAllocBss((AVRMaxFibers - 1) * AVRFiberStackSz)
+		cCtx.Cg.Avr.avrWorkerStackSz = cCtx.avrComputeWorkerStackSz()
+		cCtx.Cg.Avr.avrFiberStkBase = cCtx.avrAllocBss((cCtx.Cg.Avr.avrMaxFibers - 1) * cCtx.Cg.Avr.avrWorkerStackSz)
 	} else {
 		cCtx.Cg.Avr.avrFiberStkBase = u16(cCtx.Cg.Avr.AvrSramNext)
 	}
 	cCtx.avrEmitFiberSpawnRuntime()
+	cCtx.avrEmitFlashMemcpyRuntime()
+	cCtx.avrEmitRodataPool()
 
 	if cCtx.P.DiagCount > 0 {
 		return false

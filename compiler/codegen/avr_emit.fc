@@ -14,8 +14,8 @@ const (
 	AVRVecCount      u32 = 43     // ATmega32U4 has 43 interrupt vectors (4 bytes each = 172 B)
 	AVRVecTimer0Ovf  u32 = 23     // Vector 23 (byte addr 0x005C): TIMER0_OVF
 
-	AVRMaxFibers     u32 = 5      // Slot 0 = main fiber, Slots 1..4 = spawned worker fibers
-	AVRFiberStackSz  u32 = 320    // 320 bytes per worker fiber stack (4 * 320 = 1280 B SRAM)
+	AVRMaxFibers     u32 = 8      // Upper cap for static fiber table (slot 0 = main, 1..N = workers)
+	AVRFiberStackSz  u32 = 320    // Fallback upper bound per worker fiber stack if indirect/cyclic
 
 	MaxAVRLabels     usize = 4096
 	MaxAVRFixups     usize = 8192
@@ -94,7 +94,15 @@ func (cCtx *Ctx) AvrInit() {
 	cCtx.Cg.Avr.AvrSramNext = AVRSramBase
 	cCtx.Cg.Avr.avrDataLen = 0
 	cCtx.Cg.Avr.AvrFiberEnabled = false
+	cCtx.Cg.Avr.avrNeedSleepMs = false
+	cCtx.Cg.Avr.avrNeedFlashMemcpy = false
+	cCtx.Cg.Avr.avrMaxFibers = 1
+	cCtx.Cg.Avr.avrWorkerStackSz = AVRFiberStackSz
 	cCtx.Cg.Avr.avrMaxMainStack = 0
+	cCtx.Cg.Avr.avrMonoCallEdgeCount = 0
+	cCtx.Cg.Avr.avrSpawnedCount = 0
+	cCtx.Cg.Avr.avrRodataLen = 0
+	cCtx.Cg.Avr.avrRodataCount = 0
 	cCtx.Cg.Avr.AvrHexLen = 0
 	for i := usize(0); i < 256; i++ {
 		cCtx.Cg.Avr.AvrFlashBuf[i] = 0
@@ -242,6 +250,8 @@ func (cCtx *Ctx) avrLdZ(d u8) { cCtx.avrEmit16(0x8000 | (u16(d&0x1F) << 4)) }
 func (cCtx *Ctx) avrLdZInc(d u8) { cCtx.avrEmit16(0x9001 | (u16(d&0x1F) << 4)) }
 func (cCtx *Ctx) avrStZ(r u8) { cCtx.avrEmit16(0x8200 | (u16(r&0x1F) << 4)) }
 func (cCtx *Ctx) avrStZInc(r u8) { cCtx.avrEmit16(0x9201 | (u16(r&0x1F) << 4)) }
+func (cCtx *Ctx) avrLpmZ(d u8) { cCtx.avrEmit16(0x9004 | (u16(d&0x1F) << 4)) }
+func (cCtx *Ctx) avrLpmZInc(d u8) { cCtx.avrEmit16(0x9005 | (u16(d&0x1F) << 4)) }
 // LDD Rd, Y+q / STD Y+q, Rr (q = 0..63): 10q0 qq0d dddd 1qqq / 10q0 qq1r rrrr 1qqq
 func (cCtx *Ctx) avrLddY(d u8, q u8) {
 	w := u16(0x8008) | (u16(q&0x20) << 8) | (u16(q&0x18) << 7) | (u16(d&0x1F) << 4) | u16(q&0x07)
@@ -321,6 +331,89 @@ func (cCtx *Ctx) avrLdiWordAddr(dLo u8, dHi u8, lbl u32) {
 }
 
 // Load 16-bit Flash byte address of label into (dLo, dHi) where dLo,dHi >= r16
+func (cCtx *Ctx) avrLdiByteAddr(dLo u8, dHi u8, lbl u32) {
+	cCtx.avrAddFixup(cCtx.Cg.Avr.AvrPos, lbl, AVRFixLdiByteLo, dLo)
+	cCtx.AvrLdi(dLo, 0)
+	cCtx.avrAddFixup(cCtx.Cg.Avr.AvrPos, lbl, AVRFixLdiByteHi, dHi)
+	cCtx.AvrLdi(dHi, 0)
+}
+
+// Intern a read-only byte slice into the AVR Flash .rodata pool (1:1 Flash, 0 B SRAM!).
+func (cCtx *Ctx) avrAddRodata(data const []byte) u32 {
+	sz := u32(len(data))
+	// Deduplicate identical byte blocks
+	for i := u32(0); i < cCtx.Cg.Avr.avrRodataCount; i++ {
+		if cCtx.Cg.Avr.avrRodataSz[i] == sz {
+			off := usize(cCtx.Cg.Avr.avrRodataOff[i])
+			eq := true
+			for j := usize(0); j < len(data); j++ {
+				if cCtx.Cg.Avr.avrRodataBuf[off+j] != data[j] {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return cCtx.Cg.Avr.avrRodataLbl[i]
+			}
+		}
+	}
+	lbl := cCtx.avrNewLabel()
+	if usize(cCtx.Cg.Avr.avrRodataCount) < len(cCtx.Cg.Avr.avrRodataLbl) && usize(cCtx.Cg.Avr.avrRodataLen)+len(data) <= len(cCtx.Cg.Avr.avrRodataBuf) {
+		idx := cCtx.Cg.Avr.avrRodataCount
+		off := cCtx.Cg.Avr.avrRodataLen
+		for j := usize(0); j < len(data); j++ {
+			cCtx.Cg.Avr.avrRodataBuf[usize(off)+j] = data[j]
+		}
+		cCtx.Cg.Avr.avrRodataOff[idx] = off
+		cCtx.Cg.Avr.avrRodataSz[idx] = sz
+		cCtx.Cg.Avr.avrRodataLbl[idx] = lbl
+		cCtx.Cg.Avr.avrRodataLen += sz
+		cCtx.Cg.Avr.avrRodataCount++
+	}
+	return lbl
+}
+
+func (cCtx *Ctx) avrEmitFlashMemcpyRuntime() {
+	if !cCtx.Cg.Avr.avrNeedFlashMemcpy {
+		return
+	}
+	// Z = Flash byte src, X = SRAM dst, r24:r25 = len
+	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblFlashMemcpy)
+	fmLoop := cCtx.avrNewLabel()
+	fmDone := cCtx.avrNewLabel()
+	cCtx.avrBindLabel(fmLoop)
+	cCtx.avrMov(AR16, AR24)
+	cCtx.avrOr(AR16, AR25)
+	cCtx.avrBreq(fmDone)
+	cCtx.avrLpmZInc(AR16)
+	cCtx.avrStXInc(AR16)
+	cCtx.avrSbiw(24, 1)
+	cCtx.avrRjmp(fmLoop)
+	cCtx.avrBindLabel(fmDone)
+	cCtx.AvrRet()
+}
+
+func (cCtx *Ctx) avrEmitRodataPool() {
+	for i := u32(0); i < cCtx.Cg.Avr.avrRodataCount; i++ {
+		cCtx.avrBindLabel(cCtx.Cg.Avr.avrRodataLbl[i])
+		off := usize(cCtx.Cg.Avr.avrRodataOff[i])
+		sz := usize(cCtx.Cg.Avr.avrRodataSz[i])
+		for j := usize(0); j < sz; j++ {
+			if usize(cCtx.Cg.Avr.AvrPos) < len(cCtx.Cg.Avr.AvrFlashBuf) {
+				cCtx.Cg.Avr.AvrFlashBuf[usize(cCtx.Cg.Avr.AvrPos)] = cCtx.Cg.Avr.avrRodataBuf[off+j]
+			}
+			cCtx.Cg.Avr.AvrPos++
+		}
+	}
+	// Keep AvrPos 16-bit word-aligned
+	if (cCtx.Cg.Avr.AvrPos & 1) != 0 {
+		if usize(cCtx.Cg.Avr.AvrPos) < len(cCtx.Cg.Avr.AvrFlashBuf) {
+			cCtx.Cg.Avr.AvrFlashBuf[usize(cCtx.Cg.Avr.AvrPos)] = 0
+		}
+		cCtx.Cg.Avr.AvrPos++
+	}
+}
+
 // Load 16-bit constant into register pair (dLo, dHi >= r16)
 func (cCtx *Ctx) avrLdi16(dLo u8, dHi u8, val u16) {
 	cCtx.AvrLdi(dLo, u8(val&0xFF))
@@ -345,6 +438,7 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.Cg.Avr.avrLblUdiv32 = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblMul32 = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblMemcpy = cCtx.avrNewLabel()
+	cCtx.Cg.Avr.avrLblFlashMemcpy = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblFiberYield = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblFiberSpawn = cCtx.avrNewLabel()
 	cCtx.Cg.Avr.avrLblFiberTramp = cCtx.avrNewLabel()
@@ -355,10 +449,20 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 
 	// Allocate fixed runtime SRAM slots (at start of SRAM 0x0100)
 	cCtx.Cg.Avr.avrTicksAddr = cCtx.avrAllocBss(4)
-	cCtx.Cg.Avr.avrFiberSPAddr = cCtx.avrAllocBss(AVRMaxFibers * 2)
-	cCtx.Cg.Avr.avrFiberStAddr = cCtx.avrAllocBss(AVRMaxFibers)
-	cCtx.Cg.Avr.avrFiberCurAddr = cCtx.avrAllocBss(1)
-	cCtx.Cg.Avr.avrFiberActAddr = cCtx.avrAllocBss(1)
+	if cCtx.Cg.Avr.AvrFiberEnabled {
+		nf := cCtx.Cg.Avr.avrMaxFibers
+		if nf < 2 {
+			nf = 2
+		}
+		if nf > AVRMaxFibers {
+			nf = AVRMaxFibers
+		}
+		cCtx.Cg.Avr.avrMaxFibers = nf
+		cCtx.Cg.Avr.avrFiberSPAddr = cCtx.avrAllocBss(nf * 2)
+		cCtx.Cg.Avr.avrFiberStAddr = cCtx.avrAllocBss(nf)
+		cCtx.Cg.Avr.avrFiberCurAddr = cCtx.avrAllocBss(1)
+		cCtx.Cg.Avr.avrFiberActAddr = cCtx.avrAllocBss(1)
+	}
 
 	// 1. ATmega32U4 Interrupt Vector Table (43 * 4 = 172 bytes at Flash 0x0000)
 	for vi := u32(0); vi < AVRVecCount; vi++ {
@@ -453,9 +557,11 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrSbiw(24, 1)
 	cCtx.avrBrne(bssLoop)
 
-	// Mark main fiber (slot 0) as Running (state = 2)
-	cCtx.AvrLdi(AR16, 2)
-	cCtx.avrSts(cCtx.Cg.Avr.avrFiberStAddr, AR16)
+	// Mark main fiber (slot 0) as Running (state = 2) when fibers are enabled
+	if cCtx.Cg.Avr.AvrFiberEnabled {
+		cCtx.AvrLdi(AR16, 2)
+		cCtx.avrSts(cCtx.Cg.Avr.avrFiberStAddr, AR16)
+	}
 
 	// Configure Timer0 for ~1ms interrupt tick (normal mode, prescaler /64, TOIE0=1)
 	cCtx.avrSts(AVRSfrTCCR0A, AR1)
@@ -598,47 +704,55 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 
 	// 8. Runtime helper: Cooperative SleepMs(r22..r25 = ms)
 	//    Reads atomic avrTicks, computes deadline = start + ms, yields in loop until reached!
-	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblSleepMs)
-	cCtx.AvrPush(AR2)
-	cCtx.AvrPush(AR3)
-	cCtx.AvrPush(AR4)
-	cCtx.AvrPush(AR5)
-	// Read start = avrTicks atomically into r2..r5
-	cCtx.AvrCli()
-	cCtx.avrLds(AR2, cCtx.Cg.Avr.avrTicksAddr)
-	cCtx.avrLds(AR3, cCtx.Cg.Avr.avrTicksAddr+1)
-	cCtx.avrLds(AR4, cCtx.Cg.Avr.avrTicksAddr+2)
-	cCtx.avrLds(AR5, cCtx.Cg.Avr.avrTicksAddr+3)
-	cCtx.AvrSei()
-	// deadline = start + ms
-	cCtx.avrAdd(AR2, AR22)
-	cCtx.avrAdc(AR3, AR23)
-	cCtx.avrAdc(AR4, AR24)
-	cCtx.avrAdc(AR5, AR25)
-	sleepLoop := cCtx.avrNewLabel()
-	sleepDone := cCtx.avrNewLabel()
-	cCtx.avrBindLabel(sleepLoop)
-	// now = avrTicks into r18..r21
-	cCtx.AvrCli()
-	cCtx.avrLds(AR18, cCtx.Cg.Avr.avrTicksAddr)
-	cCtx.avrLds(AR19, cCtx.Cg.Avr.avrTicksAddr+1)
-	cCtx.avrLds(AR20, cCtx.Cg.Avr.avrTicksAddr+2)
-	cCtx.avrLds(AR21, cCtx.Cg.Avr.avrTicksAddr+3)
-	cCtx.AvrSei()
-	// Check (now - deadline) >= 0 (signed wrap-safe comparison!)
-	cCtx.avrSub(AR18, AR2)
-	cCtx.avrSbc(AR19, AR3)
-	cCtx.avrSbc(AR20, AR4)
-	cCtx.avrSbc(AR21, AR5)
-	cCtx.avrBrge(sleepDone)
-	cCtx.avrCall(cCtx.Cg.Avr.avrLblFiberYield)
-	cCtx.avrRjmp(sleepLoop)
-	cCtx.avrBindLabel(sleepDone)
-	cCtx.AvrPop(AR5)
-	cCtx.AvrPop(AR4)
-	cCtx.AvrPop(AR3)
-	cCtx.AvrPop(AR2)
-	cCtx.AvrRet()
+	if cCtx.Cg.Avr.AvrFiberEnabled || cCtx.Cg.Avr.avrNeedSleepMs {
+		cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblSleepMs)
+		cCtx.AvrPush(AR2)
+		cCtx.AvrPush(AR3)
+		cCtx.AvrPush(AR4)
+		cCtx.AvrPush(AR5)
+		// Read start = avrTicks atomically into r2..r5
+		cCtx.AvrCli()
+		cCtx.avrLds(AR2, cCtx.Cg.Avr.avrTicksAddr)
+		cCtx.avrLds(AR3, cCtx.Cg.Avr.avrTicksAddr+1)
+		cCtx.avrLds(AR4, cCtx.Cg.Avr.avrTicksAddr+2)
+		cCtx.avrLds(AR5, cCtx.Cg.Avr.avrTicksAddr+3)
+		cCtx.AvrSei()
+		// deadline = start + ms
+		cCtx.avrAdd(AR2, AR22)
+		cCtx.avrAdc(AR3, AR23)
+		cCtx.avrAdc(AR4, AR24)
+		cCtx.avrAdc(AR5, AR25)
+		sleepLoop := cCtx.avrNewLabel()
+		sleepDone := cCtx.avrNewLabel()
+		cCtx.avrBindLabel(sleepLoop)
+		// now = avrTicks into r18..r21
+		cCtx.AvrCli()
+		cCtx.avrLds(AR18, cCtx.Cg.Avr.avrTicksAddr)
+		cCtx.avrLds(AR19, cCtx.Cg.Avr.avrTicksAddr+1)
+		cCtx.avrLds(AR20, cCtx.Cg.Avr.avrTicksAddr+2)
+		cCtx.avrLds(AR21, cCtx.Cg.Avr.avrTicksAddr+3)
+		cCtx.AvrSei()
+		// Check (now - deadline) >= 0 (signed wrap-safe comparison!)
+		cCtx.avrSub(AR18, AR2)
+		cCtx.avrSbc(AR19, AR3)
+		cCtx.avrSbc(AR20, AR4)
+		cCtx.avrSbc(AR21, AR5)
+		cCtx.avrBrge(sleepDone)
+		if cCtx.Cg.Avr.AvrFiberEnabled {
+			cCtx.avrCall(cCtx.Cg.Avr.avrLblFiberYield)
+		}
+		cCtx.avrRjmp(sleepLoop)
+		cCtx.avrBindLabel(sleepDone)
+		cCtx.AvrPop(AR5)
+		cCtx.AvrPop(AR4)
+		cCtx.AvrPop(AR3)
+		cCtx.AvrPop(AR2)
+		cCtx.AvrRet()
+	}
+
+	if !cCtx.Cg.Avr.AvrFiberEnabled {
+		return
+	}
 
 	// 9. Cooperative AVR Fiber Scheduler!
 	//    avrFiberYield(): saves R2..R17 + R28:R29 (18 bytes), switches SP to next ready fiber.
@@ -674,12 +788,12 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrStZ(AR18)
 	cCtx.avrBindLabel(fyNotRun)
 
-	// Round-robin scan next = (cur + 1) % 6 for state == 1 (Ready)
+	// Round-robin scan next = (cur + 1) % avrMaxFibers for state == 1 (Ready)
 	fyScan := cCtx.avrNewLabel()
 	fyFound := cCtx.avrNewLabel()
 	cCtx.avrBindLabel(fyScan)
 	cCtx.avrInc(AR16)
-	cCtx.avrCpi(AR16, u8(AVRMaxFibers))
+	cCtx.avrCpi(AR16, u8(cCtx.Cg.Avr.avrMaxFibers))
 	fyNoWrap := cCtx.avrNewLabel()
 	cCtx.avrBrne(fyNoWrap)
 	cCtx.avrClr(AR16)
@@ -752,7 +866,7 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.avrRjmp(fjLoop)
 	cCtx.avrBindLabel(fjClean)
 	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr+1)
-	cCtx.AvrLdi(AR16, u8(AVRMaxFibers-1))
+	cCtx.AvrLdi(AR16, u8(cCtx.Cg.Avr.avrMaxFibers-1))
 	fjClrLoop := cCtx.avrNewLabel()
 	cCtx.avrBindLabel(fjClrLoop)
 	cCtx.avrStZInc(AR1)
@@ -761,20 +875,23 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 	cCtx.AvrRet()
 }
 
-// Emit avrFiberSpawn AFTER globals/fiber stacks are laid out (so avrFiberStkBase is known!)
+// Emit avrFiberSpawn AFTER globals/fiber stacks are laid out (so avrFiberStkBase & avrWorkerStackSz are known!)
 func (cCtx *Ctx) avrEmitFiberSpawnRuntime() {
+	if !cCtx.Cg.Avr.AvrFiberEnabled {
+		return
+	}
 	// In: r22:r23 = entry word address, r24:r25 = env pointer
 	cCtx.avrBindLabel(cCtx.Cg.Avr.avrLblFiberSpawn)
 	cCtx.AvrPush(AR28)
 	cCtx.AvrPush(AR29)
 
-	// Find free slot i in 1..AVRMaxFibers-1 (state == 0 or 3)
+	// Find free slot i in 1..avrMaxFibers-1 (state == 0 or 3)
 	cCtx.AvrLdi(AR16, 1)
 	fsFind := cCtx.avrNewLabel()
 	fsFound := cCtx.avrNewLabel()
 	fsFull := cCtx.avrNewLabel()
 	cCtx.avrBindLabel(fsFind)
-	cCtx.avrCpi(AR16, u8(AVRMaxFibers))
+	cCtx.avrCpi(AR16, u8(cCtx.Cg.Avr.avrMaxFibers))
 	cCtx.avrBreq(fsFull)
 	cCtx.avrLdi16(AR30, AR31, cCtx.Cg.Avr.avrFiberStAddr)
 	cCtx.avrAdd(AR30, AR16)
@@ -788,14 +905,14 @@ func (cCtx *Ctx) avrEmitFiberSpawnRuntime() {
 	cCtx.avrRjmp(fsFind)
 
 	cCtx.avrBindLabel(fsFound)
-	// Compute stack top in X (r26:r27) = avrFiberStkBase + i * AVRFiberStackSz - 1
-	// i is in 1..5 -> add AVRFiberStackSz i times to (avrFiberStkBase - 1)
+	// Compute stack top in X (r26:r27) = avrFiberStkBase + i * avrWorkerStackSz - 1
+	stkSz := cCtx.Cg.Avr.avrWorkerStackSz
 	cCtx.avrLdi16(AR26, AR27, cCtx.Cg.Avr.avrFiberStkBase-1)
 	cCtx.avrMov(AR17, AR16)
 	fsMulLoop := cCtx.avrNewLabel()
 	cCtx.avrBindLabel(fsMulLoop)
-	cCtx.AvrLdi(AR18, u8(AVRFiberStackSz&0xFF))
-	cCtx.AvrLdi(AR19, u8((AVRFiberStackSz>>8)&0xFF))
+	cCtx.AvrLdi(AR18, u8(stkSz&0xFF))
+	cCtx.AvrLdi(AR19, u8((stkSz>>8)&0xFF))
 	cCtx.avrAdd(AR26, AR18)
 	cCtx.avrAdc(AR27, AR19)
 	cCtx.avrDec(AR17)

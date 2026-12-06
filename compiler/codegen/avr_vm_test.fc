@@ -170,6 +170,22 @@ func (vm *AvrVM) run(maxSteps u32) (bool, u16) {
 			vm.pc = target
 			continue
 		}
+		// LPM Rd, Z (1001 000d dddd 0100) and LPM Rd, Z+ (1001 000d dddd 0101)
+		if (w&0xFE0F) == 0x9004 || (w&0xFE0F) == 0x9005 {
+			reg := u8((w >> 4) & 0x1F)
+			z := u16(vm.r[30]) | (u16(vm.r[31]) << 8)
+			if usize(z) < len(testCg.Avr.AvrFlashBuf) {
+				vm.r[reg] = testCg.Avr.AvrFlashBuf[z]
+			} else {
+				vm.r[reg] = 0
+			}
+			if (w & 1) != 0 {
+				z++
+				vm.r[30] = u8(z & 0xFF)
+				vm.r[31] = u8((z >> 8) & 0xFF)
+			}
+			continue
+		}
 		// 32-bit LDS / STS
 		if (w&0xFE0F) == 0x9000 || (w&0xFE0F) == 0x9200 {
 			addr := avrReadU16(vm.pc * 2)
@@ -642,4 +658,74 @@ func TestAVRE6001NoSilentDrop(t *testing.T, env Env) {
 	if testP.DiagCount > 0 {
 		t.AssertEqUint(u64(testP.Diags[0].Code), u64(pool.E6001), "diagnostic code is E6001")
 	}
+}
+
+func TestAVRFlashLpmConstStringTable(t *testing.T, env Env) {
+	src := "package main with Unsafe\n" +
+		"const tbl = \"\\x12\\x01\\x00\\x02\\xFC\\x01\"\n" +
+		"func main() with Unsafe {\n" +
+		"  var sum u8 = 0\n" +
+		"  for i := u8(0); i < u8(len(tbl)); i++ {\n" +
+		"    sum = sum + tbl[i]\n" +
+		"  }\n" +
+		"  unsafe {\n" +
+		"    mmioWrite8(0x80, sum)\n" +
+		"    mmioWrite8(0x81, tbl[4])\n" +
+		"  }\n" +
+		"}\n"
+	ok := avrCompileTestSrc(env, src)
+	t.Assert(ok, "AVR Flash LPM const string table compiles")
+	if !ok {
+		return
+	}
+	// Verify zero extra SRAM used for the const table (only 4 bytes for avrTicks!)
+	sramUsed := testCg.Avr.AvrSramNext - AVRSramBase
+	t.Assert(sramUsed <= 8, "const string Flash LPM table uses 0 B SRAM")
+	var vm AvrVM
+	halted, badOp := vm.run(100000)
+	t.AssertEqUint(u64(badOp), 0, "AVR VM decoded LPM instructions cleanly")
+	t.Assert(halted, "AVR VM halted cleanly")
+	// 0x12 + 0x01 + 0x00 + 0x02 + 0xFC + 0x01 = 0x112 -> low byte 0x12
+	t.AssertEqUint(u64(vm.mem[0x80]), 0x12, "LPM table runtime-indexed sum matches")
+	t.AssertEqUint(u64(vm.mem[0x81]), 0xFC, "LPM table const-indexed byte matches")
+}
+
+func TestAVRStaticallySizedFibers(t *testing.T, env Env) {
+	src := "package main with Guarded, Unsafe, Globals\n" +
+		"var logPos u8\n" +
+		"func emit(b u8) with Unsafe {\n" +
+		"  unsafe { mmioWrite8(u32(0x80)+u32(logPos), b) }\n" +
+		"  logPos++\n" +
+		"}\n" +
+		"func main() with Guarded, Unsafe {\n" +
+		"  scope s := NewFiberScope(1, 2) {\n" +
+		"    s.Go(func() with Guarded, Unsafe {\n" +
+		"      emit(0xA1)\n" +
+		"      FiberYield()\n" +
+		"      emit(0xA2)\n" +
+		"    })\n" +
+		"    s.Go(func() with Guarded, Unsafe {\n" +
+		"      emit(0xB1)\n" +
+		"      FiberYield()\n" +
+		"      emit(0xB2)\n" +
+		"    })\n" +
+		"  }\n" +
+		"  emit(0xFF)\n" +
+		"}\n"
+	ok := avrCompileTestSrc(env, src)
+	t.Assert(ok, "statically-sized 2-worker AVR fibers compile cleanly")
+	if !ok {
+		return
+	}
+	t.AssertEqUint(u64(testCg.Avr.avrMaxFibers), 3, "NewFiberScope(1, 2) allocates exactly 3 fiber slots (main + 2 workers)")
+	t.Assert(testCg.Avr.avrWorkerStackSz <= 128, "WCSE-derived AVR worker stack size is compact (<= 128 B instead of 320 B)")
+	var vm AvrVM
+	halted, badOp := vm.run(200000)
+	t.AssertEqUint(u64(badOp), 0, "AVR VM decoded all fiber instructions cleanly")
+	t.Assert(halted, "AVR VM completed structured fiber scope join and halted")
+	t.AssertEqUint(u64(vm.mem[0x80]), 0xA1, "step 0: fiber 1 ran first")
+	t.AssertEqUint(u64(vm.mem[0x81]), 0xB1, "step 1: fiber 2 ran after yield")
+	t.AssertEqUint(u64(vm.mem[0x82]), 0xA2, "step 2: fiber 1 resumed")
+	t.AssertEqUint(u64(vm.mem[0x83]), 0xB2, "step 3: fiber 2 resumed")
+	t.AssertEqUint(u64(vm.mem[0x84]), 0xFF, "step 4: main resumed after scope join")
 }
