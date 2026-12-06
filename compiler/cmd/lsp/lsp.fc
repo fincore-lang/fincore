@@ -202,14 +202,65 @@ func (srv *Server) lspRecordAnalyzed(path []byte) {
 	srv.LS.analysisValid = true
 }
 
-func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) {
-	if srv.LS.analysisValid && pool.SliceEq(srv.LS.analyzedPath[:srv.LS.analyzedPathLen], path) {
-		return
+func lspFindModRoot(fs FS, dir []byte, out []byte) (usize, bool) {
+	cur := dir
+	var probe [560]byte
+	for depth := usize(0); depth < 5 && len(cur) > 0; depth++ {
+		if len(cur)+10 < len(probe) {
+			n := pool.BufAppend(probe[:], 0, cur)
+			n = pool.BufAppendStr(probe[:], n, "/finc.mod")
+			if _, err := fs.FileSize(string(probe[:n])); err == nil {
+				m := pool.BufAppend(out, 0, cur)
+				return m, true
+			}
+		}
+		parent := lspParentDir(cur)
+		if len(parent) == 0 || len(parent) == len(cur) {
+			break
+		}
+		cur = parent
 	}
-	// Prefer loading the enclosing package directory so multi-file packages
-	// (e.g. main.fc + editor.fc) resolve sibling files and cross-package imports.
+	return 0, false
+}
+
+func (srv *Server) lspFileHasDiag(fid u32) bool {
+	dc := srv.P.DiagCount
+	for i := u32(0); i < dc; i++ {
+		if srv.P.Diags[i].FileID == fid {
+			return true
+		}
+	}
+	return false
+}
+
+func (srv *Server) lspAnalyzePath(fs FS, env Env, path []byte) {
+	if srv.LS.analysisValid {
+		if pool.SliceEq(srv.LS.analyzedPath[:srv.LS.analyzedPathLen], path) {
+			return
+		}
+		if _, ok := srv.lspFindExactFileID(path); ok {
+			srv.lspRecordAnalyzed(path)
+			return
+		}
+	}
+	// Prefer loading the enclosing module root (finc.mod) when it cleanly
+	// includes `path`, so Find References / Rename work across all packages
+	// in the module (e.g. `edit/buffer` <-> `edit/core` <-> `edit`).
 	dir := lspParentDir(path)
 	if len(dir) > 0 && !lspIsTestFile(path) && !strings.EqualStr(dir, "/tmp") {
+		var modBuf [512]byte
+		if modLen, hasMod := lspFindModRoot(fs, dir, modBuf[:]); hasMod && !pool.SliceEq(modBuf[:modLen], dir) {
+			if srv.lspRunTarget(fs, env, modBuf[:modLen]) {
+				if fid, ok := srv.lspFindExactFileID(path); ok {
+					if srv.P.DiagCount == 0 || srv.lspFileHasDiag(fid) {
+						srv.lspRecordAnalyzed(path)
+						return
+					}
+				}
+			}
+		}
+		// Fallback to enclosing package directory so multi-file packages
+		// (e.g. main.fc + editor.fc) resolve sibling files and imports.
 		if srv.lspRunTarget(fs, env, dir) {
 			if _, ok := srv.lspFindExactFileID(path); ok {
 				srv.lspRecordAnalyzed(path)
@@ -337,6 +388,9 @@ func (srv *Server) lspFindNodeAt(fid u32, off u32) (u32, u32) {
 		if n.Off != tokOff {
 			continue
 		}
+		if n.Kind == syntax.NKField || n.Kind == syntax.NKFieldInit {
+			return id, 0
+		}
 		if srv.T.NodeSym[id] != 0 {
 			bestNode = id
 			bestSym = srv.T.NodeSym[id]
@@ -347,27 +401,22 @@ func (srv *Server) lspFindNodeAt(fid u32, off u32) (u32, u32) {
 			bestNode = id
 		}
 	}
-	if bestNode != 0 && bestSym == 0 && srv.S.Nodes[bestNode].Kind != syntax.NKSelector {
-		ty := srv.T.NodeType[bestNode]
-		if ty != 0 && srv.T.Types[ty].Kind == types.TKindNamed && srv.T.Types[ty].A != 0 {
-			bestSym = srv.T.Types[ty].A
+	if bestNode != 0 && bestSym == 0 {
+		bk := srv.S.Nodes[bestNode].Kind
+		if bk != syntax.NKSelector && bk != syntax.NKField && bk != syntax.NKFieldInit {
+			ty := srv.T.NodeType[bestNode]
+			if ty != 0 && srv.T.Types[ty].Kind == types.TKindNamed && srv.T.Types[ty].A != 0 {
+				bestSym = srv.T.Types[ty].A
+			}
 		}
 	}
 	return bestNode, bestSym
 }
 
-// lspResolveStructField resolves a struct field selector (e.g. `ed.ScrollCol`)
+// lspLookupStructFieldByType resolves `fieldName` on struct (or *struct) type `recvTy`
 // to its declaring `NKField` AST node and enclosing struct symbol.
-func (srv *Server) lspResolveStructField(hitNode u32) (u32, u32, bool) {
-	if hitNode == 0 || hitNode >= srv.S.NodeCount {
-		return 0, 0, false
-	}
-	n := srv.S.Nodes[hitNode]
-	if n.Kind != syntax.NKSelector || n.A == 0 || n.B == 0 {
-		return 0, 0, false
-	}
-	recvTy := srv.T.NodeType[n.A]
-	if recvTy == 0 || recvTy >= srv.T.TypeCount {
+func (srv *Server) lspLookupStructFieldByType(recvTy u32, fieldName u32) (u32, u32, bool) {
+	if recvTy == 0 || recvTy >= srv.T.TypeCount || fieldName == 0 {
 		return 0, 0, false
 	}
 	if srv.T.Types[recvTy].Kind == types.TKindPtr {
@@ -405,8 +454,60 @@ func (srv *Server) lspResolveStructField(hitNode u32) (u32, u32, bool) {
 		fnID := srv.S.ListPool[st.A+i]
 		if fnID != 0 && fnID < srv.S.NodeCount {
 			fn := srv.S.Nodes[fnID]
-			if fn.Kind == syntax.NKField && fn.A == n.B {
+			if fn.Kind == syntax.NKField && fn.A == fieldName {
 				return fnID, structSym, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// lspResolveStructField resolves a struct field selector (`ed.ScrollCol`),
+// field declaration (`ScrollCol usize` in `type Editor struct`), or struct
+// literal field initializer (`Editor{ScrollCol: 0}`) to its declaring `NKField`
+// AST node and enclosing struct symbol.
+func (srv *Server) lspResolveStructField(hitNode u32) (u32, u32, bool) {
+	if hitNode == 0 || hitNode >= srv.S.NodeCount {
+		return 0, 0, false
+	}
+	n := srv.S.Nodes[hitNode]
+	if n.Kind == syntax.NKSelector && n.A != 0 && n.B != 0 {
+		return srv.lspLookupStructFieldByType(srv.T.NodeType[n.A], n.B)
+	}
+	if n.Kind == syntax.NKField && n.A != 0 {
+		sc := srv.T.SymCount
+		for sid := u32(1); sid < sc; sid++ {
+			s := srv.T.Syms[sid]
+			if s.Kind != types.SymType || s.DeclNode == 0 || s.DeclNode >= srv.S.NodeCount {
+				continue
+			}
+			td := srv.S.Nodes[s.DeclNode]
+			if td.Kind != syntax.NKTypeDecl || td.D == 0 || td.D >= srv.S.NodeCount {
+				continue
+			}
+			st := srv.S.Nodes[td.D]
+			if st.Kind != syntax.NKTypeStruct {
+				continue
+			}
+			for i := u32(0); i < st.B; i++ {
+				if srv.S.ListPool[st.A+i] == hitNode {
+					return hitNode, sid, true
+				}
+			}
+		}
+		return 0, 0, false
+	}
+	if n.Kind == syntax.NKFieldInit && n.A != 0 {
+		nc := srv.S.NodeCount
+		for id := u32(1); id < nc; id++ {
+			sn := srv.S.Nodes[id]
+			if sn.Kind != syntax.NKStructLit || sn.FileID != n.FileID || sn.C == 0 {
+				continue
+			}
+			for i := u32(0); i < sn.C; i++ {
+				if srv.S.ListPool[sn.B+i] == hitNode {
+					return srv.lspLookupStructFieldByType(srv.T.NodeType[id], n.A)
+				}
 			}
 		}
 	}
@@ -778,10 +879,16 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
 							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
-								_, hitSym := srv.lspFindNodeAt(fid, off)
+								hitNode, hitSym := srv.lspFindNodeAt(fid, off)
+								var prepNameStr u32 = 0
 								if hitSym != 0 && srv.T.Syms[hitSym].FileID < srv.P.FileCount && srv.T.Syms[hitSym].NameStr != 0 {
-									nm := srv.P.StrSlice(srv.T.Syms[hitSym].NameStr)
-									if tokOff, tokOk := srv.lspFindNameTokenNear(fid, off, srv.T.Syms[hitSym].NameStr); tokOk {
+									prepNameStr = srv.T.Syms[hitSym].NameStr
+								} else if fnode, _, fok2 := srv.lspResolveStructField(hitNode); fok2 {
+									prepNameStr = srv.S.Nodes[fnode].A
+								}
+								if prepNameStr != 0 {
+									nm := srv.P.StrSlice(prepNameStr)
+									if tokOff, tokOk := srv.lspFindNameTokenNear(fid, off, prepNameStr); tokOk {
 										tln, tcol := srv.P.OffsetToLineCol(fid, tokOff)
 										tl0 := u64(0)
 										tc0 := u64(0)
@@ -840,13 +947,20 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
 							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
-								_, hitSym := srv.lspFindNodeAt(fid, off)
+								hitNode, hitSym := srv.lspFindNodeAt(fid, off)
+								var oldLen u64 = 0
+								var hitFiles [256]u32
+								var hitOffs [256]u32
+								var nHits usize = 0
 								if hitSym != 0 && srv.T.Syms[hitSym].FileID < srv.P.FileCount && srv.T.Syms[hitSym].NameStr != 0 {
-									oldLen := u64(len(srv.P.StrSlice(srv.T.Syms[hitSym].NameStr)))
-									var hitFiles [256]u32
-									var hitOffs [256]u32
-									nHits := srv.lspCollectRenameEdits(hitSym, hitFiles[:], hitOffs[:])
-									if nHits > 0 {
+									oldLen = u64(len(srv.P.StrSlice(srv.T.Syms[hitSym].NameStr)))
+									nHits = srv.lspCollectRenameEdits(hitSym, hitFiles[:], hitOffs[:])
+								} else if fnode, _, fok2 := srv.lspResolveStructField(hitNode); fok2 {
+									oldLen = u64(len(srv.P.StrSlice(srv.S.Nodes[fnode].A)))
+									nHits = srv.lspCollectFieldRefs(fnode, hitFiles[:], hitOffs[:])
+								}
+								if nHits > 0 {
+									if true {
 										jb.BeginObjectField("result")
 										jb.BeginObjectField("changes")
 										// Group edits by FileID

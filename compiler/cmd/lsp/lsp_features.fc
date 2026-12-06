@@ -384,21 +384,29 @@ func (srv *Server) lspBuildHoverMarkdown(hitNode u32, hitSym u32, dst []byte) us
 		}
 		return hp
 	}
-	if hitNode != 0 && srv.T.NodeType[hitNode] != 0 {
+	if hitNode != 0 {
 		if fieldNode, structSym, fok := srv.lspResolveStructField(hitNode); fok {
 			fn := srv.S.Nodes[fieldNode]
+			fty := srv.T.NodeType[hitNode]
+			if fty == 0 {
+				fty = srv.lspStructFieldType(structSym, fn.A)
+			}
 			hp = pool.BufAppendStr(dst, hp, "```finc\nfield ")
 			hp = pool.BufAppend(dst, hp, srv.P.StrSlice(srv.T.Syms[structSym].NameStr))
 			hp = pool.BufAppendByte(dst, hp, '.')
 			hp = pool.BufAppend(dst, hp, srv.P.StrSlice(fn.A))
-			hp = pool.BufAppendByte(dst, hp, ' ')
-			tl := srv.T.FormatType(srv.P, srv.T.NodeType[hitNode], tyBuf[:])
-			hp = pool.BufAppend(dst, hp, tyBuf[:tl])
+			if fty != 0 {
+				hp = pool.BufAppendByte(dst, hp, ' ')
+				tl := srv.T.FormatType(srv.P, fty, tyBuf[:])
+				hp = pool.BufAppend(dst, hp, tyBuf[:tl])
+			}
 			hp = pool.BufAppendStr(dst, hp, "\n```")
-			sz, al := srv.T.LayoutOf(srv.T.NodeType[hitNode])
-			var lb [96]byte
-			ln := formatTo(lb[:], "\n\n- **Layout:** %d B (align %d B)", sz, al)
-			hp = pool.BufAppend(dst, hp, lb[:ln])
+			if fty != 0 {
+				sz, al := srv.T.LayoutOf(fty)
+				var lb [96]byte
+				ln := formatTo(lb[:], "\n\n- **Layout:** %d B (align %d B)", sz, al)
+				hp = pool.BufAppend(dst, hp, lb[:ln])
+			}
 			if fn.FileID < srv.P.FileCount {
 				var docBuf [512]byte
 				dl := srv.lspExtractDocComment(fn.FileID, fn.Off, docBuf[:])
@@ -409,12 +417,36 @@ func (srv *Server) lspBuildHoverMarkdown(hitNode u32, hitSym u32, dst []byte) us
 			}
 			return hp
 		}
+	}
+	if hitNode != 0 && srv.T.NodeType[hitNode] != 0 {
 		hp = pool.BufAppendStr(dst, hp, "```finc\n")
 		tl := srv.T.FormatType(srv.P, srv.T.NodeType[hitNode], tyBuf[:])
 		hp = pool.BufAppend(dst, hp, tyBuf[:tl])
 		hp = pool.BufAppendStr(dst, hp, "\n```")
 	}
 	return hp
+}
+
+func (srv *Server) lspStructFieldType(structSym u32, fieldName u32) u32 {
+	if structSym == 0 || structSym >= srv.T.SymCount || fieldName == 0 {
+		return 0
+	}
+	ty := srv.T.Syms[structSym].TypeID
+	if ty == 0 || ty >= srv.T.TypeCount {
+		return 0
+	}
+	u := srv.T.Under(ty)
+	if u == 0 || u >= srv.T.TypeCount || srv.T.Types[u].Kind != types.TKindStruct {
+		return 0
+	}
+	st := srv.T.Types[u]
+	for i := u32(0); i < st.B; i++ {
+		f := srv.T.Fields[st.A+i]
+		if f.NameStr == fieldName {
+			return f.TypeID
+		}
+	}
+	return 0
 }
 
 // lspFindNameTokenNear finds a token in `fid` with `StrID == nameStr` starting at/after `minOff`
@@ -835,7 +867,7 @@ func lspWriteLocation(jb *json.Builder[65536], uri const []byte, l0 u64, c0 u64,
 }
 
 // lspCollectFieldRefs collects all (FileID, ByteOffset) occurrences of a struct field
-// (its declaring `NKField` + every `NKSelector` resolving to the same field).
+// (its declaring `NKField`, every `NKSelector`, and every `NKFieldInit` resolving to the same field).
 func (srv *Server) lspCollectFieldRefs(targetFieldNode u32, outFile []u32, outOff []u32) usize {
 	if targetFieldNode == 0 || targetFieldNode >= srv.S.NodeCount {
 		return 0
@@ -849,12 +881,26 @@ func (srv *Server) lspCollectFieldRefs(targetFieldNode u32, outFile []u32, outOf
 	nc := srv.S.NodeCount
 	for id := u32(1); id < nc; id++ {
 		n := srv.S.Nodes[id]
-		if n.Kind != syntax.NKSelector || n.B != fn.A || n.FileID >= srv.P.FileCount {
+		if n.FileID >= srv.P.FileCount {
 			continue
 		}
-		if fnode, _, ok := srv.lspResolveStructField(id); ok && fnode == targetFieldNode {
-			if tokOff, tokOk := srv.lspFindNameTokenNear(n.FileID, n.Off, fn.A); tokOk {
-				lspAddRenameHit(n.FileID, tokOff, outFile, outOff, &cnt)
+		if n.Kind == syntax.NKSelector && n.B == fn.A {
+			if fnode, _, ok := srv.lspResolveStructField(id); ok && fnode == targetFieldNode {
+				if tokOff, tokOk := srv.lspFindNameTokenNear(n.FileID, n.Off, fn.A); tokOk {
+					lspAddRenameHit(n.FileID, tokOff, outFile, outOff, &cnt)
+				}
+			}
+		} else if n.Kind == syntax.NKStructLit && n.C > 0 {
+			for j := u32(0); j < n.C; j++ {
+				fiID := srv.S.ListPool[n.B+j]
+				if fiID != 0 && fiID < nc {
+					fi := srv.S.Nodes[fiID]
+					if fi.Kind == syntax.NKFieldInit && fi.A == fn.A && fi.FileID < srv.P.FileCount {
+						if fnode, _, ok := srv.lspLookupStructFieldByType(srv.T.NodeType[id], fi.A); ok && fnode == targetFieldNode {
+							lspAddRenameHit(fi.FileID, fi.Off, outFile, outOff, &cnt)
+						}
+					}
+				}
 			}
 		}
 	}
