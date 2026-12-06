@@ -3,6 +3,7 @@ package lsp with Stdio, Env, FS, Guarded
 import (
 	"std/json"
 	"std/strings"
+	"finc/bundle"
 	"finc/pool"
 	"finc/version"
 	"finc/syntax"
@@ -160,6 +161,111 @@ func lspParentDir(path []byte) []byte {
 		}
 	}
 	return path[:0]
+}
+
+func lspParentDirConst(path const []byte) const []byte {
+	for i := len(path); i > 0; i-- {
+		if path[i-1] == '/' {
+			if i == 1 {
+				return path[:1]
+			}
+			return path[:i-1]
+		}
+	}
+	return path[:0]
+}
+
+func lspIsEmbeddedStdPath(p const []byte) bool {
+	return len(p) > 4 && p[0] == 's' && p[1] == 't' && p[2] == 'd' && p[3] == '/'
+}
+
+func lspTryMaterializeUnder(fs FS, base const []byte, stdRel const []byte, outPath []byte) (usize, bool) {
+	fullLen := pool.BufAppend(outPath, 0, base)
+	fullLen = pool.BufAppendByte(outPath, fullLen, '/')
+	fullLen = pool.BufAppend(outPath, fullLen, stdRel)
+	if _, err := fs.FileSize(string(outPath[:fullLen])); err == nil {
+		return fullLen, true
+	}
+	pkgRel := lspParentDirConst(stdRel)
+	var pkgDir [512]byte
+	pdLen := pool.BufAppend(pkgDir[:], 0, base)
+	pdLen = pool.BufAppendByte(pkgDir[:], pdLen, '/')
+	pdLen = pool.BufAppend(pkgDir[:], pdLen, pkgRel)
+	if mkErr := fs.MkdirAll(string(pkgDir[:pdLen])); mkErr != nil {
+		return 0, false
+	}
+	arch := bundle.StdArchive()
+	var entries [64]bundle.EntrySlice
+	nEmb := bundle.StdListPkgFiles(pkgRel, entries[:])
+	var fp [560]byte
+	for i := usize(0); i < nEmb; i++ {
+		e := entries[i]
+		pSlice := arch[usize(e.PathOff) : usize(e.PathOff)+usize(e.PathLen)]
+		data := arch[usize(e.DataOff) : usize(e.DataOff)+usize(e.DataLen)]
+		fl := pool.BufAppend(fp[:], 0, base)
+		fl = pool.BufAppendByte(fp[:], fl, '/')
+		fl = pool.BufAppend(fp[:], fl, pSlice)
+		if _, err := fs.FileSize(string(fp[:fl])); err != nil {
+			_ = fs.WriteFile(string(fp[:fl]), data)
+		}
+	}
+	if _, err := fs.FileSize(string(outPath[:fullLen])); err == nil {
+		return fullLen, true
+	}
+	return 0, false
+}
+
+// lspMaterializeStdFile resolves an embedded `std/...` archive path to a real
+// on-disk file so LSP clients (edit, VS Code, Neovim, Zed) can jump to stdlib
+// definitions even when running a standalone `finc` binary with no source tree.
+// Respects `$FINC_DEV_ROOT` when present; otherwise lazily extracts the stdlib
+// package into a deterministic versioned cache directory (`~/.cache/finc/std/<ver>/...`,
+// falling back to `/tmp/finc-std-<ver>/...` if `$HOME` is read-only).
+func lspMaterializeStdFile(fs FS, env Env, stdRel const []byte, outPath []byte) (usize, bool) {
+	if !lspIsEmbeddedStdPath(stdRel) {
+		return 0, false
+	}
+	if dr, ok := env.GetEnv("FINC_DEV_ROOT"); ok && len(dr) > 0 {
+		n := pool.BufAppendStr(outPath, 0, dr)
+		n = pool.BufAppendByte(outPath, n, '/')
+		n = pool.BufAppend(outPath, n, stdRel)
+		if _, err := fs.FileSize(string(outPath[:n])); err == nil {
+			return n, true
+		}
+	}
+	var base [384]byte
+	bl := usize(0)
+	if xdg, ok := env.GetEnv("XDG_CACHE_HOME"); ok && len(xdg) > 0 {
+		bl = pool.BufAppendStr(base[:], 0, xdg)
+		bl = pool.BufAppendStr(base[:], bl, "/finc/std/")
+	} else if home, ok2 := env.GetEnv("HOME"); ok2 && len(home) > 0 {
+		bl = pool.BufAppendStr(base[:], 0, home)
+		bl = pool.BufAppendStr(base[:], bl, "/.cache/finc/std/")
+	} else if lad, ok3 := env.GetEnv("LOCALAPPDATA"); ok3 && len(lad) > 0 {
+		bl = pool.BufAppendStr(base[:], 0, lad)
+		bl = pool.BufAppendStr(base[:], bl, "/finc/std/")
+	}
+	if bl > 0 {
+		bl = pool.BufAppendStr(base[:], bl, version.Current)
+		if n, ok := lspTryMaterializeUnder(fs, base[:bl], stdRel, outPath); ok {
+			return n, true
+		}
+	}
+	tl := pool.BufAppendStr(base[:], 0, "/tmp/finc-std-")
+	tl = pool.BufAppendStr(base[:], tl, version.Current)
+	return lspTryMaterializeUnder(fs, base[:tl], stdRel, outPath)
+}
+
+func (srv *Server) lspFormatFileUri(fs FS, env Env, fid u32, dst []byte) usize {
+	rawPath := srv.P.StrSlice(srv.P.Files[fid].PathID)
+	du := pool.BufAppendStr(dst, 0, "file://")
+	if lspIsEmbeddedStdPath(rawPath) {
+		var resolved [560]byte
+		if rl, ok := lspMaterializeStdFile(fs, env, rawPath, resolved[:]); ok {
+			return pool.BufAppend(dst, du, resolved[:rl])
+		}
+	}
+	return pool.BufAppend(dst, du, rawPath)
 }
 
 func (srv *Server) lspFindExactFileID(path []byte) (u32, bool) {
@@ -828,8 +934,7 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 										dc0 = u64(dcol - 1)
 									}
 									var defUri [600]byte
-									du := pool.BufAppendStr(defUri[:], 0, "file://")
-									du = pool.BufAppend(defUri[:], du, srv.P.StrSlice(srv.P.Files[defFileID].PathID))
+									du := srv.lspFormatFileUri(fs, env, defFileID, defUri[:])
 									if nameLen == 0 {
 										nameLen = 1
 									}
@@ -1071,7 +1176,7 @@ func CmdLsp(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, 
 							srv.lspAnalyzePath(fs, env, pathBuf[:pl])
 							if fid, fok := srv.lspFindFileID(pathBuf[:pl]); fok {
 								off := srv.lspLineColToOff(fid, u32(l0), u32(c0))
-								_ = srv.lspEmitReferences(jb, fid, off, includeDecl)
+								_ = srv.lspEmitReferencesWithFs(fs, env, jb, fid, off, includeDecl)
 							}
 						}
 					}
