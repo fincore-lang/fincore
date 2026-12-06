@@ -277,7 +277,7 @@ func TestSinceSkip(t *testing.T) {
 		return p
 	}
 	write("pass/future.fc", "// A test of a future language version.\n// SINCE: v9.9\npackage main\n\nnot v0.1 syntax\n")
-	write("pass/hello.fc", "// SINCE: v0.1\npackage main\n\ndriver func main(io Stdio) error {\n\treturn io.WriteStdout(const []byte(\"hi\\n\"))\n}\n")
+	write("pass/hello.fc", "// SINCE: v0.1\npackage main\n\nfunc main(io Stdio) error {\n\treturn io.WriteStdout(const []byte(\"hi\\n\"))\n}\n")
 	write("pass/hello.out", "hi\n")
 	write("fail/future.fc", "// SINCE: v9.9\npackage main\n\nvar g u32 // ERROR E9999\n")
 	write("pass/second/a.fc", "package main\n\nnot v0.1 syntax\n")
@@ -347,7 +347,7 @@ func TestRemoteModGetAndTransitiveLink(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workLib, "finc.mod"), []byte("module example.test/org/cmath\n\nfinc 0.7\n\nlink m\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(workLib, "cmath.fc"), []byte("package cmath\n\nextern \"floor\" driver func Floor(x f64) f64\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workLib, "cmath.fc"), []byte("package cmath\n\nextern \"floor\" func Floor(x f64) f64\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	mustRun(workLib, "git", "init", "-b", "main")
@@ -360,7 +360,7 @@ func TestRemoteModGetAndTransitiveLink(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(appDir, "finc.mod"), []byte("module example.test/app\n\nfinc 0.7\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	appSrc := "package main\n\nimport \"example.test/org/cmath\"\n\ndriver func main(io Stdio) error {\n\tvar v f64 = 0.0\n\tunsafe {\n\t\tv = cmath.Floor(3.9)\n\t}\n\tvar buf [32]byte\n\tn := formatTo(buf[:], \"floor=%d\\n\", i64(v))\n\treturn io.WriteStdout(buf[:n])\n}\n"
+	appSrc := "package main\n\nimport \"example.test/org/cmath\"\n\nfunc main(io Stdio) error {\n\tvar v f64 = 0.0\n\tunsafe {\n\t\tv = cmath.Floor(3.9)\n\t}\n\tvar buf [32]byte\n\tn := formatTo(buf[:], \"floor=%d\\n\", i64(v))\n\treturn io.WriteStdout(buf[:n])\n}\n"
 	if err := os.WriteFile(filepath.Join(appDir, "main.fc"), []byte(appSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +459,7 @@ func TestDwarfAndLSP(t *testing.T) {
 
 	tmp := t.TempDir()
 	srcPath := filepath.Join(tmp, "sample.fc")
-	goodSrc := "package main\n\nfunc addTwo(a i64, b i64) i64 {\n\treturn a + b\n}\n\ndriver func main(io Stdio) error {\n\t_ = io\n\tres := addTwo(20, 22)\n\t_ = res\n\treturn nil\n}\n"
+	goodSrc := "package main\n\nfunc addTwo(a i64, b i64) i64 {\n\treturn a + b\n}\n\nfunc main(io Stdio) error {\n\t_ = io\n\tres := addTwo(20, 22)\n\t_ = res\n\treturn nil\n}\n"
 	if err := os.WriteFile(srcPath, []byte(goodSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +563,7 @@ func TestStaticMemoryCertificateAndFiberOverflow(t *testing.T) {
 
 	// 3. Compile-time fiber stack-overflow detection (E3013): 40 KiB local inside 32 KiB fiber!
 	tmp := t.TempDir()
-	ovfSrc := "package main\n\nfunc main() error with Div {\n\tscope s := NewFiberScope(2, 4) {\n\t\t_ = s.Go(|| {\n\t\t\tvar huge [40000]byte\n\t\t\thuge[0] = 1\n\t\t})\n\t}\n\treturn nil\n}\n"
+	ovfSrc := "package main\n\nfunc main() error with Guarded {\n\tscope s := NewFiberScope(2, 4) {\n\t\t_ = s.Go(|| {\n\t\t\tvar huge [40000]byte\n\t\t\thuge[0] = 1\n\t\t})\n\t}\n\treturn nil\n}\n"
 	ovfPath := filepath.Join(tmp, "ovf.fc")
 	if err := os.WriteFile(ovfPath, []byte(ovfSrc), 0o644); err != nil {
 		t.Fatal(err)

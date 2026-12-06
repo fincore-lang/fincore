@@ -101,6 +101,9 @@ func (e *RP2040Emu) read32(addr u32) u32 {
 	if addr == 0x40034018 {
 		return 0 // UARTFR: TX FIFO never full
 	}
+	if addr == 0x40054028 {
+		return e.steps // TIMERAWL: 1 MHz monotonic microsecond counter
+	}
 	if addr == 0xD0000000 {
 		return 0 // Core 0
 	}
@@ -617,7 +620,7 @@ func uf2GetU32(buf const []byte, off usize) u32 {
 	return u32(buf[off]) | (u32(buf[off+1]) << 8) | (u32(buf[off+2]) << 16) | (u32(buf[off+3]) << 24)
 }
 
-func TestRP2040NativeThumbUF2AndEmulation(t *testing.T) with Div {
+func TestRP2040NativeThumbUF2AndEmulation(t *testing.T) with Unsafe {
 	cCtx := store.CodegenCtx()
 	// Compile a real bare-metal RP2040 FinCore program to a native Thumb-16 UF2!
 	store.P.PoolInit()
@@ -641,12 +644,12 @@ func TestRP2040NativeThumbUF2AndEmulation(t *testing.T) with Div {
 		"    }\n" +
 		"    return base + extra\n" +
 		"}\n" +
-		"func uartWrite(msg const []byte) with Div {\n" +
+		"func uartWrite(msg const []byte) with Unsafe {\n" +
 		"    for i := usize(0); i < len(msg); i++ {\n" +
 		"        unsafe { mmioWrite32(0x40034000, u32(msg[i])) }\n" +
 		"    }\n" +
 		"}\n" +
-		"func main() with Div {\n" +
+		"func main() with Unsafe {\n" +
 		"    unsafe {\n" +
 		"        mmioWrite32(0x4000F000, (1<<5)|(1<<8))\n" +
 		"        mmioWrite32(0xD0000024, 1<<25)\n" +
@@ -775,7 +778,7 @@ func TestRP2040NativeThumbUF2AndEmulation(t *testing.T) with Div {
 	store.T.SetTargetArch(types.TargetX86_64)
 }
 
-func TestRP2040UnifiedLanguageAndGuard(t *testing.T, env Env) with Div {
+func TestRP2040UnifiedLanguageAndGuard(t *testing.T, env Env) with Unsafe {
 	cCtx := store.CodegenCtx()
 	store.P.PoolInit()
 	store.S.LexerInit(&store.P)
@@ -1339,6 +1342,103 @@ func PropDifferentialMIRVsRP2040(t *testing.T, g *testing.Gen, env Env) {
 		}
 		t.Assert(emu.halted, "RP2040 prop firmware halted cleanly")
 		t.AssertEqUint(u64(emu.resultReg), vmRes&0xFFFFFFFF, "RP2040 Thumb-16 Emulator == MIR EvalVM")
+	}
+	store.T.SetTargetArch(types.TargetX86_64)
+}
+
+func TestRP2040CooperativeFibersAndClockSleep(t *testing.T, env Env) with Unsafe {
+	cCtx := store.CodegenCtx()
+	store.P.PoolInit()
+	store.S.LexerInit(&store.P)
+	store.S.AstInit()
+	store.T.TypesInit(&store.P, &store.S)
+	sCtx := store.SemaCtx()
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	store.T.SetTargetArch(types.TargetRP2040)
+
+	src := "package main\n" +
+		"func emitByte(b u8) with Unsafe {\n" +
+		"    unsafe { mmioWrite32(0x40034000, u32(b)) }\n" +
+		"}\n" +
+		"func main(clock Clock) with Guarded, Unsafe {\n" +
+		"    scope s := NewFiberScope(1, 4) {\n" +
+		"        _ = s.Go(func() with Guarded, Unsafe {\n" +
+		"            emitByte('A')\n" +
+		"            FiberYield()\n" +
+		"            emitByte('1')\n" +
+		"            _ = clock.Sleep(2000 * Microsecond)\n" +
+		"            emitByte('a')\n" +
+		"        })\n" +
+		"        _ = s.Go(func() with Guarded, Unsafe {\n" +
+		"            emitByte('B')\n" +
+		"            FiberYield()\n" +
+		"            emitByte('2')\n" +
+		"            _ = clock.Sleep(100 * Microsecond)\n" +
+		"            emitByte('b')\n" +
+		"        })\n" +
+		"    }\n" +
+		"    emitByte('!')\n" +
+		"}\n"
+
+	sb := const []byte(src)
+	for i := usize(0); i < len(sb); i++ {
+		store.P.SrcBuf[i] = sb[i]
+	}
+	store.P.SrcUsed = u32(len(sb))
+	fid := store.P.AddSourceFile(const []byte("rp2040_fibers.fc"), 0, u32(len(sb)))
+	store.S.LexFile(&store.P, fid)
+	_ = store.S.ParseFile(&store.P, fid)
+
+	store.T.PkgCount = 1
+	store.T.PkgFileCount = 1
+	store.T.PkgFiles[0] = fid
+	store.T.Pkgs[0] = types.Pkg{
+		ImportPathStr: store.P.InternStr("main"),
+		NameStr:       store.P.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+	}
+	store.T.PkgOrder[0] = 0
+	store.T.PkgOrderCount = 1
+	store.T.RootPkgID = 0
+
+	sCtx.RegisterPkgDecls(0)
+	sCtx.ResolvePkgSignatures(0)
+	sCtx.CheckProgram()
+	t.AssertEqUint(u64(store.P.DiagCount), 0, "RP2040 fiber program has 0 sema errors")
+
+	ok := cCtx.GenerateRP2040Image()
+	t.Assert(ok, "RP2040 cooperative fiber UF2 builds cleanly")
+	t.Assert(store.Cg.Th.ThFiberEnabled, "RP2040 fiber scheduler enabled")
+
+	if ok {
+		var emu RP2040Emu
+		numBlocks := store.Cg.Th.ThUF2Len / 512
+		for b := usize(0); b < numBlocks; b++ {
+			boff := b * 512
+			for k := usize(0); k < 256; k++ {
+				if b*256+k < len(emu.flash) {
+					emu.flash[b*256+k] = store.Cg.Th.ThUF2Buf[boff+32+k]
+				}
+			}
+		}
+		emu.regs[13] = 0x20041F00
+		emu.regs[14] = 0
+		emu.regs[15] = codegen.RP2040FlashBase
+		for step := u32(0); step < 200000; step++ {
+			if emu.halted {
+				break
+			}
+			emu.step()
+		}
+		t.Assert(emu.halted, "RP2040 fiber firmware joined all fibers and halted cleanly")
+		// Expected interleaved execution:
+		//   Fiber 1 emits 'A' then yields -> Fiber 2 emits 'B' then yields ->
+		//   Fiber 1 emits '1' then sleeps 200us -> Fiber 2 emits '2' then sleeps 100us ->
+		//   Fiber 2 wakes first & emits 'b' -> Fiber 1 wakes second & emits 'a' ->
+		//   scope join finishes -> main emits '!'!
+		t.AssertEqBytes(emu.uartBuf[:emu.uartLen], const []byte("AB12ba!"), "RP2040 fibers interleave via FiberYield & clock.Sleep")
 	}
 	store.T.SetTargetArch(types.TargetX86_64)
 }

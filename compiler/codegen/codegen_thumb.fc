@@ -1360,6 +1360,10 @@ func (f *ThFnGen) emitMultiCallTo(en u32, dsts []u32, dts []u32, hasDsts bool) d
 		f.emitBuiltinCall(en, ci, dsts, hasDsts)
 		return
 	}
+	if ci.Kind == types.CKBuiltinMeth {
+		f.emitBuiltinMethCall(en, ci, dsts, hasDsts)
+		return
+	}
 	if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKTraitMethod || ci.Kind == types.CKValue {
 		f.emitUserCall(en, ci, dsts, hasDsts)
 		return
@@ -1504,8 +1508,78 @@ func (f *ThFnGen) emitBuiltinCall(en u32, ci types.CallInfo, dsts []u32, hasDsts
 		}
 		return
 	}
+	if bid == types.BFFiberYield {
+		if f.x.Cg.Th.ThFiberEnabled {
+			f.x.thBL(f.x.Cg.Th.thLblFiberYield)
+		}
+		return
+	}
+	if bid == types.BFNewFiberScope {
+		if hasDsts {
+			f.x.thMovImm(0, 1)
+			f.x.thStoreFrame32(0, dst0, 2)
+		}
+		return
+	}
 	if bid == types.BFPanic {
 		f.x.thBL(f.x.Cg.Th.thLblPanic)
+		return
+	}
+}
+
+func (f *ThFnGen) emitBuiltinMethCall(en u32, ci types.CallInfo, dsts []u32, hasDsts bool) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	n := f.x.S.Nodes[en]
+	bm := ci.BuiltinID
+	var dst0 u32 = 0
+	if hasDsts && len(dsts) > 0 {
+		dst0 = dsts[0]
+	}
+	if bm == types.BMScopeGo || bm == types.BMScopeSpawn {
+		fnArg := f.x.S.ListPool[n.B]
+		if n.C >= 2 {
+			fnArg = f.x.S.ListPool[n.B+1]
+		}
+		fnSlot := f.allocLocal(8, 4)
+		f.emitExprTo(fnArg, fnSlot, f.typeOf(fnArg))
+		f.x.thLoadFrame32(0, fnSlot)   // r0 = fnPtr | 1
+		f.x.thLoadFrame32(1, fnSlot+4) // r1 = envPtr
+		f.x.thBL(f.x.Cg.Th.thLblFiberSpawn)
+		if hasDsts {
+			f.x.thStoreFrame32(0, dst0, 2)
+		}
+		return
+	}
+	if bm == types.BMClockNow || bm == types.BMClockUnixNs {
+		f.x.thLoadU32(1, 0x40054028) // RP2040 TIMERAWL (1 MHz microseconds)
+		f.x.thLdr(0, 1, 0)
+		f.x.thLoadU32(1, 1000)
+		f.x.thMul(0, 1) // nanoseconds (low 32 bits)
+		if hasDsts {
+			f.x.thStoreFrame32(0, dst0, 2)
+			f.x.thMovImm(0, 0)
+			f.x.thStoreFrame32(0, dst0+4, 2)
+		}
+		return
+	}
+	if bm == types.BMClockSleep {
+		arg := f.x.S.ListPool[n.B]
+		cv := f.x.T.NodeVal[arg]
+		if cv != 0 && f.x.Sem.Vals[cv].Kind == sema.VKInt {
+			us := f.x.Sem.Vals[cv].U64Val / 1000
+			if us == 0 && f.x.Sem.Vals[cv].U64Val > 0 {
+				us = 1
+			}
+			f.x.thLoadU32(0, u32(us))
+		} else {
+			f.emitScalar(arg, types.TYU64)
+			f.x.thLoadU32(1, 1000)
+			f.x.thBL(f.x.Cg.Th.thLblUdivmod)
+		}
+		f.x.thBL(f.x.Cg.Th.thLblClockSleep)
+		if hasDsts {
+			f.x.thMovImm(0, 0)
+			f.x.thStoreFrame32(0, dst0, 2)
+		}
 		return
 	}
 }
@@ -2525,6 +2599,13 @@ func (f *ThFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codege
 		return
 	}
 	if s.Kind == syntax.NKScope {
+		isFiber := false
+		if s.B != 0 && f.x.T.NodeCall[s.B] != 0 {
+			sci := f.x.T.Calls[f.x.T.NodeCall[s.B]]
+			if sci.Kind == types.CKBuiltin && sci.BuiltinID == types.BFNewFiberScope {
+				isFiber = true
+			}
+		}
 		sym := f.x.T.NodeSym[sn]
 		if sym != 0 && s.B != 0 {
 			off := f.ensureLocal(sym)
@@ -2535,6 +2616,9 @@ func (f *ThFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codege
 			f.emitExprTo(s.B, off, st)
 		}
 		f.emitBlock(s.C)
+		if isFiber && f.x.Cg.Th.ThFiberEnabled {
+			f.x.thBL(f.x.Cg.Th.thLblFiberJoin)
+		}
 		return
 	}
 	if s.Kind == syntax.NKSelect {
@@ -2733,6 +2817,9 @@ func (f *ThFnGen) emitSelect(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.code
 			f.emitStmt(defArm.D)
 		}
 	} else {
+		if f.x.Cg.Th.ThFiberEnabled {
+			f.x.thBL(f.x.Cg.Th.thLblFiberYield)
+		}
 		f.x.thB(pollLbl)
 	}
 	f.x.thBindLabel(doneLbl)
@@ -2971,6 +3058,19 @@ func (cCtx *Ctx) thLayoutGlobals() decreases(MaxCodegenDepth - cCtx.Cg.Asm.codeg
 		}
 	}
 	cCtx.Cg.Th.thSramBssLen = u32(types.AlignUp64Safe(u64(cCtx.Cg.Th.thSramBssLen), 4))
+	if cCtx.Cg.Th.ThFiberEnabled {
+		base := RP2040SramBase + cCtx.Cg.Th.thSramDataLen
+		cCtx.Cg.Th.thFiberCurAddr = base + cCtx.Cg.Th.thSramBssLen
+		cCtx.Cg.Th.thSramBssLen += 4
+		cCtx.Cg.Th.thFiberStateAddr = base + cCtx.Cg.Th.thSramBssLen
+		cCtx.Cg.Th.thSramBssLen += ThMaxFibers * 4
+		cCtx.Cg.Th.thFiberSpAddr = base + cCtx.Cg.Th.thSramBssLen
+		cCtx.Cg.Th.thSramBssLen += ThMaxFibers * 4
+		cCtx.Cg.Th.thFiberWakeAddr = base + cCtx.Cg.Th.thSramBssLen
+		cCtx.Cg.Th.thSramBssLen += ThMaxFibers * 4
+		cCtx.Cg.Th.thFiberStacksAddr = base + cCtx.Cg.Th.thSramBssLen
+		cCtx.Cg.Th.thSramBssLen += (ThMaxFibers - 1) * ThFiberStackSz
+	}
 	cCtx.Cg.Asm.Mem.DataBytes = u64(cCtx.Cg.Th.thSramDataLen)
 	cCtx.Cg.Asm.Mem.BssBytes = u64(cCtx.Cg.Th.thSramBssLen)
 }
@@ -2997,6 +3097,12 @@ func (cCtx *Ctx) GenerateRP2040Image() bool decreases(MaxCodegenDepth - cCtx.Cg.
 		return false
 	}
 
+	for ci := u32(1); ci < cCtx.T.CallCount; ci++ {
+		if cCtx.T.Calls[ci].Kind == types.CKBuiltin && cCtx.T.Calls[ci].BuiltinID == types.BFNewFiberScope {
+			cCtx.Cg.Th.ThFiberEnabled = true
+			break
+		}
+	}
 	cCtx.thLayoutGlobals()
 	cCtx.thEmitRP2040Boot2AndVectors()
 
