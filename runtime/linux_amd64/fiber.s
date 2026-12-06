@@ -100,7 +100,9 @@
 #   +72:  wake_err        (u64)
 #   +80:  in_epoll        (u32)
 #   +84:  wait_kind       (u32: 0=yield, 1=io, 2=sleep, 3=park)
-#   +88:  wait_flag_ptr   (u64: *u8 flag pointer for wait_kind=3)
+#   +88:  ambient_state   (u64: used by sys.s _fc_rt_ambient_ctx)
+#   +96:  ambient_deadline(u64: used by sys.s _fc_rt_ambient_ctx)
+#   +104: wait_flag_ptr   (u64: *u8 flag pointer for wait_kind=3)
 
 # Worker TLS offsets (pointed to by %fs):
 #   %fs:0:  cur_fiber     (u64)
@@ -465,7 +467,7 @@ _fc_rt_fscope_new:
     # If wait_kind == 3 (park on *u8 flag), re-check flag under lock to prevent lost wakeups!
     cmpl    $3, 84(%r14)
     jne     .L_w_commit_wait
-    movq    88(%r14), %rcx
+    movq    104(%r14), %rcx
     testq   %rcx, %rcx
     jz      .L_w_commit_wait
     cmpb    $0, (%rcx)
@@ -516,21 +518,23 @@ _fc_rt_fscope_new:
 .L_w_park_ep_ok:
     movl    $1, 80(%r14)        # in_epoll = 1
 .L_w_park_unlock:
-    # Check if ctx got cancelled right as we registered!
+    # Snapshot deadline + ctx_state BEFORE unlocking (fiber may be woken/reused immediately after unlock!)
+    movq    56(%r14), %r12
+    movq    64(%r14), %r15
     movq    %rbx, %rdi
     call    .L_fs_unlock
     # If this fiber has a deadline and another worker is currently in epoll_wait (possibly timeout=-1),
     # wake the poller so it recomputes min_deadline!
-    cmpq    $0, 64(%r14)
-    je      .L_w_park_chk_ctx
+    testq   %r15, %r15
+    jz      .L_w_park_chk_ctx
     cmpl    $0, 52(%rbx)
     je      .L_w_park_chk_ctx
     movq    %rbx, %rdi
     call    .L_fs_wake_efd
     jmp     .L_w_loop
 .L_w_park_chk_ctx:
-    movq    56(%r14), %rdi
-    movq    64(%r14), %rsi
+    movq    %r12, %rdi
+    movq    %r15, %rsi
     call    _fc_rt_ctx_err
     testq   %rax, %rax
     jz      .L_w_loop
@@ -635,7 +639,7 @@ _fc_rt_fscope_new:
     # Check wait_kind == 3 (parked on *u8 flag)
     cmpl    $3, 84(%rax)
     jne     .L_p_chk_ctx
-    movq    88(%rax), %rdi
+    movq    104(%rax), %rdi
     testq   %rdi, %rdi
     jz      .L_p_chk_ctx
     cmpb    $0, (%rdi)
@@ -996,7 +1000,7 @@ _fc_rt_fiber_park:
     movq    %rax, 64(%rcx)      # wait_deadline
     movq    $0,   72(%rcx)      # wake_err = 0
     movl    $3,   84(%rcx)      # wait_kind = 3 (park)
-    movq    %rbx, 88(%rcx)      # wait_flag_ptr
+    movq    %rbx, 104(%rcx)     # wait_flag_ptr
     call    .L_fiber_switch_out
     popq    %r12
     popq    %rbx
@@ -1078,7 +1082,7 @@ _fc_rt_fiber_wake:
     jne     .L_fw_slot_next
     cmpl    $3, 84(%rax)
     jne     .L_fw_slot_next
-    cmpq    %r15, 88(%rax)
+    cmpq    %r15, 104(%rax)
     jne     .L_fw_slot_next
     # Wake this fiber!
     movq    $0, 72(%rax)
