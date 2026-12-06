@@ -263,11 +263,84 @@ func (srv *Server) lspEstimateFnFrameBytes(fnDeclNode u32, sigTy u32) u64 {
 	return alignUp16(total)
 }
 
+func lspBuildBuiltinCapHover(name const []byte, dst []byte) usize {
+	kind := ""
+	doc := ""
+	isZeroCap := false
+	if strings.EqualStr(name, "Stdio") {
+		kind = "capability"
+		doc = "Standard I/O capability (`ReadStdin`, `WriteStdout`, `WriteStderr`, raw terminal mode)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "FS") {
+		kind = "capability"
+		doc = "Filesystem capability (`ReadFileInto`, `WriteFile`, `FileSize`, `MkdirAll`, `Rename`, `Unlink`, `ReadDir`)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Env") {
+		kind = "capability"
+		doc = "Process environment & CLI arguments capability (`GetEnv`, `Args`, `Cwd`)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Exec") {
+		kind = "capability"
+		doc = "Child process spawning & piping capability (`Exec.Run`, `Exec.Spawn`)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Mem") {
+		kind = "capability"
+		doc = "Boot-time memory reservation capability (`Mem.Reserve` -> scoped `Slab`, `Mem.L2Bytes`)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Net") {
+		kind = "capability"
+		doc = "Networking capability (`Net.Listen`, `Net.Dial`, TCP/UDP sockets)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Clock") {
+		kind = "capability"
+		doc = "Monotonic/wall time & fiber sleep capability (`Clock.Now`, `Clock.Sleep`, `Clock.After`)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Signals") {
+		kind = "capability"
+		doc = "OS signal handling capability (`SIGINT`, `SIGTERM`)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Syscall") {
+		kind = "capability"
+		doc = "Raw OS syscall capability (low-level kernel interface)."
+		isZeroCap = true
+	} else if strings.EqualStr(name, "Guarded") {
+		kind = "effect"
+		doc = "Productive guarded corecursion / event-loop effect (loops making progress via I/O, `Clock.Sleep`, `FiberPark`, or `select`)."
+	} else if strings.EqualStr(name, "Unsafe") {
+		kind = "effect"
+		doc = "Unchecked low-level operations effect (raw pointers, MMIO, FFI, `unsafe { ... }`)."
+	} else if strings.EqualStr(name, "Globals") {
+		kind = "capability"
+		doc = "Package ceiling allowing module-level mutable `var` declarations."
+	} else if strings.EqualStr(name, "Pure") {
+		kind = "effect"
+		doc = "Zero-effect / Layer-2 Total marker (no I/O, no global mutation, statically terminating)."
+	} else {
+		return 0
+	}
+	hp := usize(0)
+	hp = pool.BufAppendStr(dst, hp, "```finc\n")
+	hp = pool.BufAppendStr(dst, hp, kind)
+	hp = pool.BufAppendByte(dst, hp, ' ')
+	hp = pool.BufAppend(dst, hp, name)
+	hp = pool.BufAppendStr(dst, hp, "\n```\n\n")
+	hp = pool.BufAppendStr(dst, hp, doc)
+	if isZeroCap {
+		hp = pool.BufAppendStr(dst, hp, "\n\n- **Layout:** 0 B (zero-cost compile-time authority token)")
+	}
+	return hp
+}
+
 func (srv *Server) lspBuildHoverMarkdown(hitNode u32, hitSym u32, dst []byte) usize {
 	hp := usize(0)
 	var tyBuf [256]byte
 	if hitSym != 0 && hitSym < srv.T.SymCount {
 		s := srv.T.Syms[hitSym]
+		if s.Kind == types.SymType && s.DeclNode == 0 && s.NameStr != 0 {
+			if capHp := lspBuildBuiltinCapHover(srv.P.StrSlice(s.NameStr), dst); capHp > 0 {
+				return capHp
+			}
+		}
 		hp = pool.BufAppendStr(dst, hp, "```finc\n")
 		if s.Kind == types.SymFunc || s.Kind == types.SymMethod {
 			hp = pool.BufAppendStr(dst, hp, "func ")
@@ -487,6 +560,44 @@ func lspAddRenameHit(fid u32, off u32, outFile []u32, outOff []u32, cnt *usize) 
 	}
 }
 
+func (srv *Server) lspCollectPkgHeaderCapRefs(nameStr u32, outFile []u32, outOff []u32, cnt *usize) {
+	if nameStr == 0 {
+		return
+	}
+	fc := srv.P.FileCount
+	for efid := u32(0); efid < fc; efid++ {
+		if srv.S.FilePkgCeilMode[efid] != 2 {
+			continue
+		}
+		f := srv.P.Files[efid]
+		inPkg := false
+		inWith := false
+		for i := u32(0); i < f.TokCount; i++ {
+			tk := srv.S.Toks[f.TokStart+i]
+			if !inPkg {
+				if tk.Kind == syntax.TKPackage {
+					inPkg = true
+				}
+				continue
+			}
+			if tk.Kind == syntax.TKSemi {
+				break
+			}
+			if tk.Kind == syntax.TKWith {
+				inWith = true
+				continue
+			}
+			if inWith && tk.Kind == syntax.TKIdent && pool.SliceEq(srv.P.StrSlice(tk.StrID), const []byte("on")) {
+				inWith = false
+				continue
+			}
+			if inWith && tk.Kind == syntax.TKIdent && tk.StrID == nameStr {
+				lspAddRenameHit(efid, tk.Off, outFile, outOff, cnt)
+			}
+		}
+	}
+}
+
 // lspCollectRenameEdits collects all unique (FileID, ByteOffset) occurrences of `targetSym`.
 func (srv *Server) lspCollectRenameEdits(targetSym u32, outFile []u32, outOff []u32) usize {
 	if targetSym == 0 || targetSym >= srv.T.SymCount {
@@ -497,8 +608,13 @@ func (srv *Server) lspCollectRenameEdits(targetSym u32, outFile []u32, outOff []
 		return 0
 	}
 	cnt := usize(0)
-	if defOff, ok := srv.lspFindNameTokenNear(s.FileID, s.Off, s.NameStr); ok {
-		lspAddRenameHit(s.FileID, defOff, outFile, outOff, &cnt)
+	if s.DeclNode != 0 {
+		if defOff, ok := srv.lspFindNameTokenNear(s.FileID, s.Off, s.NameStr); ok {
+			lspAddRenameHit(s.FileID, defOff, outFile, outOff, &cnt)
+		}
+	}
+	if s.Kind == types.SymEffect || (s.Kind == types.SymType && s.DeclNode == 0) {
+		srv.lspCollectPkgHeaderCapRefs(s.NameStr, outFile, outOff, &cnt)
 	}
 	nc := srv.S.NodeCount
 	for id := u32(1); id < nc; id++ {
@@ -928,6 +1044,20 @@ func (srv *Server) lspCollectRefsAt(fid u32, off u32, hitFiles []u32, hitOffs []
 		declFile = fn.FileID
 		declOff = fn.Off
 		nHits = srv.lspCollectFieldRefs(fnode, hitFiles, hitOffs)
+	} else if capStr, cok := srv.lspPkgHeaderCapStrAt(fid, off); cok {
+		capName := srv.P.StrSlice(capStr)
+		nameLen = u64(len(capName))
+		srv.lspCollectPkgHeaderCapRefs(capStr, hitFiles, hitOffs, &nHits)
+		if strings.EqualStr(capName, "Globals") {
+			for sid := u32(1); sid < srv.T.SymCount; sid++ {
+				sv := srv.T.Syms[sid]
+				if sv.Kind == types.SymVar && sv.FileID < srv.P.FileCount && sv.NameStr != 0 {
+					if vOff, vok := srv.lspFindNameTokenNear(sv.FileID, sv.Off, sv.NameStr); vok {
+						lspAddRenameHit(sv.FileID, vOff, hitFiles, hitOffs, &nHits)
+					}
+				}
+			}
+		}
 	}
 	return nHits, nameLen, declFile, declOff
 }
