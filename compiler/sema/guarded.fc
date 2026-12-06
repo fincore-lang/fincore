@@ -1,0 +1,519 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// Static Guarded Productivity Verifier (Setting A ▷ modality for FinCore).
+//
+// FinCore's 3-tier totality lattice:
+//   Total (default)  <  with Guarded (▷ productive)  <  with Div (unbounded / may hang)
+//
+// Inside a `with Guarded` function:
+//   - Calling `with Div` is forbidden (E5001).
+//   - Every non-total `for` loop MUST execute a productive ▷ step (blocking/observable I/O,
+//     network, Clock.Sleep, blocking select, FiberYield, algebraic effect op, or a call to
+//     another `with Guarded` function) on EVERY non-exiting path:
+//       * G1: no unguarded `continue` before a ▷ productive step (catches 100% CPU spin bugs)
+//       * G2: no unguarded fallthrough back-edge (catches missing Sleep/Read branches)
+//       * G3: short-circuit safety (`a && b` / `a || b` only counts `a` as guaranteed)
+//       * G4: nested non-total loops are verified independently by the same rules
+//   - Unbounded self-recursion without `decreases(...)` must cross a ▷ step before recursing.
+//   - Violating productivity emits `E4006` (UNGUARDED_PRODUCTIVITY).
+
+func isProductiveBuiltinMeth(bm u16) bool {
+	if bm == types.BMNetListenTCP || bm == types.BMNetDialTCP || bm == types.BMNetDialUDP ||
+		bm == types.BMListenerAccept || bm == types.BMConnRead || bm == types.BMConnWrite ||
+		bm == types.BMClockSleep || bm == types.BMScopeWait || bm == types.BMScopeWaitTimeout ||
+		bm == types.BMScopeReady || bm == types.BMFSReadFileInto || bm == types.BMFSWriteFile ||
+		bm == types.BMFSWriteFile2 || bm == types.BMFSReadFileAt || bm == types.BMFSAppendFile ||
+		bm == types.BMStdioWriteStdout || bm == types.BMStdioWriteStderr ||
+		bm == types.BMStdioReadStdin || bm == types.BMStdioReadStdinTimeout ||
+		bm == types.BMExecRun || bm == types.BMProcWrite || bm == types.BMProcReadNonBlock ||
+		bm == types.BMProcPollRead || bm == types.BMProcPollWithStdin ||
+		bm == types.BMSyscallRaw6 {
+		return true
+	}
+	return false
+}
+
+func (c *Checker) exprMustGuard(eid u32) bool decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if eid == 0 || eid >= c.x.S.NodeCount {
+		return false
+	}
+	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return false
+	}
+	c.x.Sem.checkRecDepth++
+	res := c.exprMustGuardInner(eid)
+	c.x.Sem.checkRecDepth--
+	return res
+}
+
+func (c *Checker) exprMustGuardInner(eid u32) bool decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[eid]
+	if n.Kind == syntax.NKCall {
+		// 1. Check whether the call itself is a ▷ productive guard
+		cid := c.x.T.NodeCall[eid]
+		if cid != 0 && cid < c.x.T.CallCount {
+			ci := c.x.T.Calls[cid]
+			if ci.Kind == types.CKBuiltin {
+				if ci.BuiltinID == types.BFFiberYield {
+					return true
+				}
+			} else if ci.Kind == types.CKBuiltinMeth {
+				if isProductiveBuiltinMeth(ci.BuiltinID) {
+					return true
+				}
+			} else if ci.Kind == types.CKEffectOp {
+				// Algebraic effect operation (e.g. `emitDelta(tok)`) is a coinductive yield ▷
+				return true
+			} else if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKValue || ci.Kind == types.CKTraitMethod {
+				if ci.SigType != 0 && ci.SigType < c.x.T.TypeCount {
+					if c.x.T.Types[ci.SigType].Op == syntax.EffGuarded {
+						return true
+					}
+				}
+				if ci.CalleeSym != 0 && ci.CalleeSym < c.x.T.SymCount {
+					st := c.x.T.Syms[ci.CalleeSym].TypeID
+					if st != 0 && st < c.x.T.TypeCount && c.x.T.Types[st].Op == syntax.EffGuarded {
+						return true
+					}
+					// 1-hop Total helper wrapper whose body directly crosses a ▷ builtin (e.g. PollWithStdin, ReadStdinTimeout)
+					if ci.CalleeSym != c.fnSym && c.guardedInlineDepth == 0 {
+						dn := c.x.T.Syms[ci.CalleeSym].DeclNode
+						if dn != 0 && dn < c.x.S.NodeCount && c.x.S.Nodes[dn].Kind == syntax.NKFuncDecl && c.x.S.Nodes[dn].D != 0 {
+							c.guardedInlineDepth = 1
+							_, gd := c.checkGuardedStmt(c.x.S.Nodes[dn].D, false, false)
+							c.guardedInlineDepth = 0
+							if gd {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+		// 2. Receiver and arguments always evaluate before the call
+		if c.exprMustGuard(n.A) {
+			return true
+		}
+		for i := u32(0); i < n.C; i++ {
+			if c.exprMustGuard(c.x.S.ListPool[n.B+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if n.Kind == syntax.NKBinary {
+		// Short-circuit safety (Rule G3): RHS of && / || may be skipped!
+		if n.Op == syntax.TKLAnd || n.Op == syntax.TKLOr {
+			return c.exprMustGuard(n.A)
+		}
+		return c.exprMustGuard(n.A) || c.exprMustGuard(n.B)
+	}
+	if n.Kind == syntax.NKUnary || n.Kind == syntax.NKTry || n.Kind == syntax.NKSelector {
+		return c.exprMustGuard(n.A)
+	}
+	if n.Kind == syntax.NKSlice {
+		return c.exprMustGuard(n.A) || c.exprMustGuard(n.B) || c.exprMustGuard(n.C)
+	}
+	if n.Kind == syntax.NKIndex {
+		if c.exprMustGuard(n.A) {
+			return true
+		}
+		for i := u32(0); i < n.C; i++ {
+			if c.exprMustGuard(c.x.S.ListPool[n.B+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if n.Kind == syntax.NKStructLit {
+		for i := u32(0); i < n.C; i++ {
+			fi := c.x.S.ListPool[n.B+i]
+			if fi != 0 && fi < c.x.S.NodeCount && c.x.S.Nodes[fi].Kind == syntax.NKFieldInit {
+				if c.exprMustGuard(c.x.S.Nodes[fi].B) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if n.Kind == syntax.NKArrayLit {
+		for i := u32(0); i < n.C; i++ {
+			if c.exprMustGuard(c.x.S.ListPool[n.B+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (c *Checker) simpleStmtMustGuard(sn u32) bool decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if sn == 0 || sn >= c.x.S.NodeCount {
+		return false
+	}
+	s := c.x.S.Nodes[sn]
+	if s.Kind == syntax.NKExprStmt || s.Kind == syntax.NKIncDec {
+		return c.exprMustGuard(s.A)
+	}
+	if s.Kind == syntax.NKVarDecl {
+		return c.exprMustGuard(s.C)
+	}
+	if s.Kind == syntax.NKShortDecl || s.Kind == syntax.NKAssign {
+		for i := u32(0); i < s.B; i++ {
+			if c.exprMustGuard(c.x.S.ListPool[s.A+i]) {
+				return true
+			}
+		}
+		for i := u32(0); i < s.D; i++ {
+			if c.exprMustGuard(c.x.S.ListPool[s.C+i]) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// checkGuardedStmt verifies every path through `sn` inside a guarded loop.
+// Returns:
+//   - exits: true if control NEVER falls through past `sn` (every path returns, breaks, or continues)
+//   - guardedOut: true if every fallthrough path past `sn` has crossed a ▷ productive step
+// Emits E4006 on any unguarded `continue` targeting the enclosing guarded loop.
+func (c *Checker) checkGuardedStmt(sn u32, guardedIn bool, checkContinue bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if sn == 0 || sn >= c.x.S.NodeCount {
+		return false, guardedIn
+	}
+	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return false, guardedIn
+	}
+	c.x.Sem.checkRecDepth++
+	ex, gd := c.checkGuardedStmtInner(sn, guardedIn, checkContinue)
+	c.x.Sem.checkRecDepth--
+	return ex, gd
+}
+
+func (c *Checker) checkGuardedStmtInner(sn u32, guardedIn bool, checkContinue bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	s := c.x.S.Nodes[sn]
+	if s.Kind == syntax.NKBlock {
+		g := guardedIn
+		for i := u32(0); i < s.B; i++ {
+			ex, g2 := c.checkGuardedStmt(c.x.S.ListPool[s.A+i], g, checkContinue)
+			g = g2
+			if ex {
+				return true, g
+			}
+		}
+		return false, g
+	}
+	if s.Kind == syntax.NKReturn || s.Kind == syntax.NKBreak {
+		if s.Kind == syntax.NKReturn {
+			for i := u32(0); i < s.B; i++ {
+				if c.exprMustGuard(c.x.S.ListPool[s.A+i]) {
+					guardedIn = true
+				}
+			}
+		}
+		return true, guardedIn
+	}
+	if s.Kind == syntax.NKContinue {
+		if checkContinue && !guardedIn {
+			c.x.P.AddDiagSpan(pool.E4006, s.FileID, s.Off, 8,
+				const []byte("unguarded 'continue' in 'with Guarded' loop can spin without making progress (perform a productive I/O, Sleep, blocking select, effect op, or Guarded call first)"))
+		}
+		return true, guardedIn
+	}
+	if s.Kind == syntax.NKIf {
+		g := guardedIn
+		if s.A != 0 && c.simpleStmtMustGuard(s.A) {
+			g = true
+		}
+		if s.B != 0 && c.exprMustGuard(s.B) {
+			g = true
+		}
+		tEx, tG := c.checkGuardedStmt(s.C, g, checkContinue)
+		eEx := false
+		eG := g
+		if s.D != 0 {
+			eEx, eG = c.checkGuardedStmt(s.D, g, checkContinue)
+		}
+		if tEx && eEx {
+			return true, tG && eG
+		}
+		if tEx {
+			return false, eG
+		}
+		if eEx {
+			return false, tG
+		}
+		return false, tG && eG
+	}
+	if s.Kind == syntax.NKMatchStmt {
+		g := guardedIn
+		if s.A != 0 && c.exprMustGuard(s.A) {
+			g = true
+		}
+		allEx := s.C > 0
+		allG := true
+		for i := u32(0); i < s.C; i++ {
+			armN := c.x.S.ListPool[s.B+i]
+			if armN == 0 || armN >= c.x.S.NodeCount {
+				continue
+			}
+			arm := c.x.S.Nodes[armN]
+			aEx, aG := c.checkGuardedStmt(arm.C, g, checkContinue)
+			if !aEx {
+				allEx = false
+				if !aG {
+					allG = false
+				}
+			}
+		}
+		if allEx {
+			return true, true
+		}
+		return false, allG
+	}
+	if s.Kind == syntax.NKSelect {
+		// Blocking `select` (no `default`) ALWAYS crosses a synchronization guard ▷.
+		// Non-blocking `select` with `default` only guards the non-default arms;
+		// the `default` arm must itself guard or exit!
+		allEx := s.B > 0
+		allG := true
+		for i := u32(0); i < s.B; i++ {
+			armN := c.x.S.ListPool[s.A+i]
+			if armN == 0 || armN >= c.x.S.NodeCount {
+				continue
+			}
+			arm := c.x.S.Nodes[armN]
+			armG := guardedIn
+			if arm.Op != syntax.SelDefault {
+				armG = true
+			}
+			aEx, aG := c.checkGuardedStmt(arm.C, armG, checkContinue)
+			if !aEx {
+				allEx = false
+				if !aG {
+					allG = false
+				}
+			}
+		}
+		if allEx {
+			return true, true
+		}
+		return false, allG
+	}
+	if s.Kind == syntax.NKUnsafeBlock {
+		return c.checkGuardedStmt(s.A, guardedIn, checkContinue)
+	}
+	if s.Kind == syntax.NKCancelScope {
+		g := guardedIn
+		if s.A != 0 && c.exprMustGuard(s.A) {
+			g = true
+		}
+		return c.checkGuardedStmt(s.B, g, checkContinue)
+	}
+	if s.Kind == syntax.NKScope {
+		g := guardedIn
+		if s.B != 0 && c.exprMustGuard(s.B) {
+			g = true
+		}
+		return c.checkGuardedStmt(s.C, g, checkContinue)
+	}
+	if s.Kind == syntax.NKFor {
+		// Inner loop: init and cond execute before loop; inner break/continue do not target outer loop.
+		g := guardedIn
+		if s.A != 0 && c.simpleStmtMustGuard(s.A) {
+			g = true
+		}
+		if s.B != 0 && c.exprMustGuard(s.B) {
+			g = true
+		}
+		return false, g
+	}
+	if s.Kind == syntax.NKForRange {
+		g := guardedIn
+		if s.C != 0 && c.exprMustGuard(s.C) {
+			g = true
+		}
+		return false, g
+	}
+	if c.simpleStmtMustGuard(sn) {
+		return false, true
+	}
+	return false, guardedIn
+}
+
+// checkForGuardedProductivity enforces Setting A's ▷ guarded productivity rule on a
+// non-total `for` loop inside a `with Guarded` function.
+func (c *Checker) checkForGuardedProductivity(sn u32) {
+	s := c.x.S.Nodes[sn]
+	condGuards := s.B != 0 && c.exprMustGuard(s.B)
+	exits, guardedOut := c.checkGuardedStmt(s.D, condGuards, true)
+	if !exits {
+		if s.C != 0 && c.simpleStmtMustGuard(s.C) {
+			guardedOut = true
+		}
+		if !guardedOut {
+			c.x.P.AddDiagSpan(pool.E4006, s.FileID, s.Off, 3,
+				const []byte("unguarded back-edge in 'with Guarded' loop: some path can loop forever without a productive step (add I/O, Sleep, blocking select, effect op, or Guarded call on every path, or mark 'with Div')"))
+		}
+	}
+}
+
+// checkGuardedSelfRecursion verifies that in a `with Guarded` function without `decreases(...)`,
+// every direct recursive call to `c.fnSym` is preceded by a ▷ productive step (guarded coinduction).
+func (c *Checker) checkGuardedSelfRecursion(blkNode u32, fnSym u32, guardedIn bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if blkNode == 0 || blkNode >= c.x.S.NodeCount {
+		return false, guardedIn
+	}
+	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return false, guardedIn
+	}
+	c.x.Sem.checkRecDepth++
+	ex, gd := c.checkGuardedSelfRecInner(blkNode, fnSym, guardedIn)
+	c.x.Sem.checkRecDepth--
+	return ex, gd
+}
+
+func (c *Checker) exprCallsSym(eid u32, targetSym u32) (bool, u32) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if eid == 0 || eid >= c.x.S.NodeCount {
+		return false, 0
+	}
+	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return false, 0
+	}
+	c.x.Sem.checkRecDepth++
+	found, off := c.exprCallsSymInner(eid, targetSym)
+	c.x.Sem.checkRecDepth--
+	return found, off
+}
+
+func (c *Checker) exprCallsSymInner(eid u32, targetSym u32) (bool, u32) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[eid]
+	if n.Kind == syntax.NKCall {
+		cid := c.x.T.NodeCall[eid]
+		if cid != 0 && cid < c.x.T.CallCount && c.x.T.Calls[cid].CalleeSym == targetSym {
+			return true, n.Off
+		}
+		if ok, off := c.exprCallsSym(n.A, targetSym); ok {
+			return true, off
+		}
+		for i := u32(0); i < n.C; i++ {
+			if ok, off := c.exprCallsSym(c.x.S.ListPool[n.B+i], targetSym); ok {
+				return true, off
+			}
+		}
+		return false, 0
+	}
+	if n.Kind == syntax.NKBinary {
+		if ok, off := c.exprCallsSym(n.A, targetSym); ok {
+			return true, off
+		}
+		return c.exprCallsSym(n.B, targetSym)
+	}
+	if n.Kind == syntax.NKUnary || n.Kind == syntax.NKTry || n.Kind == syntax.NKSelector {
+		return c.exprCallsSym(n.A, targetSym)
+	}
+	return false, 0
+}
+
+func (c *Checker) checkGuardedSelfRecInner(sn u32, fnSym u32, guardedIn bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	s := c.x.S.Nodes[sn]
+	if s.Kind == syntax.NKBlock {
+		g := guardedIn
+		for i := u32(0); i < s.B; i++ {
+			ex, g2 := c.checkGuardedSelfRecursion(c.x.S.ListPool[s.A+i], fnSym, g)
+			g = g2
+			if ex {
+				return true, g
+			}
+		}
+		return false, g
+	}
+	if s.Kind == syntax.NKReturn {
+		for i := u32(0); i < s.B; i++ {
+			e := c.x.S.ListPool[s.A+i]
+			if !guardedIn {
+				if hasRec, recOff := c.exprCallsSym(e, fnSym); hasRec {
+					c.x.P.AddDiagSpan(pool.E4006, s.FileID, recOff, 3,
+						const []byte("unguarded recursive call in 'with Guarded' function (add a productive step before recursing, add decreases(...), or mark 'with Div')"))
+				}
+			}
+			if c.exprMustGuard(e) {
+				guardedIn = true
+			}
+		}
+		return true, guardedIn
+	}
+	if s.Kind == syntax.NKIf {
+		g := guardedIn
+		if s.A != 0 && c.simpleStmtMustGuard(s.A) {
+			g = true
+		}
+		if s.B != 0 && c.exprMustGuard(s.B) {
+			g = true
+		}
+		tEx, tG := c.checkGuardedSelfRecursion(s.C, fnSym, g)
+		eEx := false
+		eG := g
+		if s.D != 0 {
+			eEx, eG = c.checkGuardedSelfRecursion(s.D, fnSym, g)
+		}
+		if tEx && eEx {
+			return true, tG && eG
+		}
+		if tEx {
+			return false, eG
+		}
+		if eEx {
+			return false, tG
+		}
+		return false, tG && eG
+	}
+	if s.Kind == syntax.NKExprStmt {
+		if !guardedIn {
+			if hasRec, recOff := c.exprCallsSym(s.A, fnSym); hasRec {
+				c.x.P.AddDiagSpan(pool.E4006, s.FileID, recOff, 3,
+					const []byte("unguarded recursive call in 'with Guarded' function (add a productive step before recursing, add decreases(...), or mark 'with Div')"))
+			}
+		}
+		if c.exprMustGuard(s.A) {
+			return false, true
+		}
+		return false, guardedIn
+	}
+	if s.Kind == syntax.NKShortDecl || s.Kind == syntax.NKAssign {
+		for i := u32(0); i < s.D; i++ {
+			e := c.x.S.ListPool[s.C+i]
+			if !guardedIn {
+				if hasRec, recOff := c.exprCallsSym(e, fnSym); hasRec {
+					c.x.P.AddDiagSpan(pool.E4006, s.FileID, recOff, 3,
+						const []byte("unguarded recursive call in 'with Guarded' function (add a productive step before recursing, add decreases(...), or mark 'with Div')"))
+				}
+			}
+		}
+		if c.simpleStmtMustGuard(sn) {
+			return false, true
+		}
+		return false, guardedIn
+	}
+	if s.Kind == syntax.NKUnsafeBlock {
+		return c.checkGuardedSelfRecursion(s.A, fnSym, guardedIn)
+	}
+	if s.Kind == syntax.NKScope {
+		return c.checkGuardedSelfRecursion(s.C, fnSym, guardedIn)
+	}
+	if s.Kind == syntax.NKCancelScope {
+		return c.checkGuardedSelfRecursion(s.B, fnSym, guardedIn)
+	}
+	if c.simpleStmtMustGuard(sn) {
+		return false, true
+	}
+	return false, guardedIn
+}

@@ -1,0 +1,157 @@
+package sema
+
+import (
+	"std/testing"
+	"finc/pool"
+)
+
+func hasDiagCode(code u16) bool {
+	for i := u32(0); i < testP.DiagCount; i++ {
+		if testP.Diags[i].Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+func TestGuardedProductivityValidEventLoopAndComposition(t *testing.T) {
+	src := "package main with Stdio, Clock, Guarded, Sink\n" +
+		"effect Sink { emit(v u64) }\n" +
+		"func readStep(io Stdio, buf []byte) (usize, error) with Guarded {\n" +
+		"    for {\n" +
+		"        n, err := io.ReadStdin(buf)\n" +
+		"        if err != nil { return 0, err }\n" +
+		"        if n == 0 { continue }\n" +
+		"        return n, nil\n" +
+		"    }\n" +
+		"}\n" +
+		"func streamEmit(limit u64) with Guarded, Sink {\n" +
+		"    var x u64 = 0\n" +
+		"    for {\n" +
+		"        emit(x)\n" +
+		"        x++\n" +
+		"        if x >= limit { break }\n" +
+		"    }\n" +
+		"}\n" +
+		"func main(io Stdio, clk Clock) with Guarded {\n" +
+		"    var buf [64]byte\n" +
+		"    for {\n" +
+		"        n, err := readStep(io, buf[:])\n" +
+		"        if err != nil { break }\n" +
+		"        for i := usize(0); i < n; i++ {\n" +
+		"            buf[i] = buf[i] ^ 1\n" +
+		"        }\n" +
+		"        _ = clk.Sleep(1000)\n" +
+		"    }\n" +
+		"    handle {\n" +
+		"        streamEmit(10)\n" +
+		"    } with Sink {\n" +
+		"        emit(v) -> { resume() }\n" +
+		"    }\n" +
+		"}\n"
+	checkSingleFileForDiagTest(src, "guarded_valid.fc")
+	t.Assert(!testP.HasErrors(), "valid Guarded event loop, compositional call, and effect-op stream compile cleanly")
+}
+
+func TestGuardedProductivityCatchesSpinAndContinueBugs(t *testing.T) {
+	// 1. Unguarded silent spin loop -> E4006
+	srcSpin := "package main with Guarded\n" +
+		"func main() with Guarded {\n" +
+		"    var x u64 = 0\n" +
+		"    for {\n" +
+		"        x++\n" +
+		"    }\n" +
+		"}\n"
+	checkSingleFileForDiagTest(srcSpin, "guarded_spin.fc")
+	t.Assert(hasDiagCode(pool.E4006), "silent spin loop in with Guarded triggers E4006")
+
+	// 2. Classic 100% CPU bug: unguarded `continue` BEFORE ReadStdin -> E4006
+	srcCont := "package main with Stdio, Guarded\n" +
+		"func main(io Stdio) with Guarded {\n" +
+		"    var buf [64]byte\n" +
+		"    skip := true\n" +
+		"    for {\n" +
+		"        if skip {\n" +
+		"            continue\n" +
+		"        }\n" +
+		"        _, _ = io.ReadStdin(buf[:])\n" +
+		"        break\n" +
+		"    }\n" +
+		"}\n"
+	checkSingleFileForDiagTest(srcCont, "guarded_cont.fc")
+	t.Assert(hasDiagCode(pool.E4006), "unguarded continue before ReadStdin triggers E4006")
+
+	// 3. Branch missing productive step (fallthrough back-edge) -> E4006
+	srcBranch := "package main with Clock, Guarded\n" +
+		"func main(clk Clock) with Guarded {\n" +
+		"    ready := false\n" +
+		"    for {\n" +
+		"        if ready {\n" +
+		"            _ = clk.Sleep(1000)\n" +
+		"        }\n" +
+		"    }\n" +
+		"}\n"
+	checkSingleFileForDiagTest(srcBranch, "guarded_branch.fc")
+	t.Assert(hasDiagCode(pool.E4006), "unguarded else fallthrough branch triggers E4006")
+
+	// 4. Short-circuit safety: guard hidden on RHS of && -> E4006
+	srcShort := "package main with Clock, Guarded\n" +
+		"func tick(clk Clock) bool with Guarded {\n" +
+		"    _ = clk.Sleep(1000)\n" +
+		"    return true\n" +
+		"}\n" +
+		"func main(clk Clock) with Guarded {\n" +
+		"    flag := false\n" +
+		"    for {\n" +
+		"        if flag && tick(clk) {\n" +
+		"            break\n" +
+		"        }\n" +
+		"    }\n" +
+		"}\n"
+	checkSingleFileForDiagTest(srcShort, "guarded_short.fc")
+	t.Assert(hasDiagCode(pool.E4006), "guard buried in short-circuit && RHS triggers E4006")
+}
+
+func TestGuardedProductivityLatticeAndRecursion(t *testing.T) {
+	// 1. Unguarded self-recursion in with Guarded -> E4006
+	srcRec := "package main with Clock, Guarded\n" +
+		"func badRec(clk Clock, n u64) u64 with Guarded {\n" +
+		"    if n == 0 { return 0 }\n" +
+		"    return badRec(clk, n)\n" +
+		"}\n" +
+		"func main(clk Clock) with Guarded { _ = badRec(clk, 1) }\n"
+	checkSingleFileForDiagTest(srcRec, "guarded_rec.fc")
+	t.Assert(hasDiagCode(pool.E4006), "unguarded self-recursion in with Guarded triggers E4006")
+
+	// 2. Guarded self-recursion (Sleep before recursing) -> OK!
+	srcGoodRec := "package main with Clock, Guarded\n" +
+		"func goodRec(clk Clock, n u64) u64 with Guarded {\n" +
+		"    if n == 0 { return 0 }\n" +
+		"    _ = clk.Sleep(1000)\n" +
+		"    return goodRec(clk, n-1)\n" +
+		"}\n" +
+		"func main(clk Clock) with Guarded { _ = goodRec(clk, 1) }\n"
+	checkSingleFileForDiagTest(srcGoodRec, "guarded_good_rec.fc")
+	t.Assert(!testP.HasErrors(), "productive Sleep-guarded self-recursion compiles cleanly")
+
+	// 3. Calling with Div from with Guarded -> E5001
+	srcDivInGuarded := "package main with Div\n" +
+		"func hang() with Div { for {} }\n" +
+		"func main() with Guarded { hang() }\n"
+	checkSingleFileForDiagTest(srcDivInGuarded, "guarded_calls_div.fc")
+	t.Assert(hasDiagCode(pool.E5001), "calling with Div from with Guarded triggers E5001")
+
+	// 4. Calling with Guarded from Total -> E5001
+	srcGuardedInTotal := "package main with Clock, Guarded\n" +
+		"func poll(clk Clock) with Guarded { for { _ = clk.Sleep(1000); break } }\n" +
+		"func main(clk Clock) { poll(clk) }\n"
+	checkSingleFileForDiagTest(srcGuardedInTotal, "total_calls_guarded.fc")
+	t.Assert(hasDiagCode(pool.E5001), "calling with Guarded from Total triggers E5001")
+
+	// 5. Unnecessary with Guarded on provably total function -> E5005
+	srcUnused := "package main with Guarded\n" +
+		"func add(a i64, b i64) i64 with Guarded { return a + b }\n" +
+		"func main() with Guarded { _ = add(1, 2) }\n"
+	checkSingleFileForDiagTest(srcUnused, "guarded_unused.fc")
+	t.Assert(hasDiagCode(pool.E5005), "unnecessary with Guarded on total function triggers E5005")
+}
