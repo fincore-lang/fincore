@@ -162,22 +162,74 @@ func (cCtx *Ctx) xFindOrAddSym(name const []byte, unitID u32) u32 {
 	return 0
 }
 
-func (cCtx *Ctx) xFindGlobalSym(name string) (u32, bool) {
-	b := const []byte(name)
+func (cCtx *Ctx) xFindSymInScope(b const []byte, uScope u32) (u32, bool) {
 	mask := u32(XSymHashSz - 1)
-	slot := xHashBytes(b, 0) & mask
+	slot := xHashBytes(b, uScope) & mask
 	for step := usize(0); step < XSymHashSz; step++ {
 		e := cCtx.Cg.X64.xSymHash[slot]
 		if e == 0 {
 			return 0, false
 		}
 		idx := e - 1
-		if cCtx.Cg.X64.xSyms[idx].unitScope == 0 && xBytesEq(cCtx.xSymName(idx), b) {
+		if cCtx.Cg.X64.xSyms[idx].unitScope == uScope && xBytesEq(cCtx.xSymName(idx), b) {
 			return idx, true
 		}
 		slot = (slot + 1) & mask
 	}
 	return 0, false
+}
+
+func (cCtx *Ctx) xFindGlobalSymBytes(b const []byte) (u32, bool) {
+	return cCtx.xFindSymInScope(b, 0)
+}
+
+func (cCtx *Ctx) xFindGlobalSym(name string) (u32, bool) {
+	return cCtx.xFindGlobalSymBytes(const []byte(name))
+}
+
+// XUnitProvidesUndefinedSym reports whether a runtime assembly unit (`src`) exports
+// at least one `.global <sym>` symbol that is currently strongly referenced (`defined == 0 && isWeak == 0`)
+// in `xSyms`, enabling demand-driven runtime unit tree-shaking.
+func (cCtx *Ctx) XUnitProvidesUndefinedSym(src const []byte) bool {
+	ls := usize(0)
+	for i := usize(0); i <= len(src); i++ {
+		if i == len(src) || src[i] == '\n' {
+			line := src[ls:i]
+			ls = i + 1
+			// Skip leading spaces/tabs
+			p := usize(0)
+			for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+				p++
+			}
+			// Match `.global ` or `.globl `
+			isGlob := false
+			if p+8 <= len(line) && line[p] == '.' && line[p+1] == 'g' && line[p+2] == 'l' && line[p+3] == 'o' && line[p+4] == 'b' && line[p+5] == 'a' && line[p+6] == 'l' && (line[p+7] == ' ' || line[p+7] == '\t') {
+				p += 8
+				isGlob = true
+			} else if p+7 <= len(line) && line[p] == '.' && line[p+1] == 'g' && line[p+2] == 'l' && line[p+3] == 'o' && line[p+4] == 'b' && line[p+5] == 'l' && (line[p+6] == ' ' || line[p+6] == '\t') {
+				p += 7
+				isGlob = true
+			}
+			if !isGlob {
+				continue
+			}
+			for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+				p++
+			}
+			ns := p
+			for p < len(line) && line[p] != ' ' && line[p] != '\t' && line[p] != '\r' && line[p] != '#' && line[p] != ',' {
+				p++
+			}
+			if p > ns {
+				if si, ok := cCtx.xFindGlobalSymBytes(line[ns:p]); ok {
+					if cCtx.Cg.X64.xSyms[si].defined == 0 && cCtx.Cg.X64.xSyms[si].isWeak == 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (cCtx *Ctx) xAddEqu(name const []byte, val i64) {
@@ -2501,6 +2553,210 @@ func (cCtx *Ctx) XAssembleUnit(src const []byte, unitID u32) bool {
 			}
 			ls = i + 1
 			lineNum++
+		}
+	}
+	return !cCtx.Cg.X64.XAsmErr
+}
+
+// XAssembleUnitSelective performs function-level dead-code elimination inside a
+// runtime assembly unit (`src`): it registers all `.equ` constants, assembles
+// non-`.text` sections (`.rodata`/`.data`/`.bss`), and then iteratively assembles
+// ONLY the `.text` chunks whose defined symbols (global or unit-local `.L*`) are
+// actually referenced (`defined == 0 && isWeak == 0`) or match `forceSym`.
+func (cCtx *Ctx) XAssembleUnitSelective(src const []byte, unitID u32, forceSym string) bool {
+	cCtx.Cg.X64.xCurUnit = unitID
+	cCtx.Cg.X64.xEquCnt = 0
+	cCtx.Cg.X64.xCurSec = XSecRodata
+	cCtx.xAlign(16)
+	cCtx.Cg.X64.xCurSec = XSecData
+	cCtx.xAlign(16)
+	cCtx.Cg.X64.xCurSec = XSecBss
+	cCtx.xAlign(16)
+	cCtx.Cg.X64.xCurSec = XSecText
+	cCtx.xAlign(16)
+
+	var chStart [256]usize
+	var chEnd [256]usize
+	var chLine [256]u32
+	var chSec [256]u8
+	var chDone [256]bool
+	nCh := usize(0)
+
+	curSec := XSecText
+	curStart := usize(0)
+	curLine := u32(1)
+	chunkHasBody := false
+
+	lineNum := u32(1)
+	ls := usize(0)
+	for i := usize(0); i <= len(src); i++ {
+		if i < len(src) && src[i] != '\n' {
+			continue
+		}
+		line := src[ls:i]
+		p := usize(0)
+		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+			p++
+		}
+		trimmed := line[p:]
+		// Strip trailing \r
+		tlen := len(trimmed)
+		for tlen > 0 && (trimmed[tlen-1] == '\r' || trimmed[tlen-1] == ' ' || trimmed[tlen-1] == '\t') {
+			tlen--
+		}
+		trimmed = trimmed[:tlen]
+
+		// Detect section changes
+		newSec := u8(255)
+		if xBytesEqStr(trimmed, ".text") || (len(trimmed) >= 14 && xBytesEqStr(trimmed[:14], ".section .text")) {
+			newSec = XSecText
+		} else if xBytesEqStr(trimmed, ".rodata") || (len(trimmed) >= 16 && xBytesEqStr(trimmed[:16], ".section .rodata")) {
+			newSec = XSecRodata
+		} else if xBytesEqStr(trimmed, ".data") || (len(trimmed) >= 14 && xBytesEqStr(trimmed[:14], ".section .data")) {
+			newSec = XSecData
+		} else if xBytesEqStr(trimmed, ".bss") || (len(trimmed) >= 13 && xBytesEqStr(trimmed[:13], ".section .bss")) {
+			newSec = XSecBss
+		} else if len(trimmed) >= 14 && xBytesEqStr(trimmed[:14], ".section .note") {
+			newSec = 250
+		}
+
+		if newSec != 255 {
+			if ls > curStart && nCh < 256 {
+				chStart[nCh] = curStart
+				chEnd[nCh] = ls
+				chLine[nCh] = curLine
+				chSec[nCh] = curSec
+				nCh++
+			}
+			curSec = newSec
+			curStart = ls
+			curLine = lineNum
+			chunkHasBody = false
+		} else if len(trimmed) >= 5 && xBytesEqStr(trimmed[:4], ".equ") && (trimmed[4] == ' ' || trimmed[4] == '\t') {
+			// Register .equ immediately so every chunk sees all constants regardless of order
+			cCtx.xAssembleLine(line, unitID, lineNum)
+			if cCtx.Cg.X64.XAsmErr {
+				return false
+			}
+		} else if curSec == XSecText {
+			isDecl := (len(trimmed) >= 8 && xBytesEqStr(trimmed[:7], ".global") && (trimmed[7] == ' ' || trimmed[7] == '\t')) ||
+				(len(trimmed) >= 7 && xBytesEqStr(trimmed[:6], ".globl") && (trimmed[6] == ' ' || trimmed[6] == '\t')) ||
+				(len(trimmed) >= 6 && xBytesEqStr(trimmed[:5], ".weak") && (trimmed[5] == ' ' || trimmed[5] == '\t'))
+			if isDecl {
+				if chunkHasBody && ls > curStart && nCh < 256 {
+					chStart[nCh] = curStart
+					chEnd[nCh] = ls
+					chLine[nCh] = curLine
+					chSec[nCh] = curSec
+					nCh++
+					curStart = ls
+					curLine = lineNum
+					chunkHasBody = false
+				}
+			} else if len(trimmed) > 0 && trimmed[0] != '#' {
+				chunkHasBody = true
+			}
+		}
+
+		ls = i + 1
+		lineNum++
+	}
+	if len(src) > curStart && nCh < 256 {
+		chStart[nCh] = curStart
+		chEnd[nCh] = len(src)
+		chLine[nCh] = curLine
+		chSec[nCh] = curSec
+		nCh++
+	}
+
+	// Pass 1: assemble non-.text sections (.rodata, .data, .bss, .note)
+	for ci := usize(0); ci < nCh; ci++ {
+		if chSec[ci] == XSecText {
+			continue
+		}
+		if chSec[ci] <= XSecBss {
+			cCtx.Cg.X64.xCurSec = chSec[ci]
+		}
+		seg := src[chStart[ci]:chEnd[ci]]
+		ln := chLine[ci]
+		s0 := usize(0)
+		for k := usize(0); k <= len(seg); k++ {
+			if k == len(seg) || seg[k] == '\n' {
+				cCtx.xAssembleLine(seg[s0:k], unitID, ln)
+				if cCtx.Cg.X64.XAsmErr {
+					return false
+				}
+				s0 = k + 1
+				ln++
+			}
+		}
+		chDone[ci] = true
+	}
+
+	// Pass 2: fixed-point reachability assembly of .text chunks
+	for pass := usize(0); pass < nCh+1; pass++ {
+		changed := false
+		for ci := usize(0); ci < nCh; ci++ {
+			if chSec[ci] != XSecText || chDone[ci] {
+				continue
+			}
+			seg := src[chStart[ci]:chEnd[ci]]
+			needed := false
+			s0 := usize(0)
+			for k := usize(0); k <= len(seg) && !needed; k++ {
+				if k < len(seg) && seg[k] != '\n' {
+					continue
+				}
+				line := seg[s0:k]
+				s0 = k + 1
+				p := usize(0)
+				for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+					p++
+				}
+				if p >= len(line) || line[p] == '#' {
+					continue
+				}
+				// Find label `name:` before any space/comment
+				ls0 := p
+				for p < len(line) && line[p] != ':' && line[p] != ' ' && line[p] != '\t' && line[p] != '#' && line[p] != '\r' {
+					p++
+				}
+				if p > ls0 && p < len(line) && line[p] == ':' {
+					lbl := line[ls0:p]
+					var uScope u32 = 0
+					if len(lbl) >= 2 && lbl[0] == '.' && lbl[1] == 'L' {
+						uScope = unitID + 1
+					}
+					if len(forceSym) > 0 && uScope == 0 && xBytesEqStr(lbl, forceSym) {
+						needed = true
+					} else if si, ok := cCtx.xFindSymInScope(lbl, uScope); ok {
+						if cCtx.Cg.X64.xSyms[si].defined == 0 {
+							needed = true
+						}
+					}
+				}
+			}
+			if !needed {
+				continue
+			}
+			cCtx.Cg.X64.xCurSec = XSecText
+			ln := chLine[ci]
+			a0 := usize(0)
+			for k := usize(0); k <= len(seg); k++ {
+				if k == len(seg) || seg[k] == '\n' {
+					cCtx.xAssembleLine(seg[a0:k], unitID, ln)
+					if cCtx.Cg.X64.XAsmErr {
+						return false
+					}
+					a0 = k + 1
+					ln++
+				}
+			}
+			chDone[ci] = true
+			changed = true
+		}
+		if !changed {
+			break
 		}
 	}
 	return !cCtx.Cg.X64.XAsmErr

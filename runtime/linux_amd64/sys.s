@@ -1283,6 +1283,30 @@ _fc_rt_ambient_set:
     movq    %rsi, _fc_ambient_deadline(%rip)
     ret
 
+# _fc_rt_ctx_err(%rdi = state_ptr, %rsi = deadline_ns) -> %rax = err
+.global _fc_rt_ctx_err
+_fc_rt_ctx_err:
+    testq   %rdi, %rdi
+    jz      .L_sys_ce_dl
+    movl    0(%rdi), %eax
+    testl   %eax, %eax
+    jz      .L_sys_ce_dl
+    movq    $ERR_CANCELLED, %rax
+    ret
+.L_sys_ce_dl:
+    testq   %rsi, %rsi
+    jz      .L_sys_ce_ok
+    pushq   %rsi
+    call    _fc_rt_clock_now
+    popq    %rsi
+    cmpq    %rsi, %rax
+    jb      .L_sys_ce_ok
+    movq    $ERR_TIMEOUT, %rax
+    ret
+.L_sys_ce_ok:
+    xorq    %rax, %rax
+    ret
+
 # _fc_rt_ambient_err() -> %rax = err (nil / ErrCancelled / ErrTimeout)
 .global _fc_rt_ambient_err
 _fc_rt_ambient_err:

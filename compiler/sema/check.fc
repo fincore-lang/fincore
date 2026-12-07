@@ -15,16 +15,18 @@ const (
 )
 
 type LocalVar struct {
-	NameStr  u32
-	symID    u32
-	depth    u32 // lexical block depth
-	valDepth u32 // scope depth of stored value (for S2/S3 escape checking)
-	errSym   u32 // paired error variable if bound from `(res, err) := ...`
-	moved    bool
-	deferred bool
-	isLinear bool
-	isScoped bool
-	used     bool
+	NameStr       u32
+	symID         u32
+	depth         u32 // lexical block depth
+	valDepth      u32 // scope depth of stored value (for S2/S3 escape checking)
+	errSym        u32 // paired error variable if bound from `(res, err) := ...`
+	borrowSrcSym  u32 // owner local sym if this slice/view was borrowed from a mutable method like `conn.Read()`
+	moved         bool
+	deferred      bool
+	isLinear      bool
+	isScoped      bool
+	used          bool
+	borrowInvalid bool // invalidated by a subsequent mutable method call on `borrowSrcSym`
 }
 
 scoped type Checker struct {
@@ -104,6 +106,68 @@ func (c *Checker) pushLocal(nameStr u32, symID u32, ty u32, valDepth u32) u32 de
 	}
 	c.pushLocalTypeRefinementFacts(symID, ty)
 	return idx
+}
+
+func (c *Checker) invalidateBorrowsFrom(ownerSym u32) {
+	if ownerSym == 0 {
+		return
+	}
+	for i := u32(0); i < c.nLocals; i++ {
+		if c.locals[i].borrowSrcSym == ownerSym {
+			c.locals[i].borrowInvalid = true
+		}
+	}
+}
+
+func (c *Checker) borrowedMethodRecvSym(expr u32) u32 {
+	e := expr
+	if e != 0 && c.x.S.Nodes[e].Kind == syntax.NKTry {
+		e = c.x.S.Nodes[e].A
+	}
+	if e == 0 || c.x.S.Nodes[e].Kind != syntax.NKCall {
+		return 0
+	}
+	cid := c.x.T.NodeCall[e]
+	if cid == 0 {
+		return 0
+	}
+	ci := c.x.T.Calls[cid]
+	if ci.Kind != types.CKMethod || ci.CalleeSym == 0 || ci.RecvExpr == 0 {
+		return 0
+	}
+	// Only mutable pointer-receiver methods (`*T`, not `const *T`) on linear resource types
+	// (e.g. `conn.Read()` borrowing from `linear type Conn`'s internal buffer) create re-borrow invalidation.
+	if (c.x.T.Syms[ci.CalleeSym].Flags&8) == 0 || (c.x.T.Syms[ci.CalleeSym].Flags&16) != 0 {
+		return 0
+	}
+	rbase := ci.RecvType
+	if rbase != 0 && c.x.T.Types[c.x.T.Under(rbase)].Kind == types.TKindPtr {
+		rbase = c.x.T.Types[c.x.T.Under(rbase)].A
+	}
+	if c.x.T.ClassOf(rbase) != types.ClsLinear {
+		return 0
+	}
+	if c.x.S.Nodes[ci.RecvExpr].Kind == syntax.NKIdent {
+		return c.x.T.NodeSym[ci.RecvExpr]
+	}
+	return 0
+}
+
+func (c *Checker) lookupLocalNoCapture(nameStr u32) (u32, bool) {
+	if c.nLocals == 0 {
+		return 0, false
+	}
+	i := c.nLocals
+	for step := u32(0); step < MaxLocals; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		if c.locals[i].NameStr == nameStr {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 func (c *Checker) lookupLocal(nameStr u32) (u32, bool) {
@@ -335,6 +399,14 @@ func (sCtx *Ctx) CheckProgram() decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth
 			}
 		}
 	}
+	// Validate package signatures (`.fci` files): apply SML opaque sealing (`:>`)
+	// and derive implicit capability/effect ceilings before checking function bodies.
+	for i := u32(0); i < poc; i++ {
+		pid := sCtx.T.PkgOrder[i]
+		if sCtx.T.Pkgs[pid].SigFileID != 0 {
+			sCtx.checkPkgSignature(pid)
+		}
+	}
 	// Check all function & method bodies in topological package order
 	for i := u32(0); i < poc; i++ {
 		pid := sCtx.T.PkgOrder[i]
@@ -486,11 +558,20 @@ func (sCtx *Ctx) findPkgCeiling(pkgID u32, fileID u32) (u32, u8) {
 	}
 	var ceilFid u32 = fileID
 	mode := sCtx.S.FilePkgCeilMode[fileID]
+	if mode == 3 {
+		mode = 0
+	}
 	if mode == 0 && pkgID < sCtx.T.PkgCount {
 		p := sCtx.T.Pkgs[pkgID]
+		if p.SigFileID != 0 && p.SigFileID < pool.MaxFiles {
+			sm := sCtx.S.FilePkgCeilMode[p.SigFileID]
+			if sm == 1 || sm == 2 {
+				return p.SigFileID, sm
+			}
+		}
 		for fi := u32(0); fi < p.FileCount; fi++ {
 			other := sCtx.T.PkgFiles[p.FileStart+fi]
-			if other < pool.MaxFiles && sCtx.S.FilePkgCeilMode[other] != 0 {
+			if other < pool.MaxFiles && (sCtx.S.FilePkgCeilMode[other] == 1 || sCtx.S.FilePkgCeilMode[other] == 2) {
 				ceilFid = other
 				mode = sCtx.S.FilePkgCeilMode[other]
 				break
@@ -498,6 +579,169 @@ func (sCtx *Ctx) findPkgCeiling(pkgID u32, fileID u32) (u32, u8) {
 		}
 	}
 	return ceilFid, mode
+}
+
+// checkPkgSignature validates a package's optional `.fci` signature file (SML `signature` / OCaml `.mli`):
+//   - Checks that every declared type/function/method exists with matching modifiers/signature.
+//   - Applies SML opaque sealing (`:>`, Sym.Flags |= 64) to body-less types (`linear type Conn`).
+//   - Derives the package's implicit capability/effect ceiling from the `.fci` declarations
+//     (unless `.fci` header is `package <name> unsafe` for TCB syscall wrappers).
+func (sCtx *Ctx) checkPkgSignature(pkgID u32) {
+	p := sCtx.T.Pkgs[pkgID]
+	sigFid := p.SigFileID
+	if sigFid == 0 || sigFid >= sCtx.P.FileCount {
+		return
+	}
+	fnode := sCtx.P.Files[sigFid].AstNode
+	if fnode == 0 || sCtx.S.Nodes[fnode].Kind != syntax.NKFile {
+		return
+	}
+	fn := sCtx.S.Nodes[fnode]
+	if p.FileCount == 0 {
+		var eb [256]byte
+		en := formatTo(eb[:], "package '%s' has no implementation files for the selected target", sCtx.P.StrSlice(p.NameStr))
+		sCtx.P.AddDiagStr(pool.E2002, sigFid, fn.Off, string(eb[:en]))
+		return
+	}
+	if p.NameStr != 0 && fn.A != p.NameStr {
+		sCtx.P.AddDiagStr(pool.E2002, sigFid, fn.Off, "package name in '.fci' signature does not match implementation package")
+	}
+
+	var allow [32]u32
+	nAllow := usize(0)
+	addAllow := func(sid u32) {
+		if sid == 0 || nAllow >= len(allow) {
+			return
+		}
+		for k := usize(0); k < nAllow; k++ {
+			if allow[k] == sid {
+				return
+			}
+		}
+		allow[nAllow] = sid
+		nAllow++
+	}
+
+	for di := u32(0); di < fn.E; di++ {
+		dn := sCtx.S.ListPool[fn.D+di]
+		d := sCtx.S.Nodes[dn]
+		if d.Kind == syntax.NKTypeDecl {
+			sym := sCtx.LookupPkgSym(pkgID, d.A)
+			if sym == 0 || sCtx.T.Syms[sym].Kind != types.SymType {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "type declared in '.fci' signature is missing from package implementation")
+				continue
+			}
+			// Check linear/scoped qualifiers match
+			if (d.Flags&2) != 0 && (sCtx.T.Syms[sym].Flags&8) == 0 {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "type declared 'linear' in '.fci' must be 'linear' in implementation")
+			}
+			if (d.Flags&4) != 0 && (sCtx.T.Syms[sym].Flags&16) == 0 {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "type declared 'scoped' in '.fci' must be 'scoped' in implementation")
+			}
+			// Abstract / body-less type in `.fci` => SML opaque sealing (`:>`)!
+			if d.D == 0 {
+				sCtx.T.Syms[sym].Flags |= 64
+			}
+		} else if d.Kind == syntax.NKEffectDecl {
+			sym := sCtx.LookupPkgSym(pkgID, d.A)
+			if sym == 0 || (sCtx.T.Syms[sym].Kind != types.SymEffect && sCtx.T.Syms[sym].Kind != types.SymType) {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "effect declared in '.fci' signature is missing from package implementation")
+			} else {
+				addAllow(d.A)
+			}
+		} else if d.Kind == syntax.NKFuncDecl {
+			var implSym u32 = 0
+			if d.B != 0 {
+				rn := sCtx.S.Nodes[d.B]
+				tsym := sCtx.LookupPkgSym(pkgID, rn.B)
+				if tsym != 0 && sCtx.T.Syms[tsym].Kind == types.SymType {
+					if ms, ok := sCtx.T.FindUserMethod(tsym, d.A); ok {
+						implSym = ms
+					}
+				}
+			} else {
+				implSym = sCtx.LookupPkgSym(pkgID, d.A)
+			}
+			if implSym == 0 || (sCtx.T.Syms[implSym].Kind != types.SymFunc && sCtx.T.Syms[implSym].Kind != types.SymMethod) {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "function or method declared in '.fci' signature is missing from package implementation")
+				continue
+			}
+			implSigTy := sCtx.T.Syms[implSym].TypeID
+			if implSigTy == 0 || sCtx.T.Types[implSigTy].Kind != types.TKindSig {
+				continue
+			}
+			implSig := sCtx.T.Types[implSigTy]
+			// Check receiver pointer/const match for methods
+			if d.B != 0 {
+				rn := sCtx.S.Nodes[d.B]
+				sigPtr := (rn.Flags & 1) != 0
+				sigConst := (rn.Flags & 2) != 0
+				implPtr := (sCtx.T.Syms[implSym].Flags & 8) != 0
+				implConst := (sCtx.T.Syms[implSym].Flags & 16) != 0
+				if sigPtr != implPtr || sigConst != implConst {
+					sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "method receiver kind does not match '.fci' signature")
+				}
+			}
+			// Check parameter/return counts and effects from `.fci` signature node `d.C`
+			fsn := sCtx.S.Nodes[d.C]
+			if fsn.D != implSig.B {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "parameter count does not match '.fci' signature")
+			}
+			sigRetCnt := u32(0)
+			if fsn.E != 0 {
+				sigRetCnt = sCtx.S.Nodes[fsn.E].B
+			}
+			if sigRetCnt != implSig.D {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "return value count does not match '.fci' signature")
+			}
+			// Collect allowed effects from `.fci` declaration's `with ...` clause
+			fEff := d.Op
+			if fEff == syntax.EffGuarded {
+				addAllow(sCtx.P.InternStr("Guarded"))
+			}
+			if d.C != 0 && sCtx.S.SigEffCount[d.C] > 0 {
+				es := sCtx.S.SigEffStart[d.C]
+				ec := sCtx.S.SigEffCount[d.C]
+				for ei := u32(0); ei < ec; ei++ {
+					en := sCtx.S.Nodes[sCtx.S.ListPool[es+ei]]
+					if en.Kind == syntax.NKTypeName {
+						eslice := sCtx.P.StrSlice(en.B)
+						if pool.SliceEq(eslice, const []byte("Guarded")) {
+							fEff = syntax.EffGuarded
+							addAllow(en.B)
+						} else if pool.SliceEq(eslice, const []byte("Unsafe")) || pool.SliceEq(eslice, const []byte("Globals")) {
+							addAllow(en.B)
+						} else {
+							addAllow(en.B)
+						}
+					}
+				}
+			}
+			if fEff != implSig.Op {
+				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "function totality/Guarded effect does not match '.fci' signature")
+			}
+			// Collect capabilities appearing in `.fci` parameters
+			for pi := u32(0); pi < implSig.B; pi++ {
+				pty := sCtx.T.TypeList[implSig.A+pi]
+				cn := sCtx.T.CapParamName(sCtx.P, pty)
+				if len(cn) > 0 {
+					addAllow(sCtx.P.InternBytes(cn))
+				}
+			}
+		}
+	}
+
+	// Derive implicit package capability ceiling from `.fci` (unless header is `package <name> unsafe`)
+	if sigFid < pool.MaxFiles && sCtx.S.FilePkgCeilMode[sigFid] == 0 {
+		if nAllow == 0 {
+			sCtx.S.FilePkgCeilMode[sigFid] = 1 // implicit `pure`!
+		} else {
+			as, ac := sCtx.S.PushList(allow[:nAllow])
+			sCtx.S.FilePkgCeilMode[sigFid] = 2
+			sCtx.S.FilePkgAllowStart[sigFid] = as
+			sCtx.S.FilePkgAllowCount[sigFid] = ac
+		}
+	}
 }
 
 func (sCtx *Ctx) checkPkgVarCeiling(pkgID u32, dn u32, enforce bool) {
@@ -750,11 +994,11 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 	}
 	sig := sCtx.T.Types[sigTy]
 
-	// Validate main signature (E5002): main may be total (Layer 2) or declare 'with Div'/'with Unsafe' as needed;
-	// its parameters must be OS capabilities.
+	// Validate main signature (E5002): main may be total (Layer 2) or declare 'with Guarded'/'with Unsafe' as needed;
+	// its parameters must be OS capabilities or zero-sized injectable capability wrappers (e.g. `net.Net`, `signals.Signals`).
 	if sym == sCtx.T.MainFuncSym {
 		for i := u32(0); i < sig.B; i++ {
-			if !types.IsCapabilityType(sCtx.T.TypeList[sig.A+i]) {
+			if !sCtx.T.IsInjectableCap(sCtx.T.TypeList[sig.A+i]) {
 				sCtx.P.AddDiagStr(pool.E5002, d.FileID, d.Off, "main parameters must be OS capabilities")
 			}
 		}
@@ -1081,6 +1325,11 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 							boundIdxs[i] = li + 1
 							if c.x.T.IsErrorType(et) {
 								errSymBound = c.locals[li].symID
+							} else if c.x.T.ContainsBorrowedView(et) {
+								if bsrc := c.borrowedMethodRecvSym(rhs); bsrc != 0 {
+									c.locals[li].borrowSrcSym = bsrc
+									c.locals[li].borrowInvalid = false
+								}
 							}
 						}
 					}
@@ -1129,6 +1378,15 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 			}
 			c.bindShortVar(ln, et, c.exprDepth(rn))
 			if c.x.T.NodeSym[ln] != 0 {
+				// Track borrowed slice returned by a mutable pointer-receiver method (e.g. `data := conn.Read()?`)
+				if c.x.T.ContainsBorrowedView(et) {
+					if bsrc := c.borrowedMethodRecvSym(rn); bsrc != 0 {
+						if li, lok := c.lookupLocal(c.x.S.Nodes[ln].A); lok {
+							c.locals[li].borrowSrcSym = bsrc
+							c.locals[li].borrowInvalid = false
+						}
+					}
+				}
 				rhsA := c.atomFromExpr(rn)
 				if rhsA.Kind != AtomNone {
 					c.pushFact(FactAtom{Kind: AtomVar, sym: c.x.T.NodeSym[ln]}, syntax.TKEql, rhsA)
@@ -1634,7 +1892,9 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 	}
 	if s.Kind == syntax.NKUnsafeBlock {
 		c.x.recordPkgCapUsed(c.PkgID, "Unsafe")
-		if (c.x.T.Syms[c.fnSym].Flags & 32) == 0 {
+		sigFid := c.x.T.Pkgs[c.PkgID].SigFileID
+		isTcbSig := sigFid != 0 && sigFid < pool.MaxFiles && c.x.S.FilePkgCeilMode[sigFid] == 3
+		if (c.x.T.Syms[c.fnSym].Flags&32) == 0 && !isTcbSig {
 			c.x.P.AddDiagStr(pool.E5001, s.FileID, s.Off, "unsafe block requires 'with Unsafe'")
 		}
 		saved := c.nLocals
@@ -1835,7 +2095,7 @@ func (c *Checker) bindShortVar(idNode u32, ty u32, valDepth u32) decreases(MaxCh
 		return
 	}
 	// Check if already declared in the current block (Go-style redeclaration `x, err := ...`)
-	if idx, ok := c.lookupLocal(nd.A); ok && c.locals[idx].depth == c.blockDepth {
+	if idx, ok := c.lookupLocalNoCapture(nd.A); ok && c.locals[idx].depth == c.blockDepth && (!c.inLit || idx >= c.outerBase) {
 		sym := c.locals[idx].symID
 		c.x.T.NodeSym[idNode] = sym
 		c.x.T.NodeType[idNode] = c.x.T.Syms[sym].TypeID
@@ -2315,6 +2575,9 @@ func (c *Checker) checkIdent(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x
 		c.x.T.NodeSym[en] = sym
 		if c.locals[idx].isLinear && c.locals[idx].moved {
 			c.x.P.AddDiagStr(pool.E3003, n.FileID, n.Off, "use of moved or closed linear resource")
+		}
+		if c.locals[idx].borrowInvalid {
+			c.x.P.AddDiagStr(pool.E3003, n.FileID, n.Off, "borrowed view invalidated by subsequent mutation of its owner")
 		}
 		if c.x.T.Syms[sym].Kind == types.SymConst {
 			c.x.T.NodeVal[en] = c.x.T.Syms[sym].ValID
@@ -2826,9 +3089,15 @@ func (c *Checker) checkSelector(en u32, hint u32) u32 decreases(MaxCheckDepth - 
 		c.x.emitUndefField(n.FileID, n.Off, base, n.B)
 		return types.TYInvalid
 	}
-	if declPkg, hasPkg := c.x.T.StructDeclPkg(base); hasPkg && declPkg != c.PkgID && !types.IsExportedName(c.x.P, n.B) {
-		c.x.P.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot access unexported struct field from another package")
-		return types.TYInvalid
+	if declPkg, hasPkg := c.x.T.StructDeclPkg(base); hasPkg && declPkg != c.PkgID {
+		if c.x.T.IsOpaqueType(base) {
+			c.x.P.AddDiagStr(pool.E2005, n.FileID, n.Off, "cannot access field of opaque type outside its package")
+			return types.TYInvalid
+		}
+		if !types.IsExportedName(c.x.P, n.B) {
+			c.x.P.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot access unexported struct field from another package")
+			return types.TYInvalid
+		}
 	}
 	c.x.T.NodeSelIdx[en] = fidx
 	if indirect || (c.x.T.NodeFlags[n.A]&types.NFAddressable) != 0 {
@@ -2979,8 +3248,12 @@ func (c *Checker) checkStructLit(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.c
 	}
 	c.x.T.NodeType[n.A] = stTy
 	declPkg, hasPkg := c.x.T.StructDeclPkg(stTy)
-	if c.x.T.IsUserCapType(stTy) && hasPkg && declPkg != c.PkgID {
-		c.x.P.AddDiagStr(pool.E5006, n.FileID, n.Off, "cannot forge capability type outside its defining package")
+	if hasPkg && declPkg != c.PkgID {
+		if c.x.T.IsOpaqueType(stTy) {
+			c.x.P.AddDiagStr(pool.E2005, n.FileID, n.Off, "cannot construct opaque type outside its package")
+		} else if c.x.T.IsUserCapType(stTy) {
+			c.x.P.AddDiagStr(pool.E5006, n.FileID, n.Off, "cannot forge capability type outside its defining package")
+		}
 	}
 	allConst := true
 	for i := u32(0); i < n.C; i++ {
@@ -4436,6 +4709,13 @@ func (c *Checker) checkCallArgs(en u32, sig types.Type) decreases(MaxCheckDepth 
 		if !c.checkAssignable(arg, got, want) {
 			c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "argument type mismatch", got, want)
 		}
+		// General `send func(...)` parameter: mark closure literal for by-value capture and verify E3010 data-race freedom!
+		if want != 0 && c.x.T.Types[c.x.T.Under(want)].Kind == types.TKindSig && (c.x.T.Types[c.x.T.Under(want)].Flags&types.TYFlagSendSig) != 0 {
+			if c.x.S.Nodes[arg].Kind == syntax.NKFuncLit {
+				c.x.T.NodeFlags[arg] |= types.NFSendLit
+				c.checkSpawnDataRace(arg)
+			}
+		}
 		if c.x.T.ClassOf(want) == types.ClsLinear {
 			_, isDropTy := c.x.T.LookupDropMethod(want)
 			if sig.Op == syntax.EffGuarded || isDropTy {
@@ -4587,6 +4867,12 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 					want := c.x.T.TypeList[sigPost.A+i]
 					if !c.checkAssignable(arg, gotTys[i], want) {
 						c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "argument type mismatch", gotTys[i], want)
+					}
+					if want != 0 && c.x.T.Types[c.x.T.Under(want)].Kind == types.TKindSig && (c.x.T.Types[c.x.T.Under(want)].Flags&types.TYFlagSendSig) != 0 {
+						if c.x.S.Nodes[arg].Kind == syntax.NKFuncLit {
+							c.x.T.NodeFlags[arg] |= types.NFSendLit
+							c.checkSpawnDataRace(arg)
+						}
 					}
 					_, isDropTy := c.x.T.LookupDropMethod(want)
 					if (sigPost.Op == syntax.EffGuarded || isDropTy) && c.x.T.ClassOf(want) == types.ClsLinear {
@@ -4741,6 +5027,12 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 		finalRecvTy = baseTy
 	} else if needPtr && isPtr && c.x.T.IsConstView(recvTy) && !isConstRecv {
 		c.x.P.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot call mutable pointer-receiver method on const pointer")
+	}
+	// Calling a mutable pointer-receiver method invalidates any previously borrowed views from this receiver!
+	if needPtr && !isConstRecv && c.x.S.Nodes[recvExpr].Kind == syntax.NKIdent {
+		if rsym := c.x.T.NodeSym[recvExpr]; rsym != 0 {
+			c.invalidateBorrowsFrom(rsym)
+		}
 	}
 
 	// Receiver type arguments for generic / typestate methods
@@ -5071,6 +5363,62 @@ func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxC
 			}
 		}
 		retTy = types.TYInvalid
+	} else if bid == types.BFContStartOn || bid == types.BFContYield {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "contStartOn/contYield requires 'with Guarded'")
+		}
+		if !c.inUnsafe {
+			c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "contStartOn/contYield requires unsafe { ... } or 'with Unsafe'")
+		}
+		if n.C != 4 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contStartOn/contYield requires 4 u64 arguments")
+		} else {
+			for i := u32(0); i < 4; i++ {
+				_ = c.checkExpr(c.x.S.ListPool[n.B+i], types.TYU64)
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFContResume {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "contResume requires 'with Guarded'")
+		}
+		if !c.inUnsafe {
+			c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "contResume requires unsafe { ... } or 'with Unsafe'")
+		}
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contResume requires 1 u64 argument")
+		} else {
+			_ = c.checkExpr(c.x.S.ListPool[n.B], types.TYU64)
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFContAbort {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "contAbort requires 'with Guarded'")
+		}
+		if !c.inUnsafe {
+			c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "contAbort requires unsafe { ... } or 'with Unsafe'")
+		}
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contAbort requires 1 u64 argument")
+		} else {
+			_ = c.checkExpr(c.x.S.ListPool[n.B], types.TYU64)
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFThreadSpawn {
+		if !c.inUnsafe {
+			c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "threadSpawn requires unsafe { ... } or 'with Unsafe'")
+		}
+		if n.C != 3 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "threadSpawn requires 3 u64 arguments (stackTop, entryFn, arg)")
+		} else {
+			for i := u32(0); i < 3; i++ {
+				_ = c.checkExpr(c.x.S.ListPool[n.B+i], types.TYU64)
+			}
+		}
+		retTy = types.TYI64
 	} else if bid == types.BFCancelled {
 		if n.C != 0 {
 			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Cancelled takes no arguments")

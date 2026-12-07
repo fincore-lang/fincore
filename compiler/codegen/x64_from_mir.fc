@@ -157,7 +157,349 @@ func x64MirFrameOff(f const *mir.Func, abi const *CallABI, hasRecv bool, id u16)
 	return -i64(16 + u64(loc.Offset) + u64(loc.Size))
 }
 
+func x64FitsI32(v i64) bool {
+	return v >= -2147483648 && v <= 2147483647
+}
+
+func x64MirMaskImmForSz(v i64, sz u32) (i64, bool) {
+	if sz == 1 {
+		return i64(u8(v)), true
+	}
+	if sz == 2 {
+		return i64(u16(v)), true
+	}
+	if sz == 4 {
+		return i64(i32(v)), true
+	}
+	if sz == 8 && x64FitsI32(v) {
+		return v, true
+	}
+	return 0, false
+}
+
+func x64MirSwapCmpCC(cc u8) u8 {
+	if cc == MCCL {
+		return MCCG
+	}
+	if cc == MCCG {
+		return MCCL
+	}
+	if cc == MCCLE {
+		return MCCGE
+	}
+	if cc == MCCGE {
+		return MCCLE
+	}
+	if cc == MCCB {
+		return MCCA
+	}
+	if cc == MCCA {
+		return MCCB
+	}
+	if cc == MCCBE {
+		return MCCAE
+	}
+	if cc == MCCAE {
+		return MCCBE
+	}
+	return cc
+}
+
+func (cCtx *Ctx) x64MirTryConstInt(id u16) (i64, bool) {
+	if cCtx.Cg.Asm.mirConstActive && id < mir.MaxLocals && cCtx.Cg.Asm.mirConstState[id] == 1 {
+		return cCtx.Cg.Asm.mirConstVal[id], true
+	}
+	return 0, false
+}
+
+func (cCtx *Ctx) x64MirScanConstLocals(mf const *mir.Func) {
+	lim := usize(mf.NumLocals)
+	if lim > mir.MaxLocals {
+		lim = mir.MaxLocals
+	}
+	for i := usize(0); i < lim; i++ {
+		cCtx.Cg.Asm.mirConstState[i] = 0
+		cCtx.Cg.Asm.mirConstVal[i] = 0
+	}
+	for id := u16(1); usize(id) < lim; id++ {
+		loc := mf.Locals[id]
+		if (loc.Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken)) != 0 || loc.Size == 0 || !cCtx.x64MirIsScalar(loc.TypeID) || cCtx.T.IsFloatType(cCtx.T.Under(loc.TypeID)) {
+			cCtx.Cg.Asm.mirConstState[id] = 2
+		}
+	}
+	for i := u32(0); i < mf.NumInsts; i++ {
+		ins := mf.Insts[i]
+		op := ins.Op
+		if op == mir.Opcode.Nop || op == mir.Opcode.Loc {
+			continue
+		}
+		if op == mir.Opcode.ConstInt {
+			if ins.Dst != 0 && usize(ins.Dst) < lim {
+				if cCtx.Cg.Asm.mirConstState[ins.Dst] == 0 {
+					loc := mf.Locals[ins.Dst]
+					isS := cCtx.T.IsSignedInt(loc.TypeID)
+					var v i64 = i64(ins.Imm)
+					if loc.Size == 1 {
+						if isS {
+							v = i64(i8(ins.Imm))
+						} else {
+							v = i64(u8(ins.Imm))
+						}
+					} else if loc.Size == 2 {
+						if isS {
+							v = i64(i16(ins.Imm))
+						} else {
+							v = i64(u16(ins.Imm))
+						}
+					} else if loc.Size == 4 {
+						if isS {
+							v = i64(i32(ins.Imm))
+						} else {
+							v = i64(u32(ins.Imm))
+						}
+					}
+					cCtx.Cg.Asm.mirConstState[ins.Dst] = 1
+					cCtx.Cg.Asm.mirConstVal[ins.Dst] = v
+				} else {
+					cCtx.Cg.Asm.mirConstState[ins.Dst] = 2
+				}
+			}
+			continue
+		}
+		if ins.Dst != 0 && usize(ins.Dst) < lim {
+			cCtx.Cg.Asm.mirConstState[ins.Dst] = 2
+		}
+		if op == mir.Opcode.AddrLocal || op == mir.Opcode.FieldAddr || op == mir.Opcode.IndexAddr {
+			if usize(ins.A) < lim {
+				cCtx.Cg.Asm.mirConstState[ins.A] = 2
+			}
+		} else if op == mir.Opcode.Perform {
+			argBase := usize(ins.A)
+			for k := usize(0); k < usize(ins.B); k++ {
+				al := mf.Args[argBase+k]
+				if usize(al) < lim {
+					cCtx.Cg.Asm.mirConstState[al] = 2
+				}
+			}
+		} else if op == mir.Opcode.Call {
+			if ins.SubOp == mir.CallDirect {
+				// Scalar args use immediate folding / x64MirLoadLoc; disqualify only if non-scalar (already 2)
+				// or passed as effect evidence pointer (always pointer, never ConstInt).
+			} else if ins.SubOp == mir.CallBuiltinMeth {
+				bm := u16(ins.Aux)
+				argBase := usize(ins.A)
+				argCnt := usize(ins.B)
+				if bm == types.BMSyscallRaw6 {
+					// Receiver (Syscall cap) disqualified if present; all 7 syscall args support immediate folding!
+					if (ins.Imm&1) == 1 && argCnt >= 1 {
+						rl := mf.Args[argBase]
+						if usize(rl) < lim {
+							cCtx.Cg.Asm.mirConstState[rl] = 2
+						}
+					}
+				} else if bm == types.BMAtomicLoad || bm == types.BMAtomicStore || bm == types.BMAtomicSwap || bm == types.BMAtomicAdd || bm == types.BMAtomicCAS {
+					if (ins.Imm&1) == 1 && argCnt >= 1 {
+						rl := mf.Args[argBase]
+						if usize(rl) < lim {
+							cCtx.Cg.Asm.mirConstState[rl] = 2
+						}
+					}
+				} else {
+					for k := usize(0); k < argCnt; k++ {
+						al := mf.Args[argBase+k]
+						if usize(al) < lim {
+							cCtx.Cg.Asm.mirConstState[al] = 2
+						}
+					}
+				}
+			} else if ins.SubOp == mir.CallBuiltin {
+				bid := u16(ins.Aux)
+				usesLoadLoc := bid == types.BFMMIORead32 || bid == types.BFMMIOWrite32 || bid == types.BFMMIORead8 || bid == types.BFMMIOWrite8 ||
+					bid == types.BFFiberPark || bid == types.BFFiberParkTimeout || bid == types.BFFiberWake ||
+					(bid >= types.BFContStartOn && bid <= types.BFThreadSpawn)
+				if !usesLoadLoc {
+					argBase := usize(ins.A)
+					for k := usize(0); k < usize(ins.B); k++ {
+						al := mf.Args[argBase+k]
+						if usize(al) < lim {
+							cCtx.Cg.Asm.mirConstState[al] = 2
+						}
+					}
+				}
+			} else {
+				argBase := usize(ins.A)
+				for k := usize(0); k < usize(ins.B); k++ {
+					al := mf.Args[argBase+k]
+					if usize(al) < lim {
+						cCtx.Cg.Asm.mirConstState[al] = 2
+					}
+				}
+			}
+		}
+	}
+}
+
+func (cCtx *Ctx) x64MirCanHoldInRax(mf const *mir.Func, idx u32, dst u16, producerExtends64 bool) bool {
+	if dst == 0 || usize(dst) >= usize(mf.NumLocals) {
+		return false
+	}
+	dloc := mf.Locals[dst]
+	if (dloc.Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken)) != 0 || dloc.Size == 0 {
+		return false
+	}
+	if !cCtx.x64MirIsScalar(dloc.TypeID) || cCtx.T.IsFloatType(cCtx.T.Under(dloc.TypeID)) {
+		return false
+	}
+	nx := idx + 1
+	for step := u32(0); step < 16; step++ {
+		if nx >= mf.NumInsts || (mf.Insts[nx].Op != mir.Opcode.Nop && mf.Insts[nx].Op != mir.Opcode.Loc) {
+			break
+		}
+		nx++
+	}
+	if nx >= mf.NumInsts {
+		return false
+	}
+	if dloc.DeathInst <= 0 || u32(dloc.DeathInst) > nx+1 {
+		return false
+	}
+	nins := mf.Insts[nx]
+	nop := nins.Op
+	if nop == mir.Opcode.Copy {
+		if nins.A == dst && nins.Dst != dst && cCtx.x64MirIsScalar(mf.Locals[nins.Dst].TypeID) && !cCtx.T.IsFloatType(cCtx.T.Under(mf.Locals[nins.Dst].TypeID)) {
+			if dloc.Size == 8 || producerExtends64 || mf.Locals[nins.Dst].Size <= dloc.Size {
+				return true
+			}
+		}
+		return false
+	}
+	if nop == mir.Opcode.Store {
+		if cCtx.x64MirIsScalar(nins.TypeID) && cCtx.T.Under(nins.TypeID) != types.TYF64 {
+			if nins.A == dst && nins.B != dst && dloc.Size == 8 {
+				return true
+			}
+			if nins.B == dst && nins.A != dst {
+				sz64, _ := cCtx.T.LayoutOf(nins.TypeID)
+				sz := u32(sz64)
+				if sz == 0 {
+					sz = dloc.Size
+				}
+				if dloc.Size == 8 || producerExtends64 || sz <= dloc.Size {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if nop == mir.Opcode.Return {
+		if nins.B == 1 && nins.A == dst && (dloc.Size == 8 || producerExtends64 || dloc.Size <= 4) {
+			return true
+		}
+		return false
+	}
+	// All remaining consumers read the full 64-bit value in %rax
+	if dloc.Size < 8 && !producerExtends64 {
+		return false
+	}
+	if nop == mir.Opcode.Cast {
+		return nins.A == dst && nins.Dst != dst && cCtx.x64MirIsScalar(mf.Locals[nins.Dst].TypeID) && !cCtx.T.IsFloatType(cCtx.T.Under(mf.Locals[nins.Dst].TypeID))
+	}
+	if nop == mir.Opcode.Unary {
+		return nins.A == dst && !cCtx.T.IsFloatType(cCtx.T.Under(mf.Locals[nins.A].TypeID))
+	}
+	if nop == mir.Opcode.If {
+		return nins.A == dst
+	}
+	if nop == mir.Opcode.Load {
+		return nins.A == dst && dloc.Size == 8 && cCtx.x64MirIsScalar(mf.Locals[nins.Dst].TypeID) && cCtx.T.Under(mf.Locals[nins.Dst].TypeID) != types.TYF64
+	}
+	if nop == mir.Opcode.Binary {
+		if cCtx.T.IsFloatType(cCtx.T.Under(mf.Locals[nins.A].TypeID)) {
+			return false
+		}
+		if nins.A == dst && nins.B != dst {
+			return true
+		}
+		if nins.B == dst && nins.A != dst {
+			sb := mir.BinOp(nins.SubOp)
+			if sb == mir.BinOp.Add || sb == mir.BinOp.Mul || sb == mir.BinOp.And || sb == mir.BinOp.Or || sb == mir.BinOp.Xor {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (cCtx *Ctx) x64MirStoreOrHoldRax(mf const *mir.Func, locOff []i64, idx u32, dst u16, producerExtends64 bool) {
+	if cCtx.x64MirCanHoldInRax(mf, idx, dst, producerExtends64) {
+		cCtx.Cg.Asm.mirRaxLoc = dst
+		return
+	}
+	cCtx.x64MirStoreLoc(mf, locOff, dst, MRax)
+}
+
+func (cCtx *Ctx) x64MirIsMem64Op(mf const *mir.Func, id u16) bool {
+	if id == 0 || usize(id) >= usize(mf.NumLocals) {
+		return false
+	}
+	if id == cCtx.Cg.Asm.mirRaxLoc {
+		return false
+	}
+	if _, isC := cCtx.x64MirTryConstInt(id); isC {
+		return false
+	}
+	return mf.Locals[id].Size == 8 && cCtx.x64MirIsScalar(mf.Locals[id].TypeID) && !cCtx.T.IsFloatType(cCtx.T.Under(mf.Locals[id].TypeID))
+}
+
+func (cCtx *Ctx) x64MirEmitBinaryMem64(subOp mir.BinOp, opTy u32, off i64) bool {
+	// rax = lhs, off(%rbp) = 64-bit rhs -> result in rax
+	u := cCtx.T.Under(opTy)
+	if u == types.TYF32 || u == types.TYF64 {
+		return false
+	}
+	isS := cCtx.T.IsSignedInt(opTy)
+	if subOp == mir.BinOp.Add {
+		cCtx.miAluFR(0, 8, off, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Sub {
+		cCtx.miAluFR(5, 8, off, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.And {
+		cCtx.miAluFR(4, 8, off, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Or {
+		cCtx.miAluFR(1, 8, off, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Xor {
+		cCtx.miAluFR(6, 8, off, MRax)
+		return true
+	}
+	if cc, isCmp := x64MirIntCmpCC(subOp, isS); isCmp {
+		cCtx.miAluFR(7, 8, off, MRax)
+		cCtx.miSetccR(cc, MRax)
+		cCtx.miMovZXRR(1, MRax, MRax)
+		return true
+	}
+	return false
+}
+
 func (cCtx *Ctx) x64MirLoadLoc(mf const *mir.Func, locOff []i64, id u16, reg u8) {
+	if id != 0 && id == cCtx.Cg.Asm.mirRaxLoc {
+		cCtx.Cg.Asm.mirRaxLoc = 0
+		if reg != MRax {
+			cCtx.miMovRR(8, MRax, reg)
+		}
+		return
+	}
+	if v, ok := cCtx.x64MirTryConstInt(id); ok {
+		cCtx.miMovIR(8, v, reg)
+		return
+	}
 	loc := mf.Locals[id]
 	sz := loc.Size
 	if sz == 0 {
@@ -396,6 +738,61 @@ func (cCtx *Ctx) x64MirCopyRsiToRdi(sz u32) {
 	cCtx.miMovIR(8, i64(sz), MRcx)
 	cCtx.miCld()
 	cCtx.miRepMovsb()
+}
+
+func (cCtx *Ctx) x64MirEmitBinaryImm(subOp mir.BinOp, opTy u32, imm i64) bool {
+	// rax = lhs, imm = rhs -> result in rax (returns false if op requires reg rhs)
+	u := cCtx.T.Under(opTy)
+	if u == types.TYF32 || u == types.TYF64 {
+		return false
+	}
+	isS := cCtx.T.IsSignedInt(opTy)
+	if subOp == mir.BinOp.Shl {
+		cCtx.miShiftIR(4, 8, imm&63, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Shr {
+		if isS {
+			cCtx.miShiftIR(7, 8, imm&63, MRax)
+		} else {
+			cCtx.miShiftIR(5, 8, imm&63, MRax)
+		}
+		return true
+	}
+	if !x64FitsI32(imm) {
+		return false
+	}
+	if subOp == mir.BinOp.Add {
+		cCtx.miAluIR(0, 8, imm, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Sub {
+		cCtx.miAluIR(5, 8, imm, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Mul {
+		cCtx.miImulIR(imm, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.And {
+		cCtx.miAluIR(4, 8, imm, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Or {
+		cCtx.miAluIR(1, 8, imm, MRax)
+		return true
+	}
+	if subOp == mir.BinOp.Xor {
+		cCtx.miAluIR(6, 8, imm, MRax)
+		return true
+	}
+	if cc, isCmp := x64MirIntCmpCC(subOp, isS); isCmp {
+		cCtx.miAluIR(7, 8, imm, MRax)
+		cCtx.miSetccR(cc, MRax)
+		cCtx.miMovZXRR(1, MRax, MRax)
+		return true
+	}
+	return false
 }
 
 func (cCtx *Ctx) x64MirEmitBinary(subOp mir.BinOp, opTy u32) {
@@ -806,6 +1203,9 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 		f.x64MirEmitBody(mf, locOff[:], slabSlice, 0, retDsts[:usize(f.nResults)], f.epilogueLbl, dn)
 	}
 
+	if mf.HasHandle {
+		f.hasHandle = true
+	}
 	var promoCands [32]i64
 	var floatCands [32]i64
 	nPromoCands := usize(0)
@@ -1011,6 +1411,15 @@ func (f *FnGen) x64EmitMirFragment(mf const *mir.Func, paramOffs []i64, retDsts 
 // auto-diff MIR fragments inside legacy functions (`emitAutoDiffBuiltin`).
 func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []bool, autoSlabPtrOff i64, retDsts []i64, doneLbl u32, errNode u32) {
 	cCtx := f.x
+	prevConstActive := cCtx.Cg.Asm.mirConstActive
+	prevRaxLoc := cCtx.Cg.Asm.mirRaxLoc
+	cCtx.Cg.Asm.mirRaxLoc = 0
+	if !prevConstActive {
+		cCtx.x64MirScanConstLocals(mf)
+		cCtx.Cg.Asm.mirConstActive = true
+	} else {
+		cCtx.Cg.Asm.mirConstActive = false
+	}
 	prevAbortLbl := f.abortLbl
 	curAbortLbl := doneLbl
 	for si := u32(0); si < mf.NumInsts; si++ {
@@ -1045,6 +1454,9 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 			continue
 		}
 		if op == mir.Opcode.ConstInt {
+			if _, folded := cCtx.x64MirTryConstInt(ins.Dst); folded {
+				continue
+			}
 			sz := mf.Locals[ins.Dst].Size
 			v := i64(ins.Imm)
 			if sz == 1 {
@@ -1149,8 +1561,16 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				cCtx.miSseMovFX(8, locOff[ins.A], 0)
 				cCtx.miSseMovXF(8, 0, locOff[ins.Dst])
 			} else if cCtx.x64MirIsScalar(dloc.TypeID) {
+				if vA, okA := cCtx.x64MirTryConstInt(ins.A); okA {
+					if mImm, mOk := x64MirMaskImmForSz(vA, dloc.Size); mOk {
+						cCtx.Cg.Asm.mirRaxLoc = 0
+						cCtx.miMovIF(u8(dloc.Size), mImm, locOff[ins.Dst])
+						continue
+					}
+				}
 				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
-				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				cCtx.Cg.Asm.mirRaxLoc = 0
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, dloc.Size == 8)
 			} else {
 				cCtx.x64MirCopyFrameToFrame(locOff[ins.A], locOff[ins.Dst], dloc.Size)
 			}
@@ -1191,7 +1611,9 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				}
 			}
 			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+			cCtx.Cg.Asm.mirRaxLoc = 0
 			au := cCtx.T.Under(mf.Locals[ins.A].TypeID)
+			uExt := mf.Locals[ins.Dst].Size == 8
 			if mir.UnaryOp(ins.SubOp) == mir.UnaryOp.Neg {
 				if au == types.TYF32 {
 					cCtx.miMovIR(8, 0x80000000, MRcx)
@@ -1208,8 +1630,9 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				cCtx.miTestRR(8, MRax, MRax)
 				cCtx.miSetccR(MCCE, MRax)
 				cCtx.miMovZXRR(1, MRax, MRax)
+				uExt = true
 			}
-			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, uExt)
 			continue
 		}
 		if op == mir.Opcode.Binary {
@@ -1290,10 +1713,25 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 					}
 					elseLbl := cCtx.freshLabel()
 					endLbl := cCtx.freshLabel()
-					cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
-					cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
-					cCtx.miAluRR(7, 8, MRcx, MRax)
-					cCtx.miJcc(cc^1, elseLbl)
+					if vB, okB := cCtx.x64MirTryConstInt(ins.B); okB && x64FitsI32(vB) {
+						cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+						cCtx.miAluIR(7, 8, vB, MRax)
+						cCtx.miJcc(cc^1, elseLbl)
+					} else if vA, okA := cCtx.x64MirTryConstInt(ins.A); okA && x64FitsI32(vA) {
+						cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRax)
+						cCtx.miAluIR(7, 8, vA, MRax)
+						cCtx.miJcc(x64MirSwapCmpCC(cc)^1, elseLbl)
+					} else if cCtx.x64MirIsMem64Op(mf, ins.B) {
+						cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+						cCtx.miAluFR(7, 8, locOff[ins.B], MRax)
+						cCtx.miJcc(cc^1, elseLbl)
+					} else {
+						cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+						cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
+						cCtx.miAluRR(7, 8, MRcx, MRax)
+						cCtx.miJcc(cc^1, elseLbl)
+					}
+					cCtx.Cg.Asm.mirRaxLoc = 0
 					if ifSP < len(ifElseLbl) {
 						ifElseLbl[ifSP] = elseLbl
 						ifEndLbl[ifSP] = endLbl
@@ -1325,10 +1763,25 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 						}
 						elseLbl := cCtx.freshLabel()
 						endLbl := cCtx.freshLabel()
-						cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
-						cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
-						cCtx.miAluRR(7, 8, MRcx, MRax)
-						cCtx.miJcc(cc, elseLbl)
+						if vB, okB := cCtx.x64MirTryConstInt(ins.B); okB && x64FitsI32(vB) {
+							cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+							cCtx.miAluIR(7, 8, vB, MRax)
+							cCtx.miJcc(cc, elseLbl)
+						} else if vA, okA := cCtx.x64MirTryConstInt(ins.A); okA && x64FitsI32(vA) {
+							cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRax)
+							cCtx.miAluIR(7, 8, vA, MRax)
+							cCtx.miJcc(x64MirSwapCmpCC(cc), elseLbl)
+						} else if cCtx.x64MirIsMem64Op(mf, ins.B) {
+							cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+							cCtx.miAluFR(7, 8, locOff[ins.B], MRax)
+							cCtx.miJcc(cc, elseLbl)
+						} else {
+							cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+							cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
+							cCtx.miAluRR(7, 8, MRcx, MRax)
+							cCtx.miJcc(cc, elseLbl)
+						}
+						cCtx.Cg.Asm.mirRaxLoc = 0
 						if ifSP < len(ifElseLbl) {
 							ifElseLbl[ifSP] = elseLbl
 							ifEndLbl[ifSP] = endLbl
@@ -1343,10 +1796,65 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 					continue
 				}
 			}
+			subB := mir.BinOp(ins.SubOp)
+			_, isCmpB := x64MirIntCmpCC(subB, cCtx.T.IsSignedInt(opTy))
+			binExt64 := isCmpB || mf.Locals[ins.Dst].Size == 8
+			isComm := subB == mir.BinOp.Add || subB == mir.BinOp.Mul || subB == mir.BinOp.And || subB == mir.BinOp.Or || subB == mir.BinOp.Xor
+			// If RHS is already live in %rax and op is commutative, operate directly on %rax!
+			if isComm && ins.B != 0 && ins.B == cCtx.Cg.Asm.mirRaxLoc && ins.A != ins.B {
+				cCtx.Cg.Asm.mirRaxLoc = 0
+				if vA, okA := cCtx.x64MirTryConstInt(ins.A); okA && cCtx.x64MirEmitBinaryImm(subB, opTy, vA) {
+					cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+					continue
+				}
+				if cCtx.x64MirIsMem64Op(mf, ins.A) && cCtx.x64MirEmitBinaryMem64(subB, opTy, locOff[ins.A]) {
+					cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+					continue
+				}
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRcx)
+				cCtx.x64MirEmitBinary(subB, opTy)
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+				continue
+			}
+			if vB, okB := cCtx.x64MirTryConstInt(ins.B); okB {
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+				cCtx.Cg.Asm.mirRaxLoc = 0
+				if cCtx.x64MirEmitBinaryImm(subB, opTy, vB) {
+					cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+					continue
+				}
+				cCtx.miMovIR(8, vB, MRcx)
+				cCtx.x64MirEmitBinary(subB, opTy)
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+				continue
+			}
+			if isComm {
+				if vA, okA := cCtx.x64MirTryConstInt(ins.A); okA && x64FitsI32(vA) {
+					cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRax)
+					cCtx.Cg.Asm.mirRaxLoc = 0
+					if cCtx.x64MirEmitBinaryImm(subB, opTy, vA) {
+						cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+						continue
+					}
+				}
+			}
+			if cCtx.x64MirIsMem64Op(mf, ins.B) {
+				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+				cCtx.Cg.Asm.mirRaxLoc = 0
+				if cCtx.x64MirEmitBinaryMem64(subB, opTy, locOff[ins.B]) {
+					cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+					continue
+				}
+				cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
+				cCtx.x64MirEmitBinary(subB, opTy)
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
+				continue
+			}
 			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
 			cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
-			cCtx.x64MirEmitBinary(mir.BinOp(ins.SubOp), opTy)
-			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			cCtx.Cg.Asm.mirRaxLoc = 0
+			cCtx.x64MirEmitBinary(subB, opTy)
+			cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, binExt64)
 			continue
 		}
 		if op == mir.Opcode.Cast {
@@ -1401,19 +1909,22 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
 			} else {
 				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
-				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				cCtx.Cg.Asm.mirRaxLoc = 0
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, dloc.Size == 8)
 			}
 			continue
 		}
 		if op == mir.Opcode.AddrLocal {
+			cCtx.Cg.Asm.mirRaxLoc = 0
 			if isSlabLoc(isSlab, ins.A) {
 				cCtx.Cg.Asm.mirSlabTouched[ins.A] = true
 			}
 			cCtx.x64MirLeaLoc(autoSlabPtrOff, isSlab, locOff, ins.A, i64(ins.Imm), MRax)
-			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
 			continue
 		}
 		if op == mir.Opcode.AddrGlobal {
+			cCtx.Cg.Asm.mirRaxLoc = 0
 			if ins.Aux != 0 && ins.Aux < cCtx.T.SymCount && cCtx.T.Syms[ins.Aux].Kind == types.SymConst && cCtx.T.Syms[ins.Aux].ValID != 0 {
 				lbl := cCtx.emitCValRodata(cCtx.T.Syms[ins.Aux].TypeID, cCtx.T.Syms[ins.Aux].ValID)
 				cCtx.miLeaSym(MSymCVal, lbl, MRax)
@@ -1423,27 +1934,124 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 			if ins.Imm != 0 {
 				cCtx.miAluIR(0, 8, i64(ins.Imm), MRax)
 			}
-			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
 			continue
 		}
 		if op == mir.Opcode.FieldAddr {
 			if ins.SubOp == 0 {
+				cCtx.Cg.Asm.mirRaxLoc = 0
 				if isSlabLoc(isSlab, ins.A) {
 					cCtx.Cg.Asm.mirSlabTouched[ins.A] = true
 				}
 				cCtx.x64MirLeaLoc(autoSlabPtrOff, isSlab, locOff, ins.A, i64(ins.Imm), MRax)
 			} else {
 				cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+				cCtx.Cg.Asm.mirRaxLoc = 0
 				if ins.Imm != 0 {
 					cCtx.miAluIR(0, 8, i64(ins.Imm), MRax)
 				}
 			}
-			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
 			continue
 		}
 		if op == mir.Opcode.IndexAddr {
 			kind := ins.SubOp & mir.IdxKindMask
 			proven := (ins.SubOp & mir.IdxFlagBoundsProven) != 0
+			if vIdx, okIdx := cCtx.x64MirTryConstInt(ins.B); okIdx && vIdx >= 0 {
+				byteOff := vIdx * i64(ins.Imm)
+				if proven && ins.Dst != 0 && (mf.Locals[ins.Dst].Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken)) == 0 && mf.Locals[ins.Dst].DeathInst > 0 && x64FitsI32(byteOff) {
+					nx := idx + 1
+					for step := u32(0); step < 16; step++ {
+						if nx >= mf.NumInsts || (mf.Insts[nx].Op != mir.Opcode.Nop && mf.Insts[nx].Op != mir.Opcode.Loc) {
+							break
+						}
+						nx++
+					}
+					if nx < mf.NumInsts && u32(mf.Locals[ins.Dst].DeathInst) <= nx+1 {
+						nins := mf.Insts[nx]
+						totalDisp := byteOff + i64(nins.Imm)
+						if nins.Op == mir.Opcode.Store && nins.A == ins.Dst && cCtx.x64MirIsScalar(nins.TypeID) && cCtx.T.Under(nins.TypeID) != types.TYF64 && x64FitsI32(totalDisp) {
+							if cCtx.Cg.Asm.EmitDebugInfo {
+								for li := idx + 1; li < nx; li++ {
+									if mf.Insts[li].Op == mir.Opcode.Loc {
+										cCtx.miLoc(mf.Insts[li].Aux, u32(mf.Insts[li].Imm>>32), u32(mf.Insts[li].Imm&0xFFFFFFFF))
+									}
+								}
+							}
+							sz64, _ := cCtx.T.LayoutOf(nins.TypeID)
+							sz := u32(sz64)
+							if sz == 0 {
+								sz = mf.Locals[nins.B].Size
+							}
+							if kind == mir.IdxSlice {
+								cCtx.miMovFR(8, locOff[ins.A], MRdi)
+							} else {
+								cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRdi)
+							}
+							if vB, okB := cCtx.x64MirTryConstInt(nins.B); okB {
+								if mImm, mOk := x64MirMaskImmForSz(vB, sz); mOk {
+									cCtx.miMovIM(u8(sz), mImm, MRdi, totalDisp)
+									idx = nx
+									continue
+								}
+							}
+							cCtx.x64MirLoadLoc(mf, locOff, nins.B, MRax)
+							cCtx.x64MirStoreRegToMem(MRax, MRdi, totalDisp, sz)
+							idx = nx
+							continue
+						}
+						if nins.Op == mir.Opcode.Load && nins.A == ins.Dst && cCtx.x64MirIsScalar(mf.Locals[nins.Dst].TypeID) && cCtx.T.Under(mf.Locals[nins.Dst].TypeID) != types.TYF64 && x64FitsI32(totalDisp) {
+							if cCtx.Cg.Asm.EmitDebugInfo {
+								for li := idx + 1; li < nx; li++ {
+									if mf.Insts[li].Op == mir.Opcode.Loc {
+										cCtx.miLoc(mf.Insts[li].Aux, u32(mf.Insts[li].Imm>>32), u32(mf.Insts[li].Imm&0xFFFFFFFF))
+									}
+								}
+							}
+							dloc := mf.Locals[nins.Dst]
+							if kind == mir.IdxSlice {
+								cCtx.miMovFR(8, locOff[ins.A], MRsi)
+							} else {
+								cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRsi)
+							}
+							cCtx.x64MirLoadMemToReg(MRsi, totalDisp, dloc.TypeID, dloc.Size, MRax)
+							cCtx.Cg.Asm.mirRaxLoc = 0
+							cCtx.x64MirStoreOrHoldRax(mf, locOff, nx, nins.Dst, true)
+							idx = nx
+							continue
+						}
+					}
+				}
+				if kind == mir.IdxSlice {
+					soff := locOff[ins.A]
+					if !proven {
+						cCtx.miMovIR(8, vIdx, MRcx)
+						cCtx.miMovFR(8, soff+8, MRdx)
+						cCtx.miAluRR(7, 8, MRdx, MRcx)
+						f.emitBoundsTrapLoc(mf.DeclNode, MCCB, MRcx, boundsLenFrame, 0, soff+8, 0)
+					}
+					cCtx.miMovFR(8, soff, MRax)
+				} else {
+					if kind == mir.IdxArray && !proven && ins.Aux > 0 {
+						cCtx.miMovIR(8, vIdx, MRcx)
+						cCtx.miMovIR(8, i64(ins.Aux), MRdx)
+						cCtx.miAluRR(7, 8, MRdx, MRcx)
+						f.emitBoundsTrapLoc(mf.DeclNode, MCCB, MRcx, boundsLenImm, i64(ins.Aux), 0, 0)
+					}
+					cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRax)
+				}
+				if byteOff != 0 {
+					if x64FitsI32(byteOff) {
+						cCtx.miAluIR(0, 8, byteOff, MRax)
+					} else {
+						cCtx.miMovIR(8, byteOff, MRcx)
+						cCtx.miAluRR(0, 8, MRcx, MRax)
+					}
+				}
+				cCtx.Cg.Asm.mirRaxLoc = 0
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
+				continue
+			}
 			cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRcx)
 			if kind == mir.IdxSlice {
 				soff := locOff[ins.A]
@@ -1465,7 +2073,8 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				cCtx.miImulIR(i64(ins.Imm), MRcx)
 			}
 			cCtx.miAluRR(0, 8, MRcx, MRax)
-			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			cCtx.Cg.Asm.mirRaxLoc = 0
+			cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
 			continue
 		}
 		if op == mir.Opcode.SliceMake {
@@ -1483,6 +2092,7 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 			continue
 		}
 		if op == mir.Opcode.SliceLen {
+			cCtx.Cg.Asm.mirRaxLoc = 0
 			if ins.SubOp == 1 {
 				cCtx.miMovIR(8, i64(ins.Imm), MRax)
 			} else if ins.SubOp == 2 {
@@ -1490,18 +2100,25 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 			} else {
 				cCtx.miMovFR(8, locOff[ins.A]+8, MRax)
 			}
-			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
 			continue
 		}
 		if op == mir.Opcode.Load {
-			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRsi)
 			dloc := mf.Locals[ins.Dst]
+			if ins.A != 0 && ins.A == cCtx.Cg.Asm.mirRaxLoc && cCtx.x64MirIsScalar(dloc.TypeID) && cCtx.T.Under(dloc.TypeID) != types.TYF64 {
+				cCtx.Cg.Asm.mirRaxLoc = 0
+				cCtx.x64MirLoadMemToReg(MRax, i64(ins.Imm), dloc.TypeID, dloc.Size, MRax)
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
+				continue
+			}
+			cCtx.x64MirLoadLoc(mf, locOff, ins.A, MRsi)
+			cCtx.Cg.Asm.mirRaxLoc = 0
 			if cCtx.T.Under(dloc.TypeID) == types.TYF64 && dloc.Size == 8 {
 				cCtx.miSseMovMX(8, MRsi, i64(ins.Imm), 0)
 				cCtx.miSseMovXF(8, 0, locOff[ins.Dst])
 			} else if cCtx.x64MirIsScalar(dloc.TypeID) {
 				cCtx.x64MirLoadMemToReg(MRsi, i64(ins.Imm), dloc.TypeID, dloc.Size, MRax)
-				cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				cCtx.x64MirStoreOrHoldRax(mf, locOff, idx, ins.Dst, true)
 			} else if dloc.Size > 0 {
 				if ins.Imm != 0 {
 					cCtx.miAluIR(0, 8, i64(ins.Imm), MRsi)
@@ -1523,6 +2140,12 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				cCtx.miSseMovFX(8, locOff[ins.B], 0)
 				cCtx.miSseMovXM(8, 0, MRdi, i64(ins.Imm))
 			} else if cCtx.x64MirIsScalar(ins.TypeID) {
+				if vB, okB := cCtx.x64MirTryConstInt(ins.B); okB {
+					if mImm, mOk := x64MirMaskImmForSz(vB, sz); mOk {
+						cCtx.miMovIM(u8(sz), mImm, MRdi, i64(ins.Imm))
+						continue
+					}
+				}
 				cCtx.x64MirLoadLoc(mf, locOff, ins.B, MRax)
 				cCtx.x64MirStoreRegToMem(MRax, MRdi, i64(ins.Imm), sz)
 			} else if sz > 0 {
@@ -1707,6 +2330,24 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				argOffs[k] = locOff[mf.Args[argStart+k]]
 			}
 			bm := u16(ins.Aux)
+			if bm == types.BMSyscallRaw6 && argCnt >= 7 {
+				packOff := f.allocLocal(56, 8)
+				for k := usize(0); k < 7; k++ {
+					aloc := mf.Args[argStart+k]
+					if vA, okA := cCtx.x64MirTryConstInt(aloc); okA && x64FitsI32(vA) {
+						cCtx.miMovIF(8, vA, packOff+i64(k*8))
+					} else {
+						cCtx.x64MirLoadLoc(mf, locOff, aloc, MRax)
+						cCtx.miMovRF(8, MRax, packOff+i64(k*8))
+					}
+				}
+				cCtx.miLeaF(packOff, MRdi)
+				cCtx.miCallRt("_fc_rt_syscall6")
+				if nDst > 0 && bmDsts[0] != 0 {
+					cCtx.miMovRF(8, MRax, bmDsts[0])
+				}
+				continue
+			}
 			if bm == types.BMParScopeGo && argCnt >= 1 {
 				callEn := u32(ins.Imm >> 1)
 				fnArg := cCtx.S.ListPool[cCtx.S.Nodes[callEn].B]
@@ -1959,6 +2600,51 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 			if bid == types.BFFiberWake {
 				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
 				cCtx.miCallRt("_fc_rt_fiber_wake")
+				continue
+			}
+			if bid == types.BFContStartOn {
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+2], MRdx)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+3], MRcx)
+				cCtx.miCallRt("_fc_rt_cont_start_on")
+				if ins.Dst != 0 {
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				}
+				continue
+			}
+			if bid == types.BFContYield {
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+2], MRdx)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+3], MRcx)
+				cCtx.miCallRt("_fc_rt_cont_yield")
+				if ins.Dst != 0 {
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				}
+				continue
+			}
+			if bid == types.BFContResume {
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+				cCtx.miCallRt("_fc_rt_cont_resume")
+				if ins.Dst != 0 {
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				}
+				continue
+			}
+			if bid == types.BFContAbort {
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+				cCtx.miCallRt("_fc_rt_cont_abort")
+				continue
+			}
+			if bid == types.BFThreadSpawn {
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
+				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+2], MRdx)
+				cCtx.miCallRt("_fc_rt_os_thread_spawn")
+				if ins.Dst != 0 {
+					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+				}
 				continue
 			}
 			if bid == 911 && ins.B >= 1 {
@@ -2599,6 +3285,12 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				}
 				psz, _ := cCtx.T.LayoutOf(paramTy)
 				if cCtx.x64MirIsScalar(paramTy) && cCtx.x64MirIsScalar(mf.Locals[aloc].TypeID) && (psz == 1 || psz == 2 || psz == 4 || psz == 8) {
+					if vA, okA := cCtx.x64MirTryConstInt(aloc); okA {
+						if mImm, mOk := x64MirMaskImmForSz(vA, u32(psz)); mOk {
+							cCtx.miMovIS(u8(psz), mImm, i64(targetOff))
+							continue
+						}
+					}
 					cCtx.x64MirLoadLoc(mf, locOff, aloc, MRax)
 					cCtx.miMovRS(u8(psz), MRax, i64(targetOff))
 				} else {
@@ -2606,9 +3298,26 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				}
 			}
 			cCtx.miCallSym(MSymMono, cmi, false)
+			cCtx.Cg.Asm.mirRaxLoc = 0
 			// Extract return value 0
+			callHoldRax := false
 			if ins.Dst != 0 && cnR >= 1 {
-				cCtx.x64MirCopyRspToFrame(i64(cabi.retOffs[0]), locOff[ins.Dst], mf.Locals[ins.Dst].Size)
+				rsz := mf.Locals[ins.Dst].Size
+				rty := mf.Locals[ins.Dst].TypeID
+				if cnR == 1 && callEvCnt == 0 && (rsz == 8 || ((rsz == 1 || rsz == 2 || rsz == 4) && !cCtx.T.IsSignedInt(rty))) && cCtx.x64MirCanHoldInRax(mf, idx, ins.Dst, true) {
+					if rsz == 1 {
+						cCtx.miMovZXSR(1, i64(cabi.retOffs[0]), MRax)
+					} else if rsz == 2 {
+						cCtx.miMovZXSR(2, i64(cabi.retOffs[0]), MRax)
+					} else if rsz == 4 {
+						cCtx.miMovSR(4, i64(cabi.retOffs[0]), MRax)
+					} else {
+						cCtx.miMovSR(8, i64(cabi.retOffs[0]), MRax)
+					}
+					callHoldRax = true
+				} else {
+					cCtx.x64MirCopyRspToFrame(i64(cabi.retOffs[0]), locOff[ins.Dst], rsz)
+				}
 			}
 			// Drain consecutive OpMultiRetGet before popping outgoing frame
 			for mrStep := u32(0); mrStep < 16; mrStep++ {
@@ -2632,6 +3341,9 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 			if outBytes > 0 {
 				cCtx.miAluIR(0, 8, i64(outBytes), MRsp) // addq $outBytes, %rsp
 			}
+			if callHoldRax {
+				cCtx.Cg.Asm.mirRaxLoc = ins.Dst
+			}
 			// Propagate abort/unwind from any passed Tier-2/3 effect capability so our own defers & scopes run in LIFO order!
 			if callEvCnt > 0 && u32(ins.B) >= callEvCnt {
 				evBase := argBase + usize(u32(ins.B)-callEvCnt)
@@ -2652,14 +3364,37 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 		if op == mir.Opcode.Return {
 			if ins.B == 1 {
 				if len(retDsts) > 0 && retDsts[0] != 0 {
-					cCtx.x64MirCopyFrameToFrame(locOff[ins.A], retDsts[0], mf.Locals[ins.A].Size)
+					rsz := mf.Locals[ins.A].Size
+					if ins.A != 0 && ins.A == cCtx.Cg.Asm.mirRaxLoc && (rsz == 1 || rsz == 2 || rsz == 4 || rsz == 8) {
+						cCtx.Cg.Asm.mirRaxLoc = 0
+						cCtx.miMovRF(u8(rsz), MRax, retDsts[0])
+					} else if vR, okR := cCtx.x64MirTryConstInt(ins.A); okR {
+						if mImm, mOk := x64MirMaskImmForSz(vR, rsz); mOk {
+							cCtx.miMovIF(u8(rsz), mImm, retDsts[0])
+						} else {
+							cCtx.miMovIR(8, vR, MRax)
+							cCtx.miMovRF(u8(rsz), MRax, retDsts[0])
+						}
+					} else {
+						cCtx.x64MirCopyFrameToFrame(locOff[ins.A], retDsts[0], rsz)
+					}
 				}
 			} else if ins.B > 1 {
 				argBase := usize(ins.A)
 				for ri := u16(0); ri < ins.B && usize(ri) < len(retDsts); ri++ {
 					if retDsts[ri] != 0 {
 						lid := mf.Args[argBase+usize(ri)]
-						cCtx.x64MirCopyFrameToFrame(locOff[lid], retDsts[ri], mf.Locals[lid].Size)
+						rsz := mf.Locals[lid].Size
+						if vR, okR := cCtx.x64MirTryConstInt(lid); okR {
+							if mImm, mOk := x64MirMaskImmForSz(vR, rsz); mOk {
+								cCtx.miMovIF(u8(rsz), mImm, retDsts[ri])
+							} else {
+								cCtx.miMovIR(8, vR, MRax)
+								cCtx.miMovRF(u8(rsz), MRax, retDsts[ri])
+							}
+						} else {
+							cCtx.x64MirCopyFrameToFrame(locOff[lid], retDsts[ri], rsz)
+						}
 					}
 				}
 			}
@@ -2670,8 +3405,12 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 			en := cCtx.S.Nodes[errNode]
 			cCtx.P.AddDiagStr(pool.E4001, en.FileID, en.Off, "unsupported MIR opcode in x86_64 MIR emitter")
 			f.abortLbl = prevAbortLbl
+			cCtx.Cg.Asm.mirConstActive = prevConstActive
+			cCtx.Cg.Asm.mirRaxLoc = prevRaxLoc
 			return
 		}
 	}
 	f.abortLbl = prevAbortLbl
+	cCtx.Cg.Asm.mirConstActive = prevConstActive
+	cCtx.Cg.Asm.mirRaxLoc = prevRaxLoc
 }

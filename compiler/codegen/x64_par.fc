@@ -441,6 +441,11 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 				continue
 			}
 		}
+		// 1b. cmpq $0, %r -> testq %r, %r (3B vs 4B; identical SF/ZF/CF=0/OF=0)
+		if a.Op == MOpALU && a.Flags == 7 && a.sz == 8 && a.srcK == MKImm && a.imm == 0 && a.dstK == MKReg {
+			x64.mProgInsts[i] = MInst{Op: MOpTest, sz: 8, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
+			continue
+		}
 		if a.Op == MOpImul && a.Flags == 0 && a.srcK == MKImm && a.dstK == MKReg {
 			if a.imm == 1 {
 				x64.mProgInsts[i].Op = MOpNop
@@ -540,6 +545,37 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 					x64.mProgInsts[i+1].srcR = a.srcR
 				}
 				continue
+			}
+			// 5f. Window-2 duplicate reg-to-reg mov across an unrelated reg/frame mov
+			if (a.sz == 8 || a.sz == 4) && i+2 < end {
+				bUnrel := (b.Op == MOpMov || b.Op == MOpLea) && ((b.dstK == MKReg && b.dstR != a.srcR && b.dstR != a.dstR) || b.dstK == MKFrame || b.dstK == MKRsp)
+				if bUnrel {
+					c := x64.mProgInsts[i+2]
+					if c.Op == MOpMov && c.srcK == MKReg && c.dstK == MKReg && c.sz == a.sz && c.srcR == a.srcR && c.dstR == a.dstR {
+						x64.mProgInsts[i+2].Op = MOpNop
+						continue
+					}
+				}
+			}
+		}
+		// 5e. Store-to-frame + unrelated reg load + reload-from-same-frame forwarding (window = 2)
+		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKFrame && i+2 < end {
+			b := x64.mProgInsts[i+1]
+			bUnrel := (b.Op == MOpMov || b.Op == MOpLea || b.Op == MOpMovZX || b.Op == MOpMovSX) && b.dstK == MKReg && b.dstR != a.srcR
+			if bUnrel {
+				c := x64.mProgInsts[i+2]
+				if c.Op == MOpMov && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
+					if c.dstR == a.srcR && a.sz == 8 {
+						x64.mProgInsts[i+2].Op = MOpNop
+					} else if a.sz == 8 || a.sz == 4 {
+						x64.mProgInsts[i+2] = MInst{Op: MOpMov, sz: a.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
+					}
+					continue
+				}
+				if c.Op == MOpMovZX && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
+					x64.mProgInsts[i+2] = MInst{Op: MOpMovZX, sz: c.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
+					continue
+				}
 			}
 		}
 		// 5d. XMM-to-XMM store (from float slot promotion) followed by reload from promoted XMM
@@ -1395,21 +1431,23 @@ func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
 		} else {
 			cb.emitInst(MInst{Op: MOpALU, sz: 8, Flags: 5, srcK: MKImm, imm: i64(job.frameBytes), dstK: MKReg, dstR: MRsp})
 		}
-		qwords := job.frameBytes / 8
-		if qwords <= 8 {
-			for qi := u64(0); qi < qwords; qi++ {
-				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKRsp, imm2: i64(qi * 8)})
+		if job.hasHandle {
+			qwords := job.frameBytes / 8
+			if qwords <= 4 {
+				for qi := u64(0); qi < qwords; qi++ {
+					cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKRsp, imm2: i64(qi * 8)})
+				}
+			} else {
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRdi, dstK: MKReg, dstR: MR10})
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRcx, dstK: MKReg, dstR: MR11})
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRsp, dstK: MKReg, dstR: MRdi})
+				cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
+				cb.emitInst(MInst{Op: MOpCld})
+				cb.emitInst(MInst{Op: MOpRepStosq})
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR10, dstK: MKReg, dstR: MRdi})
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR11, dstK: MKReg, dstR: MRcx})
 			}
-		} else {
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRdi, dstK: MKReg, dstR: MR10})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRcx, dstK: MKReg, dstR: MR11})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRsp, dstK: MKReg, dstR: MRdi})
-			cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
-			cb.emitInst(MInst{Op: MOpCld})
-			cb.emitInst(MInst{Op: MOpRepStosq})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR10, dstK: MKReg, dstR: MRdi})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR11, dstK: MKReg, dstR: MRcx})
 		}
 	}
 	if nPromoted >= 1 {

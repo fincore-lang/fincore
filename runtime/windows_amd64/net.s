@@ -93,29 +93,6 @@ _fc_rt_cancel_fn:
     popq    %rbp
     ret
 
-.global _fc_rt_ctx_err
-_fc_rt_ctx_err:
-    testq   %rdi, %rdi
-    jz      .L_ce_dl
-    movl    0(%rdi), %eax
-    testl   %eax, %eax
-    jz      .L_ce_dl
-    movq    $ERR_CANCELLED, %rax
-    ret
-.L_ce_dl:
-    testq   %rsi, %rsi
-    jz      .L_ce_ok
-    pushq   %rsi
-    call    _fc_rt_clock_now
-    popq    %rsi
-    cmpq    %rsi, %rax
-    jb      .L_ce_ok
-    movq    $ERR_TIMEOUT, %rax
-    ret
-.L_ce_ok:
-    xorq    %rax, %rax
-    ret
-
 .global _fc_rt_ctx_done
 _fc_rt_ctx_done:
     call    _fc_rt_ctx_err

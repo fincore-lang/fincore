@@ -244,6 +244,10 @@ func (cCtx *Ctx) miMovRS(sz u8, src u8, rspOff i64) {
 	cCtx.mPush(MInst{Op: MOpMov, sz: sz, srcK: MKReg, srcR: src, dstK: MKRsp, imm2: rspOff})
 }
 
+func (cCtx *Ctx) miMovIS(sz u8, imm i64, rspOff i64) {
+	cCtx.mPush(MInst{Op: MOpMov, sz: sz, srcK: MKImm, imm: imm, dstK: MKRsp, imm2: rspOff})
+}
+
 func (cCtx *Ctx) miMovSR(sz u8, rspOff i64, dst u8) {
 	cCtx.mPush(MInst{Op: MOpMov, sz: sz, srcK: MKRsp, imm: rspOff, dstK: MKReg, dstR: dst})
 }
@@ -1390,6 +1394,11 @@ func (cCtx *Ctx) mOptPeephole() {
 				continue
 			}
 		}
+		// 1b. cmpq $0, %r -> testq %r, %r (3B vs 4B; identical SF/ZF/CF=0/OF=0)
+		if a.Op == MOpALU && a.Flags == 7 && a.sz == 8 && a.srcK == MKImm && a.imm == 0 && a.dstK == MKReg {
+			cCtx.Cg.X64.mInsts[i] = MInst{Op: MOpTest, sz: 8, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
+			continue
+		}
 		if a.Op == MOpImul && a.Flags == 0 && a.srcK == MKImm && a.dstK == MKReg {
 			if a.imm == 1 {
 				cCtx.Cg.X64.mInsts[i].Op = MOpNop
@@ -1490,6 +1499,37 @@ func (cCtx *Ctx) mOptPeephole() {
 					cCtx.Cg.X64.mInsts[i+1].srcR = a.srcR
 				}
 				continue
+			}
+			// 5f. Window-2 duplicate reg-to-reg mov across an unrelated reg/frame mov
+			if (a.sz == 8 || a.sz == 4) && i+2 < n {
+				bUnrel := (b.Op == MOpMov || b.Op == MOpLea) && ((b.dstK == MKReg && b.dstR != a.srcR && b.dstR != a.dstR) || b.dstK == MKFrame || b.dstK == MKRsp)
+				if bUnrel {
+					c := cCtx.Cg.X64.mInsts[i+2]
+					if c.Op == MOpMov && c.srcK == MKReg && c.dstK == MKReg && c.sz == a.sz && c.srcR == a.srcR && c.dstR == a.dstR {
+						cCtx.Cg.X64.mInsts[i+2].Op = MOpNop
+						continue
+					}
+				}
+			}
+		}
+		// 5e. Store-to-frame + unrelated reg load + reload-from-same-frame forwarding (window = 2)
+		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKFrame && i+2 < n {
+			b := cCtx.Cg.X64.mInsts[i+1]
+			bUnrel := (b.Op == MOpMov || b.Op == MOpLea || b.Op == MOpMovZX || b.Op == MOpMovSX) && b.dstK == MKReg && b.dstR != a.srcR
+			if bUnrel {
+				c := cCtx.Cg.X64.mInsts[i+2]
+				if c.Op == MOpMov && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
+					if c.dstR == a.srcR && a.sz == 8 {
+						cCtx.Cg.X64.mInsts[i+2].Op = MOpNop
+					} else if a.sz == 8 || a.sz == 4 {
+						cCtx.Cg.X64.mInsts[i+2] = MInst{Op: MOpMov, sz: a.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
+					}
+					continue
+				}
+				if c.Op == MOpMovZX && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
+					cCtx.Cg.X64.mInsts[i+2] = MInst{Op: MOpMovZX, sz: c.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
+					continue
+				}
 			}
 		}
 		// 5d. XMM-to-XMM store (from float slot promotion) followed by reload from promoted XMM
@@ -2060,7 +2100,7 @@ func (cCtx *Ctx) mEmitOneOut(inst MInst) {
 
 // Emits function label + prologue + current mInsts[] (body + epilogue) directly
 // into xTextBuf (when directBinMode) or SecText (when emitting GAS text).
-func (cCtx *Ctx) mEmitFnWithPrologue(isMain bool, symKind u8, symID u32, frameBytes u64, envSaveOff i64, nPromoted u32, nFloatPromoted u32) {
+func (cCtx *Ctx) mEmitFnWithPrologue(isMain bool, symKind u8, symID u32, frameBytes u64, envSaveOff i64, nPromoted u32, nFloatPromoted u32, zeroFrame bool) {
 	if cCtx.Cg.X64.DirectBinMode {
 		cCtx.Cg.X64.xCurSec = XSecText
 		cCtx.xAlign(16)
@@ -2094,21 +2134,23 @@ func (cCtx *Ctx) mEmitFnWithPrologue(isMain bool, symKind u8, symID u32, frameBy
 		} else {
 			cCtx.mEmitOneOut(MInst{Op: MOpALU, sz: 8, Flags: 5, srcK: MKImm, imm: i64(frameBytes), dstK: MKReg, dstR: MRsp})
 		}
-		qwords := frameBytes / 8
-		if qwords <= 8 {
-			for i := u64(0); i < qwords; i++ {
-				cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKRsp, imm2: i64(i * 8)})
+		if zeroFrame {
+			qwords := frameBytes / 8
+			if qwords <= 4 {
+				for i := u64(0); i < qwords; i++ {
+					cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKRsp, imm2: i64(i * 8)})
+				}
+			} else {
+				cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRdi, dstK: MKReg, dstR: MR10})
+				cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRcx, dstK: MKReg, dstR: MR11})
+				cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRsp, dstK: MKReg, dstR: MRdi})
+				cCtx.mEmitOneOut(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
+				cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
+				cCtx.mEmitOneOut(MInst{Op: MOpCld})
+				cCtx.mEmitOneOut(MInst{Op: MOpRepStosq})
+				cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR10, dstK: MKReg, dstR: MRdi})
+				cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR11, dstK: MKReg, dstR: MRcx})
 			}
-		} else {
-			cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRdi, dstK: MKReg, dstR: MR10})
-			cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRcx, dstK: MKReg, dstR: MR11})
-			cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRsp, dstK: MKReg, dstR: MRdi})
-			cCtx.mEmitOneOut(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
-			cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
-			cCtx.mEmitOneOut(MInst{Op: MOpCld})
-			cCtx.mEmitOneOut(MInst{Op: MOpRepStosq})
-			cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR10, dstK: MKReg, dstR: MRdi})
-			cCtx.mEmitOneOut(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR11, dstK: MKReg, dstR: MRcx})
 		}
 	}
 	if nPromoted >= 1 {

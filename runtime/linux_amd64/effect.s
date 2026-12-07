@@ -201,6 +201,90 @@ _fc_rt_cont_abort:
 .L_ca_done:
     ret
 
+# _fc_rt_cont_start_on(%rdi = cont, %rsi = stack_top, %rdx = body_fn, %rcx = body_env) -> %rax = op_idx (0=done, >=1=op)
+# Runs a one-shot delimited continuation on a caller-provided stack (e.g. from std/fiber's mmap slab).
+.global _fc_rt_cont_start_on
+_fc_rt_cont_start_on:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    movq    %rdi, %rbx          # cont
+    movq    %rdx, 64(%rbx)      # body_fn
+    movq    %rcx, 72(%rbx)      # body_env
+    movq    $CONT_RUNNING, 16(%rbx)
+    movq    $0, 24(%rbx)
+    movq    $0, 32(%rbx)
+    movq    $0, 40(%rbx)
+    movq    %rsi, 48(%rbx)      # stack_top
+    movq    $-1, 56(%rbx)       # caller-owned stack (no pool slot)
+
+    # Save parent %rsp (6 callee-saved regs sit directly at (%rsp))
+    movq    %rsp, 0(%rbx)
+
+    # Switch to caller-provided stack_top (16-byte aligned) and save cont at 0(%rsp)
+    movq    %rsi, %rsp
+    andq    $-16, %rsp
+    subq    $16, %rsp
+    movq    %rbx, 0(%rsp)
+
+    # Invoke body_fn() with body_env in %r12
+    xorq    %rbp, %rbp
+    movq    72(%rbx), %r12
+    movq    64(%rbx), %rax
+    call    *%rax
+
+    # Body returned (normally or after abort unwind)
+    movq    0(%rsp), %rbx
+    movq    $CONT_DONE, 16(%rbx)
+    movq    $0, 24(%rbx)
+
+    # Switch back to parent stack and return 0 (DONE)
+    movq    0(%rbx), %rsp
+    xorq    %rax, %rax
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+
+# _fc_rt_os_thread_spawn(%rdi = stack_top, %rsi = entry_fn, %rdx = arg) -> %rax = tid (>0) or -errno
+# Minimal Linux x86-64 clone(2) trampoline for pure-FinCore schedulers (std/fiber).
+.global _fc_rt_os_thread_spawn
+_fc_rt_os_thread_spawn:
+    movq    %rdi, %r8
+    andq    $-16, %r8
+    subq    $16, %r8
+    movq    %rsi, 0(%r8)        # child entry_fn
+    movq    %rdx, 8(%r8)        # child arg
+
+    movq    $56, %rax           # SYS_clone
+    movq    $0x00010f00, %rdi   # CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD
+    movq    %r8, %rsi           # child_stack
+    xorq    %rdx, %rdx          # parent_tid
+    xorq    %r10, %r10          # child_tid
+    xorq    %r8, %r8            # tls
+    syscall
+    testq   %rax, %rax
+    jnz     .L_ots_parent
+
+    # Child thread: pop entry_fn & arg, call entry_fn(arg), then SYS_exit(0)
+    popq    %rax                # entry_fn
+    popq    %rdi                # arg
+    xorq    %rbp, %rbp
+    call    *%rax
+    movq    $60, %rax           # SYS_exit
+    xorq    %rdi, %rdi
+    syscall
+
+.L_ots_parent:
+    ret
+
 .section .rodata
 .L_cont_full_msg: .ascii "panic: continuation stack pool full\n"
 

@@ -1,0 +1,271 @@
+// Package fiber implements a 100% pure-FinCore cooperative fiber scheduler
+// for 8-bit AVR (ATmega32U4 / Arduino Micro / RobotDyn Micro) over FinCore's
+// one-shot delimited continuations (`contStartOn` / `contYield` / `contResume`)
+// and root `Syscall` (Timer0 1ms ticks + hardware Idle `SLEEP`) — ZERO assembly
+// scheduler, ZERO `extern`, fitting comfortably inside ATmega32U4's 2.5 KiB SRAM!
+//
+// `Scope` is an opaque `linear scoped type` with `Drop()` (AutoDrop), giving
+// structured concurrency without any `scope` language keyword.
+package fiber on avr
+
+const (
+	EpollIn      u32 = 1
+	EpollOut     u32 = 4
+	EpollErr     u32 = 8
+	EpollHup     u32 = 16
+	EpollOneshot u32 = 0x40000000
+
+	avrSysTicks     u64 = 0
+	avrSysIdleSleep u64 = 1
+
+	// 1,280 B shared stack pool partitioned equally across `maxFibers` (1..4):
+	//   2 fibers -> 640 B/fiber, 3 fibers -> 426 B/fiber, 4 fibers -> 320 B/fiber.
+	avrMaxSlots    usize = 4
+	avrStackPoolSz usize = 1280
+
+	stFree           u8 = 0
+	stReadyFresh     u8 = 1
+	stReadySusp      u8 = 2
+	stSleeping       u8 = 3
+	stBlocked        u8 = 4
+	stBlockedTimeout u8 = 5
+
+	opYield       u8 = 1
+	opSleepMs     u8 = 3
+	opPark        u8 = 4
+	opParkTimeout u8 = 5
+)
+
+type Sched effect {
+	WaitFD(fd i32, events u32) error
+	Yield()
+}
+
+scoped type Runtime struct {
+	sys Syscall
+}
+
+linear scoped type Scope struct {
+	sys    Syscall
+	active u8
+}
+
+var (
+	avrStackPool [avrStackPoolSz]byte
+	avrContPool  [avrMaxSlots * 16]byte
+	avrStackTop  [avrMaxSlots]u16
+	avrFnPtr     [avrMaxSlots]u16
+	avrEnvPtr    [avrMaxSlots]u16
+	avrState     [avrMaxSlots]u8
+	avrWakeAt    [avrMaxSlots]u32
+	avrWaitPtr   [avrMaxSlots]u16
+	avrMaxF      u8
+	avrActive    u8
+	avrCancelled u8
+	avrCurSlot   u8
+	avrCursor    u8
+)
+
+func FromSyscall(sys Syscall) Runtime {
+	return Runtime{sys: sys}
+}
+
+func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, maxFibers usize where maxFibers >= 1 && maxFibers <= 100000) Scope {
+	_ = workers
+	mf := u8(maxFibers)
+	if mf > u8(avrMaxSlots) {
+		mf = u8(avrMaxSlots)
+	}
+	if mf < 1 {
+		mf = 1
+	}
+	var stkSz u16 = 320
+	if mf == 1 {
+		stkSz = 1280
+	} else if mf == 2 {
+		stkSz = 640
+	} else if mf == 3 {
+		stkSz = 426
+	}
+	var top u16 = 0
+	unsafe {
+		top = u16(ptrAddr(&avrStackPool[0])) + stkSz - 1
+	}
+	for i := u8(0); i < u8(avrMaxSlots); i++ {
+		avrState[usize(i)] = stFree
+		avrStackTop[usize(i)] = top
+		top += stkSz
+	}
+	avrMaxF = mf
+	avrActive = 0
+	avrCancelled = 0
+	avrCurSlot = 0xFF
+	avrCursor = 0
+	return Scope{sys: rt.sys, active: 1}
+}
+
+func (s const *Scope) Go(task send func() with Guarded) with Guarded {
+	if s.active == 0 {
+		return
+	}
+	var fnPtr u16 = 0
+	var envPtr u16 = 0
+	unsafe {
+		tp := u32(ptrAddr(&task))
+		fnPtr = u16(mmioRead8(tp)) | (u16(mmioRead8(tp+1)) << 8)
+		envPtr = u16(mmioRead8(tp+2)) | (u16(mmioRead8(tp+3)) << 8)
+	}
+	for i := u8(0); i < avrMaxF; i++ {
+		idx := usize(i)
+		if avrState[idx] == stFree {
+			avrFnPtr[idx] = fnPtr
+			avrEnvPtr[idx] = envPtr
+			avrState[idx] = stReadyFresh
+			avrActive++
+			return
+		}
+	}
+}
+
+func avrRunScheduler(sys Syscall) with Guarded {
+	var contBase u16 = 0
+	unsafe {
+		contBase = u16(ptrAddr(&avrContPool[0]))
+	}
+	for avrActive > 0 {
+		var now u32 = 0
+		unsafe {
+			now = u32(sys.Raw6(avrSysTicks, 0, 0, 0, 0, 0, 0))
+		}
+		var picked u8 = 0xFF
+		for step := u8(0); step < avrMaxF; step++ {
+			idx := avrCursor
+			avrCursor++
+			if avrCursor >= avrMaxF {
+				avrCursor = 0
+			}
+			i := usize(idx)
+			st := avrState[i]
+			if st == stReadyFresh || st == stReadySusp {
+				picked = idx
+				break
+			}
+			if st != stFree {
+				var sig u8 = 0
+				if st == stBlocked || st == stBlockedTimeout {
+					unsafe {
+						sig = mmioRead8(u32(avrWaitPtr[i]))
+					}
+				}
+				if sig != 0 || ((st == stSleeping || st == stBlockedTimeout) && i32(now-avrWakeAt[i]) >= 0) {
+					avrState[i] = stReadySusp
+					picked = idx
+					break
+				}
+			}
+		}
+
+		if picked == 0xFF {
+			unsafe {
+				_ = sys.Raw6(avrSysIdleSleep, 0, 0, 0, 0, 0, 0)
+			}
+			continue
+		}
+
+		pi := usize(picked)
+		contAddr := contBase + (u16(picked) << 4)
+		var op u8 = 0
+		avrCurSlot = picked
+		if avrState[pi] == stReadyFresh {
+			unsafe {
+				op = u8(contStartOn(u64(contAddr), u64(avrStackTop[pi]), u64(avrFnPtr[pi]), u64(avrEnvPtr[pi])))
+			}
+		} else {
+			unsafe {
+				op = u8(contResume(u64(contAddr)))
+			}
+		}
+		avrCurSlot = 0xFF
+
+		if op == 0 {
+			avrState[pi] = stFree
+			if avrActive > 0 {
+				avrActive--
+			}
+		} else if op == opYield {
+			avrState[pi] = stReadySusp
+		} else {
+			ca := u32(contAddr)
+			if op == opPark || op == opParkTimeout {
+				unsafe {
+					avrWaitPtr[pi] = u16(mmioRead8(ca+6)) | (u16(mmioRead8(ca+7)) << 8)
+				}
+			}
+			if op == opSleepMs || op == opParkTimeout {
+				unsafe {
+					avrWakeAt[pi] = u32(sys.Raw6(avrSysTicks, 0, 0, 0, 0, 0, 0)) + mmioRead32(ca+8)
+				}
+			}
+			if op == opSleepMs {
+				avrState[pi] = stSleeping
+			} else if op == opPark {
+				avrState[pi] = stBlocked
+			} else if op == opParkTimeout {
+				avrState[pi] = stBlockedTimeout
+			} else {
+				avrState[pi] = stReadySusp
+			}
+		}
+	}
+}
+
+func (s const *Scope) Cancel() {
+	avrCancelled = 1
+}
+
+func (s const *Scope) RegisterSignalFD(sigfd i32) {
+	_ = sigfd
+}
+
+func (s const *Scope) Wait() with Guarded {
+	if s.active != 0 {
+		avrRunScheduler(s.sys)
+	}
+}
+
+func (s *Scope) Drop() with Guarded {
+	if s.active != 0 {
+		s.active = 0
+		avrRunScheduler(s.sys)
+	}
+}
+
+func CancelActive() {
+	avrCancelled = 1
+}
+
+func WaitFD(sys Syscall, fd i32, events u32) error with Guarded {
+	_ = sys
+	_ = fd
+	_ = events
+	if avrCancelled != 0 {
+		return ErrCancelled
+	}
+	Yield()
+	if avrCancelled != 0 {
+		return ErrCancelled
+	}
+	return nil
+}
+
+func Yield() with Guarded {
+	if avrCurSlot != 0xFF {
+		unsafe {
+			_ = contYield(0, u64(opYield), 0, 0)
+		}
+	}
+}
+
+func IsCancelled() bool {
+	return avrCancelled != 0
+}

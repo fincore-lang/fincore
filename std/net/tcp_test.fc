@@ -1,11 +1,12 @@
 package net
 
 import (
+	"std/fiber"
 	"std/os"
 	"std/testing"
 )
 
-func TestPureFinCoreOSAndTCP(t *testing.T, sys Syscall) with Unsafe {
+func TestPureFinCoreOSAndTCP(t *testing.T, sys Syscall) with Guarded, Unsafe {
 	// 1. Pure-FinCore std/os: PID + monotonic clock via raw Syscall (0 compiler knowledge)
 	root := os.Root(sys)
 	pid := root.PID()
@@ -19,70 +20,116 @@ func TestPureFinCoreOSAndTCP(t *testing.T, sys Syscall) with Unsafe {
 		t.Error("expected monotonic nanosecond clock from pure-FinCore std/os")
 	}
 
-	// 2. Pure-FinCore std/net TCP loopback server & client over `scoped type Net` + `linear type Listener/Conn`!
+	// 2. Pure-FinCore std/net TCP loopback with `Read() -> const []byte` & AutoDrop!
 	netCap := FromSyscall(sys)
 	ln, lerr := netCap.ListenLoopback(0)
-	if lerr != 0 {
-		_ = ln.Close()
+	if lerr != nil {
 		t.Error("ListenLoopback failed")
 		return
 	}
 	port := ln.Port()
 	if port == 0 {
-		_ = ln.Close()
 		t.Error("expected kernel-assigned ephemeral TCP port")
 		return
 	}
 
 	cli, derr := netCap.DialLoopback(port)
-	if derr != 0 {
-		_ = cli.Close()
-		_ = ln.Close()
+	if derr != nil {
 		t.Error("DialLoopback failed")
 		return
 	}
 
 	srv, aerr := ln.Accept()
-	if aerr != 0 {
-		_ = srv.Close()
-		_ = cli.Close()
-		_ = ln.Close()
+	if aerr != nil {
 		t.Error("Accept failed")
 		return
 	}
 
-	nw, werr := cli.Write(const []byte("hello-pure-fincore"))
-	if werr != 0 || nw != 18 {
-		t.Error("Write failed")
+	if werr := cli.WriteAll(const []byte("hello-pure-fincore")); werr != nil {
+		t.Error("WriteAll failed")
 	}
-	var buf [64]byte
-	nr, rerr := srv.Read(buf[:])
-	if rerr != 0 || nr != 18 {
+	data, rerr := srv.Read()
+	if rerr != nil || len(data) != 18 {
 		t.Error("Read failed")
 	}
-	if buf[0] != 'h' || buf[6] != 'p' || buf[17] != 'e' {
+	if len(data) == 18 && (data[0] != 'h' || data[6] != 'p' || data[17] != 'e') {
 		t.Error("TCP payload mismatch")
 	}
-
-	// Exact linear resource cleanup (compiler statically enforces all 3 Close() calls!)
-	_ = srv.Close()
-	_ = cli.Close()
-	_ = ln.Close()
+	// AutoDrop closes srv, cli, ln in deterministic LIFO order — zero manual Close()!
 }
 
-// TestNonBlockingTCPTotal proves non-blocking Listener + TryAccept + TryRead have ZERO `Div`!
-func TestNonBlockingTCPTotal(t *testing.T, sys Syscall) with Unsafe {
+// TestNonBlockingTCPTotal proves non-blocking Listener + TryAccept are Layer-2 Total (0 Guarded)!
+func TestNonBlockingTCPTotal(t *testing.T, sys Syscall) {
 	netCap := FromSyscall(sys)
 	ln, lerr := netCap.ListenLoopbackNonblock(0)
-	if lerr != 0 {
-		_ = ln.Close()
+	if lerr != nil {
 		t.Error("ListenLoopbackNonblock failed")
 		return
 	}
 	c, ok, aerr := ln.TryAccept()
 	_ = c.Close()
-	if ok || aerr != 0 {
-		t.Error("expected TryAccept on idle listener to return ok=false, err=0 (EAGAIN)")
+	if ok || aerr != nil {
+		t.Error("expected TryAccept on idle listener to return ok=false, err=nil (EAGAIN)")
 	}
-	_ = ln.Close()
+}
+
+func TestPureFinCoreFiberEchoLoopback(t *testing.T, sys Syscall) with Guarded {
+	netCap := FromSyscall(sys)
+	rt := fiber.FromSyscall(sys)
+	ln, err := netCap.ListenTCP("127.0.0.1:0")
+	t.Assert(err == nil, "ListenTCP on 127.0.0.1:0 succeeded")
+	var abuf [64]byte
+	addr := ln.Addr(abuf[:])
+
+	var echoed Atomic[u64]
+	ePtr := &echoed
+
+	{
+		srv := rt.NewScope(2, 64)
+		var srvPtr const *fiber.Scope = &srv
+		var lnPtr const *Listener = &ln
+		srv.Go(func() {
+			for {
+				conn, aerr := lnPtr.Accept()
+				if aerr != nil {
+					break
+				}
+				srvPtr.Go(func() {
+					for {
+						data, rerr := conn.Read()
+						if rerr != nil || len(data) == 0 {
+							return
+						}
+						if conn.WriteAll(data) != nil {
+							return
+						}
+					}
+				})
+			}
+		})
+
+		{
+			clients := rt.NewScope(2, 16)
+			for i := usize(0); i < 8; i++ {
+				clients.Go(func() {
+					c, cerr := netCap.DialTCP(addr)
+					if cerr != nil {
+						return
+					}
+					msg := const []byte("pure-fincore-effect-fibers!")
+					if c.WriteAll(msg) != nil {
+						return
+					}
+					got, rerr := c.Read()
+					if rerr == nil && len(got) == len(msg) && got[0] == 'p' && got[len(got)-1] == '!' {
+						_ = ePtr.Add(1)
+					}
+				})
+			}
+		}
+
+		srv.Cancel()
+	}
+
+	t.AssertEqUint(echoed.Load(), 8, "all 8 concurrent client fibers echoed byte-for-byte over pure-FinCore epoll")
 }

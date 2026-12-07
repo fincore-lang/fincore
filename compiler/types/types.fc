@@ -217,6 +217,11 @@ const (
 	BFFiberPark           u16 = 92
 	BFFiberParkTimeout    u16 = 93
 	BFFiberWake           u16 = 94
+	BFContStartOn         u16 = 95
+	BFContYield           u16 = 96
+	BFContResume          u16 = 97
+	BFContAbort           u16 = 98
+	BFThreadSpawn         u16 = 99
 )
 
 // Compilation target architectures.
@@ -470,7 +475,10 @@ const (
 	NFAutoAddr      u16 = 64
 	NFConstChecked  u16 = 128
 	NFBoundsProven  u16 = 256
+	NFSendLit       u16 = 512
 )
+
+const TYFlagSendSig u16 = 4 // bit 2 on TKindSig: `send func(...)` (by-value capture + E3010 data-race check)
 
 // Error sentinel IDs (must match runtime/linux_amd64/sys.s .L_err_table).
 const (
@@ -493,6 +501,7 @@ type Pkg struct {
 	NameStr       u32
 	FileStart     u32
 	FileCount     u32
+	SigFileID     u32 // optional `.fci` package signature file (0 = none)
 	SymStart      u32
 	SymCount      u32
 	PrefixStr     u32 // "" for root, "_pkg_<name>_" for imported
@@ -1731,6 +1740,63 @@ func IsCapabilityType(ty u32) bool {
 		ty == TYFS || ty == TYEnv || ty == TYStdio || ty == TYExec || ty == TYSyscall || ty == TYMem
 }
 
+// IsOpaqueType reports whether ty was sealed opaquely via a `.fci` package signature (SML `:>`).
+func (tState *State) IsOpaqueType(ty u32) bool {
+	if ty == 0 || ty >= tState.TypeCount {
+		return false
+	}
+	t := tState.Types[ty]
+	if t.Kind != TKindNamed {
+		return false
+	}
+	if t.A != 0 && (tState.Syms[t.A].Flags&64) != 0 {
+		return true
+	}
+	if t.Origin != 0 && t.Origin < tState.TypeCount {
+		ot := tState.Types[t.Origin]
+		if ot.Kind == TKindNamed && ot.A != 0 && (tState.Syms[ot.A].Flags&64) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// IsInjectableCap reports whether ty is a built-in OS capability OR a zero-sized
+// `scoped type` struct wrapping only injectable capabilities (e.g. `net.Net{sys Syscall}`),
+// allowing automatic zero-cost injection into `main(...)` without builtins.
+func (tState *State) IsInjectableCap(ty u32) bool decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if ty == 0 || ty >= tState.TypeCount {
+		return false
+	}
+	if IsCapabilityType(ty) {
+		return true
+	}
+	if !tState.IsUserScopedType(ty) {
+		return false
+	}
+	u := tState.Under(ty)
+	if u == 0 || tState.Types[u].Kind != TKindStruct {
+		return false
+	}
+	st := tState.Types[u]
+	if st.B == 0 {
+		return false
+	}
+	if tState.typeRecDepth >= MaxTypeRecDepth {
+		return false
+	}
+	tState.typeRecDepth++
+	ok := true
+	for i := u32(0); i < st.B; i++ {
+		if !tState.IsInjectableCap(tState.Fields[st.A+i].TypeID) {
+			ok = false
+			break
+		}
+	}
+	tState.typeRecDepth--
+	return ok
+}
+
 func DefaultType(ty u32) u32 {
 	if ty == TYUntypedInt {
 		return TYInt
@@ -1915,9 +1981,11 @@ func (tState *State) Assignable(src u32, dst u32) bool decreases(MaxTypeRecDepth
 	if tState.Types[su].Kind == TKindSig && tState.Types[du].Kind == TKindSig {
 		sa := tState.Types[su]
 		sb := tState.Types[du]
-		effSub := (sa.Op == syntax.EffTotal && (sb.Op == syntax.EffGuarded || sb.Op == syntax.EffPoly)) ||
+		effSub := sa.Op == sb.Op ||
+			(sa.Op == syntax.EffTotal && (sb.Op == syntax.EffGuarded || sb.Op == syntax.EffPoly)) ||
 			(sa.Op == syntax.EffGuarded && sb.Op == syntax.EffPoly)
-		if effSub && sa.Flags == sb.Flags && sa.B == sb.B && sa.D == sb.D {
+		flagsMatch := (sa.Flags & ^TYFlagSendSig) == (sb.Flags & ^TYFlagSendSig)
+		if effSub && flagsMatch && sa.B == sb.B && sa.D == sb.D {
 			ok := true
 			for i := u32(0); i < sa.B; i++ {
 				if !tState.TypeEqual(tState.TypeList[sa.A+i], tState.TypeList[sb.A+i]) {

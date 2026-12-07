@@ -1,0 +1,621 @@
+// Package net implements a pure-FinCore Windows x64 TCP stack over Win32
+// ws2_32.dll (Winsock2) + kernel32.dll (VirtualAlloc/VirtualFree) and
+// `std/fiber` cooperative WSAPoll scheduling — zero CRT, zero GC, zero net.s!
+//
+// Sealed by the exact same `net.fci` signature as Linux (`:>`) so user code
+// (such as `tcp-echo/main.fc`) cross-compiles to Windows x64 unchanged!
+package net on windows
+
+import "std/fiber"
+
+extern "WSAStartup" func winWSAStartup(ver u16, dataPtr u64) i32
+extern "WSAGetLastError" func winWSAGetLastError() i32
+extern "socket" func winSocket(af i32, typ i32, proto i32) u64
+extern "setsockopt" func winSetSockOpt(s u64, level i32, optname i32, optval u64, optlen i32) i32
+extern "getsockopt" func winGetSockOpt(s u64, level i32, optname i32, optval u64, optlen u64) i32
+extern "bind" func winBind(s u64, addr u64, namelen i32) i32
+extern "listen" func winListen(s u64, backlog i32) i32
+extern "getsockname" func winGetSockName(s u64, addr u64, namelen u64) i32
+extern "getpeername" func winGetPeerName(s u64, addr u64, namelen u64) i32
+extern "ioctlsocket" func winIoctlSocket(s u64, cmd u32, argp u64) i32
+extern "accept" func winAccept(s u64, addr u64, addrlen u64) u64
+extern "connect" func winConnect(s u64, addr u64, namelen i32) i32
+extern "recv" func winRecv(s u64, buf u64, length i32, flags i32) i32
+extern "send" func winSend(s u64, buf u64, length i32, flags i32) i32
+extern "shutdown" func winShutdown(s u64, how i32) i32
+extern "closesocket" func winCloseSocket(s u64) i32
+extern "VirtualAlloc" func winVirtualAlloc(addr u64, size u64, allocType u32, protect u32) u64
+extern "VirtualFree" func winVirtualFree(addr u64, size u64, freeType u32) i32
+
+const (
+	winInvalidSocket    u64 = 0xFFFFFFFFFFFFFFFF
+	winMemCommitReserve u32 = 0x3000
+	winMemRelease       u32 = 0x8000
+	winPageReadWrite    u32 = 0x04
+
+	afInet      i32 = 2
+	sockStream  i32 = 1
+	ipprotoTCP  i32 = 6
+	solSocket   i32 = 0xFFFF
+	soReuseAddr i32 = 0x0004
+	soError     i32 = 0x1007
+	fionbio     u32 = 0x8004667E
+	sdSend      i32 = 1
+
+	wsaEIntr        i32 = 10004
+	wsaEWouldBlock  i32 = 10035
+	wsaEInProgress  i32 = 10036
+	wsaEConnAborted i32 = 10053
+
+	ReadBufSize usize = 4096
+)
+
+var wsaReady Atomic[u32]
+
+scoped type Net struct {
+	sys Syscall
+}
+
+linear type Listener struct {
+	sys  Syscall
+	sock u64
+	port u16
+}
+
+linear type Conn struct {
+	sys      Syscall
+	sock     u64
+	rbufAddr u64 // lazily allocated 4 KiB read page, freed in Drop()
+}
+
+func FromSyscall(sys Syscall) Net {
+	return Net{sys: sys}
+}
+
+func ensureWSA() with Unsafe {
+	if wsaReady.Load() != 0 {
+		return
+	}
+	if wsaReady.CompareAndSwap(0, 1) {
+		var wsa [408]byte
+		_ = winWSAStartup(0x0202, ptrAddr(&wsa[0]))
+		wsaReady.Store(2)
+	}
+}
+
+func setNonBlock(sock u64) with Unsafe {
+	var one u32 = 1
+	_ = winIoctlSocket(sock, fionbio, ptrAddr(&one))
+}
+
+func parseIPv4Port(addr string) ([4]u8, u16, bool) {
+	var ip [4]u8
+	b := const []byte(addr)
+	n := len(b)
+	colon := n
+	for i := usize(0); i < n; i++ {
+		if b[i] == ':' {
+			colon = i
+		}
+	}
+	if colon >= n || colon+1 >= n {
+		return ip, 0, false
+	}
+	var port u32 = 0
+	for i := colon + 1; i < n; i++ {
+		ch := b[i]
+		if ch < '0' || ch > '9' {
+			return ip, 0, false
+		}
+		port = port*10 + u32(ch-'0')
+		if port > 65535 {
+			return ip, 0, false
+		}
+	}
+	if colon == 0 {
+		return ip, u16(port), true
+	}
+	if colon == 9 && b[0] == 'l' && b[1] == 'o' && b[2] == 'c' && b[3] == 'a' && b[4] == 'l' && b[5] == 'h' && b[6] == 'o' && b[7] == 's' && b[8] == 't' {
+		ip[0] = 127
+		ip[3] = 1
+		return ip, u16(port), true
+	}
+	var oct u32 = 0
+	var idx usize = 0
+	hasDigit := false
+	for i := usize(0); i < colon; i++ {
+		ch := b[i]
+		if ch == '.' {
+			if !hasDigit || idx >= 3 || oct > 255 {
+				return ip, 0, false
+			}
+			ip[idx] = u8(oct)
+			idx++
+			oct = 0
+			hasDigit = false
+		} else if ch >= '0' && ch <= '9' {
+			oct = oct*10 + u32(ch-'0')
+			hasDigit = true
+			if oct > 255 {
+				return ip, 0, false
+			}
+		} else {
+			return ip, 0, false
+		}
+	}
+	if !hasDigit || idx != 3 || oct > 255 {
+		return ip, 0, false
+	}
+	ip[3] = u8(oct)
+	return ip, u16(port), true
+}
+
+func makeSockaddr(ip [4]u8, port u16) [16]byte {
+	var sa [16]byte
+	sa[0] = 2 // AF_INET
+	sa[1] = 0
+	sa[2] = byte(port >> 8)
+	sa[3] = byte(port & 0xFF)
+	sa[4] = ip[0]
+	sa[5] = ip[1]
+	sa[6] = ip[2]
+	sa[7] = ip[3]
+	return sa
+}
+
+func (n Net) listenIPv4(ip [4]u8, port u16) (Listener, error) {
+	var sock u64 = winInvalidSocket
+	unsafe {
+		ensureWSA()
+		sock = winSocket(afInet, sockStream, ipprotoTCP)
+	}
+	if sock == winInvalidSocket {
+		return Listener{sys: n.sys, sock: winInvalidSocket, port: 0}, ErrIO
+	}
+	var one i32 = 1
+	unsafe {
+		_ = winSetSockOpt(sock, solSocket, soReuseAddr, ptrAddr(&one), 4)
+		setNonBlock(sock)
+	}
+	sa := makeSockaddr(ip, port)
+	var bres i32 = -1
+	unsafe {
+		bres = winBind(sock, ptrAddr(&sa[0]), 16)
+	}
+	if bres != 0 {
+		unsafe {
+			_ = winCloseSocket(sock)
+		}
+		return Listener{sys: n.sys, sock: winInvalidSocket, port: 0}, ErrIO
+	}
+	var lres i32 = -1
+	unsafe {
+		lres = winListen(sock, 4096)
+	}
+	if lres != 0 {
+		unsafe {
+			_ = winCloseSocket(sock)
+		}
+		return Listener{sys: n.sys, sock: winInvalidSocket, port: 0}, ErrIO
+	}
+	var bound [16]byte
+	var blen i32 = 16
+	unsafe {
+		_ = winGetSockName(sock, ptrAddr(&bound[0]), ptrAddr(&blen))
+	}
+	actualPort := (u16(bound[2]) << 8) | u16(bound[3])
+	return Listener{sys: n.sys, sock: sock, port: actualPort}, nil
+}
+
+func (n Net) ListenTCP(addr string) (Listener, error) {
+	ip, port, ok := parseIPv4Port(addr)
+	if !ok {
+		return Listener{sys: n.sys, sock: winInvalidSocket, port: 0}, ErrParse
+	}
+	return n.listenIPv4(ip, port)
+}
+
+func (n Net) ListenLoopback(port u16) (Listener, error) {
+	var ip [4]u8
+	ip[0] = 127
+	ip[3] = 1
+	return n.listenIPv4(ip, port)
+}
+
+func (n Net) ListenLoopbackNonblock(port u16) (Listener, error) {
+	return n.ListenLoopback(port)
+}
+
+func (n Net) DialTCP(addr string) (Conn, error) with Guarded {
+	ip, port, ok := parseIPv4Port(addr)
+	if !ok {
+		return Conn{sys: n.sys, sock: winInvalidSocket}, ErrParse
+	}
+	return n.dialIPv4(ip, port)
+}
+
+func (n Net) DialLoopback(port u16) (Conn, error) with Guarded {
+	var ip [4]u8
+	ip[0] = 127
+	ip[3] = 1
+	return n.dialIPv4(ip, port)
+}
+
+func (n Net) dialIPv4(ip [4]u8, port u16) (Conn, error) with Guarded {
+	var sock u64 = winInvalidSocket
+	unsafe {
+		ensureWSA()
+		sock = winSocket(afInet, sockStream, ipprotoTCP)
+	}
+	if sock == winInvalidSocket {
+		return Conn{sys: n.sys, sock: winInvalidSocket}, ErrIO
+	}
+	unsafe {
+		setNonBlock(sock)
+	}
+	sa := makeSockaddr(ip, port)
+	var cres i32 = -1
+	var werr i32 = 0
+	unsafe {
+		cres = winConnect(sock, ptrAddr(&sa[0]), 16)
+		if cres != 0 {
+			werr = winWSAGetLastError()
+		}
+	}
+	if cres != 0 {
+		if werr == wsaEWouldBlock || werr == wsaEInProgress {
+			if ferr := fiber.WaitFD(n.sys, i32(sock), fiber.EpollOut); ferr != nil {
+				unsafe {
+					_ = winCloseSocket(sock)
+				}
+				return Conn{sys: n.sys, sock: winInvalidSocket}, ferr
+			}
+			var soErr i32 = 0
+			var slen i32 = 4
+			unsafe {
+				_ = winGetSockOpt(sock, solSocket, soError, ptrAddr(&soErr), ptrAddr(&slen))
+			}
+			if soErr != 0 {
+				unsafe {
+					_ = winCloseSocket(sock)
+				}
+				return Conn{sys: n.sys, sock: winInvalidSocket}, ErrIO
+			}
+		} else {
+			unsafe {
+				_ = winCloseSocket(sock)
+			}
+			return Conn{sys: n.sys, sock: winInvalidSocket}, ErrIO
+		}
+	}
+	return Conn{sys: n.sys, sock: sock}, nil
+}
+
+func (l const *Listener) Port() u16 {
+	return l.port
+}
+
+func (l const *Listener) Addr(dst []byte) string {
+	n := formatTo(dst, "127.0.0.1:%d", u64(l.port))
+	return string(dst[:n])
+}
+
+func (l const *Listener) TryAccept() (Conn, bool, error) {
+	if l.sock == winInvalidSocket {
+		return Conn{sys: l.sys, sock: winInvalidSocket}, false, ErrClosed
+	}
+	var csock u64 = winInvalidSocket
+	var werr i32 = 0
+	unsafe {
+		csock = winAccept(l.sock, 0, 0)
+		if csock == winInvalidSocket {
+			werr = winWSAGetLastError()
+		} else {
+			setNonBlock(csock)
+		}
+	}
+	if csock == winInvalidSocket {
+		if werr == wsaEWouldBlock {
+			return Conn{sys: l.sys, sock: winInvalidSocket}, false, nil
+		}
+		return Conn{sys: l.sys, sock: winInvalidSocket}, false, ErrIO
+	}
+	return Conn{sys: l.sys, sock: csock}, true, nil
+}
+
+func (l const *Listener) Accept() (Conn, error) with Guarded {
+	if l.sock == winInvalidSocket {
+		return Conn{sys: l.sys, sock: winInvalidSocket}, ErrClosed
+	}
+	for {
+		if fiber.IsCancelled() {
+			return Conn{sys: l.sys, sock: winInvalidSocket}, ErrCancelled
+		}
+		var csock u64 = winInvalidSocket
+		var werr i32 = 0
+		unsafe {
+			csock = winAccept(l.sock, 0, 0)
+			if csock == winInvalidSocket {
+				werr = winWSAGetLastError()
+			} else {
+				setNonBlock(csock)
+			}
+		}
+		if csock != winInvalidSocket {
+			return Conn{sys: l.sys, sock: csock}, nil
+		}
+		if werr == wsaEIntr || werr == wsaEConnAborted {
+			fiber.Yield()
+			continue
+		}
+		if werr == wsaEWouldBlock {
+			if ferr := fiber.WaitFD(l.sys, i32(l.sock), fiber.EpollIn); ferr != nil {
+				return Conn{sys: l.sys, sock: winInvalidSocket}, ferr
+			}
+			continue
+		}
+		return Conn{sys: l.sys, sock: winInvalidSocket}, ErrIO
+	}
+}
+
+func (l *Listener) Close() error {
+	if l.sock == winInvalidSocket {
+		return nil
+	}
+	s := l.sock
+	l.sock = winInvalidSocket
+	var res i32 = 0
+	unsafe {
+		res = winCloseSocket(s)
+	}
+	if res != 0 {
+		return ErrIO
+	}
+	return nil
+}
+
+func (l *Listener) Drop() {
+	_ = l.Close()
+}
+
+func (c const *Conn) PeerAddr(dst []byte) string {
+	if c.sock == winInvalidSocket {
+		return ""
+	}
+	var sa [16]byte
+	var slen i32 = 16
+	var res i32 = -1
+	unsafe {
+		res = winGetPeerName(c.sock, ptrAddr(&sa[0]), ptrAddr(&slen))
+	}
+	if res != 0 || slen < 8 {
+		return ""
+	}
+	port := (u16(sa[2]) << 8) | u16(sa[3])
+	n := formatTo(dst, "%d.%d.%d.%d:%d", u64(sa[4]), u64(sa[5]), u64(sa[6]), u64(sa[7]), u64(port))
+	return string(dst[:n])
+}
+
+func (c const *Conn) TryRead(buf []byte) (usize, bool, error) {
+	if c.sock == winInvalidSocket {
+		return 0, false, ErrClosed
+	}
+	if len(buf) == 0 {
+		return 0, true, nil
+	}
+	var n i32 = -1
+	var werr i32 = 0
+	unsafe {
+		n = winRecv(c.sock, ptrAddr(&buf[0]), i32(len(buf)), 0)
+		if n < 0 {
+			werr = winWSAGetLastError()
+		}
+	}
+	if n < 0 {
+		if werr == wsaEWouldBlock {
+			return 0, false, nil
+		}
+		return 0, false, ErrIO
+	}
+	return usize(n), true, nil
+}
+
+func (c const *Conn) ReadInto(buf []byte) (usize, error) with Guarded {
+	if c.sock == winInvalidSocket {
+		return 0, ErrClosed
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	for {
+		if fiber.IsCancelled() {
+			return 0, ErrCancelled
+		}
+		var n i32 = -1
+		var werr i32 = 0
+		unsafe {
+			n = winRecv(c.sock, ptrAddr(&buf[0]), i32(len(buf)), 0)
+			if n < 0 {
+				werr = winWSAGetLastError()
+			}
+		}
+		if n >= 0 {
+			return usize(n), nil
+		}
+		if werr == wsaEIntr {
+			fiber.Yield()
+			continue
+		}
+		if werr == wsaEWouldBlock {
+			if ferr := fiber.WaitFD(c.sys, i32(c.sock), fiber.EpollIn); ferr != nil {
+				return 0, ferr
+			}
+			continue
+		}
+		return 0, ErrIO
+	}
+}
+
+func (c *Conn) Read() (const []byte, error) with Guarded {
+	empty := const []byte("")
+	if c.sock == winInvalidSocket {
+		return empty, ErrClosed
+	}
+	if c.rbufAddr == 0 {
+		var addr u64 = 0
+		unsafe {
+			addr = winVirtualAlloc(0, u64(ReadBufSize), winMemCommitReserve, winPageReadWrite)
+		}
+		if addr == 0 {
+			return empty, ErrIO
+		}
+		c.rbufAddr = addr
+	}
+	for {
+		if fiber.IsCancelled() {
+			return empty, ErrCancelled
+		}
+		var n i32 = -1
+		var werr i32 = 0
+		unsafe {
+			n = winRecv(c.sock, c.rbufAddr, i32(ReadBufSize), 0)
+			if n < 0 {
+				werr = winWSAGetLastError()
+			}
+		}
+		if n >= 0 {
+			var view const []byte
+			unsafe {
+				vAddr := ptrAddr(&view)
+				memWriteU64(vAddr, c.rbufAddr)
+				memWriteU64(vAddr+8, u64(n))
+				memWriteU64(vAddr+16, u64(ReadBufSize))
+			}
+			return view, nil
+		}
+		if werr == wsaEIntr {
+			fiber.Yield()
+			continue
+		}
+		if werr == wsaEWouldBlock {
+			if ferr := fiber.WaitFD(c.sys, i32(c.sock), fiber.EpollIn); ferr != nil {
+				return empty, ferr
+			}
+			continue
+		}
+		return empty, ErrIO
+	}
+}
+
+func (c const *Conn) TryWrite(buf const []byte) (usize, bool, error) {
+	if c.sock == winInvalidSocket {
+		return 0, false, ErrClosed
+	}
+	if len(buf) == 0 {
+		return 0, true, nil
+	}
+	var n i32 = -1
+	var werr i32 = 0
+	unsafe {
+		n = winSend(c.sock, ptrAddr(&buf[0]), i32(len(buf)), 0)
+		if n < 0 {
+			werr = winWSAGetLastError()
+		}
+	}
+	if n < 0 {
+		if werr == wsaEWouldBlock {
+			return 0, false, nil
+		}
+		return 0, false, ErrIO
+	}
+	return usize(n), true, nil
+}
+
+func (c const *Conn) Write(buf const []byte) (usize, error) with Guarded {
+	if c.sock == winInvalidSocket {
+		return 0, ErrClosed
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	for {
+		if fiber.IsCancelled() {
+			return 0, ErrCancelled
+		}
+		var n i32 = -1
+		var werr i32 = 0
+		unsafe {
+			n = winSend(c.sock, ptrAddr(&buf[0]), i32(len(buf)), 0)
+			if n < 0 {
+				werr = winWSAGetLastError()
+			}
+		}
+		if n >= 0 {
+			return usize(n), nil
+		}
+		if werr == wsaEIntr {
+			fiber.Yield()
+			continue
+		}
+		if werr == wsaEWouldBlock {
+			if ferr := fiber.WaitFD(c.sys, i32(c.sock), fiber.EpollOut); ferr != nil {
+				return 0, ferr
+			}
+			continue
+		}
+		return 0, ErrIO
+	}
+}
+
+func (c const *Conn) WriteAll(data const []byte) error with Guarded {
+	var sent usize = 0
+	for sent < len(data) {
+		n := c.Write(data[sent:])?
+		if n == 0 {
+			return ErrZeroWrite
+		}
+		sent += n
+	}
+	return nil
+}
+
+func (c const *Conn) CloseWrite() error {
+	if c.sock == winInvalidSocket {
+		return ErrClosed
+	}
+	var res i32 = 0
+	unsafe {
+		res = winShutdown(c.sock, sdSend)
+	}
+	if res != 0 {
+		return ErrIO
+	}
+	return nil
+}
+
+func (c *Conn) Close() error {
+	if c.rbufAddr != 0 {
+		addr := c.rbufAddr
+		c.rbufAddr = 0
+		unsafe {
+			_ = winVirtualFree(addr, 0, winMemRelease)
+		}
+	}
+	if c.sock == winInvalidSocket {
+		return nil
+	}
+	s := c.sock
+	c.sock = winInvalidSocket
+	var res i32 = 0
+	unsafe {
+		res = winCloseSocket(s)
+	}
+	if res != 0 {
+		return ErrIO
+	}
+	return nil
+}
+
+func (c *Conn) Drop() {
+	_ = c.Close()
+}
