@@ -316,6 +316,66 @@ func (l *Lowerer) emitConstBool(v bool) u16 {
 	return l.emitConstInt(types.TYBool, iv)
 }
 
+// narrowEvidence adapts a runtime evidence pointer from `srcEffTy` to `dstEffTy`.
+// When `dstEffTy` is a prefix of `srcEffTy` (including exact match or first-embedded effect),
+// returns `srcLoc` directly (zero runtime overhead). Otherwise builds a tiny stack-allocated
+// narrowed evidence table pointing to the same env_ptr and remapped op_fn slots.
+func (l *Lowerer) narrowEvidence(srcLoc u16, srcEffTy u32, dstEffTy u32, outTy u32) u16 {
+	if srcLoc == 0 || srcEffTy == 0 || dstEffTy == 0 {
+		return srcLoc
+	}
+	su := l.ts.Under(srcEffTy)
+	du := l.ts.Under(dstEffTy)
+	if l.ts.Types[su].Kind != types.TKindEffect || l.ts.Types[du].Kind != types.TKindEffect {
+		return srcLoc
+	}
+	sat, isPrefix := l.ts.EffectSatisfies(su, du)
+	if !sat || isPrefix {
+		if l.fn.Locals[srcLoc].TypeID != outTy && outTy != 0 {
+			dst := l.allocTemp(outTy)
+			l.fn.Emit(Inst{Op: Opcode.Cast, Dst: dst, A: srcLoc, TypeID: outTy})
+			return dst
+		}
+		return srcLoc
+	}
+	subSym := l.ts.Types[du].A
+	subCnt := l.ts.SymEffOpCount[subSym]
+	evBuf := l.fn.AllocRawLocal(du, 16+subCnt*8, 8, l.curScope, LocAddrTaken)
+	dstPtr := l.allocTemp(types.TYUsize)
+	l.fn.Emit(Inst{Op: Opcode.AddrLocal, Dst: dstPtr, A: evBuf, TypeID: types.TYUsize, Imm: 0})
+	srcPtr := srcLoc
+	if l.fn.Locals[srcLoc].TypeID != types.TYUsize {
+		srcPtr = l.allocTemp(types.TYUsize)
+		l.fn.Emit(Inst{Op: Opcode.Cast, Dst: srcPtr, A: srcLoc, TypeID: types.TYUsize})
+	}
+	// Copy cont_ptr (offset 0) and env_ptr (offset 8)
+	w0 := l.allocTemp(types.TYU64)
+	l.fn.Emit(Inst{Op: Opcode.Load, Dst: w0, A: srcPtr, TypeID: types.TYU64, Imm: 0})
+	l.fn.Emit(Inst{Op: Opcode.Store, A: dstPtr, B: w0, TypeID: types.TYU64, Imm: 0})
+	w1 := l.allocTemp(types.TYU64)
+	l.fn.Emit(Inst{Op: Opcode.Load, Dst: w1, A: srcPtr, TypeID: types.TYU64, Imm: 8})
+	l.fn.Emit(Inst{Op: Opcode.Store, A: dstPtr, B: w1, TypeID: types.TYU64, Imm: 8})
+	for i := u32(0); i < subCnt; i++ {
+		subName, _, ok := l.ts.EffectOpAt(du, i)
+		if !ok {
+			continue
+		}
+		supIdx, _, ok2 := l.ts.FindEffectOp(su, subName)
+		if !ok2 {
+			continue
+		}
+		fnPtr := l.allocTemp(types.TYU64)
+		l.fn.Emit(Inst{Op: Opcode.Load, Dst: fnPtr, A: srcPtr, TypeID: types.TYU64, Imm: 16 + u64(supIdx)*8})
+		l.fn.Emit(Inst{Op: Opcode.Store, A: dstPtr, B: fnPtr, TypeID: types.TYU64, Imm: 16 + u64(i)*8})
+	}
+	if outTy == 0 || outTy == types.TYUsize {
+		return dstPtr
+	}
+	res := l.allocTemp(outTy)
+	l.fn.Emit(Inst{Op: Opcode.Cast, Dst: res, A: dstPtr, TypeID: outTy})
+	return res
+}
+
 func (l *Lowerer) coerceLoc(src u16, targetTy u32) u16 {
 	if src == 0 || targetTy == 0 {
 		return src
@@ -326,6 +386,9 @@ func (l *Lowerer) coerceLoc(src u16, targetTy u32) u16 {
 	srcTy := l.fn.Locals[src].TypeID
 	if srcTy == targetTy {
 		return src
+	}
+	if l.ts.Types[l.ts.Under(srcTy)].Kind == types.TKindEffect && l.ts.Types[l.ts.Under(targetTy)].Kind == types.TKindEffect {
+		return l.narrowEvidence(src, srcTy, targetTy, targetTy)
 	}
 	tSz, _ := l.ts.LayoutOf(targetTy)
 	if l.ts.IsScalarType(targetTy) && l.ts.IsScalarType(srcTy) {
@@ -509,7 +572,7 @@ func (l *Lowerer) emitDefersLIFOFrom(base u32) {
 		var callImm u64 = 0
 		if de.CallSubOp == CallBuiltinMeth && de.RecvLoc != 0 {
 			callImm = 1
-		} else if de.CallSubOp == CallIndirect {
+		} else if de.CallSubOp == CallIndirect || de.CallSubOp == CallMono {
 			callImm = u64(de.CallNode)
 		}
 		l.fn.Emit(Inst{
@@ -701,6 +764,10 @@ func (l *Lowerer) lowerEffectOpInlineArgs(en u32, ci types.CallInfo, argLocs []u
 			l.fn.Emit(Inst{Op: Opcode.Load, Dst: evLoc, A: pAddr, TypeID: types.TYU64, Imm: 0})
 			hasEv = true
 		}
+		if !hasEv && ci.RecvExpr != 0 {
+			evLoc = l.lowerExpr(ci.RecvExpr)
+			hasEv = evLoc != 0
+		}
 		if hasEv {
 			var allArgs [17]u16
 			allArgs[0] = evLoc
@@ -734,9 +801,24 @@ func (l *Lowerer) lowerEffectOpInlineArgs(en u32, ci types.CallInfo, argLocs []u
 	}
 	hnode := l.st.Nodes[hn]
 	var armNode u32 = 0
+	var hEffTy u32 = 0
+	if hid := l.ts.NodeHandle[hn]; hid != 0 && hid <= l.ts.HandleCount {
+		hEffTy = l.subst(l.ts.Handles[hid].EffType)
+	}
+	reqEffTy := l.subst(ci.RecvType)
+	exactEff := hEffTy == 0 || reqEffTy == 0 || l.ts.TypeEqual(hEffTy, reqEffTy)
+	var targetOpName u32 = 0
+	if !exactEff {
+		targetOpName, _, _ = l.ts.EffectOpAt(reqEffTy, ci.VarIdx)
+	}
 	for ai := u32(0); ai < hnode.C; ai++ {
 		an := l.st.ListPool[hnode.B+ai]
-		if l.ts.HandleArmOpIdx[an] == ci.VarIdx {
+		if exactEff {
+			if l.ts.HandleArmOpIdx[an] == ci.VarIdx {
+				armNode = an
+				break
+			}
+		} else if targetOpName != 0 && l.st.Nodes[an].A == targetOpName {
 			armNode = an
 			break
 		}
@@ -1430,9 +1512,18 @@ func (l *Lowerer) lowerMatch(nid u32, isExpr bool) u16 decreases(MaxLowerDepth -
 		}
 	}
 	matchedLoc := l.emitConstBool(false)
+	scrutUnder := l.ts.Under(scrutTy)
+	scrutIsEnum := scrutUnder != 0 && l.ts.Types[scrutUnder].Kind == types.TKindEnum
 	for ai := u32(0); ai < n.C; ai++ {
 		armNode := l.st.ListPool[n.B+ai]
 		arm := l.st.Nodes[armNode]
+		// Dead-arm elimination for monomorphized GADT matches (Wave 3C)
+		if scrutIsEnum && l.st.Nodes[arm.A].Kind == syntax.NKPatCtor {
+			vidx := l.ts.NodeSelIdx[arm.A]
+			if !l.ts.VariantGadtCompatible(scrutTy, l.ts.Types[scrutUnder].A+vidx) {
+				continue
+			}
+		}
 		notMatched := l.allocTemp(types.TYBool)
 		l.fn.Emit(Inst{Op: Opcode.Unary, SubOp: u8(UnaryOp.Not), Dst: notMatched, A: matchedLoc, TypeID: types.TYBool})
 		l.fn.Emit(Inst{Op: Opcode.If, A: notMatched})
@@ -2098,6 +2189,14 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		if loc, ok := l.lookupLocal(sym); ok {
 			l.depth--
 			return loc
+		}
+		if _, isTier1Ev := l.lookupEvHandle(sym); isTier1Ev {
+			// Named handle instance used as first-class value (e.g. passed to a function):
+			// rewind Tier-1 inline so `Opcode.HandleBegin` materializes its runtime stack evidence.
+			l.fn.HasHandle = true
+			l.fail(en)
+			l.depth--
+			return 0
 		}
 		if off, byVal, ok := l.lookupCap(sym); ok {
 			ptrTy := types.TYUsize
@@ -3268,12 +3367,15 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				}
 				evCnt := l.ts.CallEvCount[cid]
 				evStart := l.ts.CallEvStart[cid]
+				calleeSigTy := l.subst(ci.SigType)
 				allEvLocal := true
 				for ei := u32(0); ei < evCnt; ei++ {
 					esym := l.ts.CallEvSyms[evStart+ei]
+					var evLocArg u16 = 0
+					var hasEvArg bool = false
 					if evLoc, hasEv := l.lookupLocal(esym); hasEv && nA < 32 {
-						args[nA] = evLoc
-						nA++
+						evLocArg = evLoc
+						hasEvArg = true
 					} else if off, byVal, okCap := l.lookupCap(esym); okCap && nA < 32 {
 						slotPtr := l.allocTemp(types.TYUsize)
 						l.fn.Emit(Inst{Op: Opcode.FieldAddr, SubOp: 1, Dst: slotPtr, A: l.envLoc, TypeID: types.TYUsize, Imm: off})
@@ -3287,18 +3389,27 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 							evLocCap = l.allocTemp(types.TYU64)
 							l.fn.Emit(Inst{Op: Opcode.Load, Dst: evLocCap, A: pAddr, TypeID: types.TYU64, Imm: 0})
 						}
-						args[nA] = evLocCap
-						nA++
+						evLocArg = evLocCap
+						hasEvArg = true
 					} else if l.isParentSym(esym) && nA < 32 {
 						pAddr := l.allocTemp(types.TYUsize)
 						l.fn.Emit(Inst{Op: Opcode.Call, SubOp: CallBuiltin, Dst: pAddr, Aux: 905, TypeID: types.TYUsize, Imm: u64(esym)})
 						evLoc2 := l.allocTemp(types.TYU64)
 						l.fn.Emit(Inst{Op: Opcode.Load, Dst: evLoc2, A: pAddr, TypeID: types.TYU64, Imm: 0})
-						args[nA] = evLoc2
-						nA++
+						evLocArg = evLoc2
+						hasEvArg = true
 					} else {
 						allEvLocal = false
 						break
+					}
+					if hasEvArg {
+						if esym != 0 && esym < l.ts.SymCount && calleeSigTy != 0 && ei < l.ts.SigTypeEffCount[calleeSigTy] {
+							srcEff := l.subst(l.ts.Syms[esym].TypeID)
+							dstEff := l.subst(l.ts.TypeList[l.ts.SigTypeEffStart[calleeSigTy]+ei])
+							evLocArg = l.narrowEvidence(evLocArg, srcEff, dstEff, types.TYU64)
+						}
+						args[nA] = evLocArg
+						nA++
 					}
 				}
 				if !allEvLocal {
@@ -3356,8 +3467,10 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 					opRetTy := l.subst(ci.SigType)
 					if opRetTy != 0 && n.C >= 1 {
 						vLoc := l.lowerExprForType(l.st.ListPool[n.B], opRetTy)
+						l.emitDefersLIFO()
 						l.fn.Emit(Inst{Op: Opcode.Return, A: vLoc, B: 1, TypeID: opRetTy})
 					} else {
+						l.emitDefersLIFO()
 						l.fn.Emit(Inst{Op: Opcode.Return, B: 0})
 					}
 					l.depth--
@@ -3462,7 +3575,7 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				l.depth--
 				return 0
 			}
-			if bm == types.BMScopeAcquireSlot || bm == types.BMParScopeGo || bm == types.BMScopeGo || bm == types.BMScopeSpawn {
+			if bm == types.BMParScopeGo || bm == types.BMScopeGo || bm == types.BMScopeSpawn {
 				var args [4]u16
 				nA := usize(0)
 				rty := l.subst(ci.RecvType)
@@ -3470,9 +3583,7 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				nA++
 				for i := u32(0); i < n.C && nA < 4; i++ {
 					an := l.st.ListPool[n.B+i]
-					if bm == types.BMScopeAcquireSlot && i == 0 {
-						args[nA] = l.lowerExprForType(an, types.TYContext)
-					} else if bm == types.BMScopeSpawn && n.C == 2 && i == 0 {
+					if bm == types.BMScopeSpawn && n.C == 2 && i == 0 {
 						args[nA] = l.lowerExprForType(an, types.TYContext)
 					} else {
 						at := l.typeOf(an)
@@ -4541,7 +4652,8 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 			return
 		}
 		ci := l.ts.Calls[cid]
-		if ci.TargCount > 0 || l.ts.NodeInstCount[cn] > 0 {
+		isGenericDefer := ci.TargCount > 0 || l.ts.NodeInstCount[cn] > 0
+		if isGenericDefer && l.cfg.PtrSize < 8 {
 			l.fail(sn)
 			l.depth--
 			return
@@ -4556,7 +4668,9 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		de.ActiveLoc = activeLoc
 		de.CalleeSym = ci.CalleeSym
 		de.CallSubOp = CallDirect
-		if ci.Kind == types.CKBuiltin {
+		if isGenericDefer {
+			de.CallSubOp = CallMono
+		} else if ci.Kind == types.CKBuiltin {
 			de.CallSubOp = CallBuiltin
 			de.CalleeSym = u32(ci.BuiltinID)
 		} else if ci.Kind == types.CKBuiltinMeth {

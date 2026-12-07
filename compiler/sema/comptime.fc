@@ -53,6 +53,7 @@ const (
 	CodeF64        u32 = 16
 	CodeSlice      u32 = 17 // c=elemCodeValID
 	CodeConstSlice u32 = 18 // c=elemCodeValID
+	CodeTypeID     u32 = 19 // c=concrete TypeID (first-class Type universe value)
 )
 
 type Val struct {
@@ -204,15 +205,21 @@ func (sCtx *Ctx) valEqual(a u32, b u32) bool decreases(MaxCTDepth - sCtx.Sem.ctR
 		}
 		return true
 	}
+	if va.Kind == VKCode {
+		return sCtx.T.TypeEqual(sCtx.decodeCodeType(a), sCtx.decodeCodeType(b))
+	}
 	return false
 }
 
-// decodeCodeType decodes a Layer-1 VKCode value into a concrete TypeID (`El(c)`).
+// decodeCodeType decodes a Layer-1 VKCode value into a concrete TypeID (`El(c)` or direct `Type`).
 func (sCtx *Ctx) decodeCodeType(valID u32) u32 decreases(MaxCTDepth - sCtx.Sem.ctRecDepth) {
 	if valID == 0 || sCtx.Sem.Vals[valID].Kind != VKCode {
 		return types.TYInvalid
 	}
 	v := sCtx.Sem.Vals[valID]
+	if v.A == CodeTypeID {
+		return v.C
+	}
 	if v.A == CodeBool {
 		return types.TYBool
 	}
@@ -303,8 +310,9 @@ scoped type CTFrame struct {
 	didCont   bool
 	retVal    u32
 	// Current iota value (for const specs)
-	iotaVal   u32
-	PkgID     u32
+	iotaVal    u32
+	PkgID      u32
+	allowTotal bool // allow invoking Total functions directly when evaluating Type expressions
 }
 
 func (ct *CTFrame) tick() bool {
@@ -406,6 +414,119 @@ func (sCtx *Ctx) ctZeroVal(ty u32) u32 decreases(MaxCTDepth - sCtx.Sem.ctRecDept
 	return 0
 }
 
+// evalTypeNode evaluates a type AST node inside the active CTFrame into a VKCode (CodeTypeID) value.
+func (ct *CTFrame) evalTypeNode(tn u32) u32 decreases(ct.fuel) {
+	if !ct.tick() || tn == 0 {
+		ct.failed = true
+		return 0
+	}
+	n := ct.x.S.Nodes[tn]
+	if n.Kind == syntax.NKTypeCode {
+		ty := ct.x.T.NewType(types.Type{Kind: types.TKindCode, A: n.A})
+		return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: n.A + 1, C: ty})
+	}
+	if n.Kind == syntax.NKTypeArray {
+		lv := ct.evalExpr(n.A)
+		ev := ct.evalTypeNode(n.B)
+		if lv == 0 || ev == 0 || ct.x.Sem.Vals[lv].Kind != VKInt || ct.x.Sem.Vals[ev].Kind != VKCode {
+			ct.failed = true
+			return 0
+		}
+		elemTy := ct.x.decodeCodeType(ev)
+		arrTy := ct.x.T.MakeArrayType(elemTy, ct.x.Sem.Vals[lv].U64Val)
+		return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: ct.x.Sem.Vals[ev].B, C: arrTy})
+	}
+	if n.Kind == syntax.NKTypeSlice {
+		ev := ct.evalTypeNode(n.A)
+		if ev == 0 || ct.x.Sem.Vals[ev].Kind != VKCode {
+			ct.failed = true
+			return 0
+		}
+		elemTy := ct.x.decodeCodeType(ev)
+		var slTy u32 = 0
+		if (n.Flags & 1) != 0 {
+			slTy = ct.x.T.MakeConstSliceType(elemTy)
+		} else {
+			slTy = ct.x.T.MakeSliceType(elemTy)
+		}
+		return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: ct.x.Sem.Vals[ev].B, C: slTy})
+	}
+	if n.Kind == syntax.NKTypePtr {
+		ev := ct.evalTypeNode(n.A)
+		if ev == 0 || ct.x.Sem.Vals[ev].Kind != VKCode {
+			ct.failed = true
+			return 0
+		}
+		elemTy := ct.x.decodeCodeType(ev)
+		var pTy u32 = 0
+		if (n.Flags & 1) != 0 {
+			pTy = ct.x.T.MakeConstPtrType(elemTy)
+		} else {
+			pTy = ct.x.T.MakePtrType(elemTy)
+		}
+		return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: ct.x.Sem.Vals[ev].B, C: pTy})
+	}
+	if n.Kind == syntax.NKTypeEl {
+		return ct.evalExpr(n.A)
+	}
+	if n.Kind == syntax.NKTypeName && n.A == 0 && n.D == 0 {
+		if idx, ok := ct.lookupLocal(n.B); ok {
+			return ct.varVals[idx]
+		}
+	}
+	if n.Kind == syntax.NKTypeName && n.D > 0 {
+		// Generic type instantiation inside Type-valued function (e.g. `Box[T]` or `Vec[n, T]`)
+		var sym u32 = 0
+		if n.A != 0 {
+			if targetPkg, ok := ct.x.lookupFileImport(n.FileID, n.A); ok {
+				sym = ct.x.LookupPkgSym(targetPkg, n.B)
+			}
+		} else {
+			sym = ct.x.lookupPkgOrUniverse(ct.PkgID, n.B)
+		}
+		if sym != 0 && (ct.x.T.Syms[sym].Kind == types.SymType || ct.x.T.Syms[sym].Kind == types.SymEffect) {
+			if ct.x.T.Syms[sym].Kind == types.SymType && ct.x.T.Syms[sym].DeclNode != 0 && ct.x.T.Syms[sym].TypeID == 0 {
+				ct.x.resolveTypeDeclSym(sym)
+			}
+			var targs [16]u32
+			nt := usize(n.D)
+			if nt > 16 {
+				nt = 16
+			}
+			for i := usize(0); i < nt; i++ {
+				an := ct.x.S.ListPool[usize(n.C)+i]
+				av := ct.evalExpr(an)
+				if av == 0 {
+					ct.failed = true
+					return 0
+				}
+				if ct.x.Sem.Vals[av].Kind == VKCode {
+					targs[i] = ct.x.decodeCodeType(av)
+				} else if ct.x.Sem.Vals[av].Kind == VKInt {
+					targs[i] = ct.x.T.MakeConstArgType(ct.x.Sem.Vals[av].U64Val)
+				} else {
+					ct.failed = true
+					return 0
+				}
+			}
+			baseTy := ct.x.T.Syms[sym].TypeID
+			var instTy u32 = 0
+			if ct.x.T.Syms[sym].Kind == types.SymEffect {
+				instTy = ct.x.T.InstantiateEffect(baseTy, targs[:nt])
+			} else {
+				instTy = ct.x.T.InstantiateNamed(baseTy, targs[:nt])
+			}
+			return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: 0, C: instTy})
+		}
+	}
+	ty := ct.x.resolveTypeNode(ct.PkgID, tn)
+	if ty == 0 || ty == types.TYInvalid {
+		ct.failed = true
+		return 0
+	}
+	return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: 0, C: ty})
+}
+
 func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
 	if n == 0 || ct.failed || !ct.tick() {
 		return 0
@@ -447,6 +568,9 @@ func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
 	if nd.Kind == syntax.NKNilLit {
 		return ct.x.makeErrVal(0)
 	}
+	if nd.Kind == syntax.NKTypeExpr {
+		return ct.evalTypeNode(nd.A)
+	}
 	if nd.Kind == syntax.NKIdent {
 		if nd.A == ct.x.S.KwIota {
 			return ct.x.makeIntVal(u64(ct.iotaVal), false, types.TYUntypedInt)
@@ -467,6 +591,17 @@ func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
 				ct.x.evalConstSym(sym)
 			}
 			return ct.x.T.Syms[sym].ValID
+		}
+		if sym != 0 && (ct.x.T.Syms[sym].Kind == types.SymType || ct.x.T.Syms[sym].Kind == types.SymEffect) {
+			if ct.x.T.Syms[sym].Kind == types.SymType && ct.x.T.Syms[sym].DeclNode != 0 && ct.x.T.Syms[sym].TypeID == 0 {
+				ct.x.resolveTypeDeclSym(sym)
+			}
+			ty := ct.x.T.Syms[sym].TypeID
+			var lvl u32 = 0
+			if ty != 0 && ct.x.T.Types[ty].Kind == types.TKindCode {
+				lvl = ct.x.T.Types[ty].A + 1
+			}
+			return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: lvl, C: ty})
 		}
 		ct.failed = true
 		return 0
@@ -490,6 +625,12 @@ func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
 				ct.x.evalConstSym(sym)
 			}
 			return ct.x.T.Syms[sym].ValID
+		}
+		if sym != 0 && (ct.x.T.Syms[sym].Kind == types.SymType || ct.x.T.Syms[sym].Kind == types.SymEffect) {
+			if ct.x.T.Syms[sym].Kind == types.SymType && ct.x.T.Syms[sym].DeclNode != 0 && ct.x.T.Syms[sym].TypeID == 0 {
+				ct.x.resolveTypeDeclSym(sym)
+			}
+			return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: 0, C: ct.x.T.Syms[sym].TypeID})
 		}
 		// Enum variant without payload `Color.Red`
 		if (ct.x.T.NodeFlags[n] & types.NFVariantSel) != 0 {
@@ -538,6 +679,10 @@ func (ct *CTFrame) evalExpr(n u32) u32 decreases(ct.fuel) {
 		}
 		if nd.Op == syntax.TKNot && v.Kind == VKBool {
 			return ct.x.makeBoolVal(v.A == 0)
+		}
+		if nd.Op == syntax.TKMul && v.Kind == VKCode {
+			elemTy := ct.x.decodeCodeType(xv)
+			return ct.x.newVal(Val{Kind: VKCode, A: CodeTypeID, B: v.B, C: ct.x.T.MakePtrType(elemTy)})
 		}
 		if nd.Op == syntax.TKAnd {
 			et := v.TypeID
@@ -1250,7 +1395,7 @@ func (ct *CTFrame) evalCall(n u32) u32 decreases(ct.fuel) {
 	}
 	if ci.Kind == types.CKFunc && ci.CalleeSym != 0 {
 		fnDecl := ct.x.T.Syms[ci.CalleeSym].DeclNode
-		if fnDecl == 0 || (ct.x.S.Nodes[fnDecl].Op != syntax.EffComptime && (ct.depth == 0 || ct.x.S.Nodes[fnDecl].Op != syntax.EffTotal)) {
+		if fnDecl == 0 || (ct.x.S.Nodes[fnDecl].Op != syntax.EffComptime && (!ct.allowTotal || ct.x.S.Nodes[fnDecl].Op != syntax.EffTotal) && (ct.depth == 0 || ct.x.S.Nodes[fnDecl].Op != syntax.EffTotal)) {
 			ct.failed = true
 			return 0
 		}
@@ -1274,6 +1419,7 @@ func (ct *CTFrame) evalCall(n u32) u32 decreases(ct.fuel) {
 		child.callOff = ct.callOff
 		child.depth = ct.depth + 1
 		child.PkgID = ct.x.T.Syms[ci.CalleeSym].PkgID
+		child.allowTotal = ct.allowTotal
 		sig := ct.x.S.Nodes[ct.x.S.Nodes[fnDecl].C]
 		lim := sig.D
 		if nd.C < lim {
@@ -2133,6 +2279,21 @@ func (sCtx *Ctx) evalConstExpr(pkgID u32, exprNode u32, iotaVal u32) (u32, bool)
 	ct.callOff = sCtx.S.Nodes[exprNode].Off
 	ct.iotaVal = iotaVal
 	ct.PkgID = pkgID
+	v := ct.evalExpr(exprNode)
+	if ct.failed || v == 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// evalTypeExpr evaluates a compile-time Type expression (allowing plain Total functions returning Type).
+func (sCtx *Ctx) evalTypeExpr(pkgID u32, exprNode u32) (u32, bool) decreases(MaxCTDepth - sCtx.Sem.ctRecDepth) {
+	ct := CTFrame{x: sCtx}
+	ct.fuel = sCtx.Sem.ComptimeFuelBudget
+	ct.FileID = sCtx.S.Nodes[exprNode].FileID
+	ct.callOff = sCtx.S.Nodes[exprNode].Off
+	ct.PkgID = pkgID
+	ct.allowTotal = true
 	v := ct.evalExpr(exprNode)
 	if ct.failed || v == 0 {
 		return 0, false

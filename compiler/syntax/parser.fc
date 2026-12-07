@@ -14,8 +14,9 @@ scoped type Parser struct {
 	FileID  u32
 	pos     u32
 	End     u32
-	noLit     bool // disallow T{...} in if/for/match/scope header expressions
-	inDatalog bool // stop postfix '.' when it terminates a datalog fact/rule
+	noLit      bool // disallow T{...} in if/for/match/scope header expressions
+	noTypeCall bool // disallow T(...) inside expression-position parseType (e.g. `[]byte(x)`)
+	inDatalog  bool // stop postfix '.' when it terminates a datalog fact/rule
 	depth     u32
 	errSync bool
 	ps      *pool.State
@@ -340,12 +341,6 @@ func (st *State) ParseFile(ps *pool.State, fileID u32) u32 {
 				decls[nDecl] = d
 				nDecl++
 			}
-		} else if k == TKEffect {
-			d := p.parseEffectDecl()
-			if nDecl < len(decls) {
-				decls[nDecl] = d
-				nDecl++
-			}
 		} else if k == TKIdent && p.cur().StrID == p.st.kw.kwUnit {
 			nDecl = p.parseUnitDecls(decls[:], nDecl)
 		} else {
@@ -592,6 +587,10 @@ func (p *Parser) parseStructBody(startOff u32) u32 decreases(MaxParseDepth - p.d
 			}
 		}
 		ft := p.parseType()
+		var fieldWhere u32 = 0
+		if p.eat(TKWhere) {
+			fieldWhere = p.parseExpr(1)
+		}
 		var tagStr u32 = 0
 		if p.at(TKString) {
 			tagStr = p.next().StrID
@@ -601,6 +600,7 @@ func (p *Parser) parseStructBody(startOff u32) u32 decreases(MaxParseDepth - p.d
 			p.st.Nodes[fld].A = fnames[i].StrID
 			p.st.Nodes[fld].B = ft
 			p.st.Nodes[fld].C = tagStr
+			p.st.ParamWhere[fld] = fieldWhere
 			if nf < len(fields) {
 				fields[nf] = fld
 				nf++
@@ -640,17 +640,14 @@ func (p *Parser) parseTypeSpec() u32 decreases(MaxParseDepth - p.depth) {
 	if p.eat(TKAssign) {
 		p.st.Nodes[n].Flags = 1 // alias
 	}
-	if p.st.Nodes[n].Flags == 0 && p.at(TKIdent) && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), const []byte("capability")) {
-		capTok := p.next()
-		p.st.Nodes[n].Flags = p.st.Nodes[n].Flags | 8 // capability type
-		if p.at(TKLBrace) {
-			p.st.Nodes[n].D = p.parseStructBody(capTok.Off)
-		} else {
-			p.st.Nodes[n].D = p.st.newNode(p.ps, NKTypeStruct, p.FileID, capTok.Off)
-		}
-		return n
+	if p.st.Nodes[n].Flags == 0 && p.at(TKEffect) {
+		p.next() // consume 'effect'
+		return p.parseEffectBody(nt.Off, nt.StrID, p.st.Nodes[n].B, p.st.Nodes[n].C)
 	}
 	p.st.Nodes[n].D = p.parseType()
+	if p.eat(TKWhere) {
+		p.st.ParamWhere[n] = p.parseExpr(1)
+	}
 	return n
 }
 
@@ -745,7 +742,7 @@ func (p *Parser) parseExternFuncDecl() u32 decreases(MaxParseDepth - p.depth) {
 		p.next()
 	}
 	// `extern func` is Layer-2 Total + Unsafe by default (orthogonal Div vs Unsafe);
-	// use `extern func ... with Guarded` or `extern func ... with Div` for blocking/non-terminating FFI.
+	// use `extern func ... with Guarded` for blocking/non-terminating FFI.
 	p.expect(TKFunc, "expected 'func' in extern declaration")
 	fn := p.st.newNode(p.ps, NKFuncDecl, p.FileID, startOff)
 	p.st.Nodes[fn].Op = EffTotal
@@ -842,8 +839,8 @@ func (p *Parser) parseFuncSig(allowTypeParams bool, allowUnnamed bool) u32 decre
 	ps, pc := p.parseParamList(allowUnnamed)
 	p.st.Nodes[sn].C = ps
 	p.st.Nodes[sn].D = pc
-	// Results: none, single type, or parenthesized list of types/params
-	if !p.at(TKLBrace) && !p.at(TKSemi) && !p.at(TKDecreases) && !p.at(TKWith) && !p.at(TKRParen) && !p.at(TKComma) && !p.at(TKRBrack) && !p.at(TKRBrace) && !p.at(TKEof) {
+	// Results: none, single type, or parenthesized list of types/params (supporting dependent `where`)
+	if !p.at(TKLBrace) && !p.at(TKSemi) && !p.at(TKDecreases) && !p.at(TKWith) && !p.at(TKRParen) && !p.at(TKComma) && !p.at(TKRBrack) && !p.at(TKRBrace) && !p.at(TKLAnd) && !p.at(TKWhere) && !p.at(TKEof) {
 		var rets [16]u32
 		nr := usize(0)
 		if p.eat(TKLParen) {
@@ -851,9 +848,37 @@ func (p *Parser) parseFuncSig(allowTypeParams bool, allowUnnamed bool) u32 decre
 				if p.at(TKRParen) || p.at(TKEof) {
 					break
 				}
-				rt := p.parseType()
+				var rNode u32 = 0
+				p1k := p.peek(1).Kind
+				isNamedRet := p.at(TKIdent) && (p1k == TKIdent || p1k == TKMul || p1k == TKConst || p1k == TKFunc || p1k == TKStruct || p1k == TKEnum || p1k == TKAny || (p1k == TKLBrack && p.peek(2).Kind == TKRBrack))
+				if isNamedRet {
+					nt := p.next()
+					rt := p.parseType()
+					var wh u32 = 0
+					if p.eat(TKWhere) {
+						wh = p.parseExpr(1)
+					}
+					rn := p.st.newNode(p.ps, NKParam, p.FileID, nt.Off)
+					p.st.Nodes[rn].A = nt.StrID
+					p.st.Nodes[rn].B = rt
+					p.st.ParamWhere[rn] = wh
+					rNode = rn
+				} else {
+					rOff := p.cur().Off
+					rt := p.parseType()
+					if p.eat(TKWhere) {
+						wh := p.parseExpr(1)
+						rn := p.st.newNode(p.ps, NKParam, p.FileID, rOff)
+						p.st.Nodes[rn].A = 0
+						p.st.Nodes[rn].B = rt
+						p.st.ParamWhere[rn] = wh
+						rNode = rn
+					} else {
+						rNode = rt
+					}
+				}
 				if nr < len(rets) {
-					rets[nr] = rt
+					rets[nr] = rNode
 					nr++
 				}
 				if !p.eat(TKComma) {
@@ -862,7 +887,18 @@ func (p *Parser) parseFuncSig(allowTypeParams bool, allowUnnamed bool) u32 decre
 			}
 			p.expect(TKRParen, "expected ')'")
 		} else {
-			rets[0] = p.parseType()
+			rOff := p.cur().Off
+			rt := p.parseType()
+			if !allowUnnamed && p.eat(TKWhere) {
+				wh := p.parseExpr(1)
+				rn := p.st.newNode(p.ps, NKParam, p.FileID, rOff)
+				p.st.Nodes[rn].A = 0
+				p.st.Nodes[rn].B = rt
+				p.st.ParamWhere[rn] = wh
+				rets[0] = rn
+			} else {
+				rets[0] = rt
+			}
 			nr = 1
 		}
 		rs, rc := p.st.pushList(rets[:nr])
@@ -907,16 +943,11 @@ func (p *Parser) parseFuncSig(allowTypeParams bool, allowUnnamed bool) u32 decre
 	return sn
 }
 
-func (p *Parser) parseEffectDecl() u32 decreases(MaxParseDepth - p.depth) {
-	et := p.expect(TKEffect, "expected 'effect'")
-	ed := p.st.newNode(p.ps, NKEffectDecl, p.FileID, et.Off)
-	nt := p.expect(TKIdent, "expected effect name")
-	p.st.Nodes[ed].A = nt.StrID
-	if p.at(TKLBrack) {
-		ts, tc := p.parseTypeParamList()
-		p.st.Nodes[ed].B = ts
-		p.st.Nodes[ed].C = tc
-	}
+func (p *Parser) parseEffectBody(startOff u32, nameStr u32, tpStart u32, tpCount u32) u32 decreases(MaxParseDepth - p.depth) {
+	ed := p.st.newNode(p.ps, NKEffectDecl, p.FileID, startOff)
+	p.st.Nodes[ed].A = nameStr
+	p.st.Nodes[ed].B = tpStart
+	p.st.Nodes[ed].C = tpCount
 	p.expect(TKLBrace, "expected '{' in effect declaration")
 	var ops [32]u32
 	no := usize(0)
@@ -925,10 +956,20 @@ func (p *Parser) parseEffectDecl() u32 decreases(MaxParseDepth - p.depth) {
 		if p.at(TKRBrace) || p.at(TKEof) {
 			break
 		}
-		opTok := p.expect(TKIdent, "expected effect operation name")
-		opn := p.st.newNode(p.ps, NKEffectOp, p.FileID, opTok.Off)
-		p.st.Nodes[opn].A = opTok.StrID
-		p.st.Nodes[opn].B = p.parseFuncSig(false, true)
+		var opn u32 = 0
+		if p.at(TKIdent) && p.peek(1).Kind == TKLParen {
+			opTok := p.expect(TKIdent, "expected effect operation name")
+			opn = p.st.newNode(p.ps, NKEffectOp, p.FileID, opTok.Off)
+			p.st.Nodes[opn].A = opTok.StrID
+			p.st.Nodes[opn].B = p.parseFuncSig(false, true)
+		} else {
+			// Embedded effect type (e.g. `ConnIO` or `pkg.ReadFS[T]`): NKEffectOp with A=0, B=typeNode
+			embOff := p.cur().Off
+			embTy := p.parseType()
+			opn = p.st.newNode(p.ps, NKEffectOp, p.FileID, embOff)
+			p.st.Nodes[opn].A = 0
+			p.st.Nodes[opn].B = embTy
+		}
 		if no < len(ops) {
 			ops[no] = opn
 			no++
@@ -936,7 +977,6 @@ func (p *Parser) parseEffectDecl() u32 decreases(MaxParseDepth - p.depth) {
 		p.expectSemi()
 	}
 	p.expect(TKRBrace, "expected '}' after effect declaration")
-	p.expectSemi()
 	os, oc := p.st.pushList(ops[:no])
 	p.st.Nodes[ed].D = os
 	p.st.Nodes[ed].E = oc
@@ -1078,44 +1118,6 @@ func (p *Parser) parseTypeInner(t Token) u32 decreases(MaxParseDepth - p.depth) 
 		p.st.Nodes[n].B = p.parseType()
 		return n
 	}
-	if t.Kind == TKIdent && t.StrID == p.st.kw.kwTrait && p.peek(1).Kind == TKLBrace {
-		p.next() // consume contextual "trait"
-		p.expect(TKLBrace, "expected '{' after trait")
-		var meths [64]u32
-		nm := usize(0)
-		for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
-			p.skipSemis()
-			if p.at(TKRBrace) || p.at(TKEof) {
-				break
-			}
-			mt := p.expect(TKIdent, "expected trait method name")
-			sig := p.parseFuncSig(false, true)
-			fnTy := p.st.newNode(p.ps, NKTypeFunc, p.FileID, mt.Off)
-			p.st.Nodes[fnTy].Op = EffTotal
-			p.st.Nodes[fnTy].A = p.st.Nodes[sig].C
-			p.st.Nodes[fnTy].B = p.st.Nodes[sig].D
-			if p.st.Nodes[sig].E != 0 {
-				p.st.Nodes[fnTy].C = p.st.Nodes[p.st.Nodes[sig].E].A
-				p.st.Nodes[fnTy].D = p.st.Nodes[p.st.Nodes[sig].E].B
-			}
-			p.st.SigEffStart[fnTy] = p.st.SigEffStart[sig]
-			p.st.SigEffCount[fnTy] = p.st.SigEffCount[sig]
-			fld := p.st.newNode(p.ps, NKField, p.FileID, mt.Off)
-			p.st.Nodes[fld].A = mt.StrID
-			p.st.Nodes[fld].B = fnTy
-			if nm < len(meths) {
-				meths[nm] = fld
-				nm++
-			}
-			p.expectSemi()
-		}
-		p.expect(TKRBrace, "expected '}' after trait")
-		ms, mc := p.st.pushList(meths[:nm])
-		n := p.st.newNode(p.ps, NKTypeTrait, p.FileID, t.Off)
-		p.st.Nodes[n].A = ms
-		p.st.Nodes[n].B = mc
-		return n
-	}
 	if t.Kind == TKStruct {
 		p.next()
 		return p.parseStructBody(t.Off)
@@ -1159,6 +1161,10 @@ func (p *Parser) parseTypeInner(t Token) u32 decreases(MaxParseDepth - p.depth) 
 			} else if p.eat(TKAssign) {
 				p.st.Nodes[vn].D = p.parseExpr(1)
 			}
+			// Optional GADT result index type: `IntLit(i64) -> Expr[i64]`
+			if p.eat(TKArrow) {
+				p.st.Nodes[vn].E = p.parseType()
+			}
 			if nv < len(vars) {
 				vars[nv] = vn
 				nv++
@@ -1192,21 +1198,53 @@ func (p *Parser) parseTypeInner(t Token) u32 decreases(MaxParseDepth - p.depth) 
 	}
 	if t.Kind == TKIdent {
 		p.next()
-		// `Code N`
-		if t.StrID == p.st.kw.kwCode && p.at(TKInt) {
+		// Stratified dependent universe with explicit level `Type 0`, `Type 1`, ...
+		// (Plain `Type` resolves via the predeclared universe symbol so packages like `finc/types` can still define `type Type struct`!)
+		if t.StrID == p.st.KwTypeUniv && p.at(TKInt) {
 			lt := p.next()
 			v, _ := ParseIntLit(p.ps.StrSlice(lt.StrID))
 			n := p.st.newNode(p.ps, NKTypeCode, p.FileID, t.Off)
 			p.st.Nodes[n].A = u32(v)
 			return n
 		}
-		// `El(expr)`
-		if t.StrID == p.st.kw.kwEl && p.eat(TKLParen) {
-			ex := p.parseExpr(1)
-			p.expect(TKRParen, "expected ')' after El")
-			n := p.st.newNode(p.ps, NKTypeEl, p.FileID, t.Off)
-			p.st.Nodes[n].A = ex
-			return n
+		// Dependent type predicate: `Type where self.Hash() u64 && self.Eq(Self) bool`
+		if t.StrID == p.st.KwTypeUniv && p.eat(TKWhere) {
+			var meths [64]u32
+			nm := usize(0)
+			for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
+				p.skipSemis()
+				if p.at(TKIdent) && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), const []byte("self")) && p.peek(1).Kind == TKPeriod {
+					p.next()
+					p.next()
+				}
+				mt := p.expect(TKIdent, "expected method name in 'Type where' predicate")
+				sig := p.parseFuncSig(false, true)
+				fnTy := p.st.newNode(p.ps, NKTypeFunc, p.FileID, mt.Off)
+				p.st.Nodes[fnTy].Op = EffTotal
+				p.st.Nodes[fnTy].A = p.st.Nodes[sig].C
+				p.st.Nodes[fnTy].B = p.st.Nodes[sig].D
+				if p.st.Nodes[sig].E != 0 {
+					p.st.Nodes[fnTy].C = p.st.Nodes[p.st.Nodes[sig].E].A
+					p.st.Nodes[fnTy].D = p.st.Nodes[p.st.Nodes[sig].E].B
+				}
+				p.st.SigEffStart[fnTy] = p.st.SigEffStart[sig]
+				p.st.SigEffCount[fnTy] = p.st.SigEffCount[sig]
+				fld := p.st.newNode(p.ps, NKField, p.FileID, mt.Off)
+				p.st.Nodes[fld].A = mt.StrID
+				p.st.Nodes[fld].B = fnTy
+				if nm < len(meths) {
+					meths[nm] = fld
+					nm++
+				}
+				if !p.eat(TKLAnd) {
+					break
+				}
+			}
+			ms, mc := p.st.pushList(meths[:nm])
+			tn := p.st.newNode(p.ps, NKTypeTrait, p.FileID, t.Off)
+			p.st.Nodes[tn].A = ms
+			p.st.Nodes[tn].B = mc
+			return tn
 		}
 		n := p.st.newNode(p.ps, NKTypeName, p.FileID, t.Off)
 		if p.eat(TKPeriod) {
@@ -1236,6 +1274,56 @@ func (p *Parser) parseTypeInner(t Token) u32 decreases(MaxParseDepth - p.depth) 
 			p.st.Nodes[n].C = ts
 			p.st.Nodes[n].D = tc
 		}
+		// Dependent type-level function application: `PoolType(1024, 4096)` or `pb.Message(schema, "Order")`
+		if !p.noTypeCall && p.at(TKLParen) {
+			lp := p.next()
+			var callee u32 = 0
+			if p.st.Nodes[n].A != 0 {
+				pkgId := p.st.newNode(p.ps, NKIdent, p.FileID, t.Off)
+				p.st.Nodes[pkgId].A = p.st.Nodes[n].A
+				sel := p.st.newNode(p.ps, NKSelector, p.FileID, t.Off)
+				p.st.Nodes[sel].A = pkgId
+				p.st.Nodes[sel].B = p.st.Nodes[n].B
+				callee = sel
+			} else {
+				idn := p.st.newNode(p.ps, NKIdent, p.FileID, t.Off)
+				p.st.Nodes[idn].A = p.st.Nodes[n].B
+				callee = idn
+			}
+			if p.st.Nodes[n].D > 0 {
+				ix := p.st.newNode(p.ps, NKIndex, p.FileID, t.Off)
+				p.st.Nodes[ix].A = callee
+				p.st.Nodes[ix].B = p.st.Nodes[n].C
+				p.st.Nodes[ix].C = p.st.Nodes[n].D
+				callee = ix
+			}
+			var args [32]u32
+			na := usize(0)
+			savedNL := p.noLit
+			p.noLit = false
+			for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
+				if p.at(TKRParen) || p.at(TKEof) {
+					break
+				}
+				if na < len(args) {
+					args[na] = p.parseTypeOrExprArg()
+					na++
+				}
+				if !p.eat(TKComma) {
+					break
+				}
+			}
+			p.noLit = savedNL
+			p.expect(TKRParen, "expected ')' after type-level call arguments")
+			as, ac := p.st.pushList(args[:na])
+			cn := p.st.newNode(p.ps, NKCall, p.FileID, lp.Off)
+			p.st.Nodes[cn].A = callee
+			p.st.Nodes[cn].B = as
+			p.st.Nodes[cn].C = ac
+			el := p.st.newNode(p.ps, NKTypeEl, p.FileID, t.Off)
+			p.st.Nodes[el].A = cn
+			return el
+		}
 		return n
 	}
 	if t.Kind == TKAny {
@@ -1256,12 +1344,7 @@ func (p *Parser) parseTypeOrExprArg() u32 decreases(MaxParseDepth - p.depth) {
 		p.st.Nodes[tn].A = p.parseType()
 		return tn
 	}
-	if k == TKIdent && p.cur().StrID == p.st.kw.kwCode && p.peek(1).Kind == TKInt {
-		tn := p.st.newNode(p.ps, NKTypeExpr, p.FileID, p.cur().Off)
-		p.st.Nodes[tn].A = p.parseType()
-		return tn
-	}
-	if k == TKIdent && p.cur().StrID == p.st.kw.kwEl && p.peek(1).Kind == TKLParen {
+	if k == TKIdent && p.cur().StrID == p.st.KwTypeUniv && p.peek(1).Kind == TKInt {
 		tn := p.st.newNode(p.ps, NKTypeExpr, p.FileID, p.cur().Off)
 		p.st.Nodes[tn].A = p.parseType()
 		return tn
@@ -1272,9 +1355,34 @@ func (p *Parser) parseTypeOrExprArg() u32 decreases(MaxParseDepth - p.depth) {
 // ---------------------------------------------------------------------------
 // Statements
 
-func (p *Parser) parseBlock() u32 decreases(MaxParseDepth - p.depth) {
-	lt := p.expect(TKLBrace, "expected '{'")
-	bn := p.st.newNode(p.ps, NKBlock, p.FileID, lt.Off)
+func (p *Parser) isWithBindAhead() bool {
+	if !p.at(TKIdent) {
+		return false
+	}
+	for k := u32(1); k < 32; k++ {
+		tk := p.peek(k)
+		if tk.Kind == TKDefine {
+			return true
+		}
+		if tk.Kind == TKComma {
+			if p.peek(k+1).Kind != TKIdent {
+				return false
+			}
+			k++
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func (p *Parser) parseBlockStmts(startOff u32) u32 decreases(MaxParseDepth - p.depth) {
+	if p.depth >= MaxParseDepth {
+		p.syntaxErr("maximum nesting depth exceeded")
+		return p.st.newNode(p.ps, NKBlock, p.FileID, startOff)
+	}
+	p.depth++
+	bn := p.st.newNode(p.ps, NKBlock, p.FileID, startOff)
 	var stmts [512]u32
 	ns := usize(0)
 	for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
@@ -1283,6 +1391,96 @@ func (p *Parser) parseBlock() u32 decreases(MaxParseDepth - p.depth) {
 			break
 		}
 		before := p.pos
+		if p.at(TKWith) {
+			// Koka-style `with [a, b :=] call(args...)` ZLayer / bracket sugar:
+			// desugars the remainder of this block into a trailing callback argument.
+			wt := p.next()
+			var pnames [16]Token
+			np := usize(0)
+			if p.isWithBindAhead() {
+				pnames[np] = p.expect(TKIdent, "expected parameter name in 'with' binding")
+				np++
+				for _lim2 := p.End - p.pos; _lim2 > 0; _lim2-- {
+					if !p.eat(TKComma) {
+						break
+					}
+					if np < len(pnames) {
+						pnames[np] = p.expect(TKIdent, "expected parameter name in 'with' binding")
+						np++
+					}
+				}
+				p.expect(TKDefine, "expected ':=' in 'with' binding")
+			}
+			callNode := p.parseExpr(1)
+			p.expectSemi()
+			restBlk := p.parseBlockStmts(wt.Off)
+
+			// Build anonymous closure `func(pnames...) { <restBlk> }` with inferred types/effects (Flags=1)
+			var pnodes [16]u32
+			for i := usize(0); i < np; i++ {
+				pn := p.st.newNode(p.ps, NKParam, p.FileID, pnames[i].Off)
+				p.st.Nodes[pn].A = pnames[i].StrID
+				p.st.Nodes[pn].B = 0
+				pnodes[i] = pn
+			}
+			ps, pc := p.st.pushList(pnodes[:np])
+			sig := p.st.newNode(p.ps, NKFuncSig, p.FileID, wt.Off)
+			p.st.Nodes[sig].C = ps
+			p.st.Nodes[sig].D = pc
+			lit := p.st.newNode(p.ps, NKFuncLit, p.FileID, wt.Off)
+			p.st.Nodes[lit].Flags = 1
+			p.st.Nodes[lit].A = sig
+			p.st.Nodes[lit].B = restBlk
+
+			// Append `lit` as trailing argument of `callNode`
+			if callNode != 0 && p.st.Nodes[callNode].Kind == NKCall {
+				cn := p.st.Nodes[callNode]
+				var newArgs [64]u32
+				na := usize(cn.C)
+				if na >= len(newArgs) {
+					na = len(newArgs) - 1
+				}
+				for i := usize(0); i < na; i++ {
+					newArgs[i] = p.st.ListPool[usize(cn.B)+i]
+				}
+				newArgs[na] = lit
+				na++
+				as, ac := p.st.pushList(newArgs[:na])
+				p.st.Nodes[callNode].B = as
+				p.st.Nodes[callNode].C = ac
+			} else {
+				p.syntaxErr("expected function call after 'with' statement")
+			}
+
+			// If restBlk ends with a value-returning `return`, forward `return callNode`
+			returnsVal := false
+			rb := p.st.Nodes[restBlk]
+			if rb.B > 0 {
+				lastSt := p.st.ListPool[rb.A+rb.B-1]
+				if lastSt != 0 && p.st.Nodes[lastSt].Kind == NKReturn && p.st.Nodes[lastSt].B > 0 {
+					returnsVal = true
+				}
+			}
+			var outStmt u32 = 0
+			if returnsVal {
+				rn := p.st.newNode(p.ps, NKReturn, p.FileID, wt.Off)
+				var rv [1]u32
+				rv[0] = callNode
+				rs, rc := p.st.pushList(rv[:])
+				p.st.Nodes[rn].A = rs
+				p.st.Nodes[rn].B = rc
+				outStmt = rn
+			} else {
+				es := p.st.newNode(p.ps, NKExprStmt, p.FileID, wt.Off)
+				p.st.Nodes[es].A = callNode
+				outStmt = es
+			}
+			if ns < len(stmts) {
+				stmts[ns] = outStmt
+				ns++
+			}
+			break
+		}
 		if p.at(TKVar) {
 			var vds [16]u32
 			nv := p.parseVarDecls(vds[:], 0)
@@ -1327,10 +1525,17 @@ func (p *Parser) parseBlock() u32 decreases(MaxParseDepth - p.depth) {
 			p.next()
 		}
 	}
-	p.expect(TKRBrace, "expected '}'")
 	ss, sc := p.st.pushList(stmts[:ns])
 	p.st.Nodes[bn].A = ss
 	p.st.Nodes[bn].B = sc
+	p.depth--
+	return bn
+}
+
+func (p *Parser) parseBlock() u32 decreases(MaxParseDepth - p.depth) {
+	lt := p.expect(TKLBrace, "expected '{'")
+	bn := p.parseBlockStmts(lt.Off)
+	p.expect(TKRBrace, "expected '}'")
 	return bn
 }
 
@@ -2655,25 +2860,7 @@ func (p *Parser) parseFlowIndexBinds() u32 decreases(MaxParseDepth - p.depth) {
 	return idxBindHead
 }
 
-func (p *Parser) parseHandle(isExpr bool) u32 decreases(MaxParseDepth - p.depth) {
-	ht := p.expect(TKHandle, "expected 'handle'")
-	var kind u8 = NKHandleStmt
-	if isExpr {
-		kind = NKHandleExpr
-	}
-	n := p.st.newNode(p.ps, kind, p.FileID, ht.Off)
-	if p.at(TKLBrace) {
-		p.st.Nodes[n].Flags = 1 // block body
-		p.st.Nodes[n].A = p.parseBlock()
-	} else {
-		saved := p.noLit
-		p.noLit = true
-		p.st.Nodes[n].A = p.parseExpr(1)
-		p.noLit = saved
-	}
-	if p.eat(TKWith) {
-		p.st.Nodes[n].D = p.parseType()
-	}
+func (p *Parser) parseHandleArms(isExpr bool) (u32, u32) decreases(MaxParseDepth - p.depth) {
 	p.expect(TKLBrace, "expected '{' for handle arms")
 	var arms [32]u32
 	na := usize(0)
@@ -2688,7 +2875,7 @@ func (p *Parser) parseHandle(isExpr bool) u32 decreases(MaxParseDepth - p.depth)
 		if p.eat(TKLParen) {
 			var binds [16]u32
 			nb := usize(0)
-			for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
+			for _lim2 := p.End - p.pos + 1; _lim2 > 0; _lim2-- {
 				if p.at(TKRParen) || p.at(TKEof) {
 					break
 				}
@@ -2736,10 +2923,127 @@ func (p *Parser) parseHandle(isExpr bool) u32 decreases(MaxParseDepth - p.depth)
 		}
 	}
 	p.expect(TKRBrace, "expected '}' after handle")
-	as, ac := p.st.pushList(arms[:na])
+	return p.st.pushList(arms[:na])
+}
+
+func (p *Parser) isHandleBindListAhead() bool {
+	// Named handle header: `handle (a EffType, b EffType) { ... }`
+	// Unambiguous LL(3): `(` followed by `ident ident` (every effect type starts with an ident).
+	return p.at(TKLParen) && p.peek(1).Kind == TKIdent && p.peek(2).Kind == TKIdent
+}
+
+func (p *Parser) parseHandle(isExpr bool) u32 decreases(MaxParseDepth - p.depth) {
+	ht := p.expect(TKHandle, "expected 'handle'")
+	var kind u8 = NKHandleStmt
+	if isExpr {
+		kind = NKHandleExpr
+	}
+	var bindNames [16]u32
+	var bindTypes [16]u32
+	var bindUsed [16]bool
+	nBinds := usize(0)
+	if p.isHandleBindListAhead() {
+		p.next() // '('
+		for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
+			if p.at(TKRParen) || p.at(TKEof) {
+				break
+			}
+			bt := p.expect(TKIdent, "expected handle instance name")
+			bty := p.parseType()
+			if nBinds < len(bindNames) {
+				bindNames[nBinds] = bt.StrID
+				bindTypes[nBinds] = bty
+				nBinds++
+			}
+			if !p.eat(TKComma) {
+				break
+			}
+		}
+		p.expect(TKRParen, "expected ')' after named handle bindings")
+	}
+
+	n := p.st.newNode(p.ps, kind, p.FileID, ht.Off)
+	if p.at(TKLBrace) {
+		p.st.Nodes[n].Flags = 1 // block body
+		p.st.Nodes[n].A = p.parseBlock()
+	} else {
+		saved := p.noLit
+		p.noLit = true
+		p.st.Nodes[n].A = p.parseExpr(1)
+		p.noLit = saved
+	}
+	if p.eat(TKWith) {
+		matched := false
+		if nBinds > 0 && p.at(TKIdent) && p.peek(1).Kind == TKLBrace {
+			cand := p.cur().StrID
+			for k := usize(0); k < nBinds; k++ {
+				if bindNames[k] == cand {
+					p.next()
+					p.st.Nodes[n].E = bindNames[k]
+					p.st.Nodes[n].D = bindTypes[k]
+					bindUsed[k] = true
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			p.st.Nodes[n].D = p.parseType()
+		}
+	}
+	as, ac := p.parseHandleArms(isExpr)
 	p.st.Nodes[n].B = as
 	p.st.Nodes[n].C = ac
-	return n
+
+	// Flat multi-handler chain: `handle [(a E1, b E2)] { body } with a { ... } with b { ... }`
+	cur := n
+	for _lim := p.End - p.pos; _lim > 0; _lim-- {
+		if !p.at(TKWith) {
+			break
+		}
+		wt := p.next()
+		outer := p.st.newNode(p.ps, kind, p.FileID, wt.Off)
+		if isExpr {
+			p.st.Nodes[outer].Flags = 0
+			p.st.Nodes[outer].A = cur
+		} else {
+			blk := p.st.newNode(p.ps, NKBlock, p.FileID, wt.Off)
+			var one [1]u32
+			one[0] = cur
+			ss, sc := p.st.pushList(one[:])
+			p.st.Nodes[blk].A = ss
+			p.st.Nodes[blk].B = sc
+			p.st.Nodes[outer].Flags = 1
+			p.st.Nodes[outer].A = blk
+		}
+		matched := false
+		if nBinds > 0 && p.at(TKIdent) && p.peek(1).Kind == TKLBrace {
+			cand := p.cur().StrID
+			for k := usize(0); k < nBinds; k++ {
+				if bindNames[k] == cand {
+					p.next()
+					p.st.Nodes[outer].E = bindNames[k]
+					p.st.Nodes[outer].D = bindTypes[k]
+					bindUsed[k] = true
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			p.st.Nodes[outer].D = p.parseType()
+		}
+		as2, ac2 := p.parseHandleArms(isExpr)
+		p.st.Nodes[outer].B = as2
+		p.st.Nodes[outer].C = ac2
+		cur = outer
+	}
+	for k := usize(0); k < nBinds; k++ {
+		if !bindUsed[k] {
+			p.syntaxErr("missing 'with <name>' handler clause for named handle binding")
+		}
+	}
+	return cur
 }
 
 func (p *Parser) parseMatchArms(isExpr bool) (u32, u32) decreases(MaxParseDepth - p.depth) {
@@ -3138,6 +3442,15 @@ func (p *Parser) parsePrimaryExpr() u32 decreases(MaxParseDepth - p.depth) {
 	}
 	if t.Kind == TKIdent {
 		p.next()
+		if t.StrID == p.st.KwTypeUniv && p.at(TKInt) {
+			lt := p.next()
+			v, _ := ParseIntLit(p.ps.StrSlice(lt.StrID))
+			tc := p.st.newNode(p.ps, NKTypeCode, p.FileID, t.Off)
+			p.st.Nodes[tc].A = u32(v)
+			te := p.st.newNode(p.ps, NKTypeExpr, p.FileID, t.Off)
+			p.st.Nodes[te].A = tc
+			return te
+		}
 		n := p.st.newNode(p.ps, NKIdent, p.FileID, t.Off)
 		p.st.Nodes[n].A = t.StrID
 		return n
@@ -3280,7 +3593,10 @@ func (p *Parser) parsePrimaryExpr() u32 decreases(MaxParseDepth - p.depth) {
 	}
 	// Fixed array literal `[N]T{e0, e1, ...}` or slice/array type expression
 	if t.Kind == TKLBrack {
+		savedTC := p.noTypeCall
+		p.noTypeCall = true
 		ty := p.parseType()
+		p.noTypeCall = savedTC
 		if p.st.Nodes[ty].Kind == NKTypeArray && p.at(TKLBrace) {
 			p.next()
 			var elems [256]u32
@@ -3313,7 +3629,10 @@ func (p *Parser) parsePrimaryExpr() u32 decreases(MaxParseDepth - p.depth) {
 	}
 	// Read-only view type conversion `const []T(x)` or `const *T(x)`
 	if t.Kind == TKConst && (p.peek(1).Kind == TKLBrack || p.peek(1).Kind == TKMul) {
+		savedTC := p.noTypeCall
+		p.noTypeCall = true
 		ty := p.parseType()
+		p.noTypeCall = savedTC
 		te := p.st.newNode(p.ps, NKTypeExpr, p.FileID, t.Off)
 		p.st.Nodes[te].A = ty
 		return te

@@ -63,21 +63,19 @@ const (
 	TYExec         u32 = 31
 	TYFieldCode    u32 = 32
 	TYAny          u32 = 33
-	TYSlotOrigin   u32 = 34
-	TYExitStatus   u32 = 35
-	TYSlab         u32 = 36
-	TYUntypedFloat u32 = 37
-	TYAtomicOrigin u32 = 38
-	TYParScope     u32 = 39
-	TYEffDiv       u32 = 40
-	TYEffUnsafe    u32 = 41
-	TYEffPure      u32 = 42
-	TYSyscall      u32 = 43
-	TYMem          u32 = 44
-	TYSignalOrigin u32 = 45
-	TYProc         u32 = 46
-	TYEffGuarded   u32 = 47
-	TYFirstDyn     u32 = 48
+	TYExitStatus   u32 = 34
+	TYSlab         u32 = 35
+	TYUntypedFloat u32 = 36
+	TYAtomicOrigin u32 = 37
+	TYParScope     u32 = 38
+	TYEffUnsafe    u32 = 39
+	TYEffPure      u32 = 40
+	TYSyscall      u32 = 41
+	TYMem          u32 = 42
+	TYSignalOrigin u32 = 43
+	TYProc         u32 = 44
+	TYEffGuarded   u32 = 45
+	TYFirstDyn     u32 = 46
 )
 
 // Type kinds.
@@ -306,6 +304,9 @@ type State struct {
 	HandleArmResumeSym [syntax.MaxNodes]u32 // SymLocal of `resume` inside NKHandleArm
 	DimExprs [MaxDimExprs]DimExpr
 	dimExprCount u32
+	TypeRefine [MaxTypes]u32  // optional `where` refinement expr node on TKindNamed (Wave 3B)
+	FieldWhere [MaxFields]u32 // optional `where` invariant expr node on struct field (Wave 3B)
+	VariantGadtRet [MaxVariants]u32 // optional GADT result TypeID on enum variant (Wave 3C)
 	MainFuncSym u32
 	typeRecDepth u32
 	StrFormat u32
@@ -395,8 +396,6 @@ const (
 	BMCtxDone           u16 = 13
 	BMCtxErr            u16 = 14
 	BMCtxWithTimeout    u16 = 15
-	BMScopeAcquireSlot  u16 = 16
-	BMScopeReleaseSlot  u16 = 17
 	BMScopeGo           u16 = 18
 	BMScopeWait         u16 = 19
 	BMScopeWaitTimeout  u16 = 20
@@ -768,14 +767,13 @@ func (tState *State) TypesInit(ps *pool.State, st *syntax.State) {
 	for i := u32(1); i <= TYF64; i++ {
 		tState.Types[i] = Type{Kind: TKindBasic, A: i}
 	}
-	for i := TYNet; i <= TYSlotOrigin; i++ {
+	for i := TYNet; i <= TYAny; i++ {
 		tState.Types[i] = Type{Kind: TKindBuiltin, A: i}
 	}
 	tState.Types[TYSlab] = Type{Kind: TKindBuiltin, A: TYSlab}
 	tState.Types[TYUntypedFloat] = Type{Kind: TKindBasic, A: TYUntypedFloat}
 	tState.Types[TYAtomicOrigin] = Type{Kind: TKindBuiltin, A: TYAtomicOrigin}
 	tState.Types[TYParScope] = Type{Kind: TKindBuiltin, A: TYParScope}
-	tState.Types[TYEffDiv] = Type{Kind: TKindEffect, A: 0}
 	tState.Types[TYEffUnsafe] = Type{Kind: TKindEffect, A: 0}
 	tState.Types[TYEffPure] = Type{Kind: TKindEffect, A: 0}
 	tState.Types[TYSyscall] = Type{Kind: TKindBuiltin, A: TYSyscall}
@@ -842,6 +840,7 @@ func (tState *State) NewType(t Type) u32 {
 	tState.Types[id] = t
 	tState.SigTypeEffStart[id] = 0
 	tState.SigTypeEffCount[id] = 0
+	tState.TypeRefine[id] = 0
 	return id
 }
 
@@ -954,6 +953,16 @@ func (tState *State) DimCmp(a u32, b u32) i32 decreases(MaxTypeRecDepth - tState
 }
 
 func (tState *State) MakeDimAdd(l u32, r u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if tState.typeRecDepth >= MaxTypeRecDepth {
+		return tState.newDimExpr(DimExpr{Kind: DimAdd, A: l, B: r})
+	}
+	tState.typeRecDepth++
+	res := tState.makeDimAddInner(l, r)
+	tState.typeRecDepth--
+	return res
+}
+
+func (tState *State) makeDimAddInner(l u32, r u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
 	dl := tState.DimExprs[l]
 	dr := tState.DimExprs[r]
 	if dl.Kind == DimConst && dr.Kind == DimConst {
@@ -965,14 +974,21 @@ func (tState *State) MakeDimAdd(l u32, r u32) u32 decreases(MaxTypeRecDepth - tS
 	if dr.Kind == DimConst && dr.Val == 0 {
 		return l
 	}
-	// Flatten (x + c1) + c2 -> x + (c1 + c2)
-	if dl.Kind == DimAdd && tState.DimExprs[dl.B].Kind == DimConst && dr.Kind == DimConst {
-		return tState.MakeDimAdd(dl.A, tState.MakeDimConst(tState.DimExprs[dl.B].Val+dr.Val))
+	// Right-associate `(a + b) + r -> a + (b + r)` so `(a + b) + c == a + (b + c)`!
+	if dl.Kind == DimAdd {
+		return tState.MakeDimAdd(dl.A, tState.MakeDimAdd(dl.B, r))
 	}
-	if dr.Kind == DimAdd && tState.DimExprs[dr.B].Kind == DimConst && dl.Kind == DimConst {
-		return tState.MakeDimAdd(dr.A, tState.MakeDimConst(tState.DimExprs[dr.B].Val+dl.Val))
+	// Insert `l` into sorted right-associated sum `dr = a + b`
+	if dr.Kind == DimAdd {
+		if dl.Kind == DimConst && tState.DimExprs[dr.A].Kind == DimConst {
+			return tState.MakeDimAdd(tState.MakeDimConst(dl.Val+tState.DimExprs[dr.A].Val), dr.B)
+		}
+		if tState.DimCmp(l, dr.A) > 0 {
+			return tState.MakeDimAdd(dr.A, tState.MakeDimAdd(l, dr.B))
+		}
+		return tState.newDimExpr(DimExpr{Kind: DimAdd, A: l, B: r})
 	}
-	// Canonicalize commutative order so m + n == n + m!
+	// Canonicalize commutative order so `m + n == n + m` (DimConst sorts first!)
 	if tState.DimCmp(l, r) > 0 {
 		tmp := l
 		l = r
@@ -981,7 +997,37 @@ func (tState *State) MakeDimAdd(l u32, r u32) u32 decreases(MaxTypeRecDepth - tS
 	return tState.newDimExpr(DimExpr{Kind: DimAdd, A: l, B: r})
 }
 
+// dimCancelSub removes one exact occurrence of `term` from canonical sum `sum`.
+func (tState *State) dimCancelSub(sum u32, term u32) (u32, bool) decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if tState.DimCmp(sum, term) == 0 {
+		return tState.MakeDimConst(0), true
+	}
+	ds := tState.DimExprs[sum]
+	if ds.Kind == DimAdd {
+		if tState.DimCmp(ds.A, term) == 0 {
+			return ds.B, true
+		}
+		if ds.Kind == DimAdd && tState.DimExprs[ds.A].Kind == DimConst && tState.DimExprs[term].Kind == DimConst && tState.DimExprs[ds.A].Val >= tState.DimExprs[term].Val {
+			return tState.MakeDimAdd(tState.MakeDimConst(tState.DimExprs[ds.A].Val-tState.DimExprs[term].Val), ds.B), true
+		}
+		if rem, ok := tState.dimCancelSub(ds.B, term); ok {
+			return tState.MakeDimAdd(ds.A, rem), true
+		}
+	}
+	return sum, false
+}
+
 func (tState *State) MakeDimSub(l u32, r u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if tState.typeRecDepth >= MaxTypeRecDepth {
+		return tState.newDimExpr(DimExpr{Kind: DimSub, A: l, B: r})
+	}
+	tState.typeRecDepth++
+	res := tState.makeDimSubInner(l, r)
+	tState.typeRecDepth--
+	return res
+}
+
+func (tState *State) makeDimSubInner(l u32, r u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
 	dl := tState.DimExprs[l]
 	dr := tState.DimExprs[r]
 	if dl.Kind == DimConst && dr.Kind == DimConst {
@@ -996,10 +1042,29 @@ func (tState *State) MakeDimSub(l u32, r u32) u32 decreases(MaxTypeRecDepth - tS
 	if tState.DimCmp(l, r) == 0 {
 		return tState.MakeDimConst(0)
 	}
+	// Cancel matching addends: `(a + b) - b == a`, `(a + b + c) - b == a + c`
+	if rem, ok := tState.dimCancelSub(l, r); ok {
+		return rem
+	}
+	if dr.Kind == DimAdd {
+		if rem1, ok1 := tState.dimCancelSub(l, dr.A); ok1 {
+			return tState.MakeDimSub(rem1, dr.B)
+		}
+	}
 	return tState.newDimExpr(DimExpr{Kind: DimSub, A: l, B: r})
 }
 
 func (tState *State) MakeDimMul(l u32, r u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if tState.typeRecDepth >= MaxTypeRecDepth {
+		return tState.newDimExpr(DimExpr{Kind: DimMul, A: l, B: r})
+	}
+	tState.typeRecDepth++
+	res := tState.makeDimMulInner(l, r)
+	tState.typeRecDepth--
+	return res
+}
+
+func (tState *State) makeDimMulInner(l u32, r u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
 	dl := tState.DimExprs[l]
 	dr := tState.DimExprs[r]
 	if dl.Kind == DimConst && dr.Kind == DimConst {
@@ -1013,6 +1078,26 @@ func (tState *State) MakeDimMul(l u32, r u32) u32 decreases(MaxTypeRecDepth - tS
 	}
 	if dr.Kind == DimConst && dr.Val == 1 {
 		return l
+	}
+	// Distribute multiplication over addition: `k * (a + b) == k*a + k*b`!
+	if dl.Kind == DimAdd {
+		return tState.MakeDimAdd(tState.MakeDimMul(dl.A, r), tState.MakeDimMul(dl.B, r))
+	}
+	if dr.Kind == DimAdd {
+		return tState.MakeDimAdd(tState.MakeDimMul(l, dr.A), tState.MakeDimMul(l, dr.B))
+	}
+	// Right-associate `(a * b) * r -> a * (b * r)`
+	if dl.Kind == DimMul {
+		return tState.MakeDimMul(dl.A, tState.MakeDimMul(dl.B, r))
+	}
+	if dr.Kind == DimMul {
+		if dl.Kind == DimConst && tState.DimExprs[dr.A].Kind == DimConst {
+			return tState.MakeDimMul(tState.MakeDimConst(dl.Val*tState.DimExprs[dr.A].Val), dr.B)
+		}
+		if tState.DimCmp(l, dr.A) > 0 {
+			return tState.MakeDimMul(dr.A, tState.MakeDimMul(l, dr.B))
+		}
+		return tState.newDimExpr(DimExpr{Kind: DimMul, A: l, B: r})
 	}
 	if tState.DimCmp(l, r) > 0 {
 		tmp := l
@@ -1104,13 +1189,6 @@ func (tState *State) MakeArrayType(elem u32, length u64) u32 {
 
 func (tState *State) MakeConstArgType(val u64) u32 {
 	return tState.NewType(Type{Kind: TKindConstArg, LenVal: val})
-}
-
-func (tState *State) MakeSlotType(elem u32) u32 {
-	var a [1]u32
-	a[0] = elem
-	ts, tc := tState.PushTypeList(a[:])
-	return tState.NewType(Type{Kind: TKindNamed, Flags: 1, A: 0, B: TYSlotOrigin, C: ts, D: tc, Origin: TYSlotOrigin})
 }
 
 func (tState *State) makeAtomicType(elem u32) u32 {
@@ -1292,9 +1370,15 @@ func (tState const *State) Under(ty u32) u32 {
 		if t == 0 || t >= tState.TypeCount {
 			return t
 		}
-		if tState.Types[t].Kind == TKindNamed && tState.Types[t].Flags == 0 && tState.Types[t].B != 0 {
-			t = tState.Types[t].B
-			continue
+		if tState.Types[t].Kind == TKindNamed && tState.Types[t].Flags == 0 {
+			if tState.Types[t].B != 0 {
+				t = tState.Types[t].B
+				continue
+			}
+			if tState.Types[t].Origin != 0 && tState.Types[t].Origin != t && tState.Types[tState.Types[t].Origin].B != 0 {
+				t = tState.Types[tState.Types[t].Origin].B
+				continue
+			}
 		}
 		break
 	}
@@ -1651,17 +1735,6 @@ func (tState *State) IsByteSlice(ty u32) bool {
 	return tState.Types[u].Kind == TKindSlice && tState.Under(tState.Types[u].A) == TYU8
 }
 
-func (tState *State) IsSlotType(ty u32) bool {
-	return ty != 0 && tState.Types[ty].Kind == TKindNamed && tState.Types[ty].Flags == 1
-}
-
-func (tState *State) SlotElemType(ty u32) u32 {
-	if tState.IsSlotType(ty) && tState.Types[ty].D == 1 {
-		return tState.TypeList[tState.Types[ty].C]
-	}
-	return TYInvalid
-}
-
 func IsCapabilityType(ty u32) bool {
 	return ty == TYNet || ty == TYSignals || ty == TYClock ||
 		ty == TYFS || ty == TYEnv || ty == TYStdio || ty == TYExec || ty == TYSyscall || ty == TYMem
@@ -1810,6 +1883,13 @@ func (tState *State) Assignable(src u32, dst u32) bool decreases(MaxTypeRecDepth
 	}
 	if tState.TypeEqual(src, dst) {
 		return true
+	}
+	// Refined type implicitly widens to its base type (`Port` -> `u16`); narrowing checked in sema prover!
+	if src < MaxTypes && tState.TypeRefine[src] != 0 && (dst >= MaxTypes || tState.TypeRefine[dst] == 0) {
+		return tState.Assignable(tState.Under(src), dst)
+	}
+	if dst < MaxTypes && tState.TypeRefine[dst] != 0 {
+		return false
 	}
 	if src == TYUntypedInt && (tState.IsIntType(dst) || (tState.IsFloatType(dst) && !tState.IsDimType(dst))) {
 		return true
@@ -2118,15 +2198,21 @@ func (tState *State) CapParamName(ps *pool.State, ty u32) const []byte {
 			}
 		}
 	}
+	if t.Kind == TKindEffect && t.A != 0 && tState.Syms[t.A].NameStr != 0 {
+		return ps.StrSlice(tState.Syms[t.A].NameStr)
+	}
 	return const []byte("")
 }
 
-// UserCapDeclPkg returns the defining package ID of a user-defined `capability type`, if any.
+// UserCapDeclPkg returns the defining package ID of a user-defined `capability type` or `effect`, if any.
 func (tState *State) UserCapDeclPkg(ty u32) (u32, bool) {
 	if ty == 0 || ty >= tState.TypeCount {
 		return 0, false
 	}
 	t := tState.Types[ty]
+	if t.Kind == TKindEffect && t.A != 0 {
+		return tState.Syms[t.A].PkgID, true
+	}
 	if t.Kind != TKindNamed {
 		return 0, false
 	}
@@ -2165,9 +2251,6 @@ func (tState *State) HasStrictLinearInTuple(ty u32) bool {
 func (tState *State) ClassOf(ty u32) u8 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
 	if ty == 0 || ty >= tState.TypeCount {
 		return ClsValue
-	}
-	if tState.IsSlotType(ty) {
-		return ClsLinear
 	}
 	if tState.IsAtomicType(ty) {
 		return ClsValue
@@ -2399,6 +2482,7 @@ func (tState *State) SubstType(ty u32, tpSyms []u32, targs []u32) u32 decreases(
 		}
 		changed := false
 		var nv [64]Variant
+		var nvGadt [64]u32
 		for i := u32(0); i < t.B; i++ {
 			v := tState.Variants[t.A+i]
 			var np [16]u32
@@ -2412,6 +2496,8 @@ func (tState *State) SubstType(ty u32, tpSyms []u32, targs []u32) u32 decreases(
 			}
 			ps, pc := tState.PushTypeList(np[:usize(v.PayCount)])
 			nv[i] = Variant{NameStr: v.NameStr, PayStart: ps, PayCount: pc, TagVal: v.TagVal}
+			gr := tState.VariantGadtRet[t.A+i]
+			nvGadt[i] = gr
 		}
 		if !changed {
 			return ty
@@ -2420,6 +2506,7 @@ func (tState *State) SubstType(ty u32, tpSyms []u32, targs []u32) u32 decreases(
 		for i := u32(0); i < t.B; i++ {
 			if tState.VariantCount < MaxVariants {
 				tState.Variants[tState.VariantCount] = nv[i]
+				tState.VariantGadtRet[tState.VariantCount] = nvGadt[i]
 				tState.VariantCount++
 			}
 		}
@@ -2524,14 +2611,6 @@ func (tState *State) SubstType(ty u32, tpSyms []u32, targs []u32) u32 decreases(
 		return tState.InstantiateEffect(orig, na[:usize(t.D)])
 	}
 	if t.Kind == TKindNamed {
-		if t.Flags == 1 {
-			// Slot[T]
-			el := tState.SubstType(tState.TypeList[t.C], tpSyms, targs)
-			if el == tState.TypeList[t.C] {
-				return ty
-			}
-			return tState.MakeSlotType(el)
-		}
 		if t.Flags == 2 {
 			// Atomic[T]
 			el := tState.SubstType(tState.TypeList[t.C], tpSyms, targs)
@@ -2575,9 +2654,6 @@ func (tState *State) SubstType(ty u32, tpSyms []u32, targs []u32) u32 decreases(
 
 // instantiateNamed creates a concrete or partially-specialized instance of generic Named type orig.
 func (tState *State) InstantiateNamed(orig u32, args []u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
-	if orig == TYSlotOrigin && len(args) == 1 {
-		return tState.MakeSlotType(args[0])
-	}
 	if orig == TYAtomicOrigin && len(args) == 1 {
 		return tState.makeAtomicType(args[0])
 	}
@@ -2596,7 +2672,7 @@ func (tState *State) InstantiateNamed(orig u32, args []u32) u32 decreases(MaxTyp
 	}
 	underSub := tState.SubstType(t.B, tpSyms[:ntp], args)
 	ts, tc := tState.PushTypeList(args)
-	return tState.NewType(Type{
+	inst := tState.NewType(Type{
 			Kind:   TKindNamed,
 			A:      t.A,
 			B:      underSub,
@@ -2604,6 +2680,10 @@ func (tState *State) InstantiateNamed(orig u32, args []u32) u32 decreases(MaxTyp
 			D:      tc,
 			Origin: orig,
 	})
+	if orig < MaxTypes && tState.TypeRefine[orig] != 0 && inst < MaxTypes {
+		tState.TypeRefine[inst] = tState.TypeRefine[orig]
+	}
+	return inst
 }
 
 func (tState *State) InstantiateEffect(orig u32, args []u32) u32 decreases(MaxTypeRecDepth - tState.typeRecDepth) {
@@ -2619,6 +2699,112 @@ func (tState *State) InstantiateEffect(orig u32, args []u32) u32 decreases(MaxTy
 			D:      tc,
 			Origin: orig,
 	})
+}
+
+// VariantGadtCompatible reports whether an enum variant's GADT result index type
+// can unify with the scrutinized enum type `scrutTy`. Returns true for non-GADT variants
+// or when index arguments contain unbound type parameters.
+func (tState *State) VariantGadtCompatible(scrutTy u32, variantGlobalIdx u32) bool decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if variantGlobalIdx >= MaxVariants {
+		return true
+	}
+	gret := tState.VariantGadtRet[variantGlobalIdx]
+	if gret == 0 || scrutTy == 0 {
+		return true
+	}
+	st := tState.Types[scrutTy]
+	gt := tState.Types[gret]
+	if st.Kind != TKindNamed || gt.Kind != TKindNamed || st.D == 0 || gt.D == 0 {
+		return true
+	}
+	n := st.D
+	if gt.D < n {
+		n = gt.D
+	}
+	for k := u32(0); k < n; k++ {
+		sa := tState.TypeList[st.C+k]
+		ga := tState.TypeList[gt.C+k]
+		if sa == 0 || ga == 0 {
+			continue
+		}
+		if tState.Types[sa].Kind == TKindTypeParam || tState.Types[ga].Kind == TKindTypeParam {
+			continue
+		}
+		if !tState.TypeEqual(sa, ga) {
+			return false
+		}
+	}
+	return true
+}
+
+// EffectOpAt returns (opNameStr, substitutedOpSigType, ok) for the idx-th operation
+// on an instantiated TKindEffect.
+func (tState *State) EffectOpAt(effTy u32, idx u32) (u32, u32, bool) decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if effTy == 0 || tState.Types[effTy].Kind != TKindEffect {
+		return 0, 0, false
+	}
+	et := tState.Types[effTy]
+	esym := et.A
+	if esym == 0 {
+		return 0, 0, false
+	}
+	os := tState.SymEffOpStart[esym]
+	oc := tState.SymEffOpCount[esym]
+	if idx >= oc {
+		return 0, 0, false
+	}
+	eo := tState.EffOps[os+idx]
+	sig := eo.SigType
+	if et.D > 0 && tState.Syms[esym].Extra2 > 0 {
+		var tpSyms [16]u32
+		var targs [16]u32
+		ntp := usize(tState.Syms[esym].Extra2)
+		for j := usize(0); j < ntp; j++ {
+			tpSyms[j] = tState.TypeList[usize(tState.Syms[esym].Extra)+j]
+		}
+		for j := u32(0); j < et.D; j++ {
+			targs[j] = tState.TypeList[et.C+j]
+		}
+		sig = tState.SubstType(sig, tpSyms[:ntp], targs[:usize(et.D)])
+	}
+	return eo.NameStr, sig, true
+}
+
+// EffectSatisfies checks structural effect subtyping (supEffTy ⊇ subEffTy):
+// returns (satisfies, isPrefix), where isPrefix is true when every op i of subEffTy
+// sits at the exact same slot index i in supEffTy (zero-cost direct evidence pass).
+func (tState *State) EffectSatisfies(supEffTy u32, subEffTy u32) (bool, bool) decreases(MaxTypeRecDepth - tState.typeRecDepth) {
+	if supEffTy == 0 || subEffTy == 0 {
+		return false, false
+	}
+	supT := tState.Types[supEffTy]
+	subT := tState.Types[subEffTy]
+	if supT.Kind != TKindEffect || subT.Kind != TKindEffect || supT.A == 0 || subT.A == 0 {
+		return false, false
+	}
+	if tState.TypeEqual(supEffTy, subEffTy) {
+		return true, true
+	}
+	subCnt := tState.SymEffOpCount[subT.A]
+	supCnt := tState.SymEffOpCount[supT.A]
+	if supCnt < subCnt {
+		return false, false
+	}
+	isPrefix := true
+	for i := u32(0); i < subCnt; i++ {
+		subName, subSig, ok := tState.EffectOpAt(subEffTy, i)
+		if !ok {
+			return false, false
+		}
+		supIdx, supSig, ok2 := tState.FindEffectOp(supEffTy, subName)
+		if !ok2 || !tState.TypeEqual(supSig, subSig) {
+			return false, false
+		}
+		if supIdx != i {
+			isPrefix = false
+		}
+	}
+	return true, isPrefix
 }
 
 // findEffectOp looks up an operation by name on an instantiated TKindEffect,
@@ -2708,9 +2894,6 @@ func (tState *State) LayoutOf(ty u32) (u64, u64) decreases(MaxTypeRecDepth - tSt
 }
 
 func (tState *State) layoutOfUncached(ty u32) (u64, u64) decreases(MaxTypeRecDepth - tState.typeRecDepth) {
-	if tState.IsSlotType(ty) {
-		return 16, 8
-	}
 	if tState.IsAtomicType(ty) {
 		return tState.LayoutOf(tState.AtomicElemType(ty))
 	}
@@ -3188,12 +3371,6 @@ func (tState *State) LookupBuiltinMethod(ps *pool.State, recvTy u32, nameStr u32
 			return BMCtxWithTimeout
 		}
 	} else if recvTy == TYScope {
-		if pool.SliceEq(s, const []byte("AcquireSlot")) {
-			return BMScopeAcquireSlot
-		}
-		if pool.SliceEq(s, const []byte("ReleaseSlot")) {
-			return BMScopeReleaseSlot
-		}
 		if pool.SliceEq(s, const []byte("Go")) {
 			return BMScopeGo
 		}

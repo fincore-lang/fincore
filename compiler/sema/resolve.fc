@@ -201,7 +201,6 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniType("Guarded", types.TYEffGuarded)
 	sCtx.addUniType("Unsafe", types.TYEffUnsafe)
 	sCtx.addUniType("Pure", types.TYEffPure)
-	sCtx.addUniType("Slot", types.TYSlotOrigin)
 	sCtx.addUniType("FS", types.TYFS)
 	sCtx.addUniType("Env", types.TYEnv)
 	sCtx.addUniType("Stdio", types.TYStdio)
@@ -210,6 +209,7 @@ func (sCtx *Ctx) InitUniverse() {
 	sCtx.addUniType("Mem", types.TYMem)
 	sCtx.addUniType("Slab", types.TYSlab)
 	sCtx.addUniType("FieldCode", types.TYFieldCode)
+	sCtx.addUniType("Type", sCtx.T.NewType(types.Type{Kind: types.TKindCode, A: 0}))
 	sCtx.addUniType("ExitStatus", types.TYExitStatus)
 	sCtx.addUniType("Atomic", types.TYAtomicOrigin)
 	sCtx.addUniType("Signal", types.TYSignalOrigin)
@@ -1053,8 +1053,8 @@ func (sCtx *Ctx) pushTypeParam(tpNode u32, pkgID u32) u32 decreases(MaxResolveDe
 	tpFlags := tn.Flags
 	if (tn.Flags&1) != 0 && tn.B != 0 {
 		cty = sCtx.resolveTypeNode(pkgID, tn.B)
-		if sCtx.isTraitType(cty) {
-			// Trait constraint (e.g. `T Semiring`), NOT a const generic parameter!
+		if sCtx.isTraitType(cty) || (cty != 0 && sCtx.T.Types[cty].Kind == types.TKindCode) {
+			// Trait constraint (`T Semiring`) or Type universe (`T Type`), NOT a const generic parameter!
 			tpFlags = tpFlags & ^u16(1)
 		}
 	}
@@ -1323,13 +1323,46 @@ func (sCtx *Ctx) resolveTypeDeclSym(sym u32) decreases(MaxResolveDepth - sCtx.Se
 	sCtx.Sem.activeTPCount = saved
 
 	if (d.Flags & 1) != 0 {
-		// Type alias `type A = T`
-		sCtx.T.Syms[sym].TypeID = rhs
+		// Type alias `type A = T` (or refined type `type Port = u16 where self > 0`)
+		if sCtx.S.ParamWhere[dn] != 0 {
+			ty := sCtx.T.NewType(types.Type{Kind: types.TKindNamed, A: sym, B: rhs})
+			sCtx.T.Types[ty].Origin = ty
+			if ty < types.MaxTypes {
+				sCtx.T.TypeRefine[ty] = sCtx.S.ParamWhere[dn]
+			}
+			sCtx.T.Syms[sym].TypeID = ty
+		} else {
+			sCtx.T.Syms[sym].TypeID = rhs
+		}
 	} else {
-		// Defined named type `type T ...`
+		// Defined named type `type T ...` (optional `where` refinement)
 		ty := sCtx.T.Syms[sym].TypeID
 		sCtx.T.Types[ty].B = rhs
 		sCtx.T.Types[ty].Origin = ty
+		if sCtx.S.ParamWhere[dn] != 0 && ty < types.MaxTypes {
+			sCtx.T.TypeRefine[ty] = sCtx.S.ParamWhere[dn]
+		}
+		// Back-patch any self-referential generic instantiations (e.g. `Expr[i64]` inside `type Expr[T Type] enum`)
+		if tpCnt > 0 {
+			var tpSyms [16]u32
+			for j := u32(0); j < tpCnt && j < 16; j++ {
+				tpSyms[j] = sCtx.T.TypeList[sCtx.T.Syms[sym].Extra+j]
+			}
+			for tid := ty + 1; tid < sCtx.T.TypeCount; tid++ {
+				tt := sCtx.T.Types[tid]
+				if tt.Kind == types.TKindNamed && tt.Origin == ty && tt.B == 0 && tt.D > 0 {
+					var ia [16]u32
+					na := usize(tt.D)
+					if na > 16 {
+						na = 16
+					}
+					for k := usize(0); k < na; k++ {
+						ia[k] = sCtx.T.TypeList[usize(tt.C)+k]
+					}
+					sCtx.T.Types[tid].B = sCtx.T.SubstType(rhs, tpSyms[:usize(tpCnt)], ia[:na])
+				}
+			}
+		}
 	}
 	sCtx.T.NodeType[dn] = sCtx.T.Syms[sym].TypeID
 	sCtx.T.Syms[sym].Flags = (sCtx.T.Syms[sym].Flags & ^u8(2)) | 4
@@ -1339,9 +1372,17 @@ func (sCtx *Ctx) resolveEffectDeclSym(sym u32) decreases(MaxResolveDepth - sCtx.
 	if (sCtx.T.Syms[sym].Flags & 4) != 0 {
 		return
 	}
-	sCtx.T.Syms[sym].Flags |= 4
 	dn := sCtx.T.Syms[sym].DeclNode
 	d := sCtx.S.Nodes[dn]
+	if (sCtx.T.Syms[sym].Flags & 2) != 0 {
+		sCtx.P.AddDiagStr(pool.E2002, d.FileID, d.Off, "cyclic effect embedding")
+		return
+	}
+	if sCtx.Sem.resolveDepth >= MaxResolveDepth {
+		return
+	}
+	sCtx.Sem.resolveDepth++
+	sCtx.T.Syms[sym].Flags |= 2
 	pkgID := sCtx.T.Syms[sym].PkgID
 
 	saved := sCtx.Sem.activeTPCount
@@ -1353,10 +1394,50 @@ func (sCtx *Ctx) resolveEffectDeclSym(sym u32) decreases(MaxResolveDepth - sCtx.
 			sCtx.Sem.activeTPCount++
 		}
 	}
-	opStart := sCtx.T.EffOpCount
+
+	// Collect ops locally first so recursive embedded effect resolution keeps EffOps slices contiguous.
+	var coll [64]types.EffectOp
+	nColl := usize(0)
 	for i := u32(0); i < d.E; i++ {
 		opn := sCtx.S.ListPool[d.D+i]
 		op := sCtx.S.Nodes[opn]
+		if op.A == 0 {
+			// Embedded effect type
+			embTy := sCtx.resolveTypeNode(pkgID, op.B)
+			if embTy == 0 || sCtx.T.Types[embTy].Kind != types.TKindEffect || sCtx.T.Types[embTy].A == 0 {
+				sCtx.P.AddDiagStr(pool.E2002, op.FileID, op.Off, "embedded entry in effect declaration must be an effect type")
+				continue
+			}
+			embSym := sCtx.T.Types[embTy].A
+			if embSym == sym {
+				sCtx.P.AddDiagStr(pool.E2002, op.FileID, op.Off, "cyclic effect embedding")
+				continue
+			}
+			sCtx.resolveEffectDeclSym(embSym)
+			embCnt := sCtx.T.SymEffOpCount[embSym]
+			for k := u32(0); k < embCnt; k++ {
+				eName, eSig, eOk := sCtx.T.EffectOpAt(embTy, k)
+				if !eOk {
+					continue
+				}
+				dup := false
+				for c := usize(0); c < nColl; c++ {
+					if coll[c].NameStr == eName {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					sCtx.P.AddDiagStr(pool.E2002, op.FileID, op.Off, "duplicate operation name from embedded effect")
+					continue
+				}
+				if nColl < len(coll) {
+					coll[nColl] = types.EffectOp{EffSym: sym, NameStr: eName, SigType: eSig, OpIdx: u32(nColl)}
+					nColl++
+				}
+			}
+			continue
+		}
 		sn := sCtx.S.Nodes[op.B]
 		var ptypes [32]u32
 		for j := u32(0); j < sn.D; j++ {
@@ -1371,21 +1452,46 @@ func (sCtx *Ctx) resolveEffectDeclSym(sym u32) decreases(MaxResolveDepth - sCtx.
 			rl := sCtx.S.Nodes[sn.E]
 			nr = rl.B
 			for j := u32(0); j < nr; j++ {
-				rtypes[j] = sCtx.resolveTypeNode(pkgID, sCtx.S.ListPool[rl.A+j])
+				rn := sCtx.S.ListPool[rl.A+j]
+				if sCtx.S.Nodes[rn].Kind == syntax.NKParam {
+					rtypes[j] = sCtx.resolveTypeNode(pkgID, sCtx.S.Nodes[rn].B)
+				} else {
+					rtypes[j] = sCtx.resolveTypeNode(pkgID, rn)
+				}
 			}
 		}
 		ps, pc := sCtx.T.PushTypeList(ptypes[:usize(sn.D)])
 		rs, rc := sCtx.T.PushTypeList(rtypes[:usize(nr)])
 		opSig := sCtx.T.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffTotal, A: ps, B: pc, C: rs, D: rc})
 		sCtx.T.NodeType[opn] = opSig
+		dup := false
+		for c := usize(0); c < nColl; c++ {
+			if coll[c].NameStr == op.A {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			sCtx.P.AddDiagStr(pool.E2002, op.FileID, op.Off, "duplicate operation name in effect declaration")
+			continue
+		}
+		if nColl < len(coll) {
+			coll[nColl] = types.EffectOp{EffSym: sym, NameStr: op.A, SigType: opSig, OpIdx: u32(nColl)}
+			nColl++
+		}
+	}
+	opStart := sCtx.T.EffOpCount
+	for k := usize(0); k < nColl; k++ {
 		if sCtx.T.EffOpCount < types.MaxEffOps {
-			sCtx.T.EffOps[sCtx.T.EffOpCount] = types.EffectOp{EffSym: sym, NameStr: op.A, SigType: opSig, OpIdx: i}
+			sCtx.T.EffOps[sCtx.T.EffOpCount] = coll[k]
 			sCtx.T.EffOpCount++
 		}
 	}
 	sCtx.T.SymEffOpStart[sym] = opStart
 	sCtx.T.SymEffOpCount[sym] = sCtx.T.EffOpCount - opStart
 	sCtx.Sem.activeTPCount = saved
+	sCtx.T.Syms[sym].Flags = (sCtx.T.Syms[sym].Flags & ^u8(2)) | 4
+	sCtx.Sem.resolveDepth--
 }
 
 func (sCtx *Ctx) resolveRecvArg(pkgID u32, an u32, origTP u32, allTPs []u32, nTP *usize, isSpec *bool) u32 decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
@@ -1611,7 +1717,14 @@ func (sCtx *Ctx) resolveFuncDeclSig(pkgID u32, dn u32) decreases(MaxResolveDepth
 		rl := sCtx.S.Nodes[sn.E]
 		nr = rl.B
 		for i := u32(0); i < nr; i++ {
-			rt := sCtx.resolveTypeNode(pkgID, sCtx.S.ListPool[rl.A+i])
+			rn := sCtx.S.ListPool[rl.A+i]
+			var rt u32 = 0
+			if sCtx.S.Nodes[rn].Kind == syntax.NKParam {
+				rt = sCtx.resolveTypeNode(pkgID, sCtx.S.Nodes[rn].B)
+				sCtx.T.NodeType[rn] = rt
+			} else {
+				rt = sCtx.resolveTypeNode(pkgID, rn)
+			}
 			rtypes[i] = rt
 		}
 	}
@@ -1740,15 +1853,19 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 		}
 	} else if n.Kind == syntax.NKTypeStruct {
 		var fbuf [128]types.Field
+		var fwh [128]u32
 		for i := u32(0); i < n.B; i++ {
-			fn := sCtx.S.Nodes[sCtx.S.ListPool[n.A+i]]
+			fldNode := sCtx.S.ListPool[n.A+i]
+			fn := sCtx.S.Nodes[fldNode]
 			ft := sCtx.resolveTypeNode(pkgID, fn.B)
 			fbuf[i] = types.Field{NameStr: fn.A, TypeID: ft, TagStr: fn.C}
+			fwh[i] = sCtx.S.ParamWhere[fldNode]
 		}
 		fs := sCtx.T.FieldCount
 		for i := u32(0); i < n.B; i++ {
 			if sCtx.T.FieldCount < types.MaxFields {
 				sCtx.T.Fields[sCtx.T.FieldCount] = fbuf[i]
+				sCtx.T.FieldWhere[sCtx.T.FieldCount] = fwh[i]
 				sCtx.T.FieldCount++
 			}
 		}
@@ -1763,6 +1880,7 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 			}
 		}
 		var vbuf [256]types.Variant
+		var vgadt [256]u32
 		var nextTag u64 = 0
 		vc := n.B
 		if vc > 256 {
@@ -1773,6 +1891,9 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 			var pbuf [16]u32
 			for j := u32(0); j < vn.C; j++ {
 				pbuf[j] = sCtx.resolveTypeNode(pkgID, sCtx.S.ListPool[vn.B+j])
+			}
+			if vn.E != 0 {
+				vgadt[i] = sCtx.resolveTypeNode(pkgID, vn.E)
 			}
 			if baseTy != 0 && vn.C > 0 {
 				sCtx.P.AddDiagStr(pool.E2002, vn.FileID, vn.Off, "integer-backed enum variant cannot have payload")
@@ -1811,6 +1932,7 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 		for i := u32(0); i < vc; i++ {
 			if sCtx.T.VariantCount < types.MaxVariants {
 				sCtx.T.Variants[sCtx.T.VariantCount] = vbuf[i]
+				sCtx.T.VariantGadtRet[sCtx.T.VariantCount] = vgadt[i]
 				sCtx.T.VariantCount++
 			}
 		}
@@ -1823,7 +1945,12 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 		}
 		var rtypes [16]u32
 		for i := u32(0); i < n.D; i++ {
-			rtypes[i] = sCtx.resolveTypeNode(pkgID, sCtx.S.ListPool[n.C+i])
+			rn := sCtx.S.ListPool[n.C+i]
+			if sCtx.S.Nodes[rn].Kind == syntax.NKParam {
+				rtypes[i] = sCtx.resolveTypeNode(pkgID, sCtx.S.Nodes[rn].B)
+			} else {
+				rtypes[i] = sCtx.resolveTypeNode(pkgID, rn)
+			}
 		}
 		ps, pc := sCtx.T.PushTypeList(ptypes[:usize(n.B)])
 		rs, rc := sCtx.T.PushTypeList(rtypes[:usize(n.D)])
@@ -1868,15 +1995,15 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 	} else if n.Kind == syntax.NKTypeCode {
 		res = sCtx.T.NewType(types.Type{Kind: types.TKindCode, A: n.A})
 	} else if n.Kind == syntax.NKTypeEl {
-		v, ok := sCtx.evalConstExpr(pkgID, n.A, 0)
+		v, ok := sCtx.evalTypeExpr(pkgID, n.A)
 		if !ok || v == 0 || sCtx.Sem.Vals[v].Kind != VKCode {
-			sCtx.P.AddDiagStr(pool.E2010, n.FileID, n.Off, "El argument must evaluate to a compile-time Code value")
+			sCtx.P.AddDiagStr(pool.E2010, n.FileID, n.Off, "type expression must evaluate to a compile-time Type")
 			res = types.TYInvalid
 		} else {
 			res = sCtx.decodeCodeType(v)
 		}
 	} else if n.Kind == syntax.NKTypeName {
-		if sCtx.Sem.Traits.InTraitDecl > 0 && n.A == 0 && pool.SliceEq(sCtx.P.StrSlice(n.B), const []byte("Self")) {
+		if sCtx.Sem.Traits.InTraitDecl > 0 && n.A == 0 && (pool.SliceEq(sCtx.P.StrSlice(n.B), const []byte("Self")) || pool.SliceEq(sCtx.P.StrSlice(n.B), const []byte("self"))) {
 			res = sCtx.T.NewType(types.Type{Kind: types.TKindTypeParam, A: types.SelfSymID})
 			sCtx.T.NodeType[tn] = res
 			return res
@@ -2020,7 +2147,7 @@ func (sCtx *Ctx) resolveExprAsType(pkgID u32, en u32) u32 decreases(MaxResolveDe
 		if sym == 0 {
 			sym = sCtx.lookupPkgOrUniverse(pkgID, n.A)
 		}
-		if sym != 0 && (sCtx.T.Syms[sym].Kind == types.SymType || sCtx.T.Syms[sym].Kind == types.SymTypeParam) {
+		if sym != 0 && (sCtx.T.Syms[sym].Kind == types.SymType || sCtx.T.Syms[sym].Kind == types.SymTypeParam || sCtx.T.Syms[sym].Kind == types.SymEffect) {
 			if sCtx.T.Syms[sym].Kind == types.SymType && sCtx.T.Syms[sym].DeclNode != 0 && sCtx.T.Syms[sym].TypeID == 0 {
 				sCtx.resolveTypeDeclSym(sym)
 			}
@@ -2031,12 +2158,12 @@ func (sCtx *Ctx) resolveExprAsType(pkgID u32, en u32) u32 decreases(MaxResolveDe
 	if n.Kind == syntax.NKSelector && sCtx.S.Nodes[n.A].Kind == syntax.NKIdent {
 		if targetPkg, ok := sCtx.lookupFileImport(n.FileID, sCtx.S.Nodes[n.A].A); ok {
 			sym := sCtx.LookupPkgSym(targetPkg, n.B)
-			if sym != 0 && sCtx.T.Syms[sym].Kind == types.SymType {
+			if sym != 0 && (sCtx.T.Syms[sym].Kind == types.SymType || sCtx.T.Syms[sym].Kind == types.SymEffect) {
 				if targetPkg != pkgID && !types.IsExportedName(sCtx.P, n.B) {
 					sCtx.P.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot reference unexported symbol from another package")
 					return types.TYInvalid
 				}
-				if sCtx.T.Syms[sym].DeclNode != 0 && sCtx.T.Syms[sym].TypeID == 0 {
+				if sCtx.T.Syms[sym].Kind == types.SymType && sCtx.T.Syms[sym].DeclNode != 0 && sCtx.T.Syms[sym].TypeID == 0 {
 					sCtx.resolveTypeDeclSym(sym)
 				}
 				return sCtx.T.Syms[sym].TypeID
@@ -2053,9 +2180,15 @@ func (sCtx *Ctx) resolveExprAsType(pkgID u32, en u32) u32 decreases(MaxResolveDe
 			return types.TYInvalid
 		}
 		origSym := sCtx.T.TypeOriginSym(baseTy)
+		if sCtx.T.Types[baseTy].Kind == types.TKindEffect {
+			origSym = sCtx.T.Types[baseTy].A
+		}
 		var args [16]u32
 		for i := u32(0); i < n.C; i++ {
 			args[i] = sCtx.resolveGenericArg(pkgID, sCtx.S.ListPool[n.B+i], origSym, i)
+		}
+		if sCtx.T.Types[baseTy].Kind == types.TKindEffect {
+			return sCtx.T.InstantiateEffect(baseTy, args[:usize(n.C)])
 		}
 		return sCtx.T.InstantiateNamed(baseTy, args[:usize(n.C)])
 	}

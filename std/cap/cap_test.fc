@@ -38,3 +38,147 @@ func TestReadOnlyFSAttenuation(t *testing.T, fs FS) {
 	t.Assert(serr == nil && ns == 2, "ReadOnlyFS.ReadFileAt read 2 bytes")
 	t.AssertEqStr(sub[:ns], "ok", "ReadOnlyFS.ReadFileAt suffix matches")
 }
+
+func readViaReadFS(r ReadFS, path string, dst []byte) (usize, error) {
+	match r.ReadFile(path, dst) {
+		Ok(n)  -> return n, nil
+		Err(e) -> return 0, e
+	}
+}
+
+func writeViaWriteFS(w WriteFS, path string, data const []byte) error {
+	return w.WriteFile(path, data)
+}
+
+func echoOnce(ctx Context, c ConnIO) error {
+	var buf [32]byte
+	match c.Read(ctx, buf[:]) {
+		Err(e) -> return e
+		Ok(n) -> {
+			if n == 0 {
+				return nil
+			}
+			match c.Write(ctx, buf[:n]) {
+				Err(e2) -> return e2
+				Ok(_)   -> return c.CloseWrite()
+			}
+		}
+	}
+}
+
+func TestEffectLayersStructuralAttenuationAndMocks(t *testing.T, fs FS) {
+	// 1. Live FSEff -> structural narrowing to BOTH ReadFS (prefix) and WriteFS (non-prefix)!
+	var tmpBuf [256]byte
+	dir, derr := fs.MkdirTemp("finc-eff-test-", tmpBuf[:])
+	t.Assert(derr == nil, "MkdirTemp succeeded")
+	defer fs.RemoveAll(dir)
+
+	var pathBuf [320]byte
+	pn := formatTo(pathBuf[:], "%s/data.txt", dir)
+	path := string(pathBuf[:pn])
+
+	var readN usize = 0
+	var rbuf [32]byte
+	func() {
+		with f := WithLiveFS(fs)
+		// Narrow FSEff -> WriteFS (non-prefix!) and FSEff -> ReadFS (prefix!)
+		werr := writeViaWriteFS(f, path, const []byte("effect-layer"))
+		t.Assert(werr == nil, "writeViaWriteFS via FSEff succeeded")
+		n, rerr := readViaReadFS(f, path, rbuf[:])
+		t.Assert(rerr == nil, "readViaReadFS via FSEff succeeded")
+		readN = n
+	}()
+	t.AssertEqStr(rbuf[:readN], "effect-layer", "FSEff structural attenuation roundtrip matches")
+
+	// 2. Pure deterministic MockClock + CaptureStdio ZLayers (zero syscalls!)
+	var outBuf [64]byte
+	var captured usize = 0
+	finalTime := WithMockClock(1000, func(clk ClockEff) {
+		captured = WithCaptureStdio(outBuf[:], func(out StdioEff) {
+			t0 := clk.NowNanos()
+			_ = clk.Sleep(500)
+			t1 := clk.NowNanos()
+			if t1-t0 == 500 {
+				_ = out.WriteStdout("tick-ok")
+			}
+		})
+	})
+	t.AssertEqUint(finalTime, 1500, "WithMockClock advanced deterministically to 1500")
+	t.AssertEqStr(outBuf[:captured], "tick-ok", "WithCaptureStdio captured stdout cleanly")
+
+	// 3. Pure in-memory ConnIO mock (testing echo handler with zero TCP sockets!)
+	ctx, cancel := NewContext()
+	defer cancel()
+	var echoOut [32]byte
+	written := WithMemConnIO("ping-fincore", echoOut[:], func(c ConnIO) {
+		err := echoOnce(ctx, c)
+		t.Assert(err == nil, "echoOnce over MemConnIO succeeded")
+	})
+	t.AssertEqStr(echoOut[:written], "ping-fincore", "WithMemConnIO echoed payload identically")
+}
+
+type partA effect {
+	Ping() i64
+}
+
+type partB effect {
+	Check(x i64) i64
+}
+
+type fullAB effect {
+	partA
+	partB
+}
+
+func usePartB(b partB, x i64) i64 {
+	return b.Check(x) + 10
+}
+
+func TestTier1IfElseAndTier2NonPrefixNarrowing(t *testing.T) {
+	// 1. Tier-1 handler with if/else tail-resumptive arm + non-prefix narrowing (fullAB -> partB)
+	r1 := handle (ab fullAB) {
+		usePartB(ab, 5) + usePartB(ab, -3)
+	} with ab {
+		Ping() -> resume(1)
+		Check(x) -> {
+			if x > 0 {
+				resume(x * 2)
+			} else {
+				resume(0)
+			}
+		}
+	}
+	t.AssertEqInt(r1, 30, "Tier-1 if/else tail-resumptive non-prefix narrowing matches (20 + 10)")
+
+	// 2. Tier-2/3 handler (aborting arm!) + non-prefix narrowing (fullAB -> partB)
+	r2 := handle (ab fullAB) {
+		a := usePartB(ab, 7)
+		b := usePartB(ab, -1) // aborts with 777!
+		a + b
+	} with ab {
+		Ping() -> resume(1)
+		Check(x) -> {
+			var out i64 = 777
+			if x > 0 {
+				out = resume(x * 3)
+			}
+			out
+		}
+	}
+	t.AssertEqInt(r2, 777, "Tier-2/3 non-prefix narrowing aborts cleanly with 777")
+
+	// 3. Tier-2/3 handler (aborting arm!) + non-prefix narrowing resuming normally
+	r3 := handle (ab fullAB) {
+		usePartB(ab, 7)
+	} with ab {
+		Ping() -> resume(1)
+		Check(x) -> {
+			var out i64 = 777
+			if x > 0 {
+				out = resume(x * 3)
+			}
+			out
+		}
+	}
+	t.AssertEqInt(r3, 31, "Tier-2/3 non-prefix narrowing resumes cleanly with 31")
+}

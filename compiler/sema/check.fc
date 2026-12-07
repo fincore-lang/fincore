@@ -62,6 +62,17 @@ scoped type Checker struct {
 	usedDiv            bool
 	sawSelfRec         bool
 	fnPolyEffSym       u32
+	// Active GADT index narrowing bindings inside match arms (Wave 3C)
+	gadtTPs            [8]u32
+	gadtArgs           [8]u32
+	nGadt              u32
+}
+
+func (c *Checker) substGadt(ty u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if ty == 0 || c.nGadt == 0 {
+		return ty
+	}
+	return c.x.T.SubstType(ty, c.gadtTPs[:usize(c.nGadt)], c.gadtArgs[:usize(c.nGadt)])
 }
 
 // Call graph edges for totality recursion check (callerSym -> calleeSym).
@@ -91,6 +102,7 @@ func (c *Checker) pushLocal(nameStr u32, symID u32, ty u32, valDepth u32) u32 de
 		isLinear: cls == types.ClsLinear,
 		isScoped: cls >= types.ClsScoped,
 	}
+	c.pushLocalTypeRefinementFacts(symID, ty)
 	return idx
 }
 
@@ -144,10 +156,14 @@ func (c *Checker) recordCapture(symID u32) {
 	}
 }
 
-func (c *Checker) findActiveEffect(effTy u32) (u32, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+// findActiveEffectMatch searches lexical active effects for `effTy`:
+// first exact match (innermost wins), then Go-style structural subtyping (`sup ⊇ sub`).
+// Returns (evSym, actualEffTy, status): status 0=missing, 1=ok, 2=ambiguous (diagnostic emitted).
+func (c *Checker) findActiveEffectMatch(effTy u32, errFile u32, errOff u32) (u32, u32, u8) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
 	if c.activeEffCount == 0 {
-		return 0, false
+		return 0, 0, 0
 	}
+	// Pass 1: exact match (innermost wins)
 	i := c.activeEffCount
 	for step := u32(0); step < 32; step++ {
 		if i == 0 {
@@ -161,10 +177,44 @@ func (c *Checker) findActiveEffect(effTy u32) (u32, bool) decreases(MaxCheckDept
 					c.recordCapture(evSym)
 				}
 			}
-			return evSym, true
+			return evSym, c.activeEffType[i], 1
 		}
 	}
-	return 0, false
+	// Pass 2: structural effect subtyping (e.g. active Net satisfies required ConnIO)
+	var matchSym u32 = 0
+	var matchTy u32 = 0
+	var distinctMatches u32 = 0
+	i = c.activeEffCount
+	for step := u32(0); step < 32; step++ {
+		if i == 0 {
+			break
+		}
+		i--
+		aTy := c.activeEffType[i]
+		if sat, _ := c.x.T.EffectSatisfies(aTy, effTy); sat {
+			if distinctMatches == 0 {
+				matchSym = c.activeEffSym[i]
+				matchTy = aTy
+				distinctMatches = 1
+			} else if !c.x.T.TypeEqual(aTy, matchTy) {
+				distinctMatches++
+				break
+			}
+		}
+	}
+	if distinctMatches == 1 {
+		if c.inLit {
+			if idx, ok := c.lookupLocalBySym(matchSym); ok && idx < c.outerBase {
+				c.recordCapture(matchSym)
+			}
+		}
+		return matchSym, matchTy, 1
+	}
+	if distinctMatches > 1 {
+		c.x.P.AddDiagStr(pool.E5003, errFile, errOff, "ambiguous effect satisfaction: multiple active effects match; use a named handle or explicit effect")
+		return 0, 0, 2
+	}
+	return 0, 0, 0
 }
 
 func (c *Checker) findActiveEffectOp(opNameStr u32) (u32, u32, u32, u32, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
@@ -1053,6 +1103,7 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 						}
 					}
 				}
+				c.pushCallReturnWhereFacts(rhs, s.A, lim)
 			} else {
 				c.x.P.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment mismatch: single value for multiple variables")
 			}
@@ -1082,6 +1133,7 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 				if rhsA.Kind != AtomNone {
 					c.pushFact(FactAtom{Kind: AtomVar, sym: c.x.T.NodeSym[ln]}, syntax.TKEql, rhsA)
 				}
+				c.pushCallReturnWhereFacts(rn, s.A+i, 1)
 			}
 		}
 		return
@@ -1657,8 +1709,6 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 				c.markDeferred(ci.RecvExpr)
 			} else if ci.Kind == types.CKValue && c.x.T.Under(c.x.T.NodeType[c.x.S.Nodes[s.A].A]) == types.TYCancelFunc {
 				c.markDeferred(c.x.S.Nodes[s.A].A)
-			} else if ci.Kind == types.CKBuiltinMeth && ci.BuiltinID == types.BMScopeReleaseSlot && c.x.S.Nodes[s.A].C == 1 {
-				c.markDeferred(c.x.S.ListPool[c.x.S.Nodes[s.A].B])
 			}
 		}
 		return
@@ -1686,7 +1736,7 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 		}
 		for i := u32(0); i < s.B; i++ {
 			en := c.x.S.ListPool[s.A+i]
-			want := c.x.T.TypeList[c.retStart+i]
+			want := c.substGadt(c.x.T.TypeList[c.retStart+i])
 			got := c.checkExpr(en, want)
 			if c.x.S.Nodes[en].Kind == syntax.NKNilLit && c.x.isUninitForbidden(want) {
 				c.x.P.AddDiagStr(pool.E2004, c.x.S.Nodes[en].FileID, c.x.S.Nodes[en].Off, "cannot return nil for resource type")
@@ -1702,6 +1752,21 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 			// Scope escape (S3): cannot return a view of a local buffer, locally created Scoped value, or continuation (depth >= 2)
 			if (c.x.T.ContainsBorrowedView(want) || c.x.T.ClassOf(want) == types.ClsScoped || c.x.T.Types[c.x.T.Under(want)].Kind == types.TKindResume) && c.exprDepth(en) > 1 {
 				c.x.P.AddDiagStr(pool.E3002, c.x.S.Nodes[en].FileID, c.x.S.Nodes[en].Off, "view of local buffer or scoped value cannot escape function via return")
+			}
+			// Dependent return postcondition (`func f(...) (n usize where n <= len(dst), ...)`)
+			if c.fnSym != 0 {
+				fdecl := c.x.T.Syms[c.fnSym].DeclNode
+				if fdecl != 0 && c.x.S.Nodes[fdecl].C != 0 {
+					rlNode := c.x.S.Nodes[c.x.S.Nodes[fdecl].C].E
+					if rlNode != 0 && i < c.x.S.Nodes[rlNode].B {
+						rn := c.x.S.ListPool[c.x.S.Nodes[rlNode].A+i]
+						if c.x.S.Nodes[rn].Kind == syntax.NKParam && c.x.S.ParamWhere[rn] != 0 {
+							if !c.proveSelfRefinement(en, c.x.S.ParamWhere[rn], c.x.S.Nodes[rn].A) {
+								c.x.P.AddDiagStr(pool.E2013, c.x.S.Nodes[en].FileID, c.x.S.Nodes[en].Off, "return refinement postcondition not proven")
+							}
+						}
+					}
+				}
 			}
 		}
 		c.recordDropsAndCheckLeaks(sn, 0)
@@ -1759,7 +1824,7 @@ func (sCtx *Ctx) stmtTerminates(sn u32) bool decreases(MaxCheckDepth - sCtx.Sem.
 }
 
 func (sCtx *Ctx) isUninitForbidden(ty u32) bool {
-	if sCtx.T.IsSlotType(ty) || sCtx.T.IsStrictLinearType(ty) || sCtx.T.IsUserScopedType(ty) || sCtx.T.ContainsCapType(ty) {
+	if sCtx.T.IsStrictLinearType(ty) || sCtx.T.IsUserScopedType(ty) || sCtx.T.ContainsCapType(ty) {
 		return true
 	}
 	u := sCtx.T.Under(ty)
@@ -2047,6 +2112,22 @@ func (c *Checker) checkAssignable(en u32, src u32, dst u32) bool decreases(MaxCh
 		c.x.T.NodeFlags[en] |= types.NFImplicitBytes
 		return true
 	}
+	// Structural effect subtyping: a superset effect value (e.g. FS) is assignable to a subset (e.g. ReadFS)
+	if src != 0 && dst != 0 && c.x.T.Types[c.x.T.Under(src)].Kind == types.TKindEffect && c.x.T.Types[c.x.T.Under(dst)].Kind == types.TKindEffect {
+		if sat, _ := c.x.T.EffectSatisfies(c.x.T.Under(src), c.x.T.Under(dst)); sat {
+			return true
+		}
+	}
+	// First-class refinement type narrowing (`u16` -> `Port where self > 0`)
+	if dst != 0 && dst < types.MaxTypes && c.x.T.TypeRefine[dst] != 0 {
+		baseDst := c.x.T.Under(dst)
+		if c.checkAssignable(en, src, baseDst) {
+			if !c.proveSelfRefinement(en, c.x.T.TypeRefine[dst], 0) {
+				c.x.P.AddDiagStr(pool.E2013, c.x.S.Nodes[en].FileID, c.x.S.Nodes[en].Off, "refinement type predicate not proven")
+			}
+			return true
+		}
+	}
 	return false
 }
 
@@ -2084,7 +2165,7 @@ func (c *Checker) checkExpr(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 		res = types.TYUntypedNil
 		c.x.T.NodeVal[en] = c.x.makeErrVal(0)
 	} else if n.Kind == syntax.NKIdent {
-		res = c.checkIdent(en)
+		res = c.checkIdent(en, hint)
 	} else if n.Kind == syntax.NKUnary {
 		res = c.checkUnary(en, hint)
 	} else if n.Kind == syntax.NKBinary {
@@ -2112,7 +2193,11 @@ func (c *Checker) checkExpr(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 	} else if n.Kind == syntax.NKCall {
 		res = c.checkCall(en, hint)
 	} else if n.Kind == syntax.NKTypeExpr {
-		res = c.x.resolveTypeNode(c.PkgID, n.A)
+		if (hint != 0 && c.x.T.Types[hint].Kind == types.TKindCode) || (n.A != 0 && c.x.S.Nodes[n.A].Kind == syntax.NKTypeCode) {
+			res = c.checkTypeExprAsValue(n.A)
+		} else {
+			res = c.x.resolveTypeNode(c.PkgID, n.A)
+		}
 	}
 
 	c.x.Sem.checkRecDepth--
@@ -2170,8 +2255,62 @@ func (c *Checker) checkTry(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRe
 	return types.TYInvalid
 }
 
-func (c *Checker) checkIdent(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+// checkTypeExprAsValue checks a type AST node used as a first-class value of type `Type` (TKindCode).
+// Supports dependent expressions referencing local parameters like `[maxConns][bufSize]u8` or `[]T`.
+func (c *Checker) checkTypeExprAsValue(tn u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if tn == 0 || c.x.Sem.checkRecDepth >= MaxCheckDepth {
+		return types.TYInvalid
+	}
+	c.x.Sem.checkRecDepth++
+	n := c.x.S.Nodes[tn]
+	var res u32 = c.x.T.NewType(types.Type{Kind: types.TKindCode, A: 0})
+	if n.Kind == syntax.NKTypeCode {
+		// Stratified universe: `Type N` has type `Type (N+1)` (prevents Russell's paradox).
+		res = c.x.T.NewType(types.Type{Kind: types.TKindCode, A: n.A + 1})
+	} else if n.Kind == syntax.NKTypeArray {
+		lt := c.checkExpr(n.A, types.TYUsize)
+		if lt != types.TYInvalid && !c.x.T.IsIntType(lt) && lt != types.TYUntypedInt {
+			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[n.A].FileID, c.x.S.Nodes[n.A].Off, "array length expression must be an integer")
+		}
+		et := c.checkTypeExprAsValue(n.B)
+		if et != 0 && c.x.T.Types[et].Kind == types.TKindCode {
+			res = et
+		}
+	} else if n.Kind == syntax.NKTypeSlice || n.Kind == syntax.NKTypePtr {
+		et := c.checkTypeExprAsValue(n.A)
+		if et != 0 && c.x.T.Types[et].Kind == types.TKindCode {
+			res = et
+		}
+	} else if n.Kind == syntax.NKTypeName {
+		if n.A == 0 {
+			if idx, ok := c.lookupLocal(n.B); ok {
+				lty := c.x.T.Syms[c.locals[idx].symID].TypeID
+				if lty != 0 && c.x.T.Types[lty].Kind == types.TKindCode {
+					res = lty
+				} else {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "local variable in type expression must have type Type")
+					res = types.TYInvalid
+				}
+				c.x.Sem.checkRecDepth--
+				return res
+			}
+		}
+		_ = c.x.resolveTypeNode(c.PkgID, tn)
+	} else if n.Kind == syntax.NKTypeEl {
+		et := c.checkExpr(n.A, res)
+		if et != 0 && c.x.T.Types[et].Kind == types.TKindCode {
+			res = et
+		}
+	} else {
+		_ = c.x.resolveTypeNode(c.PkgID, tn)
+	}
+	c.x.Sem.checkRecDepth--
+	return res
+}
+
+func (c *Checker) checkIdent(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
 	n := c.x.S.Nodes[en]
+	wantCode := hint != 0 && c.x.T.Types[hint].Kind == types.TKindCode
 	// 1. Local variable / parameter
 	if idx, ok := c.lookupLocal(n.A); ok {
 		sym := c.locals[idx].symID
@@ -2189,7 +2328,7 @@ func (c *Checker) checkIdent(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.check
 		c.x.T.NodeFlags[en] |= types.NFAddressable
 		return c.x.T.Syms[sym].TypeID
 	}
-	// 2. Active const type parameter (e.g. `N` inside `Vec[N, T]`)
+	// 2. Active const/type parameter (e.g. `N` or `T` inside `Vec[N, T]`)
 	if tps := c.x.lookupActiveTP(n.A); tps != 0 {
 		c.x.T.NodeSym[en] = tps
 		if concreteTy, ok := c.x.lookupActiveTPSubst(n.A); ok && c.x.T.Types[concreteTy].Kind == types.TKindConstArg {
@@ -2200,6 +2339,9 @@ func (c *Checker) checkIdent(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.check
 		}
 		if (c.x.T.Syms[tps].Flags & 1) != 0 {
 			return c.x.T.Types[c.x.T.Syms[tps].TypeID].B
+		}
+		if wantCode {
+			return c.x.T.NewType(types.Type{Kind: types.TKindCode, A: 0})
 		}
 		return c.x.T.Syms[tps].TypeID
 	}
@@ -2237,7 +2379,14 @@ func (c *Checker) checkIdent(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.check
 		}
 		return s.TypeID
 	}
-	if s.Kind == types.SymType {
+	if s.Kind == types.SymType || s.Kind == types.SymEffect {
+		if s.TypeID != 0 && c.x.T.Types[s.TypeID].Kind == types.TKindCode {
+			// Universe value `Type` (= Type 0) has type `Type 1`!
+			return c.x.T.NewType(types.Type{Kind: types.TKindCode, A: c.x.T.Types[s.TypeID].A + 1})
+		}
+		if wantCode {
+			return c.x.T.NewType(types.Type{Kind: types.TKindCode, A: 0})
+		}
 		return s.TypeID
 	}
 	return types.TYInvalid
@@ -2256,7 +2405,11 @@ func (c *Checker) checkUnary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x
 		return c.x.T.MakePtrType(xt)
 	}
 	if n.Op == syntax.TKMul {
-		xt := c.checkExpr(n.A, 0)
+		xt := c.checkExpr(n.A, hint)
+		if xt != 0 && c.x.T.Types[xt].Kind == types.TKindCode {
+			// Pointer type formation `*T` inside a Type-valued function!
+			return xt
+		}
 		u := c.x.T.Under(xt)
 		if c.x.T.Types[u].Kind != types.TKindPtr {
 			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot dereference non-pointer type")
@@ -2349,7 +2502,13 @@ func (c *Checker) checkBinary(en u32, hint u32) u32 decreases(MaxCheckDepth - c.
 		return res
 	}
 	lt := c.checkExpr(n.A, 0)
+	if lt != 0 && lt < types.MaxTypes && c.x.T.TypeRefine[lt] != 0 {
+		lt = c.x.T.Under(lt)
+	}
 	rt := c.checkExpr(n.B, lt)
+	if rt != 0 && rt < types.MaxTypes && c.x.T.TypeRefine[rt] != 0 {
+		rt = c.x.T.Under(rt)
+	}
 	if types.IsUntyped(lt) && !types.IsUntyped(rt) && rt != 0 {
 		if c.x.T.Assignable(lt, rt) {
 			lt = rt
@@ -2629,11 +2788,20 @@ func (c *Checker) checkSelector(en u32, hint u32) u32 decreases(MaxCheckDepth - 
 		c.x.T.NodeFlags[en] |= types.NFVariantSel
 		c.x.T.NodeSelIdx[en] = vidx
 		c.x.T.NodeType[n.A] = et
-		v := c.x.T.Variants[c.x.T.Types[c.x.T.Under(et)].A+vidx]
-		if v.PayCount == 0 {
-			c.x.T.NodeVal[en] = c.x.newVal(Val{Kind: VKEnum, TypeID: et, A: vidx, B: 0, C: 0})
+		vGlobal := c.x.T.Types[c.x.T.Under(et)].A + vidx
+		v := c.x.T.Variants[vGlobal]
+		resEt := et
+		if vGlobal < types.MaxVariants && c.x.T.VariantGadtRet[vGlobal] != 0 {
+			gret := c.x.T.VariantGadtRet[vGlobal]
+			if c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].D > 0 && !c.x.T.VariantGadtCompatible(et, vGlobal) {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "GADT variant index type mismatch")
+			}
+			resEt = gret
 		}
-		return et
+		if v.PayCount == 0 {
+			c.x.T.NodeVal[en] = c.x.newVal(Val{Kind: VKEnum, TypeID: resEt, A: vidx, B: 0, C: 0})
+		}
+		return resEt
 	}
 	// 3. Struct field selection `x.field` (with auto-deref through `*T`)
 	xt := c.checkExpr(n.A, 0)
@@ -2839,11 +3007,16 @@ func (c *Checker) checkStructLit(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.c
 			allConst = false
 		}
 	}
-	// Prevent capability forgery by omitting a capability field in a struct literal
+	// Prevent capability forgery by omitting a capability field & verify dependent Σ-struct field invariants!
 	su := c.x.T.Under(stTy)
 	st := c.x.T.Types[su]
 	for fiIdx := u32(0); fiIdx < st.B; fiIdx++ {
 		fld := c.x.T.Fields[st.A+fiIdx]
+		if c.x.T.FieldWhere[st.A+fiIdx] != 0 {
+			if !c.proveStructFieldWhere(en, stTy, fiIdx, c.x.T.FieldWhere[st.A+fiIdx]) {
+				c.x.P.AddDiagStr(pool.E2013, n.FileID, n.Off, "dependent struct field invariant not proven")
+			}
+		}
 		if c.x.T.ContainsCapType(fld.TypeID) {
 			provided := false
 			for j := u32(0); j < n.C; j++ {
@@ -2901,11 +3074,14 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 decreases(MaxCheckDepth - c
 	eff := n.Op
 	var effOrig u32 = 0
 	litUnsafe := false
+	explicitPure := false
 	ecLit := c.x.S.SigEffCount[n.A]
 	if ecLit > 0 {
 		for i := u32(0); i < ecLit; i++ {
 			et := c.x.resolveTypeNode(c.PkgID, c.x.S.ListPool[c.x.S.SigEffStart[n.A]+i])
-			if et == types.TYEffGuarded {
+			if et == types.TYEffPure {
+				explicitPure = true
+			} else if et == types.TYEffGuarded {
 				eff = syntax.EffGuarded
 				c.x.S.Nodes[en].Op = syntax.EffGuarded
 			} else if et == types.TYEffUnsafe {
@@ -2916,10 +3092,15 @@ func (c *Checker) checkFuncLit(en u32, hint u32) u32 decreases(MaxCheckDepth - c
 			}
 		}
 	}
-	if (n.Flags&1) != 0 && eff == syntax.EffTotal && hu != 0 {
+	// Automatic closure effect inference: anonymous `func(...) { ... }` (and short lambdas)
+	// without an explicit `with` clause inherit `Guarded`/`EffPoly` (and `Unsafe` if active) from `hint`.
+	if !explicitPure && ecLit == 0 && eff == syntax.EffTotal && hu != 0 {
 		eff = c.x.T.Types[hu].Op
 		effOrig = c.x.T.Types[hu].Origin
 		c.x.S.Nodes[en].Op = eff
+		if !litUnsafe && c.inUnsafe && (c.x.T.Types[hu].Flags&2) != 0 {
+			litUnsafe = true
+		}
 	}
 
 	var ptypes [32]u32
@@ -3637,26 +3818,63 @@ func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 decreases(MaxChe
 				hasWild = true
 			}
 		}
-		if isExpr {
-			at := c.checkExpr(arm.B, resTy)
-			if resTy == 0 {
-				resTy = at
-			} else if types.IsUntyped(resTy) && !types.IsUntyped(at) && at != 0 {
-				if c.x.T.Assignable(resTy, at) {
-					resTy = at
+		// GADT index narrowing & dead-arm elimination (Wave 3C)
+		savedGadt := c.nGadt
+		armGadtDead := false
+		if isEnum && c.x.S.Nodes[arm.A].Kind == syntax.NKPatCtor {
+			vidx := c.x.T.NodeSelIdx[arm.A]
+			vGlobal := c.x.T.Types[su].A + vidx
+			if vGlobal < types.MaxVariants && c.x.T.VariantGadtRet[vGlobal] != 0 {
+				if !c.x.T.VariantGadtCompatible(st, vGlobal) {
+					armGadtDead = true
 				} else {
-					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arm.B].FileID, c.x.S.Nodes[arm.B].Off, "match arm type mismatch")
+					gret := c.x.T.VariantGadtRet[vGlobal]
+					stN := c.x.T.Types[st]
+					gtN := c.x.T.Types[gret]
+					if stN.Kind == types.TKindNamed && gtN.Kind == types.TKindNamed && stN.D > 0 && gtN.D > 0 {
+						na := stN.D
+						if gtN.D < na {
+							na = gtN.D
+						}
+						for k := u32(0); k < na; k++ {
+							sa := c.x.T.TypeList[stN.C+k]
+							ga := c.x.T.TypeList[gtN.C+k]
+							if sa != 0 && ga != 0 && c.x.T.Types[sa].Kind == types.TKindTypeParam && c.x.T.Types[ga].Kind != types.TKindTypeParam && c.nGadt < 8 {
+								c.gadtTPs[c.nGadt] = c.x.T.Types[sa].A
+								c.gadtArgs[c.nGadt] = ga
+								c.nGadt++
+							}
+						}
+					}
 				}
-			} else if !c.checkAssignable(arm.B, at, resTy) {
-				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arm.B].FileID, c.x.S.Nodes[arm.B].Off, "match arm type mismatch")
-			}
-		} else {
-			if c.x.S.Nodes[arm.B].Kind == syntax.NKBlock {
-				c.checkBlock(arm.B)
-			} else {
-				c.checkStmt(arm.B)
 			}
 		}
+		if !armGadtDead {
+			if isExpr {
+				armWant := c.substGadt(resTy)
+				at := c.checkExpr(arm.B, armWant)
+				if resTy == 0 {
+					resTy = at
+				} else if types.IsUntyped(armWant) && !types.IsUntyped(at) && at != 0 {
+					if c.x.T.Assignable(armWant, at) {
+						if c.nGadt == savedGadt {
+							resTy = at
+						}
+					} else {
+						c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arm.B].FileID, c.x.S.Nodes[arm.B].Off, "match arm type mismatch")
+					}
+				} else if !c.checkAssignable(arm.B, at, armWant) {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arm.B].FileID, c.x.S.Nodes[arm.B].Off, "match arm type mismatch")
+				}
+			} else {
+				if c.x.S.Nodes[arm.B].Kind == syntax.NKBlock {
+					c.checkBlock(arm.B)
+				} else {
+					c.checkStmt(arm.B)
+				}
+			}
+		}
+		c.nGadt = savedGadt
 		c.recordDropsAndCheckLeaks(armNode, saved)
 		c.nLocals = saved
 		c.blockDepth--
@@ -3695,7 +3913,7 @@ func (c *Checker) checkMatch(mn u32, isExpr bool, hint u32) u32 decreases(MaxChe
 			vc = u32(len(covered))
 		}
 		for v := u32(0); v < vc; v++ {
-			if !covered[v] {
+			if !covered[v] && c.x.T.VariantGadtCompatible(st, c.x.T.Types[su].A+v) {
 				exhaustive = false
 				break
 			}
@@ -3914,7 +4132,16 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 				c.x.P.AddDiagStr(pool.E2001, fn.FileID, fn.Off, "unknown enum variant")
 				return et
 			}
-			vr := c.x.T.Variants[c.x.T.Types[c.x.T.Under(et)].A+vidx]
+			vGlobal := c.x.T.Types[c.x.T.Under(et)].A + vidx
+			vr := c.x.T.Variants[vGlobal]
+			resEt := et
+			if vGlobal < types.MaxVariants && c.x.T.VariantGadtRet[vGlobal] != 0 {
+				gret := c.x.T.VariantGadtRet[vGlobal]
+				if c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].D > 0 && !c.x.T.VariantGadtCompatible(et, vGlobal) {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "GADT variant index type mismatch")
+				}
+				resEt = gret
+			}
 			if n.C != vr.PayCount {
 				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "wrong number of variant payload arguments")
 			}
@@ -3937,18 +4164,73 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 					allConst = false
 				}
 			}
-			c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKVariant, VarType: et, VarIdx: vidx})
-			if allConst && c.x.T.ClassOf(et) == types.ClsValue {
-				c.x.T.NodeType[en] = et
+			c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKVariant, VarType: resEt, VarIdx: vidx})
+			if allConst && c.x.T.ClassOf(resEt) == types.ClsValue {
+				c.x.T.NodeType[en] = resEt
 				if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
 					c.x.T.NodeVal[en] = v
 				}
 			}
-			return et
+			return resEt
 		}
-		// 3c. Method call `recv.M(...)`
+		// 3b2. Qualified effect operation call `Effect.Op(args...)` / `pkg.Effect.Op(args...)` / `Emit[T].Yield(x)`
+		if et := c.x.resolveExprAsType(c.PkgID, fn.A); et != 0 && c.x.T.Types[c.x.T.Under(et)].Kind == types.TKindEffect {
+			effTy := c.x.T.Under(et)
+			if opIdx, opSig, ok := c.x.T.FindEffectOp(effTy, fn.B); ok {
+				evSym, actualEffTy, st := c.findActiveEffectMatch(effTy, n.FileID, n.Off)
+				if st == 1 {
+					useEff := effTy
+					useIdx := opIdx
+					useSig := opSig
+					if actualEffTy != 0 && !c.x.T.TypeEqual(actualEffTy, effTy) {
+						if aIdx, aSig, aOk := c.x.T.FindEffectOp(actualEffTy, fn.B); aOk {
+							useEff = actualEffTy
+							useIdx = aIdx
+							useSig = aSig
+						}
+					}
+					c.checkCallArgs(en, c.x.T.Types[useSig])
+					c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+						Kind:      types.CKEffectOp,
+						CalleeSym: evSym,
+						RecvType:  useEff,
+						VarIdx:    useIdx,
+						SigType:   useSig,
+					})
+					return c.x.sigResultType(c.x.T.Types[useSig])
+				}
+				if st == 0 {
+					c.x.P.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by effect operation call")
+				}
+				return types.TYInvalid
+			}
+			c.x.P.AddDiagStr(pool.E2001, fn.FileID, fn.Off, "unknown effect operation")
+			return types.TYInvalid
+		}
+		// 3c. Method call `recv.M(...)` or named effect instance call `inst.Op(...)`
 		rty := c.checkExpr(fn.A, 0)
 		if rty == 0 {
+			return types.TYInvalid
+		}
+		if c.x.T.Types[c.x.T.Under(rty)].Kind == types.TKindEffect {
+			effTy := c.x.T.Under(rty)
+			if opIdx, opSig, ok := c.x.T.FindEffectOp(effTy, fn.B); ok {
+				var evSym u32 = 0
+				if c.x.S.Nodes[fn.A].Kind == syntax.NKIdent {
+					evSym = c.x.T.NodeSym[fn.A]
+				}
+				c.checkCallArgs(en, c.x.T.Types[opSig])
+				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+					Kind:      types.CKEffectOp,
+					CalleeSym: evSym,
+					RecvExpr:  fn.A,
+					RecvType:  effTy,
+					VarIdx:    opIdx,
+					SigType:   opSig,
+				})
+				return c.x.sigResultType(c.x.T.Types[opSig])
+			}
+			c.x.P.AddDiagStr(pool.E2001, fn.FileID, fn.Off, "unknown effect operation")
 			return types.TYInvalid
 		}
 		// Check builtin capability/resource method first
@@ -4426,8 +4708,8 @@ func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u3
 		}
 		for i := u32(0); i < _lim_i; i++ {
 			reqEff := c.x.T.TypeList[c.x.T.SigTypeEffStart[sigTy]+i]
-			evSym, ok := c.findActiveEffect(reqEff)
-			if !ok {
+			evSym, _, st := c.findActiveEffectMatch(reqEff, n.FileID, n.Off)
+			if st == 0 {
 				c.x.P.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by function call")
 			}
 			evs[nev] = evSym
@@ -4603,8 +4885,8 @@ func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u
 		}
 		for i := u32(0); i < _lim_i; i++ {
 			reqEff := c.x.T.TypeList[c.x.T.SigTypeEffStart[sigTy]+i]
-			evSym, ok := c.findActiveEffect(reqEff)
-			if !ok {
+			evSym, _, st := c.findActiveEffectMatch(reqEff, n.FileID, n.Off)
+			if st == 0 {
 				c.x.P.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by method call")
 			}
 			evs[nev] = evSym
@@ -6015,47 +6297,9 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU64, "Context.WithTimeout duration must be u64")
 		}
 		retTy = types.TYContext
-	} else if bm == types.BMScopeAcquireSlot {
-		// AcquireSlot(ctx, &pool) where pool has type [N]T -> (Slot[T], error)
-		var elemTy u32 = types.TYInvalid
-		var poolLen u64 = 0
-		if n.C == 2 {
-			_ = c.checkExpr(c.x.S.ListPool[n.B], types.TYContext)
-			pt := c.checkExpr(c.x.S.ListPool[n.B+1], 0)
-			if c.x.T.Types[c.x.T.Under(pt)].Kind == types.TKindPtr {
-				au := c.x.T.Under(c.x.T.Types[c.x.T.Under(pt)].A)
-				if c.x.T.Types[au].Kind == types.TKindArray {
-					elemTy = c.x.T.Types[au].A
-					poolLen = c.x.T.Types[au].LenVal
-				}
-			}
-		}
-		var ta [2]u32
-		ta[0] = c.x.T.MakeConstArgType(poolLen)
-		ta[1] = elemTy
-		tstart, tcnt = c.x.T.PushTypeList(ta[:])
-		var rs [2]u32
-		rs[0] = c.x.T.MakeSlotType(elemTy)
-		rs[1] = types.TYError
-		retTy = c.x.T.MakeTupleType(rs[:])
-	} else if bm == types.BMScopeReleaseSlot {
-		if n.C != 1 {
-			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.ReleaseSlot requires 1 argument (slot)")
-		} else {
-			a0 := c.x.S.ListPool[n.B]
-			st := c.checkExpr(a0, 0)
-			if st != types.TYInvalid && !c.x.T.IsSlotType(st) {
-				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "Scope.ReleaseSlot requires a Slot argument")
-			}
-			c.consumeLinear(a0)
-			var ta [1]u32
-			ta[0] = c.x.T.SlotElemType(st)
-			tstart, tcnt = c.x.T.PushTypeList(ta[:])
-		}
-		retTy = types.TYInvalid
 	} else if bm == types.BMScopeGo {
 		if n.C == 1 {
-			// Clean structured-concurrency form: `scope.Go(|| { ... }) -> error`
+			// Clean structured-concurrency form: `scope.Go(func() { ... }) -> error`
 			drvVoidSig := c.x.T.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffGuarded})
 			a0 := c.x.S.ListPool[n.B]
 			ft := c.checkExpr(a0, drvVoidSig)
@@ -6065,26 +6309,6 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 			}
 			c.checkSpawnDataRace(a0)
 			retTy = types.TYError
-		} else if n.C == 2 {
-			a0 := c.x.S.ListPool[n.B]
-			st := c.checkExpr(a0, 0)
-			if st != types.TYInvalid && !c.x.T.IsSlotType(st) {
-				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "Scope.Go requires (fn) or (slot, fn)")
-			}
-			c.consumeLinear(a0)
-			a1 := c.x.S.ListPool[n.B+1]
-			savedDiags := c.x.P.DiagCount
-			ft := c.checkExpr(a1, 0)
-			if ft != types.TYInvalid && (ft == 0 || c.x.T.Types[c.x.T.Under(ft)].Kind != types.TKindSig) {
-				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "Scope.Go second argument must be a function")
-			}
-			if c.x.P.DiagCount == savedDiags {
-				c.checkSpawnDataRace(a1)
-			}
-			var ta [1]u32
-			ta[0] = c.x.T.SlotElemType(st)
-			tstart, tcnt = c.x.T.PushTypeList(ta[:])
-			retTy = types.TYInvalid
 		} else {
 			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Go requires 1 argument (fn)")
 			retTy = types.TYError
@@ -6140,7 +6364,7 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 				if c.x.T.Types[fu].Kind != types.TKindSig || c.x.T.Types[fu].B != 0 || c.x.T.Types[fu].D != 0 {
 					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "ParScope.Go task must be pure func()")
 				} else if c.x.T.Types[fu].Op != syntax.EffTotal {
-					c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "ParScope.Go task must be a pure total func(), not with Div")
+					c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "ParScope.Go task must be a pure total func(), not with Guarded")
 				}
 			}
 			c.checkSpawnDataRace(a0)
@@ -6189,7 +6413,7 @@ func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u1
 						!c.x.T.TypeEqual(c.x.T.TypeList[c.x.T.Types[fu].A+1], ptrElem) {
 							c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "ParScope.ForEachMut callback must be pure func(usize, *T)")
 						} else if c.x.T.Types[fu].Op != syntax.EffTotal {
-							c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "ParScope.ForEachMut callback must be a pure total func(usize, *T), not with Div")
+							c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "ParScope.ForEachMut callback must be a pure total func(usize, *T), not with Guarded")
 						}
 					}
 					c.checkSpawnDataRace(a1)
@@ -7231,7 +7455,7 @@ func (sCtx *Ctx) checkUnusedDivAndPrivateFns() {
 				isEntryHook := pool.SliceEq(nm, const []byte("WebInit")) || pool.SliceEq(nm, const []byte("WebFrame")) || pool.SliceEq(nm, const []byte("Drop")) || (len(nm) >= 4 && pool.SliceEq(nm[:4], const []byte("Test")))
 				if !isEntryHook {
 					if (d.Flags & 4) != 0 {
-						sCtx.P.AddDiagStr(pool.E5005, d.FileID, d.Off, "unnecessary 'with Div' — function is provably total (remove 'with Div')")
+						sCtx.P.AddDiagStr(pool.E5005, d.FileID, d.Off, "unnecessary 'with Guarded' — function is provably total (remove 'with Guarded')")
 					} else {
 						sCtx.P.AddDiagStr(pool.E5005, d.FileID, d.Off, "unnecessary 'with Guarded' — function is provably total (remove 'with Guarded')")
 					}
@@ -7709,6 +7933,15 @@ func (sCtx *Ctx) isArmTailResumptive(bodyNode u32) bool decreases(MaxCheckDepth 
 	if nd.Kind == syntax.NKExprStmt {
 		return sCtx.isTailResumeExpr(nd.A)
 	}
+	if nd.Kind == syntax.NKIf {
+		if nd.D == 0 {
+			return false
+		}
+		if sCtx.nodeHasReturnOrResume(nd.A) || sCtx.nodeHasReturnOrResume(nd.B) {
+			return false
+		}
+		return sCtx.isArmTailResumptive(nd.C) && sCtx.isArmTailResumptive(nd.D)
+	}
 	if nd.Kind == syntax.NKBlock {
 		if nd.B == 0 {
 			return false
@@ -7719,7 +7952,7 @@ func (sCtx *Ctx) isArmTailResumptive(bodyNode u32) bool decreases(MaxCheckDepth 
 			}
 		}
 		last := sCtx.S.ListPool[nd.A+nd.B-1]
-		return sCtx.S.Nodes[last].Kind == syntax.NKExprStmt && sCtx.isTailResumeExpr(sCtx.S.Nodes[last].A)
+		return sCtx.isArmTailResumptive(last)
 	}
 	return false
 }
@@ -7733,13 +7966,14 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCh
 	}
 	esym := c.x.T.Types[effTy].A
 
-	// Push evidence local symbol and activate effect for handled body
+	// Push evidence local symbol and activate effect (or bind named scoped instance `n.E`) for handled body
 	savedLocals := c.nLocals
 	savedEffs := c.activeEffCount
 	c.blockDepth++
-	evSym := c.x.addSym(types.Sym{Kind: types.SymLocal, NameStr: 0, PkgID: c.PkgID, FileID: n.FileID, Off: n.Off, DeclNode: hn, TypeID: effTy})
-	c.pushLocal(0, evSym, effTy, c.blockDepth)
-	if c.activeEffCount < 32 {
+	bindName := n.E
+	evSym := c.x.addSym(types.Sym{Kind: types.SymLocal, NameStr: bindName, PkgID: c.PkgID, FileID: n.FileID, Off: n.Off, DeclNode: hn, TypeID: effTy})
+	c.pushLocal(bindName, evSym, effTy, c.blockDepth)
+	if bindName == 0 && c.activeEffCount < 32 {
 		c.activeEffType[c.activeEffCount] = effTy
 		c.activeEffSym[c.activeEffCount] = evSym
 		c.activeEffCount++
@@ -7778,6 +8012,25 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCh
 				resTy = hint
 			}
 			resTy = types.DefaultType(resTy)
+		}
+	}
+
+	// Reject escaping a scoped value (including named handle bindings) created inside this handle block!
+	if isExpr && resTy != 0 && c.x.T.ClassOf(resTy) == types.ClsScoped {
+		var resExpr u32 = 0
+		if (n.Flags & 1) != 0 {
+			b := c.x.S.Nodes[n.A]
+			if b.B > 0 {
+				last := c.x.S.ListPool[b.A+b.B-1]
+				if c.x.S.Nodes[last].Kind == syntax.NKExprStmt {
+					resExpr = c.x.S.Nodes[last].A
+				}
+			}
+		} else {
+			resExpr = n.A
+		}
+		if resExpr != 0 && c.exprDepth(resExpr) >= c.blockDepth {
+			c.x.P.AddDiagStr(pool.E3001, n.FileID, n.Off, "scoped value cannot escape handle block")
 		}
 	}
 

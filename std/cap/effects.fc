@@ -1,0 +1,246 @@
+// Package cap — Unified Effect Layers for OS Capabilities (Wave 4A).
+//
+// Exposes zero-cost, structurally composable `type ... effect` interfaces and
+// Koka-style `with` ZLayer providers (both live OS adapters and 100% pure,
+// zero-syscall in-memory mocks for deterministic testing):
+//
+//   - Filesystem: `ReadFS`, `WriteFS`, `FSEff` (embeds `ReadFS` + `WriteFS`)
+//   - Clock:      `ClockEff` (`WithLiveClock` / `WithMockClock`)
+//   - Stdio:      `StdioEff` (`WithLiveStdio` / `WithCaptureStdio`)
+//   - Network IO: `ConnIO`   (`WithConnIO` / `WithMemConnIO`)
+package cap with FS, Clock, Stdio, Conn
+
+import "std/core"
+
+// ---------------------------------------------------------------------------
+// 1. Filesystem Effects with Structural Attenuation (`FSEff ⊇ ReadFS, WriteFS`)
+
+type ReadFS effect {
+	ReadFile(path string, dst []byte) core.Result[usize, error]
+	ReadFileAt(path string, off u64, dst []byte) core.Result[usize, error]
+	FileSize(path string) core.Result[u64, error]
+	IsDir(path string) bool
+	Exists(path string) bool
+	ListDir(dir string, dst []byte) usize
+}
+
+type WriteFS effect {
+	WriteFile(path string, data const []byte) error
+	RemoveAll(path string) error
+}
+
+// FSEff embeds both ReadFS and WriteFS. Any function expecting `ReadFS` or
+// `WriteFS` accepts an `FSEff` directly via structural effect subtyping!
+type FSEff effect {
+	ReadFS
+	WriteFS
+}
+
+// WithLiveFS runs `body` with a scoped live `FSEff` backed by the OS `FS` capability.
+func WithLiveFS(osfs FS, body func(FSEff)) {
+	handle (f FSEff) {
+		body(f)
+	} with f {
+		ReadFile(path, dst) -> {
+			n, err := osfs.ReadFileInto(path, dst)
+			res := core.Result[usize, error].Ok(n)
+			if err != nil {
+				res = core.Result[usize, error].Err(err)
+			}
+			resume(res)
+		}
+		ReadFileAt(path, off, dst) -> {
+			n, err := osfs.ReadFileAt(path, off, dst)
+			res := core.Result[usize, error].Ok(n)
+			if err != nil {
+				res = core.Result[usize, error].Err(err)
+			}
+			resume(res)
+		}
+		FileSize(path) -> {
+			sz, err := osfs.FileSize(path)
+			res := core.Result[u64, error].Ok(sz)
+			if err != nil {
+				res = core.Result[u64, error].Err(err)
+			}
+			resume(res)
+		}
+		IsDir(path) -> resume(osfs.IsDir(path))
+		Exists(path) -> resume(osfs.Exists(path))
+		ListDir(dir, dst) -> resume(osfs.ListDir(dir, dst))
+		WriteFile(path, data) -> resume(osfs.WriteFile(path, data))
+		RemoveAll(path) -> resume(osfs.RemoveAll(path))
+	}
+}
+
+// WithReadFS attenuates OS `FS` into a strictly read-only `ReadFS` effect layer.
+func WithReadFS(osfs FS, body func(ReadFS)) {
+	handle (f ReadFS) {
+		body(f)
+	} with f {
+		ReadFile(path, dst) -> {
+			n, err := osfs.ReadFileInto(path, dst)
+			res := core.Result[usize, error].Ok(n)
+			if err != nil {
+				res = core.Result[usize, error].Err(err)
+			}
+			resume(res)
+		}
+		ReadFileAt(path, off, dst) -> {
+			n, err := osfs.ReadFileAt(path, off, dst)
+			res := core.Result[usize, error].Ok(n)
+			if err != nil {
+				res = core.Result[usize, error].Err(err)
+			}
+			resume(res)
+		}
+		FileSize(path) -> {
+			sz, err := osfs.FileSize(path)
+			res := core.Result[u64, error].Ok(sz)
+			if err != nil {
+				res = core.Result[u64, error].Err(err)
+			}
+			resume(res)
+		}
+		IsDir(path) -> resume(osfs.IsDir(path))
+		Exists(path) -> resume(osfs.Exists(path))
+		ListDir(dir, dst) -> resume(osfs.ListDir(dir, dst))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Clock Effect (`WithLiveClock` + zero-syscall deterministic `WithMockClock`)
+
+type ClockEff effect {
+	NowNanos() u64
+	Sleep(dur u64) error
+}
+
+func WithLiveClock(clk Clock, body func(ClockEff)) {
+	handle (c ClockEff) {
+		body(c)
+	} with c {
+		NowNanos() -> resume(clk.Now())
+		Sleep(dur) -> resume(clk.Sleep(dur))
+	}
+}
+
+// WithMockClock runs `body` under a deterministic virtual clock starting at `startNanos`.
+// `Sleep(d)` advances virtual time immediately with zero OS syscalls and returns the final timestamp.
+func WithMockClock(startNanos u64, body func(ClockEff)) u64 {
+	now := startNanos
+	handle (c ClockEff) {
+		body(c)
+	} with c {
+		NowNanos() -> resume(now)
+		Sleep(dur) -> {
+			now = now + dur
+			resume(nil)
+		}
+	}
+	return now
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stdio Effect (`WithLiveStdio` + zero-syscall `WithCaptureStdio`)
+
+type StdioEff effect {
+	WriteStdout(data const []byte) error
+	WriteStderr(data const []byte) error
+}
+
+func WithLiveStdio(io Stdio, body func(StdioEff)) {
+	handle (s StdioEff) {
+		body(s)
+	} with s {
+		WriteStdout(data) -> resume(io.WriteStdout(data))
+		WriteStderr(data) -> resume(io.WriteStderr(data))
+	}
+}
+
+// WithCaptureStdio captures stdout writes into `buf` without OS syscalls, returning bytes captured.
+func WithCaptureStdio(buf []byte, body func(StdioEff)) usize {
+	var pos usize = 0
+	handle (s StdioEff) {
+		body(s)
+	} with s {
+		WriteStdout(data) -> {
+			for i := usize(0); i < len(data) && pos < len(buf); i++ {
+				buf[pos] = data[i]
+				pos++
+			}
+			resume(nil)
+		}
+		WriteStderr(data) -> {
+			_ = data
+			resume(nil)
+		}
+	}
+	return pos
+}
+
+// ---------------------------------------------------------------------------
+// 4. Connection I/O Effect (`WithConnIO` + zero-socket `WithMemConnIO`)
+
+type ConnIO effect {
+	Read(ctx Context, dst []byte) core.Result[usize, error]
+	Write(ctx Context, data const []byte) core.Result[usize, error]
+	CloseWrite() error
+}
+
+// WithConnIO adapts a linear `Conn` into a scoped `ConnIO` effect and closes `conn` via `defer`.
+func WithConnIO(conn Conn, body func(ConnIO)) {
+	defer conn.Close()
+	handle (c ConnIO) {
+		body(c)
+	} with c {
+		Read(ctx, dst) -> {
+			n, err := conn.Read(ctx, dst)
+			res := core.Result[usize, error].Ok(n)
+			if err != nil {
+				res = core.Result[usize, error].Err(err)
+			}
+			resume(res)
+		}
+		Write(ctx, data) -> {
+			n, err := conn.Write(ctx, data)
+			res := core.Result[usize, error].Ok(n)
+			if err != nil {
+				res = core.Result[usize, error].Err(err)
+			}
+			resume(res)
+		}
+		CloseWrite() -> resume(conn.CloseWrite())
+	}
+}
+
+// WithMemConnIO mocks a network connection over caller-owned memory buffers (zero sockets).
+// Returns the total number of bytes written to `outBuf`.
+func WithMemConnIO(inData const []byte, outBuf []byte, body func(ConnIO)) usize {
+	var rpos usize = 0
+	var wpos usize = 0
+	handle (c ConnIO) {
+		body(c)
+	} with c {
+		Read(ctx, dst) -> {
+			_ = ctx
+			var n usize = 0
+			for ; n < len(dst) && rpos < len(inData); n++ {
+				dst[n] = inData[rpos]
+				rpos++
+			}
+			resume(core.Result[usize, error].Ok(n))
+		}
+		Write(ctx, data) -> {
+			_ = ctx
+			var n usize = 0
+			for ; n < len(data) && wpos < len(outBuf); n++ {
+				outBuf[wpos] = data[n]
+				wpos++
+			}
+			resume(core.Result[usize, error].Ok(n))
+		}
+		CloseWrite() -> resume(nil)
+	}
+	return wpos
+}
