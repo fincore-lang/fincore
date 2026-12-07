@@ -1,10 +1,5 @@
-// FinCore v0.5 "FinCore Eio" TCP Echo Server:
-//   - M:N epoll Fiber Scheduler (NewFiberScope) — thousands of direct-style
-//     connections multiplexed onto 4 OS worker threads
-//   - ZERO Slot boilerplate, ZERO ConnPool, ZERO async/await, ZERO GC, ZERO libc
-//   - Built-in backpressure (conns.Ready + conns.Spawn), graceful drain,
-//     and lock-free Atomic[u64] metrics!
-package main with Net, Conn, Signals, Context, Guarded
+// FinCore M:N epoll Fiber Scheduler ("FinCore Eio") TCP Echo Server — ZERO Context!
+package main with Net, Conn, Signals, Guarded
 
 const (
 	Workers      = 4
@@ -14,9 +9,9 @@ const (
 	DrainHorizon = 5 * Second
 )
 
-func writeAll(ctx Context, conn Conn, data []byte) error {
+func writeAll(conn Conn, data const []byte) error {
 	for rem := data; len(rem) > 0; {
-		n := conn.Write(ctx, rem)?
+		n := conn.Write(rem)?
 		if n == 0 {
 			return ErrZeroWrite
 		}
@@ -25,56 +20,63 @@ func writeAll(ctx Context, conn Conn, data []byte) error {
 	return nil
 }
 
-func handleConn(drainCtx Context, hardCtx Context, conn Conn, active *Atomic[u64]) with Guarded {
+func handleConn(conn Conn, active *Atomic[u64]) with Guarded {
 	defer conn.Close()
 	_ = active.Add(1)
 	var buf [BufSize]byte
 
-	for !drainCtx.Done() {
-		n, err := conn.Read(hardCtx.WithTimeout(IdleTimeout), buf[:])
+	for Cancelled() == nil {
+		var n usize = 0
+		var err error = nil
+		timeout(IdleTimeout) {
+			n, err = conn.Read(buf[:])
+		}
 		if err != nil {
+			if Cancelled() != nil {
+				break
+			}
 			return
 		}
-		if err := writeAll(hardCtx, conn, buf[:n]); err != nil {
+		if err := writeAll(conn, buf[:n]); err != nil {
 			return
 		}
 	}
-	_ = conn.CloseWrite()
+	shield(DrainHorizon) {
+		_ = conn.CloseWrite()
+	}
 }
 
 func main(net Net, sig Signals) error with Guarded {
 	ln := net.ListenTCP("0.0.0.0:8080")?
-	defer ln.Close()
-
-	drainCtx, stopSignals := sig.NotifyContext(SIGINT, SIGTERM)
-	defer stopSignals()
-
-	hardCtx, cancelHard := NewContext()
-	defer cancelHard()
 
 	var totalConns Atomic[u64]
+	tPtr := &totalConns
 
 	scope conns := NewFiberScope(Workers, MaxConns) {
-		for {
-			if err := conns.Ready(drainCtx); err != nil {
-				break
-			}
-			conn, err := ln.Accept(drainCtx)
-			if err != nil {
-				if drainCtx.Done() {
+		sig.CancelOn(conns, SIGINT, SIGTERM)
+		_ = conns.Go(func() {
+			defer ln.Close()
+			for Cancelled() == nil {
+				if err := conns.Ready(); err != nil {
 					break
 				}
-				continue
+				conn, err := ln.Accept()
+				if err != nil {
+					if Cancelled() != nil {
+						break
+					}
+					continue
+				}
+				if err := conns.Spawn(func() {
+					handleConn(conn, tPtr)
+				}); err != nil {
+					break
+				}
 			}
-			if err := conns.Spawn(drainCtx, func() with Guarded {
-				handleConn(drainCtx, hardCtx, conn, &totalConns)
-			}); err != nil {
-				break
-			}
-		}
+		})
 
 		if !conns.WaitTimeout(DrainHorizon) {
-			cancelHard()
+			conns.Cancel()
 			conns.Wait()
 		}
 	}

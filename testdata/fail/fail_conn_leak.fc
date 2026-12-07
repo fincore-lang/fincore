@@ -1,12 +1,9 @@
-// fail_conn_leak: tcp_echo's handleConn without `defer conn.Close()`.
-// A Linear parameter of a func is owned by the callee and must be
-// consumed on every exit path; E3005 is reported at the binding site,
-// i.e. the line declaring the parameter (the func header).
+// fail_conn_leak: handleConn omits `defer conn.Close()`, so linear `conn` leaks (E3005).
 package main
 
 const (
-	MaxConns     = 4
-	BufSize      = 64
+	MaxConns     = 1024
+	BufSize      = 4096
 	IdleTimeout  = 30 * Second
 	DrainHorizon = 5 * Second
 )
@@ -17,9 +14,9 @@ func PoolType(maxConns usize, bufSize usize) Type {
 
 type ConnPool = PoolType(MaxConns, BufSize)
 
-func writeAll(ctx Context, conn Conn, data []byte) error {
+func writeAll(conn Conn, data const []byte) error {
 	for rem := data; len(rem) > 0; {
-		n, err := conn.Write(ctx, rem)
+		n, err := conn.Write(rem)
 		if err != nil {
 			return err
 		}
@@ -31,65 +28,51 @@ func writeAll(ctx Context, conn Conn, data []byte) error {
 	return nil
 }
 
-func handleConn(drainCtx Context, hardCtx Context, conn Conn, buf *[BufSize]byte) { // ERROR E3005
+func handleConn(conn Conn, buf *[BufSize]byte) with Guarded { // ERROR E3005
 	for {
-		if drainCtx.Done() {
+		if Cancelled() != nil {
 			_ = conn.CloseWrite()
 			return
 		}
-
-		readCtx := hardCtx.WithTimeout(IdleTimeout)
-		n, err := conn.Read(readCtx, buf[:])
+		var n usize = 0
+		var err error = nil
+		timeout(IdleTimeout) {
+			n, err = conn.Read(buf[:])
+		}
 		if err != nil {
 			return
 		}
-
-		if err := writeAll(hardCtx, conn, buf[:n]); err != nil {
+		if err := writeAll(conn, buf[:n]); err != nil {
 			return
 		}
 	}
 }
 
-func main(net Net, sig Signals) error {
-	ln, err := net.ListenTCP("127.0.0.1:0")
+func main(net Net, sig Signals) error with Guarded {
+	ln, err := net.ListenTCP("0.0.0.0:8080")
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
 
-	drainCtx, stopSignals := sig.NotifyContext(SIGINT, SIGTERM)
-	defer stopSignals()
-
-	hardCtx, cancelHard := NewContext()
-	defer cancelHard()
-
-	scope conns := NewScope(MaxConns) {
-		for {
-			if err := conns.Ready(drainCtx); err != nil {
+	scope conns := NewFiberScope(4, MaxConns) {
+		sig.CancelOn(conns, SIGINT, SIGTERM)
+		for Cancelled() == nil {
+			if err := conns.Ready(); err != nil {
 				break
 			}
-
-			conn, err := ln.Accept(drainCtx)
-			if err != nil {
-				if drainCtx.Done() {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				if Cancelled() != nil {
 					break
 				}
 				continue
 			}
-
 			_ = conns.Go(func() {
 				var buf [BufSize]byte
-				handleConn(drainCtx, hardCtx, conn, &buf)
+				handleConn(conn, &buf)
 			})
 		}
-
-		_ = ln.Close()
-
-		if !conns.WaitTimeout(DrainHorizon) {
-			cancelHard()
-			conns.Wait()
-		}
 	}
-
 	return nil
 }

@@ -1,6 +1,7 @@
 package main
 
 const (
+	Workers      = 4
 	MaxConns     = 1024
 	BufSize      = 4096
 	IdleTimeout  = 30 * Second
@@ -15,9 +16,9 @@ func ConnBufType(bufSize usize) Type {
 type ConnBuf = ConnBufType(BufSize)
 
 // Слой 2 (тотална функция): компилаторът доказва терминиране по Правило T2
-func writeAll(ctx Context, conn Conn, data []byte) error {
+func writeAll(conn Conn, data const []byte) error {
 	for rem := data; len(rem) > 0; {
-		n, err := conn.Write(ctx, rem)
+		n, err := conn.Write(rem)
 		if err != nil {
 			return err
 		}
@@ -29,26 +30,37 @@ func writeAll(ctx Context, conn Conn, data []byte) error {
 	return nil
 }
 
-// Слой 3 (неявна параметричност): `conn` е Linear (затваря се с defer),
-// `buf` е scoped указател към слота в pool (не може да избяга извън handleConn)
-func handleConn(drainCtx Context, hardCtx Context, conn Conn, buf *[BufSize]byte) with Guarded {
+// Слой 3 (продуктивна коиндукция): `conn` е Linear (затваря се с defer),
+// без Context параметри — deadlines и shutdown текат лексикално чрез `timeout`/`shield`/`Scope.Cancel`.
+func handleConn(conn Conn, draining *Atomic[u64]) with Guarded {
 	defer conn.Close()
+	var buf ConnBuf
 
-	for {
-		if drainCtx.Done() {
-			_ = conn.CloseWrite()
-			return
+	for draining.Load() == 0 && Cancelled() == nil {
+		var n usize = 0
+		var err error = nil
+		timeout(IdleTimeout) {
+			n, err = conn.Read(buf[:])
 		}
-
-		readCtx := hardCtx.WithTimeout(IdleTimeout)
-		n, err := conn.Read(readCtx, buf[:])
 		if err != nil {
+			if Cancelled() != nil {
+				break
+			}
 			return
 		}
-
-		if err := writeAll(hardCtx, conn, buf[:n]); err != nil {
+		if n == 0 {
 			return
 		}
+		var werr error = nil
+		shield(DrainHorizon) {
+			werr = writeAll(conn, buf[:n])
+		}
+		if werr != nil {
+			return
+		}
+	}
+	shield(DrainHorizon) {
+		_ = conn.CloseWrite()
 	}
 }
 
@@ -57,38 +69,36 @@ func main(net Net, sig Signals) error with Guarded {
 	if err != nil {
 		return err
 	}
-	defer ln.Close()
 
-	drainCtx, stopSignals := sig.NotifyContext(SIGINT, SIGTERM)
-	defer stopSignals()
+	var draining Atomic[u64]
+	dPtr := &draining
 
-	hardCtx, cancelHard := NewContext()
-	defer cancelHard()
-
-	scope conns := NewScope(MaxConns) {
-		for {
-			if err := conns.Ready(drainCtx); err != nil {
-				break
-			}
-
-			conn, err := ln.Accept(drainCtx)
-			if err != nil {
-				if drainCtx.Done() {
-					break
+	scope conns := NewFiberScope(Workers, MaxConns) {
+		scope acceptor := NewFiberScope(1, 2) {
+			sig.CancelOn(acceptor, SIGINT, SIGTERM)
+			_ = acceptor.Go(func() {
+				defer ln.Close()
+				for Cancelled() == nil {
+					if err := conns.Ready(); err != nil {
+						break
+					}
+					conn, aerr := ln.Accept()
+					if aerr != nil {
+						if Cancelled() != nil {
+							break
+						}
+						continue
+					}
+					_ = conns.Go(func() {
+						handleConn(conn, dPtr)
+					})
 				}
-				continue
-			}
-
-			_ = conns.Go(func() {
-				var buf ConnBuf
-				handleConn(drainCtx, hardCtx, conn, &buf)
+				dPtr.Store(1)
 			})
 		}
 
-		_ = ln.Close()
-
 		if !conns.WaitTimeout(DrainHorizon) {
-			cancelHard()
+			conns.Cancel()
 			conns.Wait()
 		}
 	}
