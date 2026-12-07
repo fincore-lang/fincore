@@ -1,6 +1,6 @@
 # FinCore
 
-**FinCore** (`v0.16.0`) is a finitist systems programming language with **Go ergonomics** that compiles directly to **standalone native machine code** with **zero external toolchain** — **no `libc`, no garbage collector, no runtime VM, no `gcc`/`clang`/`lld`**.
+**FinCore** (`v0.39.2`) is a finitist systems programming language with **Go ergonomics** that compiles directly to **standalone native machine code** with **zero external toolchain** — **no `libc`, no garbage collector, no runtime VM, no `gcc`/`clang`/`lld`**.
 
 Read the full language manifesto, mathematical foundations, and roadmap in [`VISION.md`](VISION.md).
 
@@ -8,54 +8,46 @@ Read the full language manifesto, mathematical foundations, and roadmap in [`VIS
 
 | Classical limit | FinCore rule |
 | :--- | :--- |
-| Girard–Hurkens paradox (`Type : Type`) | Strict split between **provably terminating Layer-2 total functions** (`func`), **fuel-bounded `comptime`**, and orthogonal **`with Div`** (potential non-termination) / **`with Unsafe`** (raw memory/FFI) / **`with Globals`** (mutable global state) effects. |
-| Cantor-style diagonalization | **Stratified intensional type codes** (`Code n` / `El`) and **statically bounded capacities** (`E3014` on `NewArena`, `NewScope`, `NewFiberScope`, `NewParScope`). |
-| Parametricity vs. ambient authority | **Zero ambient authority** via scoped OS capability values (`Syscall`, `FS`, `Net`, `Exec`, `Stdio`, `Clock`, `Env`, `Signals`), user-defined `scoped type`, **package-level capability ceilings** (`package foo pure` / `package foo with ...`, `E5004`), and **linear resources** closed exactly once (`E3003`–`E3005`). |
+| Girard–Hurkens paradox (`Type : Type`) | Clean 2-tier totality lattice: **provably terminating Layer-2 total functions** (`func`, default) < **`with Guarded`** (productive coinduction `▷`, `E4006`), plus fuel-bounded `comptime` and orthogonal **`with Unsafe`** (raw memory/FFI) / **`with Globals`** (mutable global state) effects. |
+| Cantor-style diagonalization | **Stratified intensional type codes** (`Code n` / `El`), **zero hidden heap/string arenas** (`string` is a zero-alloc `const []byte` newtype), and **statically bounded capacities** (`E3014` on `NewArena`, `NewScope`, `NewFiberScope`, `NewParScope`). |
+| Parametricity vs. ambient authority | **Zero ambient authority** via scoped OS capability values (`Syscall`, `FS`, `Net`, `Exec`, `Stdio`, `Clock`, `Env`, `Signals`, `Mem`), **first-class user-defined `type Name capability { ... }`** (`E5006`, e.g. `std/cap.ReadOnlyFS`), **package-level capability ceilings** (`package foo pure` / `package foo with ...`, `E5004`), and **linear resources** closed exactly once (`E3003`–`E3005`). |
 
-## Highlights (`v0.16.0`)
+## Highlights (`v0.39.2`)
 
-- **Self-Contained Single Binary, `pure` Core & Unified Typed MIR (`v0.16.0`):**
-  - **100% self-contained `finc` binary (~4.3 MiB):** All 10 `runtime/{linux,windows}_amd64/*.s` files and all 44 `std/*` packages are embedded in `.rodata` via `package bundle pure` (`FINCROOT`/`FINCORE_ROOT` retired; optional `FINC_DEV_ROOT` dev override).
-  - **7 sealed `pure` compiler packages (`E5004`):** `version`, `bundle`, `pool`, `syntax`, `types`, `analysis`, `mir` (plus `Globals`-free `cli`, `cmd/init`, `cmd/fmt`, `cmd/parse`).
-  - **Unified Typed Structured MIR (`compiler/mir`):** Lowers `match`, `defer`, `?`, `select`, `handle`/`resume`, zero-init, constant folding, dead-branch elimination, and liveness-based stack-slot reuse ONCE across all 6 backends (`x86_64`, `wasm32`, `thumb`, `avr`, `wgsl`, `spirv`) with pure `EvalVM` and cross-target differential tests.
+- **First-Class Capabilities & Guarded Productivity (`v0.35.0`–`v0.39.2`):**
+  - **User-defined `type Name capability { ... }` (`E5006`):** Non-forgeable, non-global capability attenuation tokens (e.g. `std/cap.ReadOnlyFS`) that integrate with `package ... with` ceilings (`E5004`/`E5005`) and cannot be forged via struct/array literals or uninitialized locals.
+  - **2-Tier Totality Lattice (`Total` < `with Guarded`, `E4006`):** `Div` and `driver` are removed. Every non-total loop and recursive/mutually-recursive cycle in `with Guarded` must cross a productive `▷` step (blocking I/O, `Clock.Sleep`, `FiberPark`/`FiberYield`, blocking `select`, algebraic effect op, or productive `Guarded` call), catching 100% CPU spin bugs at compile time.
+  - **Event-Driven Fibers Across All Targets (`v0.37.0`–`v0.38.1`):** Race-free `FiberPark`/`FiberParkTimeout`/`FiberWake` across Linux x86-64 (`epoll`/futex), Win64, RP2040 Cortex-M0+ Thumb, and AVR ATmega32U4 (`SLEEP` idle + Flash LPM `.rodata` + WCSE statically-sized fiber stacks), plus ISR-safe `std/chan.Signal` and zero-busy-spin `select`.
 
-- **Game Engine, GPU & Reflection Upgrades (`v0.15.0`–`v0.15.1`):**
-  - **Universal `embed`/`embedBytes`** across native ELF64/PE32+ and Wasm32, comptime/Wasm struct reflection (`std/core` meta + Go-style struct tags), and float `where` refinement proofs.
-  - **SPIR-V 1.3 & WGSL GPU Shaders:** Fragment `PushConstants`, `gpu.Exp`, raymarching loop-merge (`OpLoopMerge`), and 3D PBR demo (`examples/games/solaris`) alongside `alchemy_sand`, `neon_racer`, and `swarm_arena`.
-  - **Pure zero-GC game & media stdlib:** `std/audio` (deterministic stereo PCM mixer & synth), `std/assets` (QOI image decoder & atlas packer), and `std/ecs` (cache-friendly sparse-set ECS with time-travel snapshots).
-- **Explicit `Globals` Ceiling & Unified Cross-Target Core (`v0.14.0`):**
-  - **`Globals` effect in `E5004` / `E5005`:** All 44 `std/*` packages are sealed with strict package ceilings (zero ambient globals); unused `with` entries are rejected.
-  - **Unified language core across targets:** `match`, `defer`, `?`, and `select` lowered uniformly across x86-64, Wasm32, ARM Thumb-2 (RP2040), and AVR with `E6001` no-silent-drop guards, in-process AVR VM, and cross-target differential tests.
-  - **Layer-2 monotonic loop prover (`T3`)**, `finc <version>` directive in `finc.mod`, and `--define`/`-D` compile-time const overrides.
-- **CSP Concurrency + Discrete Synchronous Dataflow (`v0.13.0`):**
-  - **Go-style `select` statement** (`case v, ok := <-ch:`, `case ch <- val:`, `case err := ch <- val:`, `case cancelled:`, `default:`) with lock-free round-robin fairness (`_fc_rt_select_rr`), structural `TryRecv`/`TrySend` duck-typing, zero-alloc stack `chan.After` / `chan.NewTicker`, and Layer-2 Total non-blocking `select` (`default:`).
-  - **Dataflow pipe operator `|>`** (`x |> f |> g(a)`) and **ADT `match` guards** (`Pat if cond -> ...`) with sound exhaustiveness (`E2012`).
-  - **Pure standard libraries:** `std/flow` (Lustre-inspired `Pre`, `RisingEdge`, `FallingEdge`, `WindowSum`, `Debounce`, `Hysteresis`), `std/datalog` (DBSP Z-Set incremental streaming Datalog), `std/durable` (`O_APPEND` + `fdatasync(2)` WAL + idempotency keys), `std/crypto/tls` (pure-FinCore RFC 8446 TLS 1.3 + ChaCha20-Poly1305/AES-GCM/X25519), and comptime struct codecs (`std/flag`, `std/json`, `std/sql`, `std/http`).
+- **Zero-Alloc Strings, Datalog `[auto]byte` Synthesis & Streaming I/O (`v0.32.0`–`v0.34.2`):**
+  - **Zero hidden `_fc_str_arena`:** `string` is a zero-alloc newtype over `const []byte` (`strView` removed), with tightened pointer/closure/stack-view escape analysis.
+  - **Compile-Time Datalog `[auto]byte` Synthesis & W3016/W3017 Audit:** Interprocedural value-flow reachability classifies buffers (`PURE` / `SINGLE` / `STREAM` / `CACHE`) with per-buffer CPUID `Mem.L2CacheBytes()` tuning and synthesizes hardware-optimal sizes before codegen.
+  - **Multi-GB O(1)-RAM Stdlib:** `std/bufio` (streaming `Reader`/`Writer`/`CopyRange`/`CopyFile`), `std/paged` (pure Layer-2 Total 2-source LRU `PageCache` + 2-layer `WalLog`), `std/wal` (`FS` paging/WAL driver), `std/fuzzy`, and comptime-specialized `std/json.Marshal*`.
+  - **Streaming ELF64/PE32+/asm linker:** Cuts ~101 MiB `.bss` from the self-hosted compiler.
+
+- **100% Unified Typed MIR & Full-Featured LSP (`v0.30.0`–`v0.39.0`):**
+  - **100% MIR on x86-64 (legacy AST codegen deleted):** Unified typed MIR (`package mir pure`) with SROA, devirtualization, CSE, LICM, BCE, XMM/register promotion, and a 4-level property/differential test suite across x86-64, AVR VM, and RP2040 Thumb emulator.
+  - **Built-in `finc lsp`:** Multi-file package resolution, cross-package Go-to-Definition (lazily materializing embedded `std/*` & `std/builtin`), module-wide References, Hover, Rename, DocumentSymbol, and Completion.
 
 - **Zero External Toolchain (8 Targets Built-In):**
   - **Linux x86-64 ELF64** (static & zero-gcc dynamic linker + native DWARF v4 `-g` debug info)
   - **Windows x86-64 PE32+** (cross-compiled `.exe` directly from Linux, zero MinGW/MSVC, with 4 KiB guard-page stack probing)
-  - **RP2040 / ARM Cortex-M0+ Thumb-2** (native `.uf2` images + WCSE 264 KiB SRAM budget verifier; board drivers in [`fincore-lang/rp2040`](https://github.com/fincore-lang/rp2040))
-  - **AVR / ATmega32U4** (native Intel `.hex` codegen + in-process AVR VM; board drivers in [`fincore-lang/avr`](https://github.com/fincore-lang/avr), standalone uploader in [`fincore-lang/flash`](https://github.com/fincore-lang/flash))
+  - **RP2040 / ARM Cortex-M0+ Thumb** (native `.uf2` images, cooperative fibers, WCSE 264 KiB SRAM verifier; board drivers in [`fincore-lang/rp2040`](https://github.com/fincore-lang/rp2040))
+  - **AVR / ATmega32U4** (native Intel `.hex` codegen, Flash LPM `.rodata`, WCSE cooperative fibers, in-process AVR VM; board drivers in [`fincore-lang/avr`](https://github.com/fincore-lang/avr), standalone uploader in [`fincore-lang/flash`](https://github.com/fincore-lang/flash))
   - **WebAssembly 1.0 + WASI** (`.wasm`)
   - **GPU Shaders & WebGPU** (`--target=spirv` SPIR-V 1.3, `--target=wgsl`, `--target=web` self-contained WebGPU+WASM HTML5 bundle)
   - **Live Native CPU + GPU Hot-Reload** (`--hot-reload`, `--hot-patch`, `finc watch --live`)
-- **98.7% Layer-2 Total, 100% Self-Contained Compiler & Unified Typed MIR:**
-  - Single-binary `finc` (~4.3 MiB, zero `FINCROOT`/`FINCORE_ROOT` needed): embeds all `runtime/{linux,windows}_amd64/*.s` and all 44 `std/*` packages directly in `.rodata` via `package bundle pure` (optional `FINC_DEV_ROOT` dev override).
-  - `compiler/` (~69.6k LOC across **25 acyclic packages**) self-compiles to a **bit-for-bit 3-stage fixed point** (`stage2.s == stage3.s`, `finc2 == finc3`).
-  - `1,451 / 1,470` functions+methods are provably terminating Layer-2 total (`6,168` call edges, `2,706` bounds checks statically proven, only `19` `Div` functions).
-  - **7 sealed `pure` core packages** (`version`, `bundle`, `pool`, `syntax`, `types`, `analysis`, `mir`) with zero `Globals` (`E5004`), plus `Globals`-free `cli`, `cmd/init`, `cmd/fmt`, and `cmd/parse`.
-  - **Unified Typed Structured MIR (`compiler/mir`, `package mir pure`):** Lowers `match` (stmt/expr/OR/guards/enum payloads), `defer` (LIFO + eager args), `?` (`error`/`Option`/`Result` + defer unwind), `select`, `handle`/`resume`, zero-init, constant folding, dead-branch elimination, and liveness-based lexical stack-slot reuse ONCE across all 6 backends (`x86_64`, `wasm32`, `thumb`, `avr`, `wgsl`, `spirv`), verified by a pure Layer-2 Total MIR reference interpreter (`mir.EvalVM`) and cross-target differential tests.
-  - Strict acyclic package DAG with `E5004` ceilings (`0` cross-package cycles, `Exec` isolated strictly to `cmd/run`, `cmd/test`, and `cmd/get`).
+
 - **Compile-Time Soundness & Architecture Invariants:**
   - `E2006`: package import cycles forbidden.
-  - `E2016` / `E2017`: unused private top-level functions and Go-style cross-package unexported symbol/field/method/type access forbidden.
-  - `E3010`–`E3014`: static data-race detection, `Unsafe` boundary enforcement, deterministic `ParScope` checks, $O(V+E)$ Kosaraju SCC WCSE stack proofs (exact on DAGs + bounded recursion via constant `decreases(K - v)`), and bounded arena/scope capacities.
-  - `E4002` / `E4004`: $O(V+E)$ Kosaraju SCC totality prover (T1–T3) + integer type-checked `decreases(expr)`.
-  - `E5001` / `E5004` / `E5005`: orthogonal `Div` vs `Unsafe` vs `Globals` enforcement (plain `extern func` defaults to Layer-2 Total + `Unsafe`, `extern driver func` / `with Div` opt-in), package capability ceilings (`package ... pure` / `with ...`), and rejection of unnecessary `with Div`, unused OS capability parameters, or unused entries in `package ... with ...`.
+  - `E2016` / `E2017`: unused private top-level functions and cross-package unexported symbol/field/method/type access forbidden.
+  - `E3010`–`E3014`: static data-race detection, `Unsafe` boundary enforcement, deterministic `ParScope` checks, $O(V+E)$ Kosaraju SCC WCSE stack proofs, and bounded arena/scope capacities.
+  - `E4002` / `E4004` / `E4006`: $O(V+E)$ Kosaraju SCC totality prover (T1–T3), integer type-checked `decreases(expr)`, and static `with Guarded` productivity verifier (loops + self/mutual recursion).
+  - `E5001` / `E5004` / `E5005` / `E5006`: orthogonal `Guarded` vs `Unsafe` vs `Globals` enforcement, package capability ceilings (`package ... pure` / `with ...`), rejection of unnecessary `with Guarded` or unused capability parameters/ceilings, and non-forgeable user `capability` types.
   - `E6001`: strict backend guard rejecting any unsupported AST/MIR construct rather than silently dropping it.
-- **Language Features:** Algebraic effects (`effect`/`with`/`handle`) & one-shot linear continuations (`resume`), indexed dependent array types (`[m + n]T`) with `where` refinement proofs & bounds-check elimination, immutable views (`const []T`, `const *T`, zero-alloc `string` ↔ `const []byte`), compile-time embedding (`embed`/`embedBytes`), bounded scoped `Arena`, M:N `epoll` Fiber Scheduler (`NewFiberScope`), deterministic parallel workers (`NewParScope`), lock-free `Atomic[T]`, shallow generic constraints (`Equal`/`Ordered`/`Numeric`), typestates & session protocols, and `finc.mod` + SHA-256 `finc.lock` modules.
-- **FinCore Living Studio (`finc studio`):** Built-in zero-dependency interactive compiler inspector with 5 lenses, including **Relational Insights (Datalog)** (`dead(F)`, `file_cycle(A,B)`, `div_root(F)`, `reaches_cap(F,"Exec")`, `hub(F,N)`, `pure_candidate(File)`), shortest capability witness paths, and package DAG explorer.
+
+- **Language Features:** Algebraic effects (`effect`/`with`/`handle`) & one-shot linear continuations (`resume`), indexed dependent array types (`[m + n]T`) with `where` refinement proofs & bounds-check elimination, immutable views (`const []T`, `const *T`, zero-alloc `string` ↔ `const []byte`), comptime reflection & specialization (`typeKind`, `hasMethod`, `fieldCount`, `fieldRef`), compile-time embedding (`embed`/`embedBytes`), bounded scoped `Arena`, event-driven M:N Fiber Scheduler (`NewFiberScope`), deterministic parallel workers (`NewParScope`), lock-free `Atomic[T]`, shallow generic constraints (`Equal`/`Ordered`/`Numeric`), typestates & session protocols, Go-style `select`, dataflow pipe `|>`, `datalog[...]` / `flow[...]` blocks, and `finc.mod` + SHA-256 `finc.lock` modules.
+- **FinCore Living Studio (`finc studio`):** Built-in zero-dependency interactive compiler inspector with 5 lenses, including **Relational Insights (Datalog)**, shortest capability witness paths, and package DAG explorer.
 - **Deterministic Chaos Simulation (`finc test --sim`):** Seed-reproducible virtual-clock/fault-injection testing (`std/sim`).
 
 ## Self-Hosting Bootstrap & Modular Compiler Architecture
@@ -66,7 +58,7 @@ Read the full language manifesto, mathematical foundations, and roadmap in [`VIS
 bootstrap/seed/finc_seed.s.gz ──► finc_seed ──► finc1 ──► finc2 == finc3 (bit-for-bit fixed point)
 ```
 
-`compiler/` is a clean, strictly acyclic 25-package module (`module finc`):
+`compiler/` (~101k LOC across **29 acyclic packages**, `module finc`) self-compiles to a **bit-for-bit 3-stage fixed point** (`stage2.s == stage3.s`, `finc2 == finc3`) and embeds all `runtime/{linux,windows}_amd64/*.s` and `std/*` packages directly in `.rodata` via `package bundle pure`:
 
 ```text
 compiler/
@@ -77,27 +69,28 @@ compiler/
 ├── pool/                     # package pool pure             (arenas, string interner, diags, overlays, float)
 ├── syntax/                   # package syntax pure           (lexer, ast, parser, parallel lexer)
 ├── types/                    # package types pure            (type system, layout, effects, capabilities)
-├── analysis/                 # package analysis pure         (semantic graph collector, WCSE memory analyzer)
+├── analysis/                 # package analysis pure         (semantic graph collector, WCSE & Datalog I/O analyzer)
 ├── mir/                      # package mir pure              (unified typed MIR, lowering, opt/verify, EvalVM)
 ├── store/                    # package store with Globals    (.bss arena backing for upper compiler stages)
-├── sema/                     # package sema with FS, Env, Globals (resolve, comptime, prove, check, mod, define, embed)
-├── codegen/                  # package codegen with Globals  (MIR->x64/Wasm32/Thumb-2/AVR/WGSL/SPIR-V, ELF64, PE32+, web, hot)
+├── sema/                     # package sema with FS, Env     (resolve, comptime, spec, prove, guarded, auto_buf, check)
+├── codegen/                  # package codegen               (MIR->x64/Wasm32/Thumb/AVR/WGSL/SPIR-V, ELF64, PE32+, web, hot)
 ├── cli/                      # package cli with Stdio        (text & JSON diagnostic formatting, CLI flags; 0 Globals)
 └── cmd/                      # CLI subcommands with minimal per-package capability ceilings:
-    ├── init/ fmt/ parse/     #   FS, Env, Stdio (0 Div, 0 Exec, 0 Globals)
-    ├── check/ graph/ mem/    #   FS, Env, Stdio, Globals (0 Div, 0 Exec)
-    ├── build/                #   FS, Env, Stdio, Div, Globals (0 Exec)
-    ├── studio/               #   Net, Clock, Signals, FS, Env, Stdio, Div, Context, Conn, Globals (0 Exec)
-    ├── lsp/                  #   Stdio, Env, FS, Div, Globals (0 Exec)
-    ├── watch/                #   FS, Clock, Env, Stdio, Div, Globals (0 Exec)
+    ├── init/ fmt/ parse/     #   FS, Env, Stdio (0 Guarded, 0 Exec, 0 Globals)
+    ├── check/ graph/ mem/    #   FS, Env, Stdio, Globals (0 Guarded, 0 Exec)
+    ├── audit/ doc/ explain/ query/
+    ├── build/                #   FS, Env, Stdio, Globals (0 Exec)
+    ├── studio/               #   Net, Clock, Signals, FS, Env, Stdio, Guarded, Globals (0 Exec)
+    ├── lsp/                  #   Stdio, Env, FS, Guarded, Globals (0 Exec)
+    ├── watch/                #   FS, Clock, Env, Stdio, Guarded, Globals (0 Exec)
     └── run/ test/ get/       #   only subcommands holding Exec
 ```
 
 ## Example
 
 ```go
-// Layer 2: the compiler proves this terminates (slice-shrink rule T2)
-func writeAll(ctx Context, conn Conn, data []byte) error {
+// Layer 2 Total: the compiler proves this terminates (slice-shrink rule T2)
+func writeAll(ctx Context, conn Conn, data const []byte) error {
 	for rem := data; len(rem) > 0; {
 		n, err := conn.Write(ctx, rem)
 		if err != nil {
@@ -118,11 +111,11 @@ See [`examples/tcp_echo.fc`](examples/tcp_echo.fc), [`examples/universal_gpu/`](
 
 ```text
 VISION.md              Language manifesto, type-theoretic foundations, and roadmap
-compiler/              Self-hosted native compiler in 100% FinCore (25 acyclic packages, 7 pure core packages + unified MIR + embedded bundle, v0.16.0)
+compiler/              Self-hosted native compiler in 100% FinCore (29 acyclic packages, 7 pure core packages, 100% MIR on x86-64, v0.39.2)
 bootstrap/             Rolling native seed (bootstrap/seed/) + frozen Stage-0 Go bootstrap (finc0)
 runtime/linux_amd64/   Pure x86_64 Linux syscall runtime (sys, fmt, net, scope, fiber, effect — zero libc/GC)
 runtime/windows_amd64/ Pure x86_64 Win64 PE32+ runtime (kernel32/ws2_32 — zero MinGW/MSVC)
-std/                   44 zero-GC stdlib packages (assets, audio, chan, crypto/{aesgcm,chacha20poly1305,hkdf,sha256,tls,x25519}, datalog, durable, ecs, flag, flow, gpu, hot, http, json, lens, net, os, sim, sql, ...)
+std/                   58 zero-GC stdlib packages (assets, audio, bufio, builtin, cap, chan, crypto/*, datalog, durable, ecs, flag, flow, fuzzy, gpu, hot, http, json, lens, net, os, paged, sim, sql, wal, ...)
 examples/              Native ELF64, Win64, WebGPU, Wasm32, RP2040, AVR, hot-reload, games (SOLARIS/Neon Racer/Swarm Arena/Alchemy Sand), and Living Studio demos
 testdata/              Conformance & integration suite (pass/, fail/, v07/, integration/)
 docs/                  Language guide, design decisions, stdlib & runtime references
@@ -130,16 +123,17 @@ docs/                  Language guide, design decisions, stdlib & runtime refere
 
 ## Ecosystem Repositories (`github.com/fincore-lang`)
 
-- Hardware & Embedded: [`avr`](https://github.com/fincore-lang/avr), [`rp2040`](https://github.com/fincore-lang/rp2040), [`flash`](https://github.com/fincore-lang/flash), [`pi`](https://github.com/fincore-lang/pi)
+- Developer Tools & Editors: [`edit`](https://github.com/fincore-lang/edit), [`pi`](https://github.com/fincore-lang/pi)
+- Hardware & Embedded: [`avr`](https://github.com/fincore-lang/avr), [`rp2040`](https://github.com/fincore-lang/rp2040), [`flash`](https://github.com/fincore-lang/flash)
 - Data & Messaging: [`pg`](https://github.com/fincore-lang/pg), [`kafka`](https://github.com/fincore-lang/kafka), [`protobuf`](https://github.com/fincore-lang/protobuf), [`streams`](https://github.com/fincore-lang/streams)
-- Graphics & Apps: [`window`](https://github.com/fincore-lang/window), [`vulkan`](https://github.com/fincore-lang/vulkan), [`tetris`](https://github.com/fincore-lang/tetris)
+- Graphics, Audio & Apps: [`window`](https://github.com/fincore-lang/window), [`audio`](https://github.com/fincore-lang/audio), [`vulkan`](https://github.com/fincore-lang/vulkan), [`tetris`](https://github.com/fincore-lang/tetris)
 
 ## Build, Test & CLI
 
 ```sh
 make bootstrap      # 3-stage native fixed point (finc1 -> finc2 == finc3) + integration corpus
 make test-compiler  # run all compiler native unit tests
-make test-std       # run all 20 std/* native unit test packages
+make test-std       # run all std/* native unit test packages
 make test-examples  # build and verify all examples/*.fc (ELF64 + RP2040)
 make ci             # lint + bootstrap Go tests + corpus + compiler + std + examples + 3-stage fixed point
 
@@ -150,7 +144,7 @@ bin/finc build --target=windows_amd64 -o finc.exe ./compiler
 bin/finc build --target=web -o app.html ./examples/universal_gpu
 bin/finc check --json ./compiler                          # totality, proof & invariant report
 bin/finc graph --format=datalog ./compiler                # export semantic graph as Datalog facts
-bin/finc mem ./compiler                                   # static WCSE stack & RAM certificate
+bin/finc mem ./compiler                                   # static WCSE stack, RAM & I/O buffer certificate
 bin/finc studio --port=7700 ./compiler                    # interactive 5-lens Living Studio
 bin/finc test --sim --runs=100 --chaos=25 ./std/sim       # deterministic chaos simulation
 bin/finc watch --live ./examples/universal_gpu            # live native CPU + GPU hot-reload

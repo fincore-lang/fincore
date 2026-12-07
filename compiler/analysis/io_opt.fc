@@ -3,14 +3,15 @@ package analysis pure
 import (
 	"finc/syntax"
 	"finc/types"
+	"finc/sema"
 	"finc/codegen"
 )
 
 // Interprocedural Datalog Syscall-vs-RAM Buffer Optimality Analyzer.
 //
-// Extracts static value-flow and I/O capability-sink facts across all reachable
-// functions, computes fixed-point reachability `Reaches(buf, node)`, and proves
-// whether increasing a buffer's size reduces syscalls or merely wastes RAM / L2:
+// Delegates AST value-flow extraction, per-buffer CPUID L2 scoping, and 256-wide
+// bit-parallel Datalog reachability `Reaches(buf, node)` directly to the unified
+// `sema.IOFlowState` engine, then classifies buffers for `finc mem` and W3016/W3017:
 //
 //   - Class P (PURE):   0 reachable I/O syscall sinks (pure in-memory structure)
 //   - Class A (SINGLE): single-shot / protocol I/O (0 syscall gain from scaling > 256 KiB)
@@ -24,30 +25,22 @@ const (
 	IOClassStream u8 = 2
 	IOClassCache  u8 = 3
 
-	IOVerdictOK         u8 = 0
-	IOVerdictUndersized u8 = 1
-	IOVerdictOversized  u8 = 2
-	IOVerdictL2Overflow u8 = 3
+	IOVerdictOK            u8 = 0
+	IOVerdictUndersized    u8 = 1
+	IOVerdictOversized     u8 = 2
+	IOVerdictL2Overflow    u8 = 3
 	IOVerdictWasteRisk     u8 = 4
 	IOVerdictElastic       u8 = 5
 	IOVerdictStreamCeiling u8 = 6
 
-	IOSinkFSReadAt    u16 = 1
-	IOSinkFSAppend    u16 = 2
-	IOSinkFSReadWrite u16 = 4
-	IOSinkStdio       u16 = 8
-	IOSinkProc        u16 = 16
-	IOSinkNet         u16 = 32
+	IOSinkFSReadAt    u16 = sema.IOSinkFSReadAt
+	IOSinkFSAppend    u16 = sema.IOSinkFSAppend
+	IOSinkFSReadWrite u16 = sema.IOSinkFSReadWrite
+	IOSinkStdio       u16 = sema.IOSinkStdio
+	IOSinkProc        u16 = sema.IOSinkProc
+	IOSinkNet         u16 = sema.IOSinkNet
 
-	MaxIOBufReport = 16
-	MaxIOFlowNodes = 8192
-	MaxIOFlowEdges = 16384
-	MaxIOBufTrack  = 64
-	MaxIOWalkDepth = 128
-
-	flowKindSym   u64 = 1
-	flowKindField u64 = 2
-	flowKindRet   u64 = 3
+	MaxIOBufReport = 32
 )
 
 type IOBufEntry struct {
@@ -62,530 +55,18 @@ type IOBufEntry struct {
 	AutoSized   bool
 }
 
-type ioFlowState struct {
-	nodeKeys    [MaxIOFlowNodes]u64
-	nodeSlotted [MaxIOFlowNodes]bool
-	nodeSinks   [MaxIOFlowNodes]u16
-	nodeStream  [MaxIOFlowNodes]bool
-	nodeCount   u32
-
-	edgeFrom  [MaxIOFlowEdges]u16
-	edgeTo    [MaxIOFlowEdges]u16
-	edgeCount u32
-
-	bufNode     [MaxIOBufTrack]u16
-	bufName     [MaxIOBufTrack]u32
-	bufParent   [MaxIOBufTrack]u32
-	bufSize     [MaxIOBufTrack]u64
-	bufAuto     [MaxIOBufTrack]bool
-	bufIsGlobal [MaxIOBufTrack]bool
-	bufCount    u32
-
-	reaches     [MaxIOFlowNodes]u64
-	hasCpuidL2  bool
-	walkDepth   u32
-	curFnSym    u32
-	curLoopDep  u32
-}
-
-func ioMakeKey(kind u64, id u32) u64 {
-	return (kind << 32) | u64(id)
-}
-
-func (fs *ioFlowState) internNode(key u64) u16 {
-	if key == 0 {
-		return 0xFFFF
-	}
-	for i := u32(0); i < fs.nodeCount; i++ {
-		if fs.nodeKeys[i] == key {
-			return u16(i)
-		}
-	}
-	if fs.nodeCount >= MaxIOFlowNodes {
-		return 0xFFFF
-	}
-	idx := fs.nodeCount
-	fs.nodeKeys[idx] = key
-	fs.nodeSlotted[idx] = false
-	fs.nodeSinks[idx] = 0
-	fs.nodeStream[idx] = false
-	fs.nodeCount++
-	return u16(idx)
-}
-
-func (fs *ioFlowState) addEdge(src u16, dst u16) {
-	if src == 0xFFFF || dst == 0xFFFF || src == dst {
-		return
-	}
-	for i := u32(0); i < fs.edgeCount; i++ {
-		if fs.edgeFrom[i] == src && fs.edgeTo[i] == dst {
-			return
-		}
-	}
-	if fs.edgeCount < MaxIOFlowEdges {
-		fs.edgeFrom[fs.edgeCount] = src
-		fs.edgeTo[fs.edgeCount] = dst
-		fs.edgeCount++
-	}
-}
-
-func (fs *ioFlowState) addBuf(node u16, nameStr u32, parentStr u32, sz u64, isAuto bool) {
-	if node == 0xFFFF || sz < 4096 {
-		return
-	}
-	for i := u32(0); i < fs.bufCount; i++ {
-		if fs.bufNode[i] == node {
-			return
-		}
-	}
-	if fs.bufCount < MaxIOBufTrack {
-		i := fs.bufCount
-		fs.bufNode[i] = node
-		fs.bufName[i] = nameStr
-		fs.bufParent[i] = parentStr
-		fs.bufSize[i] = sz
-		fs.bufAuto[i] = isAuto
-		fs.bufIsGlobal[i] = false
-		fs.bufCount++
-	}
-}
-
-func ioResolveStructFieldIdx(in MemInputs, recvExpr u32, selStr u32) (u32, bool) {
-	if recvExpr == 0 || recvExpr >= in.St.NodeCount {
-		return 0, false
-	}
-	ty := in.Ts.NodeType[recvExpr]
-	if ty == 0 || ty >= in.Ts.TypeCount {
-		return 0, false
-	}
-	ut := in.Ts.Under(ty)
-	if ut < in.Ts.TypeCount && in.Ts.Types[ut].Kind == types.TKindPtr {
-		ut = in.Ts.Under(in.Ts.Types[ut].A)
-	}
-	if ut >= in.Ts.TypeCount || in.Ts.Types[ut].Kind != types.TKindStruct {
-		return 0, false
-	}
-	stTy := in.Ts.Types[ut]
-	for fi := u32(0); fi < stTy.B; fi++ {
-		fIdx := stTy.A + fi
-		if fIdx < in.Ts.FieldCount && in.Ts.Fields[fIdx].NameStr == selStr {
-			return fIdx, true
-		}
-	}
-	return 0, false
-}
-
-func ioIsNonZeroLo(in MemInputs, loExpr u32) bool {
-	if loExpr == 0 || loExpr >= in.St.NodeCount {
-		return false
-	}
-	if v, ok := memConstU64(in, loExpr); ok && v == 0 {
-		return false
-	}
-	return true
-}
-
-func ioIsBufferType(in MemInputs, ty u32) bool {
-	if ty == 0 || ty >= in.Ts.TypeCount {
-		return true
-	}
-	ut := in.Ts.Under(ty)
-	if ut >= in.Ts.TypeCount {
-		return false
-	}
-	k := in.Ts.Types[ut].Kind
-	return k == types.TKindSlice || k == types.TKindArray || k == types.TKindTuple
-}
-
-func (fs *ioFlowState) flowOfExpr(in MemInputs, eid u32) u16 {
-	if eid != 0 && eid < in.St.NodeCount {
-		et := in.Ts.NodeType[eid]
-		if et != 0 && !ioIsBufferType(in, et) {
-			return 0xFFFF
-		}
-	}
-	cur := eid
-	slotted := false
-	for step := u32(0); step < 16 && cur != 0 && cur < in.St.NodeCount; step++ {
-		n := in.St.Nodes[cur]
-		if n.Kind == syntax.NKSlice {
-			if ioIsNonZeroLo(in, n.B) {
-				slotted = true
-			}
-			cur = n.A
-			continue
-		}
-		if n.Kind == syntax.NKUnary {
-			cur = n.A
-			continue
-		}
-		if n.Kind == syntax.NKTry {
-			cur = n.A
-			continue
-		}
-		if n.Kind == syntax.NKCall {
-			cid := in.Ts.NodeCall[cur]
-			if cid != 0 && cid < in.Ts.CallCount {
-				ci := in.Ts.Calls[cid]
-				if ci.Kind == types.CKConv && n.C >= 1 {
-					cur = in.St.ListPool[n.B]
-					continue
-				}
-				if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && ci.CalleeSym != 0 {
-					nd := fs.internNode(ioMakeKey(flowKindRet, ci.CalleeSym))
-					if slotted && nd != 0xFFFF {
-						fs.nodeSlotted[nd] = true
-					}
-					return nd
-				}
-			}
-			return 0xFFFF
-		}
-		if n.Kind == syntax.NKIdent {
-			sym := in.Ts.NodeSym[cur]
-			if sym != 0 && sym < in.Ts.SymCount {
-				nd := fs.internNode(ioMakeKey(flowKindSym, sym))
-				if slotted && nd != 0xFFFF {
-					fs.nodeSlotted[nd] = true
-				}
-				return nd
-			}
-			return 0xFFFF
-		}
-		if n.Kind == syntax.NKSelector {
-			if fIdx, ok := ioResolveStructFieldIdx(in, n.A, n.B); ok {
-				nd := fs.internNode(ioMakeKey(flowKindField, fIdx))
-				if slotted && nd != 0xFFFF {
-					fs.nodeSlotted[nd] = true
-				}
-				return nd
-			}
-			return 0xFFFF
-		}
-		break
-	}
-	return 0xFFFF
-}
-
-func ioIsBoundedDataLoop(in MemInputs, forNode u32) bool {
-	n := in.St.Nodes[forNode]
-	if n.Kind == syntax.NKForRange {
-		return true
-	}
-	if n.Kind != syntax.NKFor {
-		return false
-	}
-	// Bounded streaming/batching loops have a counter init/post (`for i := 0; ...; i++`)
-	// or a `<` / `<=` / `>` / `>=` offset comparison (unlike `for !ed.WantQuit` event loops).
-	if n.A != 0 || n.C != 0 {
-		return true
-	}
-	if n.B != 0 && n.B < in.St.NodeCount {
-		c := in.St.Nodes[n.B]
-		if c.Kind == syntax.NKBinary {
-			if c.Op == syntax.TKLss || c.Op == syntax.TKLeq || c.Op == syntax.TKGtr || c.Op == syntax.TKGeq || c.Op == syntax.TKLAnd {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (fs *ioFlowState) recordIOSink(in MemInputs, dataExpr u32, sinkBit u16, isStream bool) {
-	nd := fs.flowOfExpr(in, dataExpr)
-	if nd == 0xFFFF {
-		return
-	}
-	fs.nodeSinks[nd] = fs.nodeSinks[nd] | sinkBit
-	if isStream {
-		fs.nodeStream[nd] = true
-	}
-}
-
-func (fs *ioFlowState) walkCallArgs(in MemInputs, callNode u32) {
-	n := in.St.Nodes[callNode]
-	cid := in.Ts.NodeCall[callNode]
-	if cid == 0 || cid >= in.Ts.CallCount {
-		return
-	}
-	ci := in.Ts.Calls[cid]
-	if ci.Kind == types.CKBuiltinMeth {
-		bid := ci.BuiltinID
-		if bid == types.BMMemL2CacheBytes {
-			fs.hasCpuidL2 = true
-			return
-		}
-		inLoop := fs.curLoopDep > 0
-		if bid == types.BMFSReadFileAt && n.C >= 3 {
-			isOffStream := inLoop || ioIsNonZeroLo(in, in.St.ListPool[n.B+1])
-			fs.recordIOSink(in, in.St.ListPool[n.B+2], IOSinkFSReadAt, isOffStream)
-		} else if bid == types.BMFSAppendFile && n.C >= 2 {
-			// AppendFile is inherently a write-back / streaming append syscall
-			fs.recordIOSink(in, in.St.ListPool[n.B+1], IOSinkFSAppend, true)
-		} else if (bid == types.BMFSReadFileInto || bid == types.BMFSWriteFile || bid == types.BMFSWriteFile2) && n.C >= 2 {
-			fs.recordIOSink(in, in.St.ListPool[n.B+1], IOSinkFSReadWrite, inLoop)
-		} else if (bid == types.BMStdioWriteStdout || bid == types.BMStdioWriteStderr) && n.C >= 1 {
-			fs.recordIOSink(in, in.St.ListPool[n.B], IOSinkStdio, false)
-		} else if (bid == types.BMStdioReadStdin || bid == types.BMStdioReadStdinTimeout) && n.C >= 1 {
-			fs.recordIOSink(in, in.St.ListPool[n.B], IOSinkStdio, inLoop)
-		} else if (bid == types.BMProcWrite || bid == types.BMProcReadNonBlock) && n.C >= 1 {
-			fs.recordIOSink(in, in.St.ListPool[n.B], IOSinkProc, inLoop)
-		} else if (bid == types.BMConnRead || bid == types.BMConnWrite) && n.C >= 1 {
-			fs.recordIOSink(in, in.St.ListPool[n.B], IOSinkNet, inLoop)
-		}
-		return
-	}
-	if (ci.Kind == types.CKFunc || ci.Kind == types.CKMethod) && ci.CalleeSym != 0 && ci.CalleeSym < in.Ts.SymCount {
-		dn := in.Ts.Syms[ci.CalleeSym].DeclNode
-		if dn == 0 || dn >= in.St.NodeCount || in.St.Nodes[dn].Kind != syntax.NKFuncDecl {
-			return
-		}
-		sigNode := in.St.Nodes[dn].C
-		if sigNode == 0 || sigNode >= in.St.NodeCount || in.St.Nodes[sigNode].Kind != syntax.NKFuncSig {
-			return
-		}
-		sig := in.St.Nodes[sigNode]
-		// Bind arguments -> callee parameter symbols
-		pCount := sig.D
-		if n.C < pCount {
-			pCount = n.C
-		}
-		for i := u32(0); i < pCount; i++ {
-			argNode := in.St.ListPool[n.B+i]
-			pDecl := in.St.ListPool[sig.C+i]
-			pSym := in.Ts.NodeSym[pDecl]
-			if pSym != 0 && pSym < in.Ts.SymCount {
-				src := fs.flowOfExpr(in, argNode)
-				dst := fs.internNode(ioMakeKey(flowKindSym, pSym))
-				fs.addEdge(src, dst)
-			}
-		}
-	}
-}
-
-func (fs *ioFlowState) walkStructLit(in MemInputs, litNode u32) {
-	n := in.St.Nodes[litNode]
-	ty := in.Ts.NodeType[litNode]
-	if ty == 0 || ty >= in.Ts.TypeCount {
-		return
-	}
-	ut := in.Ts.Under(ty)
-	if ut >= in.Ts.TypeCount || in.Ts.Types[ut].Kind != types.TKindStruct {
-		return
-	}
-	stTy := in.Ts.Types[ut]
-	for i := u32(0); i < n.C; i++ {
-		fiNode := in.St.ListPool[n.B+i]
-		if fiNode == 0 || fiNode >= in.St.NodeCount || in.St.Nodes[fiNode].Kind != syntax.NKFieldInit {
-			continue
-		}
-		fName := in.St.Nodes[fiNode].A
-		fVal := in.St.Nodes[fiNode].B
-		for k := u32(0); k < stTy.B; k++ {
-			fIdx := stTy.A + k
-			if fIdx < in.Ts.FieldCount && in.Ts.Fields[fIdx].NameStr == fName {
-				src := fs.flowOfExpr(in, fVal)
-				dst := fs.internNode(ioMakeKey(flowKindField, fIdx))
-				fs.addEdge(src, dst)
-				break
-			}
-		}
-	}
-}
-
-func (fs *ioFlowState) collectMainVarBuffers(in MemInputs, vdNode u32) {
-	sym := in.Ts.NodeSym[vdNode]
-	if sym == 0 || sym >= in.Ts.SymCount {
-		return
-	}
-	s := in.Ts.Syms[sym]
-	if s.TypeID == 0 || s.TypeID >= in.Ts.TypeCount {
-		return
-	}
-	ut := in.Ts.Under(s.TypeID)
-	if ut >= in.Ts.TypeCount {
-		return
-	}
-	t := in.Ts.Types[ut]
-	if t.Kind == types.TKindArray {
-		sz, _ := in.Ts.LayoutOf(ut)
-		if sz >= 4096 {
-			nd := fs.internNode(ioMakeKey(flowKindSym, sym))
-			fs.addBuf(nd, s.NameStr, 0, sz, (t.Flags&types.TYFlagAutoSized) != 0)
-		}
-		return
-	}
-	if t.Kind == types.TKindStruct {
-		for fi := u32(0); fi < t.B; fi++ {
-			fIdx := t.A + fi
-			if fIdx >= in.Ts.FieldCount {
-				continue
-			}
-			f := in.Ts.Fields[fIdx]
-			fut := in.Ts.Under(f.TypeID)
-			if fut < in.Ts.TypeCount && in.Ts.Types[fut].Kind == types.TKindArray {
-				fsz, _ := in.Ts.LayoutOf(fut)
-				if fsz >= 4096 {
-					nd := fs.internNode(ioMakeKey(flowKindField, fIdx))
-					fs.addBuf(nd, f.NameStr, s.NameStr, fsz, (in.Ts.Types[fut].Flags&types.TYFlagAutoSized) != 0)
-				}
-			}
-		}
-	}
-}
-
-func (fs *ioFlowState) walkNode(in MemInputs, nid u32, isMain bool) decreases(MaxIOWalkDepth - fs.walkDepth) {
-	if nid == 0 || nid >= in.St.NodeCount || fs.walkDepth >= MaxIOWalkDepth {
-		return
-	}
-	fs.walkDepth++
-	n := in.St.Nodes[nid]
-	if n.Kind == syntax.NKBlock {
-		for i := u32(0); i < n.B; i++ {
-			fs.walkNode(in, in.St.ListPool[n.A+i], isMain)
-		}
-	} else if n.Kind == syntax.NKDeclStmt {
-		dn := n.A
-		if dn != 0 && dn < in.St.NodeCount && in.St.Nodes[dn].Kind == syntax.NKVarDecl {
-			if isMain {
-				fs.collectMainVarBuffers(in, dn)
-			}
-			valExpr := in.St.Nodes[dn].C
-			if valExpr != 0 {
-				sym := in.Ts.NodeSym[dn]
-				if sym != 0 && sym < in.Ts.SymCount {
-					src := fs.flowOfExpr(in, valExpr)
-					dst := fs.internNode(ioMakeKey(flowKindSym, sym))
-					fs.addEdge(src, dst)
-				}
-				fs.walkNode(in, valExpr, isMain)
-			}
-		}
-	} else if n.Kind == syntax.NKShortDecl || n.Kind == syntax.NKAssign {
-		if n.D == 1 && n.B > 1 {
-			rhs := in.St.ListPool[n.C]
-			src := fs.flowOfExpr(in, rhs)
-			for i := u32(0); i < n.B; i++ {
-				lhs := in.St.ListPool[n.A+i]
-				dst := fs.flowOfExpr(in, lhs)
-				fs.addEdge(src, dst)
-			}
-		} else {
-			cnt := n.B
-			if n.D < cnt {
-				cnt = n.D
-			}
-			for i := u32(0); i < cnt; i++ {
-				lhs := in.St.ListPool[n.A+i]
-				rhs := in.St.ListPool[n.C+i]
-				src := fs.flowOfExpr(in, rhs)
-				dst := fs.flowOfExpr(in, lhs)
-				fs.addEdge(src, dst)
-			}
-		}
-		for i := u32(0); i < n.D; i++ {
-			fs.walkNode(in, in.St.ListPool[n.C+i], isMain)
-		}
-		for i := u32(0); i < n.B; i++ {
-			fs.walkNode(in, in.St.ListPool[n.A+i], isMain)
-		}
-	} else if n.Kind == syntax.NKReturn {
-		retNd := fs.internNode(ioMakeKey(flowKindRet, fs.curFnSym))
-		for i := u32(0); i < n.B; i++ {
-			rx := in.St.ListPool[n.A+i]
-			src := fs.flowOfExpr(in, rx)
-			fs.addEdge(src, retNd)
-			fs.walkNode(in, rx, isMain)
-		}
-	} else if n.Kind == syntax.NKFor || n.Kind == syntax.NKForRange {
-		bounded := ioIsBoundedDataLoop(in, nid)
-		if n.Kind == syntax.NKFor {
-			fs.walkNode(in, n.A, isMain)
-			fs.walkNode(in, n.B, isMain)
-			fs.walkNode(in, n.C, isMain)
-		} else {
-			fs.walkNode(in, n.C, isMain)
-		}
-		if bounded {
-			fs.curLoopDep++
-		}
-		fs.walkNode(in, n.D, isMain)
-		if bounded && fs.curLoopDep > 0 {
-			fs.curLoopDep--
-		}
-	} else if n.Kind == syntax.NKIf {
-		fs.walkNode(in, n.A, isMain)
-		fs.walkNode(in, n.B, isMain)
-		fs.walkNode(in, n.C, isMain)
-		fs.walkNode(in, n.D, isMain)
-	} else if n.Kind == syntax.NKScope {
-		fs.walkNode(in, n.B, isMain)
-		fs.walkNode(in, n.C, isMain)
-	} else if n.Kind == syntax.NKCancelScope {
-		fs.walkNode(in, n.A, isMain)
-		fs.walkNode(in, n.B, isMain)
-	} else if n.Kind == syntax.NKUnsafeBlock || n.Kind == syntax.NKExprStmt || n.Kind == syntax.NKDefer || n.Kind == syntax.NKTry || n.Kind == syntax.NKUnary {
-		fs.walkNode(in, n.A, isMain)
-	} else if n.Kind == syntax.NKBinary {
-		fs.walkNode(in, n.A, isMain)
-		fs.walkNode(in, n.B, isMain)
-	} else if n.Kind == syntax.NKSlice {
-		if ioIsNonZeroLo(in, n.B) {
-			_ = fs.flowOfExpr(in, nid)
-		}
-		fs.walkNode(in, n.A, isMain)
-		fs.walkNode(in, n.B, isMain)
-		fs.walkNode(in, n.C, isMain)
-	} else if n.Kind == syntax.NKIndex {
-		fs.walkNode(in, n.A, isMain)
-		for i := u32(0); i < n.C; i++ {
-			fs.walkNode(in, in.St.ListPool[n.B+i], isMain)
-		}
-	} else if n.Kind == syntax.NKSelector {
-		fs.walkNode(in, n.A, isMain)
-	} else if n.Kind == syntax.NKCall {
-		fs.walkCallArgs(in, nid)
-		fs.walkNode(in, n.A, isMain)
-		for i := u32(0); i < n.C; i++ {
-			fs.walkNode(in, in.St.ListPool[n.B+i], isMain)
-		}
-	} else if n.Kind == syntax.NKStructLit {
-		fs.walkStructLit(in, nid)
-		for i := u32(0); i < n.C; i++ {
-			fi := in.St.ListPool[n.B+i]
-			if fi != 0 && fi < in.St.NodeCount && in.St.Nodes[fi].Kind == syntax.NKFieldInit {
-				fs.walkNode(in, in.St.Nodes[fi].B, isMain)
-			}
-		}
-	} else if n.Kind == syntax.NKMatchStmt || n.Kind == syntax.NKMatchExpr {
-		fs.walkNode(in, n.A, isMain)
-		for i := u32(0); i < n.C; i++ {
-			arm := in.St.ListPool[n.B+i]
-			if arm != 0 && arm < in.St.NodeCount {
-				fs.walkNode(in, in.St.Nodes[arm].B, isMain)
-				fs.walkNode(in, in.St.Nodes[arm].C, isMain)
-			}
-		}
-	}
-	fs.walkDepth--
-}
-
-// analyzeIOBufferOptimality runs the Datalog fixed-point value-flow & capability-sink
-// optimality pass over all reachable functions and populates `rep.IOBufs`.
+// analyzeIOBufferOptimality runs the unified Datalog fixed-point value-flow &
+// capability-sink optimality pass over all reachable functions and populates `rep.IOBufs`.
 func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 	fs := &ma.ioFlow
-	fs.nodeCount = 0
-	fs.edgeCount = 0
-	fs.bufCount = 0
-	fs.hasCpuidL2 = false
-	fs.walkDepth = 0
-	fs.curLoopDep = 0
+	fs.Init()
 
 	mc := in.MonoCount
 	if mc > codegen.MaxMonoItems {
 		mc = codegen.MaxMonoItems
 	}
-	// 1. Register `[auto]T` package-level buffers & struct fields, then extract EDB facts from all reachable functions
+
+	// 1. Register `[auto]T` package-level buffers & struct fields
 	sc := in.Ts.SymCount
 	if sc > types.MaxSyms {
 		sc = types.MaxSyms
@@ -602,8 +83,10 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 		t := in.Ts.Types[ut]
 		if t.Kind == types.TKindArray && (t.Flags&types.TYFlagAutoSized) != 0 {
 			sz, _ := in.Ts.LayoutOf(ut)
-			nd := fs.internNode(ioMakeKey(flowKindSym, si))
-			fs.addBuf(nd, s.NameStr, 0, sz, true)
+			if sz >= 4096 {
+				nd := fs.InternNode(sema.IOMakeFlowKey(sema.IOFlowKindSym, si))
+				fs.AddBuf(nd, 0, s.NameStr, 0, sz, true, true)
+			}
 		} else if t.Kind == types.TKindStruct {
 			for fi := u32(0); fi < t.B; fi++ {
 				fIdx := t.A + fi
@@ -614,15 +97,17 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 				fut := in.Ts.Under(f.TypeID)
 				if fut < in.Ts.TypeCount && in.Ts.Types[fut].Kind == types.TKindArray && (in.Ts.Types[fut].Flags&types.TYFlagAutoSized) != 0 {
 					fsz, _ := in.Ts.LayoutOf(fut)
-					nd := fs.internNode(ioMakeKey(flowKindField, fIdx))
-					fs.addBuf(nd, f.NameStr, s.NameStr, fsz, true)
+					if fsz >= 4096 {
+						nd := fs.InternNode(sema.IOMakeFlowKey(sema.IOFlowKindField, fIdx))
+						fs.AddBuf(nd, 0, f.NameStr, s.NameStr, fsz, true, true)
+					}
 				}
 			}
 		}
 	}
-	// Second pass: register large fixed-size package-level byte arrays (>= 64 KiB)
-	// so Datalog W3017 catches hardcoded external-I/O ceilings (e.g. `var input [1<<20]byte`).
-	for si := u32(1); si < sc && fs.bufCount < MaxIOBufTrack; si++ {
+
+	// 2. Register large fixed-size package-level byte arrays (>= 64 KiB) for W3017 audit
+	for si := u32(1); si < sc && fs.BufCount < sema.MaxIOBufTrack; si++ {
 		s := in.Ts.Syms[si]
 		if s.Kind != types.SymVar || s.TypeID == 0 || s.TypeID >= in.Ts.TypeCount {
 			continue
@@ -635,22 +120,18 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 		if t.Kind == types.TKindArray && (t.Flags&types.TYFlagAutoSized) == 0 && in.Ts.Under(t.A) == types.TYU8 {
 			sz, _ := in.Ts.LayoutOf(ut)
 			if sz >= 65536 {
-				nd := fs.internNode(ioMakeKey(flowKindSym, si))
-				prevCnt := fs.bufCount
-				fs.addBuf(nd, s.NameStr, 0, sz, false)
-				if fs.bufCount > prevCnt {
-					fs.bufIsGlobal[prevCnt] = true
-				}
+				nd := fs.InternNode(sema.IOMakeFlowKey(sema.IOFlowKindSym, si))
+				fs.AddBuf(nd, 0, s.NameStr, 0, sz, false, true)
 			}
 		}
 	}
+
+	// 3. Walk main + all reachable monomorphized functions via the unified walker
 	mainSym := in.Ts.MainFuncSym
 	if mainSym != 0 && mainSym < in.Ts.SymCount {
 		dn := in.Ts.Syms[mainSym].DeclNode
 		if dn != 0 && dn < in.St.NodeCount && in.St.Nodes[dn].Kind == syntax.NKFuncDecl {
-			fs.curFnSym = mainSym
-			fs.curLoopDep = 0
-			fs.walkNode(in, in.St.Nodes[dn].D, true)
+			fs.WalkFuncBody(in.St, in.Ts, in.Vals, mainSym, in.St.Nodes[dn].D, false, true)
 		}
 	}
 	for i := u32(0); i < mc; i++ {
@@ -662,47 +143,18 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 		if dn == 0 || dn >= in.St.NodeCount || in.St.Nodes[dn].Kind != syntax.NKFuncDecl {
 			continue
 		}
-		fs.curFnSym = fnSym
-		fs.curLoopDep = 0
-		fs.walkNode(in, in.St.Nodes[dn].D, false)
+		fs.WalkFuncBody(in.St, in.Ts, in.Vals, fnSym, in.St.Nodes[dn].D, false, false)
 	}
 
-	if fs.bufCount == 0 {
+	if fs.BufCount == 0 {
 		rep.IOBufCount = 0
 		return
 	}
 
-	// 2. Bit-parallel Datalog fixed-point reachability (64 buffers simultaneously via u64 bitmask!):
-	//    Reaches(b, n0)  :- BufNode(b, n0).
-	//    Reaches(b, dst) :- Reaches(b, src), FlowEdge(src, dst).
-	for n := u32(0); n < fs.nodeCount; n++ {
-		fs.reaches[n] = 0
-	}
-	for b := u32(0); b < fs.bufCount; b++ {
-		bn := fs.bufNode[b]
-		if u32(bn) < fs.nodeCount {
-			fs.reaches[bn] = fs.reaches[bn] | (u64(1) << b)
-		}
-	}
-	for iter := u32(0); iter < 24; iter++ {
-		changed := false
-		for e := u32(0); e < fs.edgeCount; e++ {
-			src := fs.edgeFrom[e]
-			dst := fs.edgeTo[e]
-			sm := fs.reaches[src]
-			dm := fs.reaches[dst]
-			nm := dm | sm
-			if nm != dm {
-				fs.reaches[dst] = nm
-				changed = true
-			}
-		}
-		if !changed {
-			break
-		}
-	}
+	// 4. Solve 256-wide Datalog fixed-point reachability
+	fs.Solve()
 
-	// 3. Classify every buffer and evaluate hardware Pareto knee optimality
+	// 5. Classify every buffer and evaluate hardware Pareto knee optimality
 	pg := rep.PageSizeBytes
 	if pg == 0 {
 		pg = 4096
@@ -717,32 +169,17 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 
 	rep.IOBufCount = 0
 	rep.IOBufIssues = 0
-	for b := u32(0); b < fs.bufCount && rep.IOBufCount < MaxIOBufReport; b++ {
-		bit := u64(1) << b
-		var sinks u16 = 0
-		isStream := false
-		isSlotted := false
-		for n := u32(0); n < fs.nodeCount; n++ {
-			if (fs.reaches[n] & bit) == 0 {
-				continue
-			}
-			sinks = sinks | fs.nodeSinks[n]
-			if fs.nodeStream[n] {
-				isStream = true
-			}
-			if fs.nodeSlotted[n] {
-				isSlotted = true
-			}
-		}
+	for b := u32(0); b < fs.BufCount && rep.IOBufCount < MaxIOBufReport; b++ {
+		sinks, isStream, isSlotted, hasCpuidL2 := fs.BufferFacts(b)
 
-		sz := fs.bufSize[b]
+		sz := fs.BufSize[b]
 		cls := IOClassPure
 		verd := IOVerdictOK
 		optMin := u64(0)
 		optMax := u64(0)
 
 		if sinks == 0 {
-			if fs.bufIsGlobal[b] && !fs.bufAuto[b] {
+			if fs.BufIsGlobal[b] && !fs.BufAuto[b] {
 				continue
 			}
 			cls = IOClassPure
@@ -753,7 +190,7 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 			optMax = l2
 			if sz <= l2 {
 				verd = IOVerdictOK
-			} else if fs.hasCpuidL2 && sz <= l2*2 {
+			} else if hasCpuidL2 && sz <= l2*2 {
 				verd = IOVerdictElastic
 			} else {
 				verd = IOVerdictL2Overflow
@@ -777,7 +214,7 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 			optMin = 0
 			optMax = singleMax
 			if sz > singleMax {
-				if !fs.bufAuto[b] && (sinks&(IOSinkFSReadWrite|IOSinkFSReadAt|IOSinkNet)) != 0 {
+				if !fs.BufAuto[b] && (sinks&(IOSinkFSReadWrite|IOSinkFSReadAt|IOSinkNet)) != 0 {
 					verd = IOVerdictStreamCeiling
 				} else {
 					verd = IOVerdictWasteRisk
@@ -790,15 +227,15 @@ func (ma *MemAnalyzer) analyzeIOBufferOptimality(in MemInputs, rep *MemReport) {
 
 		idx := rep.IOBufCount
 		rep.IOBufs[idx] = IOBufEntry{
-			NameStr:     fs.bufName[b],
-			ParentStr:   fs.bufParent[b],
+			NameStr:     fs.BufName[b],
+			ParentStr:   fs.BufParent[b],
 			SizeBytes:   sz,
 			OptMinBytes: optMin,
 			OptMaxBytes: optMax,
 			SinkMask:    sinks,
 			Class:       cls,
 			Verdict:     verd,
-			AutoSized:   fs.bufAuto[b],
+			AutoSized:   fs.BufAuto[b],
 		}
 		rep.IOBufCount++
 	}

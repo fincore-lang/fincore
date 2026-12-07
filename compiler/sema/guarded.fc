@@ -12,15 +12,16 @@ import (
 //   Total (default)  <  with Guarded (▷ productive coinduction)
 //
 // Inside a `with Guarded` function:
-//   - Calling `with Div` is forbidden (E5001).
 //   - Every non-total `for` loop MUST execute a productive ▷ step (blocking/observable I/O,
-//     network, Clock.Sleep, blocking select, FiberYield, algebraic effect op, or a call to
-//     another `with Guarded` function) on EVERY non-exiting path:
+//     network, Clock.Sleep, blocking select, FiberYield/Park, algebraic effect op, or a call
+//     to a productive `with Guarded` function) on EVERY non-exiting path:
 //       * G1: no unguarded `continue` before a ▷ productive step (catches 100% CPU spin bugs)
 //       * G2: no unguarded fallthrough back-edge (catches missing Sleep/Read branches)
 //       * G3: short-circuit safety (`a && b` / `a || b` only counts `a` as guaranteed)
 //       * G4: nested non-total loops are verified independently by the same rules
-//   - Unbounded self-recursion without `decreases(...)` must cross a ▷ step before recursing.
+//       * G5: calling an empty/non-productive `with Guarded` helper does NOT satisfy ▷
+//   - Unbounded self- or mutual-recursion without `decreases(...)` must cross a guaranteed ▷
+//     step on every cycle (verified in O(V+E) via Kosaraju SCC on unguarded call edges).
 //   - Violating productivity emits `E4006` (UNGUARDED_PRODUCTIVITY).
 
 func isProductiveBuiltinMeth(bm u16) bool {
@@ -31,7 +32,7 @@ func isProductiveBuiltinMeth(bm u16) bool {
 		bm == types.BMFSWriteFile2 || bm == types.BMFSReadFileAt || bm == types.BMFSAppendFile ||
 		bm == types.BMStdioWriteStdout || bm == types.BMStdioWriteStderr ||
 		bm == types.BMStdioReadStdin || bm == types.BMStdioReadStdinTimeout ||
-		bm == types.BMExecRun || bm == types.BMProcWrite || bm == types.BMProcReadNonBlock ||
+		bm == types.BMExecRun || bm == types.BMProcWrite ||
 		bm == types.BMProcPollRead || bm == types.BMProcPollWithStdin ||
 		bm == types.BMSyscallRaw6 {
 		return true
@@ -39,69 +40,103 @@ func isProductiveBuiltinMeth(bm u16) bool {
 	return false
 }
 
-func (c *Checker) exprMustGuard(eid u32) bool decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	if eid == 0 || eid >= c.x.S.NodeCount {
-		return false
+func (sCtx *Ctx) isGuardedLocalFunc(sym u32) (u32, bool) {
+	if sym == 0 || sym >= sCtx.T.SymCount || sym >= types.MaxSyms {
+		return 0, false
 	}
-	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
-		return false
+	st := sCtx.T.Syms[sym].TypeID
+	if st == 0 || st >= sCtx.T.TypeCount || sCtx.T.Types[st].Op != syntax.EffGuarded {
+		return 0, false
 	}
-	c.x.Sem.checkRecDepth++
-	res := c.exprMustGuardInner(eid)
-	c.x.Sem.checkRecDepth--
-	return res
+	dn := sCtx.T.Syms[sym].DeclNode
+	if dn == 0 || dn >= sCtx.S.NodeCount || sCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl {
+		return 0, false
+	}
+	d := sCtx.S.Nodes[dn]
+	if (d.Flags&1) != 0 || d.D == 0 {
+		return 0, false
+	}
+	return dn, true
 }
 
-func (c *Checker) exprMustGuardInner(eid u32) bool decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	n := c.x.S.Nodes[eid]
-	if n.Kind == syntax.NKCall {
-		// 1. Check whether the call itself is a ▷ productive guard
-		cid := c.x.T.NodeCall[eid]
-		if cid != 0 && cid < c.x.T.CallCount {
-			ci := c.x.T.Calls[cid]
-			if ci.Kind == types.CKBuiltin {
-				if ci.BuiltinID == types.BFFiberYield || ci.BuiltinID == types.BFFiberPark || ci.BuiltinID == types.BFFiberParkTimeout {
-					return true
+func (sCtx *Ctx) gdCallCalleeGuards(eid u32, callerSym u32, useCanStep bool) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	cid := sCtx.T.NodeCall[eid]
+	if cid == 0 || cid >= sCtx.T.CallCount {
+		return false
+	}
+	ci := sCtx.T.Calls[cid]
+	if ci.Kind == types.CKBuiltin {
+		return ci.BuiltinID == types.BFFiberYield || ci.BuiltinID == types.BFFiberPark || ci.BuiltinID == types.BFFiberParkTimeout
+	}
+	if ci.Kind == types.CKBuiltinMeth {
+		return isProductiveBuiltinMeth(ci.BuiltinID)
+	}
+	if ci.Kind == types.CKEffectOp {
+		// Algebraic effect operation (e.g. `emitDelta(tok)`) is a coinductive yield ▷
+		return true
+	}
+	if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKValue || ci.Kind == types.CKTraitMethod {
+		isSigGuarded := ci.SigType != 0 && ci.SigType < sCtx.T.TypeCount && sCtx.T.Types[ci.SigType].Op == syntax.EffGuarded
+		sym := ci.CalleeSym
+		if sym != 0 && sym < sCtx.T.SymCount && sym < types.MaxSyms {
+			st := sCtx.T.Syms[sym].TypeID
+			if st != 0 && st < sCtx.T.TypeCount && sCtx.T.Types[st].Op == syntax.EffGuarded {
+				isSigGuarded = true
+			}
+			if _, hasBody := sCtx.isGuardedLocalFunc(sym); hasBody {
+				if useCanStep {
+					return sCtx.Sem.Guarded.CanStep[sym]
 				}
-			} else if ci.Kind == types.CKBuiltinMeth {
-				if isProductiveBuiltinMeth(ci.BuiltinID) {
-					return true
-				}
-			} else if ci.Kind == types.CKEffectOp {
-				// Algebraic effect operation (e.g. `emitDelta(tok)`) is a coinductive yield ▷
+				return sCtx.Sem.Guarded.MustStep[sym]
+			}
+			// Opaque `with Guarded` (extern / bodyless)
+			if isSigGuarded {
 				return true
-			} else if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod || ci.Kind == types.CKValue || ci.Kind == types.CKTraitMethod {
-				if ci.SigType != 0 && ci.SigType < c.x.T.TypeCount {
-					if c.x.T.Types[ci.SigType].Op == syntax.EffGuarded {
+			}
+			// 1-hop Total helper wrapper whose body directly crosses a ▷ builtin (e.g. PollWithStdin, ReadStdinTimeout)
+			if sym != callerSym && sCtx.Sem.Guarded.InlineDepth == 0 {
+				dn := sCtx.T.Syms[sym].DeclNode
+				if dn != 0 && dn < sCtx.S.NodeCount && sCtx.S.Nodes[dn].Kind == syntax.NKFuncDecl && sCtx.S.Nodes[dn].D != 0 {
+					sCtx.Sem.Guarded.InlineDepth = 1
+					_, gd, _ := sCtx.gdCheckStmt(sCtx.S.Nodes[dn].D, sym, false, false, useCanStep, false)
+					sCtx.Sem.Guarded.InlineDepth = 0
+					if gd {
 						return true
-					}
-				}
-				if ci.CalleeSym != 0 && ci.CalleeSym < c.x.T.SymCount {
-					st := c.x.T.Syms[ci.CalleeSym].TypeID
-					if st != 0 && st < c.x.T.TypeCount && c.x.T.Types[st].Op == syntax.EffGuarded {
-						return true
-					}
-					// 1-hop Total helper wrapper whose body directly crosses a ▷ builtin (e.g. PollWithStdin, ReadStdinTimeout)
-					if ci.CalleeSym != c.fnSym && c.guardedInlineDepth == 0 {
-						dn := c.x.T.Syms[ci.CalleeSym].DeclNode
-						if dn != 0 && dn < c.x.S.NodeCount && c.x.S.Nodes[dn].Kind == syntax.NKFuncDecl && c.x.S.Nodes[dn].D != 0 {
-							c.guardedInlineDepth = 1
-							_, gd := c.checkGuardedStmt(c.x.S.Nodes[dn].D, false, false)
-							c.guardedInlineDepth = 0
-							if gd {
-								return true
-							}
-						}
 					}
 				}
 			}
+			return false
 		}
-		// 2. Receiver and arguments always evaluate before the call
-		if c.exprMustGuard(n.A) {
+		// Function value or trait method with `EffGuarded`
+		return isSigGuarded
+	}
+	return false
+}
+
+func (sCtx *Ctx) gdExprMustGuard(eid u32, callerSym u32, useCanStep bool) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if eid == 0 || eid >= sCtx.S.NodeCount {
+		return false
+	}
+	if sCtx.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return false
+	}
+	sCtx.Sem.checkRecDepth++
+	res := sCtx.gdExprMustGuardInner(eid, callerSym, useCanStep)
+	sCtx.Sem.checkRecDepth--
+	return res
+}
+
+func (sCtx *Ctx) gdExprMustGuardInner(eid u32, callerSym u32, useCanStep bool) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	n := sCtx.S.Nodes[eid]
+	if n.Kind == syntax.NKCall {
+		if sCtx.gdCallCalleeGuards(eid, callerSym, useCanStep) {
+			return true
+		}
+		if sCtx.gdExprMustGuard(n.A, callerSym, useCanStep) {
 			return true
 		}
 		for i := u32(0); i < n.C; i++ {
-			if c.exprMustGuard(c.x.S.ListPool[n.B+i]) {
+			if sCtx.gdExprMustGuard(sCtx.S.ListPool[n.B+i], callerSym, useCanStep) {
 				return true
 			}
 		}
@@ -110,22 +145,22 @@ func (c *Checker) exprMustGuardInner(eid u32) bool decreases(MaxCheckDepth - c.x
 	if n.Kind == syntax.NKBinary {
 		// Short-circuit safety (Rule G3): RHS of && / || may be skipped!
 		if n.Op == syntax.TKLAnd || n.Op == syntax.TKLOr {
-			return c.exprMustGuard(n.A)
+			return sCtx.gdExprMustGuard(n.A, callerSym, useCanStep)
 		}
-		return c.exprMustGuard(n.A) || c.exprMustGuard(n.B)
+		return sCtx.gdExprMustGuard(n.A, callerSym, useCanStep) || sCtx.gdExprMustGuard(n.B, callerSym, useCanStep)
 	}
 	if n.Kind == syntax.NKUnary || n.Kind == syntax.NKTry || n.Kind == syntax.NKSelector {
-		return c.exprMustGuard(n.A)
+		return sCtx.gdExprMustGuard(n.A, callerSym, useCanStep)
 	}
 	if n.Kind == syntax.NKSlice {
-		return c.exprMustGuard(n.A) || c.exprMustGuard(n.B) || c.exprMustGuard(n.C)
+		return sCtx.gdExprMustGuard(n.A, callerSym, useCanStep) || sCtx.gdExprMustGuard(n.B, callerSym, useCanStep) || sCtx.gdExprMustGuard(n.C, callerSym, useCanStep)
 	}
 	if n.Kind == syntax.NKIndex {
-		if c.exprMustGuard(n.A) {
+		if sCtx.gdExprMustGuard(n.A, callerSym, useCanStep) {
 			return true
 		}
 		for i := u32(0); i < n.C; i++ {
-			if c.exprMustGuard(c.x.S.ListPool[n.B+i]) {
+			if sCtx.gdExprMustGuard(sCtx.S.ListPool[n.B+i], callerSym, useCanStep) {
 				return true
 			}
 		}
@@ -133,9 +168,9 @@ func (c *Checker) exprMustGuardInner(eid u32) bool decreases(MaxCheckDepth - c.x
 	}
 	if n.Kind == syntax.NKStructLit {
 		for i := u32(0); i < n.C; i++ {
-			fi := c.x.S.ListPool[n.B+i]
-			if fi != 0 && fi < c.x.S.NodeCount && c.x.S.Nodes[fi].Kind == syntax.NKFieldInit {
-				if c.exprMustGuard(c.x.S.Nodes[fi].B) {
+			fi := sCtx.S.ListPool[n.B+i]
+			if fi != 0 && fi < sCtx.S.NodeCount && sCtx.S.Nodes[fi].Kind == syntax.NKFieldInit {
+				if sCtx.gdExprMustGuard(sCtx.S.Nodes[fi].B, callerSym, useCanStep) {
 					return true
 				}
 			}
@@ -144,7 +179,7 @@ func (c *Checker) exprMustGuardInner(eid u32) bool decreases(MaxCheckDepth - c.x
 	}
 	if n.Kind == syntax.NKArrayLit {
 		for i := u32(0); i < n.C; i++ {
-			if c.exprMustGuard(c.x.S.ListPool[n.B+i]) {
+			if sCtx.gdExprMustGuard(sCtx.S.ListPool[n.B+i], callerSym, useCanStep) {
 				return true
 			}
 		}
@@ -153,25 +188,32 @@ func (c *Checker) exprMustGuardInner(eid u32) bool decreases(MaxCheckDepth - c.x
 	return false
 }
 
-func (c *Checker) simpleStmtMustGuard(sn u32) bool decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	if sn == 0 || sn >= c.x.S.NodeCount {
+func (sCtx *Ctx) gdSimpleStmtMustGuard(sn u32, callerSym u32, useCanStep bool) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if sn == 0 || sn >= sCtx.S.NodeCount {
 		return false
 	}
-	s := c.x.S.Nodes[sn]
+	s := sCtx.S.Nodes[sn]
 	if s.Kind == syntax.NKExprStmt || s.Kind == syntax.NKIncDec {
-		return c.exprMustGuard(s.A)
+		return sCtx.gdExprMustGuard(s.A, callerSym, useCanStep)
+	}
+	if s.Kind == syntax.NKDeclStmt {
+		dn := s.A
+		if dn != 0 && dn < sCtx.S.NodeCount && sCtx.S.Nodes[dn].Kind == syntax.NKVarDecl {
+			return sCtx.gdExprMustGuard(sCtx.S.Nodes[dn].C, callerSym, useCanStep)
+		}
+		return false
 	}
 	if s.Kind == syntax.NKVarDecl {
-		return c.exprMustGuard(s.C)
+		return sCtx.gdExprMustGuard(s.C, callerSym, useCanStep)
 	}
 	if s.Kind == syntax.NKShortDecl || s.Kind == syntax.NKAssign {
 		for i := u32(0); i < s.B; i++ {
-			if c.exprMustGuard(c.x.S.ListPool[s.A+i]) {
+			if sCtx.gdExprMustGuard(sCtx.S.ListPool[s.A+i], callerSym, useCanStep) {
 				return true
 			}
 		}
 		for i := u32(0); i < s.D; i++ {
-			if c.exprMustGuard(c.x.S.ListPool[s.C+i]) {
+			if sCtx.gdExprMustGuard(sCtx.S.ListPool[s.C+i], callerSym, useCanStep) {
 				return true
 			}
 		}
@@ -180,30 +222,521 @@ func (c *Checker) simpleStmtMustGuard(sn u32) bool decreases(MaxCheckDepth - c.x
 	return false
 }
 
-// checkGuardedStmt verifies every path through `sn` inside a guarded loop.
+// gdNodeCanStep reports whether `nid` contains ANY productive ▷ step anywhere
+// (used for least fixed-point `gdCanStep` to reject empty/non-productive Guarded helpers).
+func (sCtx *Ctx) gdNodeCanStep(nid u32, callerSym u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if nid == 0 || nid >= sCtx.S.NodeCount {
+		return false
+	}
+	if sCtx.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return false
+	}
+	sCtx.Sem.checkRecDepth++
+	res := sCtx.gdNodeCanStepInner(nid, callerSym)
+	sCtx.Sem.checkRecDepth--
+	return res
+}
+
+func (sCtx *Ctx) gdNodeCanStepInner(nid u32, callerSym u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	n := sCtx.S.Nodes[nid]
+	k := n.Kind
+	if k == syntax.NKCall {
+		if sCtx.gdCallCalleeGuards(nid, callerSym, true) {
+			return true
+		}
+		if sCtx.gdNodeCanStep(n.A, callerSym) {
+			return true
+		}
+		for i := u32(0); i < n.C; i++ {
+			if sCtx.gdNodeCanStep(sCtx.S.ListPool[n.B+i], callerSym) {
+				return true
+			}
+		}
+		return false
+	}
+	if k == syntax.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			armN := sCtx.S.ListPool[n.A+i]
+			if armN != 0 && armN < sCtx.S.NodeCount {
+				arm := sCtx.S.Nodes[armN]
+				if arm.Op != syntax.SelDefault {
+					return true
+				}
+				if sCtx.gdNodeCanStep(arm.D, callerSym) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if k == syntax.NKBlock || k == syntax.NKReturn {
+		for i := u32(0); i < n.B; i++ {
+			if sCtx.gdNodeCanStep(sCtx.S.ListPool[n.A+i], callerSym) {
+				return true
+			}
+		}
+		return false
+	}
+	if k == syntax.NKIf || k == syntax.NKFor {
+		return sCtx.gdNodeCanStep(n.A, callerSym) || sCtx.gdNodeCanStep(n.B, callerSym) ||
+			sCtx.gdNodeCanStep(n.C, callerSym) || sCtx.gdNodeCanStep(n.D, callerSym)
+	}
+	if k == syntax.NKForRange {
+		return sCtx.gdNodeCanStep(n.C, callerSym) || sCtx.gdNodeCanStep(n.D, callerSym)
+	}
+	if k == syntax.NKMatchStmt || k == syntax.NKMatchExpr {
+		if sCtx.gdNodeCanStep(n.A, callerSym) {
+			return true
+		}
+		for i := u32(0); i < n.C; i++ {
+			armN := sCtx.S.ListPool[n.B+i]
+			if armN != 0 && armN < sCtx.S.NodeCount {
+				arm := sCtx.S.Nodes[armN]
+				if sCtx.gdNodeCanStep(arm.B, callerSym) || sCtx.gdNodeCanStep(arm.C, callerSym) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if k == syntax.NKShortDecl || k == syntax.NKAssign {
+		for i := u32(0); i < n.B; i++ {
+			if sCtx.gdNodeCanStep(sCtx.S.ListPool[n.A+i], callerSym) {
+				return true
+			}
+		}
+		for i := u32(0); i < n.D; i++ {
+			if sCtx.gdNodeCanStep(sCtx.S.ListPool[n.C+i], callerSym) {
+				return true
+			}
+		}
+		return false
+	}
+	if k == syntax.NKDeclStmt || k == syntax.NKExprStmt || k == syntax.NKIncDec || k == syntax.NKUnsafeBlock || k == syntax.NKUnary || k == syntax.NKTry || k == syntax.NKSelector || k == syntax.NKDefer {
+		return sCtx.gdNodeCanStep(n.A, callerSym)
+	}
+	if k == syntax.NKVarDecl {
+		return sCtx.gdNodeCanStep(n.C, callerSym)
+	}
+	if k == syntax.NKBinary || k == syntax.NKCancelScope {
+		return sCtx.gdNodeCanStep(n.A, callerSym) || sCtx.gdNodeCanStep(n.B, callerSym)
+	}
+	if k == syntax.NKScope {
+		return sCtx.gdNodeCanStep(n.B, callerSym) || sCtx.gdNodeCanStep(n.C, callerSym)
+	}
+	if k == syntax.NKSlice {
+		return sCtx.gdNodeCanStep(n.A, callerSym) || sCtx.gdNodeCanStep(n.B, callerSym) || sCtx.gdNodeCanStep(n.C, callerSym)
+	}
+	if k == syntax.NKIndex {
+		if sCtx.gdNodeCanStep(n.A, callerSym) {
+			return true
+		}
+		for i := u32(0); i < n.C; i++ {
+			if sCtx.gdNodeCanStep(sCtx.S.ListPool[n.B+i], callerSym) {
+				return true
+			}
+		}
+		return false
+	}
+	if k == syntax.NKStructLit {
+		for i := u32(0); i < n.C; i++ {
+			fi := sCtx.S.ListPool[n.B+i]
+			if fi != 0 && fi < sCtx.S.NodeCount && sCtx.S.Nodes[fi].Kind == syntax.NKFieldInit {
+				if sCtx.gdNodeCanStep(sCtx.S.Nodes[fi].B, callerSym) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if k == syntax.NKArrayLit {
+		for i := u32(0); i < n.C; i++ {
+			if sCtx.gdNodeCanStep(sCtx.S.ListPool[n.B+i], callerSym) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// gdCheckStmt verifies every path through `sn`.
 // Returns:
-//   - exits: true if control NEVER falls through past `sn` (every path returns, breaks, or continues)
+//   - exits: true if control NEVER falls through past `sn`
 //   - guardedOut: true if every fallthrough path past `sn` has crossed a ▷ productive step
-// Emits E4006 on any unguarded `continue` targeting the enclosing guarded loop.
-func (c *Checker) checkGuardedStmt(sn u32, guardedIn bool, checkContinue bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	if sn == 0 || sn >= c.x.S.NodeCount {
+//   - retOK: true if every `return` inside `sn` crossed a ▷ productive step before returning
+func (sCtx *Ctx) gdCheckStmt(sn u32, callerSym u32, guardedIn bool, checkContinue bool, useCanStep bool, trackRet bool) (bool, bool, bool) decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if sn == 0 || sn >= sCtx.S.NodeCount {
+		return false, guardedIn, true
+	}
+	if sCtx.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return false, guardedIn, false
+	}
+	sCtx.Sem.checkRecDepth++
+	ex, gd, rok := sCtx.gdCheckStmtInner(sn, callerSym, guardedIn, checkContinue, useCanStep, trackRet)
+	sCtx.Sem.checkRecDepth--
+	return ex, gd, rok
+}
+
+func (sCtx *Ctx) gdCheckStmtInner(sn u32, callerSym u32, guardedIn bool, checkContinue bool, useCanStep bool, trackRet bool) (bool, bool, bool) decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	s := sCtx.S.Nodes[sn]
+	if s.Kind == syntax.NKBlock {
+		g := guardedIn
+		retOK := true
+		for i := u32(0); i < s.B; i++ {
+			ex, g2, rok := sCtx.gdCheckStmt(sCtx.S.ListPool[s.A+i], callerSym, g, checkContinue, useCanStep, trackRet)
+			g = g2
+			if !rok {
+				retOK = false
+			}
+			if ex {
+				return true, g, retOK
+			}
+		}
+		return false, g, retOK
+	}
+	if s.Kind == syntax.NKReturn {
+		g := guardedIn
+		for i := u32(0); i < s.B; i++ {
+			if sCtx.gdExprMustGuard(sCtx.S.ListPool[s.A+i], callerSym, useCanStep) {
+				g = true
+			}
+		}
+		return true, g, g
+	}
+	if s.Kind == syntax.NKBreak {
+		return true, guardedIn, true
+	}
+	if s.Kind == syntax.NKContinue {
+		if checkContinue && !guardedIn {
+			sCtx.P.AddDiagSpan(pool.E4006, s.FileID, s.Off, 8,
+				const []byte("unguarded 'continue' in 'with Guarded' loop can spin without making progress (perform a productive I/O, Sleep, blocking select, effect op, or Guarded call first)"))
+		}
+		return true, guardedIn, true
+	}
+	if s.Kind == syntax.NKIf {
+		g := guardedIn
+		if s.A != 0 && sCtx.gdSimpleStmtMustGuard(s.A, callerSym, useCanStep) {
+			g = true
+		}
+		if s.B != 0 && sCtx.gdExprMustGuard(s.B, callerSym, useCanStep) {
+			g = true
+		}
+		tEx, tG, tRok := sCtx.gdCheckStmt(s.C, callerSym, g, checkContinue, useCanStep, trackRet)
+		eEx := false
+		eG := g
+		eRok := true
+		if s.D != 0 {
+			eEx, eG, eRok = sCtx.gdCheckStmt(s.D, callerSym, g, checkContinue, useCanStep, trackRet)
+		}
+		rok := tRok && eRok
+		if tEx && eEx {
+			return true, tG && eG, rok
+		}
+		if tEx {
+			return false, eG, rok
+		}
+		if eEx {
+			return false, tG, rok
+		}
+		return false, tG && eG, rok
+	}
+	if s.Kind == syntax.NKMatchStmt {
+		g := guardedIn
+		if s.A != 0 && sCtx.gdExprMustGuard(s.A, callerSym, useCanStep) {
+			g = true
+		}
+		allEx := s.C > 0
+		allG := true
+		allRok := true
+		for i := u32(0); i < s.C; i++ {
+			armN := sCtx.S.ListPool[s.B+i]
+			if armN == 0 || armN >= sCtx.S.NodeCount {
+				continue
+			}
+			arm := sCtx.S.Nodes[armN]
+			armG := g
+			if arm.C != 0 && sCtx.gdExprMustGuard(arm.C, callerSym, useCanStep) {
+				armG = true
+			}
+			aEx, aG, aRok := sCtx.gdCheckStmt(arm.B, callerSym, armG, checkContinue, useCanStep, trackRet)
+			if !aRok {
+				allRok = false
+			}
+			if !aEx {
+				allEx = false
+				if !aG {
+					allG = false
+				}
+			}
+		}
+		if allEx {
+			return true, true, allRok
+		}
+		return false, allG, allRok
+	}
+	if s.Kind == syntax.NKSelect {
+		// Blocking `select` (no `default`) ALWAYS crosses a synchronization guard ▷.
+		// Non-blocking `select` with `default` only guards the non-default arms;
+		// the `default` arm must itself guard or exit!
+		allEx := s.B > 0
+		allG := true
+		allRok := true
+		for i := u32(0); i < s.B; i++ {
+			armN := sCtx.S.ListPool[s.A+i]
+			if armN == 0 || armN >= sCtx.S.NodeCount {
+				continue
+			}
+			arm := sCtx.S.Nodes[armN]
+			armG := guardedIn
+			if arm.Op != syntax.SelDefault {
+				armG = true
+			}
+			aEx, aG, aRok := sCtx.gdCheckStmt(arm.D, callerSym, armG, checkContinue, useCanStep, trackRet)
+			if !aRok {
+				allRok = false
+			}
+			if !aEx {
+				allEx = false
+				if !aG {
+					allG = false
+				}
+			}
+		}
+		if allEx {
+			return true, true, allRok
+		}
+		return false, allG, allRok
+	}
+	if s.Kind == syntax.NKUnsafeBlock {
+		return sCtx.gdCheckStmt(s.A, callerSym, guardedIn, checkContinue, useCanStep, trackRet)
+	}
+	if s.Kind == syntax.NKCancelScope {
+		g := guardedIn
+		if s.A != 0 && sCtx.gdExprMustGuard(s.A, callerSym, useCanStep) {
+			g = true
+		}
+		return sCtx.gdCheckStmt(s.B, callerSym, g, checkContinue, useCanStep, trackRet)
+	}
+	if s.Kind == syntax.NKScope {
+		g := guardedIn
+		if s.B != 0 && sCtx.gdExprMustGuard(s.B, callerSym, useCanStep) {
+			g = true
+		}
+		return sCtx.gdCheckStmt(s.C, callerSym, g, checkContinue, useCanStep, trackRet)
+	}
+	if s.Kind == syntax.NKFor {
+		g := guardedIn
+		if s.A != 0 && sCtx.gdSimpleStmtMustGuard(s.A, callerSym, useCanStep) {
+			g = true
+		}
+		if s.B != 0 && sCtx.gdExprMustGuard(s.B, callerSym, useCanStep) {
+			g = true
+		}
+		if trackRet {
+			_, _, bodyRok := sCtx.gdCheckStmt(s.D, callerSym, g, false, useCanStep, true)
+			// Conditionless `for { ... }` always enters its body; conservatively assume break may occur unless guarded.
+			if s.B == 0 && !sCtx.gdStmtHasBreak(s.D) {
+				return true, true, bodyRok
+			}
+			return false, g, bodyRok
+		}
+		return false, g, true
+	}
+	if s.Kind == syntax.NKForRange {
+		g := guardedIn
+		if s.C != 0 && sCtx.gdExprMustGuard(s.C, callerSym, useCanStep) {
+			g = true
+		}
+		if trackRet {
+			_, _, bodyRok := sCtx.gdCheckStmt(s.D, callerSym, g, false, useCanStep, true)
+			return false, g, bodyRok
+		}
+		return false, g, true
+	}
+	if sCtx.gdSimpleStmtMustGuard(sn, callerSym, useCanStep) {
+		return false, true, true
+	}
+	return false, guardedIn, true
+}
+
+func (sCtx *Ctx) gdStmtHasBreak(sn u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if sn == 0 || sn >= sCtx.S.NodeCount || sCtx.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return true
+	}
+	s := sCtx.S.Nodes[sn]
+	if s.Kind == syntax.NKBreak {
+		return true
+	}
+	if s.Kind == syntax.NKFor || s.Kind == syntax.NKForRange {
+		return false
+	}
+	sCtx.Sem.checkRecDepth++
+	res := false
+	if s.Kind == syntax.NKBlock {
+		for i := u32(0); i < s.B; i++ {
+			if sCtx.gdStmtHasBreak(sCtx.S.ListPool[s.A+i]) {
+				res = true
+				break
+			}
+		}
+	} else if s.Kind == syntax.NKIf {
+		res = sCtx.gdStmtHasBreak(s.C) || sCtx.gdStmtHasBreak(s.D)
+	} else if s.Kind == syntax.NKMatchStmt {
+		for i := u32(0); i < s.C; i++ {
+			armN := sCtx.S.ListPool[s.B+i]
+			if armN != 0 && armN < sCtx.S.NodeCount && sCtx.gdStmtHasBreak(sCtx.S.Nodes[armN].B) {
+				res = true
+				break
+			}
+		}
+	} else if s.Kind == syntax.NKSelect {
+		for i := u32(0); i < s.B; i++ {
+			armN := sCtx.S.ListPool[s.A+i]
+			if armN != 0 && armN < sCtx.S.NodeCount && sCtx.gdStmtHasBreak(sCtx.S.Nodes[armN].D) {
+				res = true
+				break
+			}
+		}
+	} else if s.Kind == syntax.NKUnsafeBlock {
+		res = sCtx.gdStmtHasBreak(s.A)
+	} else if s.Kind == syntax.NKCancelScope {
+		res = sCtx.gdStmtHasBreak(s.B)
+	} else if s.Kind == syntax.NKScope {
+		res = sCtx.gdStmtHasBreak(s.C)
+	}
+	sCtx.Sem.checkRecDepth--
+	return res
+}
+
+// checkForGuardedProductivity enforces Setting A's ▷ guarded productivity rule on a
+// non-total `for` loop inside a `with Guarded` function.
+func (sCtx *Ctx) checkForGuardedProductivity(sn u32, callerSym u32) {
+	s := sCtx.S.Nodes[sn]
+	condGuards := s.B != 0 && sCtx.gdExprMustGuard(s.B, callerSym, true)
+	exits, guardedOut, _ := sCtx.gdCheckStmt(s.D, callerSym, condGuards, true, true, false)
+	if !exits {
+		if s.C != 0 && sCtx.gdSimpleStmtMustGuard(s.C, callerSym, true) {
+			guardedOut = true
+		}
+		if !guardedOut {
+			sCtx.P.AddDiagSpan(pool.E4006, s.FileID, s.Off, 3,
+				const []byte("unguarded back-edge in 'with Guarded' loop: some path can loop forever without a productive step (add I/O, Sleep, blocking select, FiberYield, effect op, or productive Guarded call on every path)"))
+		}
+	}
+}
+
+func (sCtx *Ctx) recordUnguardedEdge(callerSym u32, calleeSym u32, fid u32, off u32) {
+	if callerSym == 0 || calleeSym == 0 || sCtx.Sem.Guarded.Count >= MaxGuardedEdges {
+		return
+	}
+	dn, ok := sCtx.isGuardedLocalFunc(calleeSym)
+	if !ok || sCtx.S.Nodes[dn].E != 0 {
+		// Callee is bounded via decreases(...) or opaque
+		return
+	}
+	for i := u32(0); i < sCtx.Sem.Guarded.Count; i++ {
+		if sCtx.Sem.Guarded.Caller[i] == callerSym && sCtx.Sem.Guarded.Callee[i] == calleeSym {
+			return
+		}
+	}
+	idx := sCtx.Sem.Guarded.Count
+	sCtx.Sem.Guarded.Caller[idx] = callerSym
+	sCtx.Sem.Guarded.Callee[idx] = calleeSym
+	sCtx.Sem.Guarded.File[idx] = fid
+	sCtx.Sem.Guarded.Off[idx] = off
+	sCtx.Sem.Guarded.Count++
+}
+
+func (sCtx *Ctx) gdCollectExprCalls(eid u32, callerSym u32) decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if eid == 0 || eid >= sCtx.S.NodeCount || sCtx.Sem.checkRecDepth >= MaxCheckDepth-4 {
+		return
+	}
+	sCtx.Sem.checkRecDepth++
+	n := sCtx.S.Nodes[eid]
+	if n.Kind == syntax.NKCall {
+		cid := sCtx.T.NodeCall[eid]
+		if cid != 0 && cid < sCtx.T.CallCount {
+			cs := sCtx.T.Calls[cid].CalleeSym
+			if cs != 0 {
+				sCtx.recordUnguardedEdge(callerSym, cs, n.FileID, n.Off)
+			}
+		}
+		sCtx.gdCollectExprCalls(n.A, callerSym)
+		for i := u32(0); i < n.C; i++ {
+			sCtx.gdCollectExprCalls(sCtx.S.ListPool[n.B+i], callerSym)
+		}
+	} else if n.Kind == syntax.NKBinary {
+		sCtx.gdCollectExprCalls(n.A, callerSym)
+		sCtx.gdCollectExprCalls(n.B, callerSym)
+	} else if n.Kind == syntax.NKUnary || n.Kind == syntax.NKTry || n.Kind == syntax.NKSelector {
+		sCtx.gdCollectExprCalls(n.A, callerSym)
+	} else if n.Kind == syntax.NKSlice {
+		sCtx.gdCollectExprCalls(n.A, callerSym)
+		sCtx.gdCollectExprCalls(n.B, callerSym)
+		sCtx.gdCollectExprCalls(n.C, callerSym)
+	} else if n.Kind == syntax.NKIndex {
+		sCtx.gdCollectExprCalls(n.A, callerSym)
+		for i := u32(0); i < n.C; i++ {
+			sCtx.gdCollectExprCalls(sCtx.S.ListPool[n.B+i], callerSym)
+		}
+	} else if n.Kind == syntax.NKStructLit {
+		for i := u32(0); i < n.C; i++ {
+			fi := sCtx.S.ListPool[n.B+i]
+			if fi != 0 && fi < sCtx.S.NodeCount && sCtx.S.Nodes[fi].Kind == syntax.NKFieldInit {
+				sCtx.gdCollectExprCalls(sCtx.S.Nodes[fi].B, callerSym)
+			}
+		}
+	} else if n.Kind == syntax.NKArrayLit {
+		for i := u32(0); i < n.C; i++ {
+			sCtx.gdCollectExprCalls(sCtx.S.ListPool[n.B+i], callerSym)
+		}
+	}
+	sCtx.Sem.checkRecDepth--
+}
+
+func (sCtx *Ctx) gdCollectSimpleStmtCalls(sn u32, callerSym u32) decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if sn == 0 || sn >= sCtx.S.NodeCount {
+		return
+	}
+	s := sCtx.S.Nodes[sn]
+	if s.Kind == syntax.NKExprStmt || s.Kind == syntax.NKIncDec {
+		sCtx.gdCollectExprCalls(s.A, callerSym)
+	} else if s.Kind == syntax.NKDeclStmt {
+		dn := s.A
+		if dn != 0 && dn < sCtx.S.NodeCount && sCtx.S.Nodes[dn].Kind == syntax.NKVarDecl {
+			sCtx.gdCollectExprCalls(sCtx.S.Nodes[dn].C, callerSym)
+		}
+	} else if s.Kind == syntax.NKVarDecl {
+		sCtx.gdCollectExprCalls(s.C, callerSym)
+	} else if s.Kind == syntax.NKShortDecl || s.Kind == syntax.NKAssign {
+		for i := u32(0); i < s.B; i++ {
+			sCtx.gdCollectExprCalls(sCtx.S.ListPool[s.A+i], callerSym)
+		}
+		for i := u32(0); i < s.D; i++ {
+			sCtx.gdCollectExprCalls(sCtx.S.ListPool[s.C+i], callerSym)
+		}
+	}
+}
+
+// gdCollectUnguardedCalls records every call `callerSym -> calleeSym` reachable
+// BEFORE crossing a guaranteed ▷ productive step (using `gdMustStep`).
+func (sCtx *Ctx) gdCollectUnguardedCalls(sn u32, callerSym u32, guardedIn bool) (bool, bool) decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if sn == 0 || sn >= sCtx.S.NodeCount || sCtx.Sem.checkRecDepth >= MaxCheckDepth-4 {
 		return false, guardedIn
 	}
-	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
-		return false, guardedIn
-	}
-	c.x.Sem.checkRecDepth++
-	ex, gd := c.checkGuardedStmtInner(sn, guardedIn, checkContinue)
-	c.x.Sem.checkRecDepth--
+	sCtx.Sem.checkRecDepth++
+	ex, gd := sCtx.gdCollectUnguardedInner(sn, callerSym, guardedIn)
+	sCtx.Sem.checkRecDepth--
 	return ex, gd
 }
 
-func (c *Checker) checkGuardedStmtInner(sn u32, guardedIn bool, checkContinue bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	s := c.x.S.Nodes[sn]
+func (sCtx *Ctx) gdCollectUnguardedInner(sn u32, callerSym u32, guardedIn bool) (bool, bool) decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	s := sCtx.S.Nodes[sn]
 	if s.Kind == syntax.NKBlock {
 		g := guardedIn
 		for i := u32(0); i < s.B; i++ {
-			ex, g2 := c.checkGuardedStmt(c.x.S.ListPool[s.A+i], g, checkContinue)
+			ex, g2 := sCtx.gdCollectUnguardedCalls(sCtx.S.ListPool[s.A+i], callerSym, g)
 			g = g2
 			if ex {
 				return true, g
@@ -211,36 +744,45 @@ func (c *Checker) checkGuardedStmtInner(sn u32, guardedIn bool, checkContinue bo
 		}
 		return false, g
 	}
-	if s.Kind == syntax.NKReturn || s.Kind == syntax.NKBreak {
-		if s.Kind == syntax.NKReturn {
-			for i := u32(0); i < s.B; i++ {
-				if c.exprMustGuard(c.x.S.ListPool[s.A+i]) {
-					guardedIn = true
-				}
+	if s.Kind == syntax.NKReturn {
+		g := guardedIn
+		for i := u32(0); i < s.B; i++ {
+			e := sCtx.S.ListPool[s.A+i]
+			if !g {
+				sCtx.gdCollectExprCalls(e, callerSym)
+			}
+			if sCtx.gdExprMustGuard(e, callerSym, false) {
+				g = true
 			}
 		}
-		return true, guardedIn
+		return true, g
 	}
-	if s.Kind == syntax.NKContinue {
-		if checkContinue && !guardedIn {
-			c.x.P.AddDiagSpan(pool.E4006, s.FileID, s.Off, 8,
-				const []byte("unguarded 'continue' in 'with Guarded' loop can spin without making progress (perform a productive I/O, Sleep, blocking select, effect op, or Guarded call first)"))
-		}
+	if s.Kind == syntax.NKBreak || s.Kind == syntax.NKContinue {
 		return true, guardedIn
 	}
 	if s.Kind == syntax.NKIf {
 		g := guardedIn
-		if s.A != 0 && c.simpleStmtMustGuard(s.A) {
-			g = true
+		if s.A != 0 {
+			if !g {
+				sCtx.gdCollectSimpleStmtCalls(s.A, callerSym)
+			}
+			if sCtx.gdSimpleStmtMustGuard(s.A, callerSym, false) {
+				g = true
+			}
 		}
-		if s.B != 0 && c.exprMustGuard(s.B) {
-			g = true
+		if s.B != 0 {
+			if !g {
+				sCtx.gdCollectExprCalls(s.B, callerSym)
+			}
+			if sCtx.gdExprMustGuard(s.B, callerSym, false) {
+				g = true
+			}
 		}
-		tEx, tG := c.checkGuardedStmt(s.C, g, checkContinue)
+		tEx, tG := sCtx.gdCollectUnguardedCalls(s.C, callerSym, g)
 		eEx := false
 		eG := g
 		if s.D != 0 {
-			eEx, eG = c.checkGuardedStmt(s.D, g, checkContinue)
+			eEx, eG = sCtx.gdCollectUnguardedCalls(s.D, callerSym, g)
 		}
 		if tEx && eEx {
 			return true, tG && eG
@@ -255,18 +797,32 @@ func (c *Checker) checkGuardedStmtInner(sn u32, guardedIn bool, checkContinue bo
 	}
 	if s.Kind == syntax.NKMatchStmt {
 		g := guardedIn
-		if s.A != 0 && c.exprMustGuard(s.A) {
-			g = true
+		if s.A != 0 {
+			if !g {
+				sCtx.gdCollectExprCalls(s.A, callerSym)
+			}
+			if sCtx.gdExprMustGuard(s.A, callerSym, false) {
+				g = true
+			}
 		}
 		allEx := s.C > 0
 		allG := true
 		for i := u32(0); i < s.C; i++ {
-			armN := c.x.S.ListPool[s.B+i]
-			if armN == 0 || armN >= c.x.S.NodeCount {
+			armN := sCtx.S.ListPool[s.B+i]
+			if armN == 0 || armN >= sCtx.S.NodeCount {
 				continue
 			}
-			arm := c.x.S.Nodes[armN]
-			aEx, aG := c.checkGuardedStmt(arm.C, g, checkContinue)
+			arm := sCtx.S.Nodes[armN]
+			armG := g
+			if arm.C != 0 {
+				if !armG {
+					sCtx.gdCollectExprCalls(arm.C, callerSym)
+				}
+				if sCtx.gdExprMustGuard(arm.C, callerSym, false) {
+					armG = true
+				}
+			}
+			aEx, aG := sCtx.gdCollectUnguardedCalls(arm.B, callerSym, armG)
 			if !aEx {
 				allEx = false
 				if !aG {
@@ -280,22 +836,19 @@ func (c *Checker) checkGuardedStmtInner(sn u32, guardedIn bool, checkContinue bo
 		return false, allG
 	}
 	if s.Kind == syntax.NKSelect {
-		// Blocking `select` (no `default`) ALWAYS crosses a synchronization guard ▷.
-		// Non-blocking `select` with `default` only guards the non-default arms;
-		// the `default` arm must itself guard or exit!
 		allEx := s.B > 0
 		allG := true
 		for i := u32(0); i < s.B; i++ {
-			armN := c.x.S.ListPool[s.A+i]
-			if armN == 0 || armN >= c.x.S.NodeCount {
+			armN := sCtx.S.ListPool[s.A+i]
+			if armN == 0 || armN >= sCtx.S.NodeCount {
 				continue
 			}
-			arm := c.x.S.Nodes[armN]
+			arm := sCtx.S.Nodes[armN]
 			armG := guardedIn
 			if arm.Op != syntax.SelDefault {
 				armG = true
 			}
-			aEx, aG := c.checkGuardedStmt(arm.C, armG, checkContinue)
+			aEx, aG := sCtx.gdCollectUnguardedCalls(arm.D, callerSym, armG)
 			if !aEx {
 				allEx = false
 				if !aG {
@@ -308,212 +861,278 @@ func (c *Checker) checkGuardedStmtInner(sn u32, guardedIn bool, checkContinue bo
 		}
 		return false, allG
 	}
-	if s.Kind == syntax.NKUnsafeBlock {
-		return c.checkGuardedStmt(s.A, guardedIn, checkContinue)
-	}
-	if s.Kind == syntax.NKCancelScope {
-		g := guardedIn
-		if s.A != 0 && c.exprMustGuard(s.A) {
-			g = true
-		}
-		return c.checkGuardedStmt(s.B, g, checkContinue)
-	}
-	if s.Kind == syntax.NKScope {
-		g := guardedIn
-		if s.B != 0 && c.exprMustGuard(s.B) {
-			g = true
-		}
-		return c.checkGuardedStmt(s.C, g, checkContinue)
-	}
 	if s.Kind == syntax.NKFor {
-		// Inner loop: init and cond execute before loop; inner break/continue do not target outer loop.
 		g := guardedIn
-		if s.A != 0 && c.simpleStmtMustGuard(s.A) {
-			g = true
+		if s.A != 0 {
+			if !g {
+				sCtx.gdCollectSimpleStmtCalls(s.A, callerSym)
+			}
+			if sCtx.gdSimpleStmtMustGuard(s.A, callerSym, false) {
+				g = true
+			}
 		}
-		if s.B != 0 && c.exprMustGuard(s.B) {
-			g = true
+		if s.B != 0 {
+			if !g {
+				sCtx.gdCollectExprCalls(s.B, callerSym)
+			}
+			if sCtx.gdExprMustGuard(s.B, callerSym, false) {
+				g = true
+			}
+		}
+		_, _ = sCtx.gdCollectUnguardedCalls(s.D, callerSym, g)
+		if !g && s.C != 0 {
+			sCtx.gdCollectSimpleStmtCalls(s.C, callerSym)
 		}
 		return false, g
 	}
 	if s.Kind == syntax.NKForRange {
 		g := guardedIn
-		if s.C != 0 && c.exprMustGuard(s.C) {
-			g = true
+		if s.C != 0 {
+			if !g {
+				sCtx.gdCollectExprCalls(s.C, callerSym)
+			}
+			if sCtx.gdExprMustGuard(s.C, callerSym, false) {
+				g = true
+			}
 		}
+		_, _ = sCtx.gdCollectUnguardedCalls(s.D, callerSym, g)
 		return false, g
-	}
-	if c.simpleStmtMustGuard(sn) {
-		return false, true
-	}
-	return false, guardedIn
-}
-
-// checkForGuardedProductivity enforces Setting A's ▷ guarded productivity rule on a
-// non-total `for` loop inside a `with Guarded` function.
-func (c *Checker) checkForGuardedProductivity(sn u32) {
-	s := c.x.S.Nodes[sn]
-	condGuards := s.B != 0 && c.exprMustGuard(s.B)
-	exits, guardedOut := c.checkGuardedStmt(s.D, condGuards, true)
-	if !exits {
-		if s.C != 0 && c.simpleStmtMustGuard(s.C) {
-			guardedOut = true
-		}
-		if !guardedOut {
-			c.x.P.AddDiagSpan(pool.E4006, s.FileID, s.Off, 3,
-				const []byte("unguarded back-edge in 'with Guarded' loop: some path can loop forever without a productive step (add I/O, Sleep, blocking select, FiberYield, effect op, or Guarded call on every path)"))
-		}
-	}
-}
-
-// checkGuardedSelfRecursion verifies that in a `with Guarded` function without `decreases(...)`,
-// every direct recursive call to `c.fnSym` is preceded by a ▷ productive step (guarded coinduction).
-func (c *Checker) checkGuardedSelfRecursion(blkNode u32, fnSym u32, guardedIn bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	if blkNode == 0 || blkNode >= c.x.S.NodeCount {
-		return false, guardedIn
-	}
-	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
-		return false, guardedIn
-	}
-	c.x.Sem.checkRecDepth++
-	ex, gd := c.checkGuardedSelfRecInner(blkNode, fnSym, guardedIn)
-	c.x.Sem.checkRecDepth--
-	return ex, gd
-}
-
-func (c *Checker) exprCallsSym(eid u32, targetSym u32) (bool, u32) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	if eid == 0 || eid >= c.x.S.NodeCount {
-		return false, 0
-	}
-	if c.x.Sem.checkRecDepth >= MaxCheckDepth-4 {
-		return false, 0
-	}
-	c.x.Sem.checkRecDepth++
-	found, off := c.exprCallsSymInner(eid, targetSym)
-	c.x.Sem.checkRecDepth--
-	return found, off
-}
-
-func (c *Checker) exprCallsSymInner(eid u32, targetSym u32) (bool, u32) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	n := c.x.S.Nodes[eid]
-	if n.Kind == syntax.NKCall {
-		cid := c.x.T.NodeCall[eid]
-		if cid != 0 && cid < c.x.T.CallCount && c.x.T.Calls[cid].CalleeSym == targetSym {
-			return true, n.Off
-		}
-		if ok, off := c.exprCallsSym(n.A, targetSym); ok {
-			return true, off
-		}
-		for i := u32(0); i < n.C; i++ {
-			if ok, off := c.exprCallsSym(c.x.S.ListPool[n.B+i], targetSym); ok {
-				return true, off
-			}
-		}
-		return false, 0
-	}
-	if n.Kind == syntax.NKBinary {
-		if ok, off := c.exprCallsSym(n.A, targetSym); ok {
-			return true, off
-		}
-		return c.exprCallsSym(n.B, targetSym)
-	}
-	if n.Kind == syntax.NKUnary || n.Kind == syntax.NKTry || n.Kind == syntax.NKSelector {
-		return c.exprCallsSym(n.A, targetSym)
-	}
-	return false, 0
-}
-
-func (c *Checker) checkGuardedSelfRecInner(sn u32, fnSym u32, guardedIn bool) (bool, bool) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
-	s := c.x.S.Nodes[sn]
-	if s.Kind == syntax.NKBlock {
-		g := guardedIn
-		for i := u32(0); i < s.B; i++ {
-			ex, g2 := c.checkGuardedSelfRecursion(c.x.S.ListPool[s.A+i], fnSym, g)
-			g = g2
-			if ex {
-				return true, g
-			}
-		}
-		return false, g
-	}
-	if s.Kind == syntax.NKReturn {
-		for i := u32(0); i < s.B; i++ {
-			e := c.x.S.ListPool[s.A+i]
-			if !guardedIn {
-				if hasRec, recOff := c.exprCallsSym(e, fnSym); hasRec {
-					c.x.P.AddDiagSpan(pool.E4006, s.FileID, recOff, 3,
-						const []byte("unguarded recursive call in 'with Guarded' function (add a productive step before recursing or add decreases(...))"))
-				}
-			}
-			if c.exprMustGuard(e) {
-				guardedIn = true
-			}
-		}
-		return true, guardedIn
-	}
-	if s.Kind == syntax.NKIf {
-		g := guardedIn
-		if s.A != 0 && c.simpleStmtMustGuard(s.A) {
-			g = true
-		}
-		if s.B != 0 && c.exprMustGuard(s.B) {
-			g = true
-		}
-		tEx, tG := c.checkGuardedSelfRecursion(s.C, fnSym, g)
-		eEx := false
-		eG := g
-		if s.D != 0 {
-			eEx, eG = c.checkGuardedSelfRecursion(s.D, fnSym, g)
-		}
-		if tEx && eEx {
-			return true, tG && eG
-		}
-		if tEx {
-			return false, eG
-		}
-		if eEx {
-			return false, tG
-		}
-		return false, tG && eG
-	}
-	if s.Kind == syntax.NKExprStmt {
-		if !guardedIn {
-			if hasRec, recOff := c.exprCallsSym(s.A, fnSym); hasRec {
-				c.x.P.AddDiagSpan(pool.E4006, s.FileID, recOff, 3,
-					const []byte("unguarded recursive call in 'with Guarded' function (add a productive step before recursing or add decreases(...))"))
-			}
-		}
-		if c.exprMustGuard(s.A) {
-			return false, true
-		}
-		return false, guardedIn
-	}
-	if s.Kind == syntax.NKShortDecl || s.Kind == syntax.NKAssign {
-		for i := u32(0); i < s.D; i++ {
-			e := c.x.S.ListPool[s.C+i]
-			if !guardedIn {
-				if hasRec, recOff := c.exprCallsSym(e, fnSym); hasRec {
-					c.x.P.AddDiagSpan(pool.E4006, s.FileID, recOff, 3,
-						const []byte("unguarded recursive call in 'with Guarded' function (add a productive step before recursing or add decreases(...))"))
-				}
-			}
-		}
-		if c.simpleStmtMustGuard(sn) {
-			return false, true
-		}
-		return false, guardedIn
 	}
 	if s.Kind == syntax.NKUnsafeBlock {
-		return c.checkGuardedSelfRecursion(s.A, fnSym, guardedIn)
-	}
-	if s.Kind == syntax.NKScope {
-		return c.checkGuardedSelfRecursion(s.C, fnSym, guardedIn)
+		return sCtx.gdCollectUnguardedCalls(s.A, callerSym, guardedIn)
 	}
 	if s.Kind == syntax.NKCancelScope {
-		return c.checkGuardedSelfRecursion(s.B, fnSym, guardedIn)
+		g := guardedIn
+		if s.A != 0 {
+			if !g {
+				sCtx.gdCollectExprCalls(s.A, callerSym)
+			}
+			if sCtx.gdExprMustGuard(s.A, callerSym, false) {
+				g = true
+			}
+		}
+		return sCtx.gdCollectUnguardedCalls(s.B, callerSym, g)
 	}
-	if c.simpleStmtMustGuard(sn) {
+	if s.Kind == syntax.NKScope {
+		g := guardedIn
+		if s.B != 0 {
+			if !g {
+				sCtx.gdCollectExprCalls(s.B, callerSym)
+			}
+			if sCtx.gdExprMustGuard(s.B, callerSym, false) {
+				g = true
+			}
+		}
+		return sCtx.gdCollectUnguardedCalls(s.C, callerSym, g)
+	}
+	if !guardedIn {
+		sCtx.gdCollectSimpleStmtCalls(sn, callerSym)
+	}
+	if sCtx.gdSimpleStmtMustGuard(sn, callerSym, false) {
 		return false, true
 	}
 	return false, guardedIn
+}
+
+// checkGuardedProductivityProgram runs program-wide guarded productivity verification:
+//  1. Fixed-point `gdCanStep` & `gdMustStep` across all `with Guarded` functions
+//  2. Loop back-edge / continue verification (`checkForGuardedProductivity`)
+//  3. O(V+E) Kosaraju SCC verification on unguarded `with Guarded` call edges (catches
+//     both direct self-recursion AND mutual recursion without a guaranteed ▷ step!)
+func (sCtx *Ctx) checkGuardedProductivityProgram() {
+	sc := sCtx.T.SymCount
+	if sc > types.MaxSyms {
+		sc = types.MaxSyms
+	}
+	var gdFns [2048]u32
+	gdFnCount := u32(0)
+	for si := u32(1); si < sc; si++ {
+		sCtx.Sem.Guarded.CanStep[si] = false
+		sCtx.Sem.Guarded.MustStep[si] = false
+		if _, ok := sCtx.isGuardedLocalFunc(si); ok && gdFnCount < 2048 {
+			gdFns[gdFnCount] = si
+			gdFnCount++
+		}
+	}
+
+	// 1. Least fixed-point for `CanStep` and `MustStep`
+	for iter := u32(0); iter < 16; iter++ {
+		changed := false
+		for i := u32(0); i < gdFnCount; i++ {
+			sym := gdFns[i]
+			body := sCtx.S.Nodes[sCtx.T.Syms[sym].DeclNode].D
+			if !sCtx.Sem.Guarded.CanStep[sym] && sCtx.gdNodeCanStep(body, sym) {
+				sCtx.Sem.Guarded.CanStep[sym] = true
+				changed = true
+			}
+			if !sCtx.Sem.Guarded.MustStep[sym] {
+				ex, gd, rok := sCtx.gdCheckStmt(body, sym, false, false, false, true)
+				if rok && (ex || gd) {
+					sCtx.Sem.Guarded.MustStep[sym] = true
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// 2. Verify all recorded non-total loops inside `with Guarded` functions/closures
+	for li := u32(0); li < sCtx.Sem.Guarded.LoopCount; li++ {
+		sCtx.checkForGuardedProductivity(sCtx.Sem.Guarded.LoopNode[li], sCtx.Sem.Guarded.LoopFn[li])
+	}
+
+	// 3. Collect unguarded `with Guarded` -> `with Guarded` call edges (functions without decreases)
+	sCtx.Sem.Guarded.Count = 0
+	for i := u32(0); i < gdFnCount; i++ {
+		sym := gdFns[i]
+		dn := sCtx.T.Syms[sym].DeclNode
+		if sCtx.S.Nodes[dn].E != 0 {
+			continue
+		}
+		_, _ = sCtx.gdCollectUnguardedCalls(sCtx.S.Nodes[dn].D, sym, false)
+	}
+	ec := sCtx.Sem.Guarded.Count
+	if ec == 0 {
+		return
+	}
+
+	// 4. O(V+E) Kosaraju SCC on unguarded call graph (reusing clean `cg*` scratch arrays)
+	nV := u32(0)
+	for e := u32(0); e < ec; e++ {
+		u := sCtx.Sem.Guarded.Caller[e]
+		v := sCtx.Sem.Guarded.Callee[e]
+		if !sCtx.Sem.cgInVerts[u] && nV < 4096 {
+			sCtx.Sem.cgInVerts[u] = true
+			sCtx.Sem.cgHead[u] = 0
+			sCtx.Sem.cgRHead[u] = 0
+			sCtx.Sem.cgHasSelf[u] = false
+			sCtx.Sem.cgVis1[u] = false
+			sCtx.Sem.cgVis2[u] = false
+			sCtx.Sem.cgVerts[nV] = u
+			nV++
+		}
+		if !sCtx.Sem.cgInVerts[v] && nV < 4096 {
+			sCtx.Sem.cgInVerts[v] = true
+			sCtx.Sem.cgHead[v] = 0
+			sCtx.Sem.cgRHead[v] = 0
+			sCtx.Sem.cgHasSelf[v] = false
+			sCtx.Sem.cgVis1[v] = false
+			sCtx.Sem.cgVis2[v] = false
+			sCtx.Sem.cgVerts[nV] = v
+			nV++
+		}
+		if u == v {
+			sCtx.Sem.cgHasSelf[u] = true
+		} else {
+			sCtx.Sem.cgNext[e] = sCtx.Sem.cgHead[u]
+			sCtx.Sem.cgHead[u] = e + 1
+			sCtx.Sem.cgRNext[e] = sCtx.Sem.cgRHead[v]
+			sCtx.Sem.cgRHead[v] = e + 1
+		}
+	}
+
+	ordLen := u32(0)
+	maxSteps := ec*2 + nV*2 + 16
+	for vi := u32(0); vi < nV; vi++ {
+		start := sCtx.Sem.cgVerts[vi]
+		if sCtx.Sem.cgVis1[start] {
+			continue
+		}
+		sCtx.Sem.cgVis1[start] = true
+		sp := u32(1)
+		sCtx.Sem.cgStkSym[0] = start
+		sCtx.Sem.cgStkEdge[0] = sCtx.Sem.cgHead[start]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := sCtx.Sem.cgStkEdge[top]
+			if e1 == 0 {
+				if ordLen < 4096 {
+					sCtx.Sem.cgOrder[ordLen] = sCtx.Sem.cgStkSym[top]
+					ordLen++
+				}
+				sp--
+				continue
+			}
+			e := e1 - 1
+			sCtx.Sem.cgStkEdge[top] = sCtx.Sem.cgNext[e]
+			nxt := sCtx.Sem.Guarded.Callee[e]
+			if !sCtx.Sem.cgVis1[nxt] && sp < 4096 {
+				sCtx.Sem.cgVis1[nxt] = true
+				sCtx.Sem.cgStkSym[sp] = nxt
+				sCtx.Sem.cgStkEdge[sp] = sCtx.Sem.cgHead[nxt]
+				sp++
+			}
+		}
+	}
+
+	for oi := ordLen; oi > 0; oi-- {
+		root := sCtx.Sem.cgOrder[oi-1]
+		if sCtx.Sem.cgVis2[root] {
+			continue
+		}
+		sCtx.Sem.cgVis2[root] = true
+		sccSize := u32(1)
+		firstSym := root
+		sp := u32(1)
+		sCtx.Sem.cgStkSym[0] = root
+		sCtx.Sem.cgStkEdge[0] = sCtx.Sem.cgRHead[root]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := sCtx.Sem.cgStkEdge[top]
+			if e1 == 0 {
+				sp--
+				continue
+			}
+			e := e1 - 1
+			sCtx.Sem.cgStkEdge[top] = sCtx.Sem.cgRNext[e]
+			prev := sCtx.Sem.Guarded.Caller[e]
+			if !sCtx.Sem.cgVis2[prev] && sp < 4096 {
+				sCtx.Sem.cgVis2[prev] = true
+				sccSize++
+				if sCtx.T.Syms[prev].FileID < sCtx.T.Syms[firstSym].FileID || (sCtx.T.Syms[prev].FileID == sCtx.T.Syms[firstSym].FileID && sCtx.T.Syms[prev].Off < sCtx.T.Syms[firstSym].Off) {
+					firstSym = prev
+				}
+				sCtx.Sem.cgStkSym[sp] = prev
+				sCtx.Sem.cgStkEdge[sp] = sCtx.Sem.cgRHead[prev]
+				sp++
+			}
+		}
+		if sccSize == 1 && sCtx.Sem.cgHasSelf[root] {
+			fid := sCtx.T.Syms[root].FileID
+			off := sCtx.T.Syms[root].Off
+			for e := u32(0); e < ec; e++ {
+				if sCtx.Sem.Guarded.Caller[e] == root && sCtx.Sem.Guarded.Callee[e] == root {
+					fid = sCtx.Sem.Guarded.File[e]
+					off = sCtx.Sem.Guarded.Off[e]
+					break
+				}
+			}
+			sCtx.P.AddDiagSpan(pool.E4006, fid, off, 3,
+				const []byte("unguarded recursive call in 'with Guarded' function (add a productive step before recursing or add decreases(...))"))
+		} else if sccSize >= 2 {
+			fid := sCtx.T.Syms[firstSym].FileID
+			off := sCtx.T.Syms[firstSym].Off
+			sCtx.P.AddDiagSpan(pool.E4006, fid, off, 3,
+				const []byte("unguarded mutual recursion cycle in 'with Guarded' functions (at least one call in the cycle must be preceded by a guaranteed productive step or bounded with decreases(...))"))
+		}
+	}
+
+	// Clean scratch vertex flags for subsequent CheckProgram() runs
+	for vi := u32(0); vi < nV; vi++ {
+		u := sCtx.Sem.cgVerts[vi]
+		sCtx.Sem.cgInVerts[u] = false
+		sCtx.Sem.cgHead[u] = 0
+		sCtx.Sem.cgRHead[u] = 0
+		sCtx.Sem.cgHasSelf[u] = false
+		sCtx.Sem.cgVis1[u] = false
+		sCtx.Sem.cgVis2[u] = false
+	}
 }
