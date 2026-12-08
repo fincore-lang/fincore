@@ -360,7 +360,7 @@ func TestRemoteModGetAndTransitiveLink(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(appDir, "finc.mod"), []byte("module example.test/app\n\nfinc 0.7\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	appSrc := "package main\n\nimport \"example.test/org/cmath\"\n\nfunc main(io Stdio) error with Unsafe {\n\tvar v f64 = 0.0\n\tunsafe {\n\t\tv = cmath.Floor(3.9)\n\t}\n\tvar buf [32]byte\n\tn := formatTo(buf[:], \"floor=%d\\n\", i64(v))\n\treturn io.WriteStdout(buf[:n])\n}\n"
+	appSrc := "package main\n\nimport \"example.test/org/cmath\"\n\nfunc main(io Stdio) error with FFI {\n\tv := cmath.Floor(3.9)\n\tvar buf [32]byte\n\tn := formatTo(buf[:], \"floor=%d\\n\", i64(v))\n\treturn io.WriteStdout(buf[:n])\n}\n"
 	if err := os.WriteFile(filepath.Join(appDir, "main.fc"), []byte(appSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}

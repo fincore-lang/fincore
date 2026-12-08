@@ -1,12 +1,10 @@
-// Package fiber implements a 100% pure-FinCore cooperative fiber scheduler
-// for 8-bit AVR (ATmega32U4 / Arduino Micro / RobotDyn Micro) over FinCore's
-// one-shot delimited continuations (`contStartOn` / `contYield` / `contResume`)
-// and root `Syscall` (Timer0 1ms ticks + hardware Idle `SLEEP`) — ZERO assembly
-// scheduler, ZERO `extern`, fitting comfortably inside ATmega32U4's 2.5 KiB SRAM!
-//
-// `Scope` is an opaque `linear scoped type` with `Drop()` (AutoDrop), giving
-// structured concurrency without any `scope` language keyword.
+// Package fiber implements a 100% safe, zero-`unsafe` cooperative fiber
+// scheduler for 8-bit AVR (ATmega32U4 / Arduino Micro / RobotDyn Micro) over
+// FinCore's typed one-shot delimited continuations — fitting inside 2.5 KiB SRAM!
 package fiber on avr
+
+extern "_fc_rt_avr_ticks" func avrTicks(sys Syscall) u32
+extern "_fc_rt_avr_idle_sleep" func avrIdleSleep(sys Syscall) with Guarded
 
 const (
 	EpollIn      u32 = 1
@@ -15,13 +13,11 @@ const (
 	EpollHup     u32 = 16
 	EpollOneshot u32 = 0x40000000
 
-	avrSysTicks     u64 = 0
-	avrSysIdleSleep u64 = 1
-
 	// 1,280 B shared stack pool partitioned equally across `maxFibers` (1..4):
 	//   2 fibers -> 640 B/fiber, 3 fibers -> 426 B/fiber, 4 fibers -> 320 B/fiber.
 	avrMaxSlots    usize = 4
 	avrStackPoolSz usize = 1280
+	avrContBytes   usize = 20
 
 	stFree           u8 = 0
 	stReadyFresh     u8 = 1
@@ -48,17 +44,16 @@ scoped type Runtime struct {
 linear scoped type Scope struct {
 	sys    Syscall
 	active u8
+	sigFD  FD
 }
 
 var (
 	avrStackPool [avrStackPoolSz]byte
-	avrContPool  [avrMaxSlots * 20]byte
-	avrStackTop  [avrMaxSlots]u16
-	avrFnPtr     [avrMaxSlots]u16
-	avrEnvPtr    [avrMaxSlots]u16
+	avrContPool  [avrMaxSlots * avrContBytes]byte
+	avrTasks     [avrMaxSlots]send func() with Guarded
 	avrState     [avrMaxSlots]u8
 	avrWakeAt    [avrMaxSlots]u32
-	avrWaitPtr   [avrMaxSlots]u16
+	avrStkSz     usize
 	avrMaxF      u8
 	avrActive    u8
 	avrCancelled u8
@@ -70,6 +65,13 @@ func FromSyscall(sys Syscall) Runtime {
 	return Runtime{sys: sys}
 }
 
+func avrReadU32LE(b const []byte, off usize) u32 {
+	if off+4 > len(b) {
+		return 0
+	}
+	return u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
+}
+
 func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, maxFibers usize where maxFibers >= 1 && maxFibers <= 100000) Scope {
 	_ = workers
 	mf := u8(maxFibers)
@@ -79,7 +81,7 @@ func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, ma
 	if mf < 1 {
 		mf = 1
 	}
-	var stkSz u16 = 320
+	var stkSz usize = 320
 	if mf == 1 {
 		stkSz = 1280
 	} else if mf == 2 {
@@ -87,14 +89,9 @@ func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, ma
 	} else if mf == 3 {
 		stkSz = 426
 	}
-	var top u16 = 0
-	unsafe {
-		top = u16(ptrAddr(&avrStackPool[0])) + stkSz - 1
-	}
+	avrStkSz = stkSz
 	for i := u8(0); i < u8(avrMaxSlots); i++ {
 		avrState[usize(i)] = stFree
-		avrStackTop[usize(i)] = top
-		top += stkSz
 	}
 	avrMaxF = mf
 	avrActive = 0
@@ -104,22 +101,17 @@ func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, ma
 	return Scope{sys: rt.sys, active: 1}
 }
 
-func (s const *Scope) Go(task send func() with Guarded) with Guarded {
+func (s const *Scope) Go(task send func() with Guarded where stackSizeOf(task) <= 26368 && envSizeOf(task) <= 5120) with Guarded {
+	if false {
+		Yield()
+	}
 	if s.active == 0 {
 		return
-	}
-	var fnPtr u16 = 0
-	var envPtr u16 = 0
-	unsafe {
-		tp := u32(ptrAddr(&task))
-		fnPtr = u16(mmioRead8(tp)) | (u16(mmioRead8(tp+1)) << 8)
-		envPtr = u16(mmioRead8(tp+2)) | (u16(mmioRead8(tp+3)) << 8)
 	}
 	for i := u8(0); i < avrMaxF; i++ {
 		idx := usize(i)
 		if avrState[idx] == stFree {
-			avrFnPtr[idx] = fnPtr
-			avrEnvPtr[idx] = envPtr
+			avrTasks[idx] = task
 			avrState[idx] = stReadyFresh
 			avrActive++
 			return
@@ -128,15 +120,8 @@ func (s const *Scope) Go(task send func() with Guarded) with Guarded {
 }
 
 func avrRunScheduler(sys Syscall) with Guarded {
-	var contBase u16 = 0
-	unsafe {
-		contBase = u16(ptrAddr(&avrContPool[0]))
-	}
 	for avrActive > 0 {
-		var now u32 = 0
-		unsafe {
-			now = u32(sys.Raw6(avrSysTicks, 0, 0, 0, 0, 0, 0))
-		}
+		now := avrTicks(sys)
 		var picked u8 = 0xFF
 		for step := u8(0); step < avrMaxF; step++ {
 			idx := avrCursor
@@ -151,13 +136,12 @@ func avrRunScheduler(sys Syscall) with Guarded {
 				break
 			}
 			if st != stFree {
-				var sig u8 = 0
+				sig := false
 				if st == stBlocked || st == stBlockedTimeout {
-					unsafe {
-						sig = mmioRead8(u32(avrWaitPtr[i]))
-					}
+					cLo := i * avrContBytes
+					sig = contWaitReady(avrContPool[cLo : cLo+avrContBytes])
 				}
-				if sig != 0 || ((st == stSleeping || st == stBlockedTimeout) && i32(now-avrWakeAt[i]) >= 0) {
+				if sig || ((st == stSleeping || st == stBlockedTimeout) && i32(now-avrWakeAt[i]) >= 0) {
 					avrState[i] = stReadySusp
 					picked = idx
 					break
@@ -166,24 +150,21 @@ func avrRunScheduler(sys Syscall) with Guarded {
 		}
 
 		if picked == 0xFF {
-			unsafe {
-				_ = sys.Raw6(avrSysIdleSleep, 0, 0, 0, 0, 0, 0)
-			}
+			avrIdleSleep(sys)
 			continue
 		}
 
 		pi := usize(picked)
-		contAddr := contBase + u16(picked)*20
+		cLo := pi * avrContBytes
+		cHi := cLo + avrContBytes
+		sLo := pi * avrStkSz
+		sHi := sLo + avrStkSz
 		var op u8 = 0
 		avrCurSlot = picked
 		if avrState[pi] == stReadyFresh {
-			unsafe {
-				op = u8(contStartOn(u64(contAddr), u64(avrStackTop[pi]), u64(avrFnPtr[pi]), u64(avrEnvPtr[pi])))
-			}
+			op = u8(contStartOn(avrContPool[cLo:cHi], avrStackPool[sLo:sHi], avrTasks[pi], 1))
 		} else {
-			unsafe {
-				op = u8(contResume(u64(contAddr)))
-			}
+			op = u8(contResume(avrContPool[cLo:cHi], 0))
 		}
 		avrCurSlot = 0xFF
 
@@ -195,16 +176,9 @@ func avrRunScheduler(sys Syscall) with Guarded {
 		} else if op == opYield {
 			avrState[pi] = stReadySusp
 		} else {
-			ca := u32(contAddr)
-			if op == opPark || op == opParkTimeout {
-				unsafe {
-					avrWaitPtr[pi] = u16(mmioRead8(ca+6)) | (u16(mmioRead8(ca+7)) << 8)
-				}
-			}
 			if op == opSleepMs || op == opParkTimeout {
-				unsafe {
-					avrWakeAt[pi] = u32(sys.Raw6(avrSysTicks, 0, 0, 0, 0, 0, 0)) + mmioRead32(ca+8)
-				}
+				dur := avrReadU32LE(avrContPool[:], cLo+8)
+				avrWakeAt[pi] = avrTicks(sys) + dur
 			}
 			if op == opSleepMs {
 				avrState[pi] = stSleeping
@@ -223,11 +197,14 @@ func (s const *Scope) Cancel() {
 	avrCancelled = 1
 }
 
-func (s const *Scope) RegisterSignalFD(sigfd i32) {
-	_ = sigfd
+func (s *Scope) RegisterSignalFD(sigfd FD) {
+	s.sigFD = sigfd
 }
 
 func (s const *Scope) Ready() error with Guarded {
+	if false {
+		Yield()
+	}
 	if avrCancelled != 0 {
 		return ErrCancelled
 	}
@@ -257,7 +234,7 @@ func CancelActive() {
 	avrCancelled = 1
 }
 
-func WaitFD(sys Syscall, fd i32, events u32) error with Guarded {
+func WaitFD(sys Syscall, fd const *FD, events u32) error with Guarded {
 	_ = sys
 	_ = fd
 	_ = events
@@ -273,9 +250,7 @@ func WaitFD(sys Syscall, fd i32, events u32) error with Guarded {
 
 func Yield() with Guarded {
 	if avrCurSlot != 0xFF {
-		unsafe {
-			_ = contYield(0, u64(opYield), 0, 0)
-		}
+		_ = contYield(u64(opYield), 0, 0)
 	}
 }
 

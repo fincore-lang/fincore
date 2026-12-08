@@ -1,15 +1,13 @@
-// Package fiber implements a pure-FinCore M:N cooperative WSAPoll fiber
-// scheduler on Windows x64 over FinCore's one-shot delimited continuations and
-// Win32 kernel32.dll / ws2_32.dll imports (VirtualAlloc, VirtualFree, Sleep,
-// WSAStartup, WSAPoll) — zero fiber scheduler assembly!
+// Package fiber implements a 100% safe, zero-`unsafe` M:N cooperative WSAPoll
+// fiber scheduler on Windows x64 over FinCore's typed one-shot delimited
+// continuations, linear `MemMap`/`Thread`/`FD` handles, and typed Win32 imports.
 package fiber on windows
 
-extern "VirtualAlloc" func winVirtualAlloc(addr u64, size u64, allocType u32, protect u32) u64
-extern "VirtualFree" func winVirtualFree(addr u64, size u64, freeType u32) i32
-extern "Sleep" func winSleep(ms u32) with Guarded
-extern "Sleep" func winSleepTotal(ms u32)
-extern "WSAStartup" func winWSAStartup(ver u16, dataPtr u64) i32
-extern "WSAPoll" func winWSAPoll(fdArray u64, fds u32, timeoutMs i32) i32 with Guarded
+extern "Sleep" func winSleep(sys Syscall, ms u32) with Guarded
+extern "Sleep" func winSleepTotal(sys Syscall, ms u32)
+extern "WSAStartup" func winWSAStartup(sys Syscall, ver u16, data *[408]byte) i32
+extern "WSAPoll" func winWSAPoll(sys Syscall, fdArray *[64 * 16]byte, fds u32, timeoutMs i32) i32 with Guarded
+extern "WSAPoll" func winWSAPoll1(sys Syscall, fdArray *[16]byte, fds u32, timeoutMs i32) i32 with Guarded
 
 const (
 	EpollIn      u32 = 1
@@ -18,73 +16,70 @@ const (
 	EpollHup     u32 = 16
 	EpollOneshot u32 = 0x40000000
 
-	winMemCommitReserve u32 = 0x3000
-	winMemRelease       u32 = 0x8000
-	winPageReadWrite    u32 = 0x04
-
 	// Win32 WSAPOLLFD events (winsock2.h)
 	winPollRdNorm u16 = 0x0100
 	winPollWrNorm u16 = 0x0010
 
-	fiberMagic       u64 = 0x4643464942455231
-	fiberSlotSize    u64 = 32768 // 32 KiB per fiber (VirtualAlloc is 64 KiB aligned)
-	fiberSlotMask    u64 = 0xFFFFFFFFFFFF8000
-	fiberEnvOff      u64 = 256
-	fiberEnvMaxBytes u64 = 5120
-	workerStackSize  u64 = 4096 // Win32 CreateThread allocates OS stack; 4 KiB holds (entry,arg)
+	fiberSlotSize       usize = 32768 // 32 KiB per fiber
+	workerStackSize     usize = 4096  // Win32 CreateThread allocates OS stack; 4 KiB holds trampoline args
+	scopeCoreAllocBytes usize = 819200
 
 	opYield  u64 = 1
 	opWaitFD u64 = 2
 
-	// Core header offsets inside VirtualAlloc control block
-	cOffLock         u64 = 0
-	cOffMaxFibers    u64 = 16
-	cOffReadyHead    u64 = 20
-	cOffReadyTail    u64 = 24
-	cOffReadyCount   u64 = 28
-	cOffFreeCount    u64 = 32
-	cOffHighWater    u64 = 36
-	cOffRegSlot      u64 = 40
-	cOffActive       u64 = 48
-	cOffCancelled    u64 = 56
-	cOffShuttingDown u64 = 64
-	cOffWorkersAlive u64 = 72
-	cOffSlabBase     u64 = 80
-	cOffSlabSize     u64 = 88
-	cOffReadyRing    u64 = 96
-	cOffFreeStack    u64 = 104
-	cOffCtrlSize     u64 = 112
-	cOffPrevHostCore u64 = 120
-	cOffPollCursor   u64 = 128
-
-	// Per-fiber header offsets inside each 32 KiB slot
-	fOffMagic      u64 = 0
-	fOffCoreAddr   u64 = 8
-	fOffSlotIdx    u64 = 16
-	fOffState      u64 = 20 // 0=free, 1=ready/run, 2=waiting_fd, 3=done
-	fOffFnPtr      u64 = 24
-	fOffEnvSize    u64 = 32
-	fOffWaitFD     u64 = 40
-	fOffWaitEvents u64 = 44
-	fOffWaitErr    u64 = 48
-	fOffCont       u64 = 56
-
 	maxActiveScopes usize = 16
 )
 
-var regLo [maxActiveScopes]Atomic[u64]
-var regHi [maxActiveScopes]Atomic[u64]
-var regHostCore Atomic[u64]
-var globalQLock Atomic[u32]
-var wsaInited Atomic[u32]
+var (
+	gSlotUsed   [16]Atomic[u32]
+	gCancelled  [16]Atomic[u64]
+	regHostSlot Atomic[u32]
+	globalQLock Atomic[u32]
+	wsaInited   Atomic[u32]
+)
 
 scoped type Runtime struct {
 	sys Syscall
 }
 
+type FiberSlot struct {
+	state      u32 // 0=free, 1=ready/run, 2=waiting_fd
+	started    u32
+	waitFD     i32
+	waitEvents u32
+	resumeVal  u64
+	task       send func() with Guarded
+	cont       [96]byte
+	envBuf     [5120]byte
+	stack      [27512]byte
+}
+
+type ScopeCore struct {
+	regSlot      u32
+	maxFibers    u32
+	readyHead    u32
+	readyTail    u32
+	readyCount   u32
+	freeCount    u32
+	highWater    u32
+	pollCursor   u32
+	prevHostSlot u32
+	active       u64
+	shuttingDown u64
+	workersAlive u64
+	slots        []FiberSlot
+	readyRing    [100000]u32
+	freeStack    [100000]u32
+}
+
 linear scoped type Scope struct {
-	sys      Syscall
-	coreAddr u64
+	sys       Syscall
+	sigFD     FD
+	ctrlMap   MemMap
+	slabMap   MemMap
+	wStackMap MemMap
+	nWorkers  usize
+	threads   [64]Thread
 }
 
 type Sched effect {
@@ -96,244 +91,236 @@ func FromSyscall(sys Syscall) Runtime {
 	return Runtime{sys: sys}
 }
 
-func ensureWSA() with Unsafe {
+func readU64LE(b const []byte, off usize) u64 {
+	if off+8 > len(b) {
+		return 0
+	}
+	return u64(b[off]) |
+		(u64(b[off+1]) << 8) |
+		(u64(b[off+2]) << 16) |
+		(u64(b[off+3]) << 24) |
+		(u64(b[off+4]) << 32) |
+		(u64(b[off+5]) << 40) |
+		(u64(b[off+6]) << 48) |
+		(u64(b[off+7]) << 56)
+}
+
+func writeU64LE(b []byte, off usize, v u64) {
+	if off+8 > len(b) {
+		return
+	}
+	b[off+0] = byte(v & 0xFF)
+	b[off+1] = byte((v >> 8) & 0xFF)
+	b[off+2] = byte((v >> 16) & 0xFF)
+	b[off+3] = byte((v >> 24) & 0xFF)
+	b[off+4] = byte((v >> 32) & 0xFF)
+	b[off+5] = byte((v >> 40) & 0xFF)
+	b[off+6] = byte((v >> 48) & 0xFF)
+	b[off+7] = byte((v >> 56) & 0xFF)
+}
+
+func ensureWSA(sys Syscall) {
 	if wsaInited.Load() != 0 {
 		return
 	}
 	if wsaInited.CompareAndSwap(0, 1) {
 		var wsa [408]byte
-		_ = winWSAStartup(0x0202, ptrAddr(&wsa[0]))
+		_ = winWSAStartup(sys, 0x0202, &wsa)
 		wsaInited.Store(2)
 	} else {
 		for i := usize(0); i < 1000000; i++ {
 			if wsaInited.Load() >= 2 {
 				break
 			}
-			winSleepTotal(0)
+			winSleepTotal(sys, 0)
 		}
 	}
 }
 
-func coreLock(core u64) with Guarded, Unsafe {
-	_ = core
+func coreLock(sys Syscall) with Guarded {
 	for {
 		for k := usize(0); k < 1024; k++ {
 			if globalQLock.CompareAndSwap(0, 1) {
 				return
 			}
 		}
-		winSleep(0)
+		winSleep(sys, 0)
 	}
 }
 
-func coreLockTotal(core u64) with Unsafe {
-	_ = core
+func coreLockTotal(sys Syscall) {
 	for i := usize(0); i < 10000000; i++ {
 		if globalQLock.CompareAndSwap(0, 1) {
 			return
 		}
 		if (i & 1023) == 1023 {
-			winSleepTotal(0)
+			winSleepTotal(sys, 0)
 		}
 	}
 }
 
-func coreUnlock(core u64) with Unsafe {
-	_ = core
+func coreUnlock() {
 	globalQLock.Store(0)
 }
 
-func coreReadU32(base u64, off u64) u32 with Unsafe {
-	aligned := off & ^u64(7)
-	w := memReadU64(base + aligned)
-	if (off & 7) == 0 {
-		return u32(w & 0xFFFFFFFF)
+func coreIsCancelled(c const *ScopeCore) bool {
+	if usize(c.regSlot) < maxActiveScopes {
+		return gCancelled[usize(c.regSlot)].Load() != 0
 	}
-	return u32(w >> 32)
+	return false
 }
 
-func coreWriteU32(base u64, off u64, v u32) with Unsafe {
-	aligned := off & ^u64(7)
-	w := memReadU64(base + aligned)
-	if (off & 7) == 0 {
-		memWriteU64(base+aligned, (w & 0xFFFFFFFF00000000)|u64(v))
-	} else {
-		memWriteU64(base+aligned, (w & 0x00000000FFFFFFFF)|(u64(v)<<32))
+func coreMarkCancelled(c const *ScopeCore) {
+	if usize(c.regSlot) < maxActiveScopes {
+		gCancelled[usize(c.regSlot)].Store(1)
 	}
 }
 
-func coreReadU64(base u64, off u64) u64 with Unsafe {
-	return memReadU64(base + off)
-}
-
-func coreWriteU64(base u64, off u64, v u64) with Unsafe {
-	memWriteU64(base+off, v)
-}
-
-func corePushReadyLocked(core u64, slot u32) with Unsafe {
-	maxF := coreReadU32(core, cOffMaxFibers)
-	cnt := coreReadU32(core, cOffReadyCount)
-	if cnt >= maxF {
+func corePushReadyLocked(c *ScopeCore, slot u32) {
+	maxF := c.maxFibers
+	if c.readyCount >= maxF {
 		return
 	}
-	tail := coreReadU32(core, cOffReadyTail)
-	ring := coreReadU64(core, cOffReadyRing)
-	coreWriteU32(ring, u64(tail)*4, slot)
+	tail := c.readyTail
+	if usize(tail) < len(c.readyRing) {
+		c.readyRing[usize(tail)] = slot
+	}
 	tail++
 	if tail >= maxF {
 		tail = 0
 	}
-	coreWriteU32(core, cOffReadyTail, tail)
-	coreWriteU32(core, cOffReadyCount, cnt+1)
+	c.readyTail = tail
+	c.readyCount++
 }
 
-func corePopReadyLocked(core u64) (u32, bool) with Unsafe {
-	cnt := coreReadU32(core, cOffReadyCount)
-	if cnt == 0 {
+func corePopReadyLocked(c *ScopeCore) (u32, bool) {
+	if c.readyCount == 0 {
 		return 0, false
 	}
-	maxF := coreReadU32(core, cOffMaxFibers)
-	head := coreReadU32(core, cOffReadyHead)
-	ring := coreReadU64(core, cOffReadyRing)
-	slot := coreReadU32(ring, u64(head)*4)
+	maxF := c.maxFibers
+	head := c.readyHead
+	var slot u32 = 0
+	if usize(head) < len(c.readyRing) {
+		slot = c.readyRing[usize(head)]
+	}
 	head++
 	if head >= maxF {
 		head = 0
 	}
-	coreWriteU32(core, cOffReadyHead, head)
-	coreWriteU32(core, cOffReadyCount, cnt-1)
+	c.readyHead = head
+	c.readyCount--
 	return slot, true
 }
 
-func coreAllocSlotLocked(core u64) (u32, bool) with Unsafe {
-	fc := coreReadU32(core, cOffFreeCount)
-	if fc == 0 {
+func coreAllocSlotLocked(c *ScopeCore) (u32, bool) {
+	if c.freeCount == 0 {
 		return 0, false
 	}
-	fc--
-	coreWriteU32(core, cOffFreeCount, fc)
-	fstack := coreReadU64(core, cOffFreeStack)
-	slot := coreReadU32(fstack, u64(fc)*4)
-	hw := coreReadU32(core, cOffHighWater)
-	if slot+1 > hw {
-		coreWriteU32(core, cOffHighWater, slot+1)
+	c.freeCount--
+	fc := c.freeCount
+	var slot u32 = 0
+	if usize(fc) < len(c.freeStack) {
+		slot = c.freeStack[usize(fc)]
+	}
+	if slot+1 > c.highWater {
+		c.highWater = slot + 1
 	}
 	return slot, true
 }
 
-func coreFreeSlotLocked(core u64, slot u32) with Unsafe {
-	fc := coreReadU32(core, cOffFreeCount)
-	maxF := coreReadU32(core, cOffMaxFibers)
-	if fc >= maxF {
+func coreFreeSlotLocked(c *ScopeCore, slot u32) {
+	if c.freeCount >= c.maxFibers {
 		return
 	}
-	fstack := coreReadU64(core, cOffFreeStack)
-	coreWriteU32(fstack, u64(fc)*4, slot)
-	coreWriteU32(core, cOffFreeCount, fc+1)
+	if usize(c.freeCount) < len(c.freeStack) {
+		c.freeStack[usize(c.freeCount)] = slot
+	}
+	c.freeCount++
 }
 
-func coreWakeAllWaitingLocked(core u64) with Unsafe {
-	hw := coreReadU32(core, cOffHighWater)
-	slabBase := coreReadU64(core, cOffSlabBase)
-	for i := u32(0); i < hw; i++ {
-		fb := slabBase + u64(i)*fiberSlotSize
-		st := coreReadU32(fb, fOffState)
-		if st == 2 {
-			coreWriteU32(fb, fOffState, 1)
-			coreWriteU32(fb, fOffWaitErr, 3) // ErrCancelled
-			corePushReadyLocked(core, i)
+func coreWakeAllWaitingLocked(c *ScopeCore) {
+	hw := usize(c.highWater)
+	if hw > len(c.slots) {
+		hw = len(c.slots)
+	}
+	for i := usize(0); i < hw; i++ {
+		if c.slots[i].state == 2 {
+			c.slots[i].state = 1
+			c.slots[i].resumeVal = 3 // ErrCancelled
+			corePushReadyLocked(c, u32(i))
 		}
 	}
 }
 
-func detectCurrentFiber() u64 with Unsafe {
-	var probe u64 = 0
-	sp := ptrAddr(&probe)
-	for i := usize(0); i < maxActiveScopes; i++ {
-		lo := regLo[i].Load()
-		if lo == 0 {
-			continue
-		}
-		hi := regHi[i].Load()
-		if sp >= lo && sp < hi {
-			fb := sp & fiberSlotMask
-			if memReadU64(fb+fOffMagic) == fiberMagic {
-				return fb
-			}
-		}
-	}
-	return 0
-}
-
-func toWinPollEvents(ev u32) u16 {
-	var w u16 = 0
+func epollEventsToWinPoll(ev u32) u16 {
+	var out u16 = 0
 	if (ev & EpollIn) != 0 {
-		w |= winPollRdNorm
+		out |= winPollRdNorm
 	}
 	if (ev & EpollOut) != 0 {
-		w |= winPollWrNorm
+		out |= winPollWrNorm
 	}
-	return w
+	if out == 0 {
+		out = winPollRdNorm
+	}
+	return out
 }
 
-// fiberWorkerEntry is the Win32 CreateThread worker entry point running the
-// pure-FinCore cooperative WSAPoll + one-shot continuation scheduler.
-exportc func fiberWorkerEntry(core u64) u32 with Guarded, Unsafe {
-	slabBase := coreReadU64(core, cOffSlabBase)
-	// Up to 64 WSAPOLLFD entries (16 bytes each on Win64: u64 fd, u16 events, u16 revents, u32 pad)
-	var pfds [64 * 16]byte
-	var pslots [64]u32
+func fiberWorkerEntry(sys Syscall, c *ScopeCore) with Guarded {
+	tag := u64(c.regSlot) + 1
+	var pfdBuf [64 * 16]byte
+	var pfdSlot [64]u32
 
 	for {
-		coreLock(core)
-		if coreReadU64(core, cOffCancelled) != 0 {
-			coreWakeAllWaitingLocked(core)
+		coreLock(sys)
+		if coreIsCancelled(c) {
+			coreWakeAllWaitingLocked(c)
 		}
-		slot, hasReady := corePopReadyLocked(core)
-		shut := coreReadU64(core, cOffShuttingDown) != 0
-		act := coreReadU64(core, cOffActive)
-		coreUnlock(core)
+		slot, hasReady := corePopReadyLocked(c)
+		shut := c.shuttingDown != 0
+		act := c.active
+		coreUnlock()
 
-		if hasReady {
-			fb := slabBase + u64(slot)*fiberSlotSize
-			contAddr := fb + fOffCont
-			contState := coreReadU64(contAddr, 16)
+		if hasReady && usize(slot) < len(c.slots) {
+			fb := &c.slots[usize(slot)]
 			var op u64 = 0
-			if contState == 0 {
-				fnPtr := coreReadU64(fb, fOffFnPtr)
-				envSz := coreReadU64(fb, fOffEnvSize)
-				var envPtr u64 = 0
-				if envSz > 0 {
-					envPtr = fb + fiberEnvOff
-				}
-				stackTop := fb + fiberSlotSize
-				op = contStartOn(contAddr, stackTop, fnPtr, envPtr)
+			if fb.started == 0 {
+				fb.started = 1
+				op = contStartOn(fb.cont[:], fb.stack[:], fb.task, tag)
 			} else {
-				op = contResume(contAddr)
+				op = contResume(fb.cont[:], fb.resumeVal)
 			}
 
-			coreLock(core)
 			if op == 0 {
-				coreWriteU32(fb, fOffState, 0)
-				coreWriteU64(fb, fOffMagic, 0)
-				coreFreeSlotLocked(core, slot)
-				a := coreReadU64(core, cOffActive)
-				if a > 0 {
-					coreWriteU64(core, cOffActive, a-1)
+				coreLock(sys)
+				fb.state = 0
+				fb.started = 0
+				coreFreeSlotLocked(c, slot)
+				if c.active > 0 {
+					c.active--
 				}
+				coreUnlock()
 			} else if op == opYield {
-				coreWriteU32(fb, fOffState, 1)
-				corePushReadyLocked(core, slot)
+				coreLock(sys)
+				fb.state = 1
+				fb.resumeVal = 0
+				corePushReadyLocked(c, slot)
+				coreUnlock()
 			} else if op == opWaitFD {
-				if coreReadU64(core, cOffCancelled) != 0 {
-					coreWriteU32(fb, fOffState, 1)
-					coreWriteU32(fb, fOffWaitErr, 3)
-					corePushReadyLocked(core, slot)
+				wfd := i32(readU64LE(fb.cont[:], 32))
+				wev := u32(readU64LE(fb.cont[:], 40))
+				coreLock(sys)
+				if coreIsCancelled(c) {
+					fb.state = 1
+					fb.resumeVal = 3
+					corePushReadyLocked(c, slot)
 				} else {
-					coreWriteU32(fb, fOffState, 2)
+					fb.waitFD = wfd
+					fb.waitEvents = wev
+					fb.state = 2
 				}
+				coreUnlock()
 			}
-			coreUnlock(core)
 			continue
 		}
 
@@ -341,74 +328,65 @@ exportc func fiberWorkerEntry(core u64) u32 with Guarded, Unsafe {
 			break
 		}
 
-		// Collect up to 64 waiting socket fibers for WSAPoll
-		var npoll usize = 0
-		coreLock(core)
-		hw := coreReadU32(core, cOffHighWater)
-		cur := coreReadU32(core, cOffPollCursor)
+		var count usize = 0
+		coreLock(sys)
+		hw := c.highWater
 		if hw > 0 {
+			cur := c.pollCursor
 			if cur >= hw {
 				cur = 0
 			}
-			for step := u32(0); step < hw && npoll < 64; step++ {
+			for step := u32(0); step < hw && count < 64; step++ {
 				idx := cur + step
 				if idx >= hw {
 					idx -= hw
 				}
-				fb := slabBase + u64(idx)*fiberSlotSize
-				if coreReadU32(fb, fOffState) == 2 {
-					fd := u64(coreReadU32(fb, fOffWaitFD))
-					wev := toWinPollEvents(coreReadU32(fb, fOffWaitEvents))
-					off := npoll * 16
-					// Write 8-byte little-endian SOCKET + 2-byte events + 2-byte revents(0) + 4-byte pad(0)
-					baseP := ptrAddr(&pfds[0]) + u64(off)
-					memWriteU64(baseP, fd)
-					memWriteU64(baseP+8, u64(wev))
-					pslots[npoll] = idx
-					npoll++
+				if usize(idx) < len(c.slots) && c.slots[usize(idx)].state == 2 {
+					wfd := c.slots[usize(idx)].waitFD
+					wev := epollEventsToWinPoll(c.slots[usize(idx)].waitEvents)
+					off := count * 16
+					writeU64LE(pfdBuf[:], off, u64(u32(wfd)))
+					writeU64LE(pfdBuf[:], off+8, u64(wev))
+					pfdSlot[count] = idx
+					count++
 				}
 			}
-			cur += u32(npoll)
-			if cur >= hw {
-				cur = 0
+			if hw > 0 {
+				c.pollCursor = (cur + 1) % hw
 			}
-			coreWriteU32(core, cOffPollCursor, cur)
 		}
-		coreUnlock(core)
+		coreUnlock()
 
-		if npoll == 0 {
-			winSleep(1)
-			continue
-		}
-
-		nready := winWSAPoll(ptrAddr(&pfds[0]), u32(npoll), 2)
-		if nready > 0 {
-			coreLock(core)
-			for k := usize(0); k < npoll; k++ {
-				baseP := ptrAddr(&pfds[0]) + u64(k*16)
-				evWord := memReadU64(baseP + 8)
-				revents := u16((evWord >> 16) & 0xFFFF)
-				if revents != 0 {
-					sl := pslots[k]
-					fb := slabBase + u64(sl)*fiberSlotSize
-					if coreReadU32(fb, fOffState) == 2 {
-						coreWriteU32(fb, fOffState, 1)
-						coreWriteU32(fb, fOffWaitErr, 0)
-						corePushReadyLocked(core, sl)
+		if count > 0 {
+			nready := winWSAPoll(sys, &pfdBuf, u32(count), 10)
+			if nready > 0 {
+				coreLock(sys)
+				for i := usize(0); i < count; i++ {
+					off := i * 16
+					rev := u16((readU64LE(pfdBuf[:], off+8) >> 16) & 0xFFFF)
+					if rev != 0 {
+						sl := pfdSlot[i]
+						if usize(sl) < len(c.slots) && c.slots[usize(sl)].state == 2 {
+							c.slots[usize(sl)].state = 1
+							c.slots[usize(sl)].resumeVal = 0
+							corePushReadyLocked(c, sl)
+						}
 					}
 				}
+				coreUnlock()
+			} else if nready < 0 {
+				winSleep(sys, 1)
 			}
-			coreUnlock(core)
+		} else {
+			winSleep(sys, 1)
 		}
 	}
 
-	coreLock(core)
-	wa := coreReadU64(core, cOffWorkersAlive)
-	if wa > 0 {
-		coreWriteU64(core, cOffWorkersAlive, wa-1)
+	coreLock(sys)
+	if c.workersAlive > 0 {
+		c.workersAlive--
 	}
-	coreUnlock(core)
-	return 0
+	coreUnlock()
 }
 
 func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, maxFibers usize where maxFibers >= 1 && maxFibers <= 100000) Scope {
@@ -427,393 +405,321 @@ func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, ma
 		mf = 100000
 	}
 
-	var core u64 = 0
-	unsafe {
-		ensureWSA()
-		ringsBytes := (u64(mf)*8 + 4095) & ^u64(4095)
-		ctrlSize := 4096 + ringsBytes + u64(w)*workerStackSize
-		ctrlAddr := winVirtualAlloc(0, ctrlSize, winMemCommitReserve, winPageReadWrite)
-		if ctrlAddr == 0 {
-			return Scope{sys: rt.sys, coreAddr: 0}
-		}
-		core = ctrlAddr
+	ensureWSA(rt.sys)
+	ctrlMap, err1 := memMapAlloc(scopeCoreAllocBytes)
+	if err1 != nil {
+		memMapFree(ctrlMap)
+		return Scope{sys: rt.sys, sigFD: emptyFD(), ctrlMap: emptyMemMap(), slabMap: emptyMemMap(), wStackMap: emptyMemMap(), nWorkers: 0}
+	}
+	slabMap, err2 := memMapAlloc(mf * fiberSlotSize)
+	if err2 != nil {
+		memMapFree(ctrlMap)
+		memMapFree(slabMap)
+		return Scope{sys: rt.sys, sigFD: emptyFD(), ctrlMap: emptyMemMap(), slabMap: emptyMemMap(), wStackMap: emptyMemMap(), nWorkers: 0}
+	}
+	wStackMap, err3 := memMapAlloc(w * workerStackSize)
+	if err3 != nil {
+		memMapFree(ctrlMap)
+		memMapFree(slabMap)
+		memMapFree(wStackMap)
+		return Scope{sys: rt.sys, sigFD: emptyFD(), ctrlMap: emptyMemMap(), slabMap: emptyMemMap(), wStackMap: emptyMemMap(), nWorkers: 0}
+	}
 
-		slabSize := u64(mf) * fiberSlotSize
-		slabBase := winVirtualAlloc(0, slabSize, winMemCommitReserve, winPageReadWrite)
-		if slabBase == 0 {
-			_ = winVirtualFree(core, 0, winMemRelease)
-			return Scope{sys: rt.sys, coreAddr: 0}
-		}
-		slabEnd := slabBase + slabSize
+	s := Scope{
+		sys:       rt.sys,
+		sigFD:     emptyFD(),
+		ctrlMap:   ctrlMap,
+		slabMap:   slabMap,
+		wStackMap: wStackMap,
+		nWorkers:  w,
+	}
 
-		readyRing := core + 4096
-		freeStack := readyRing + u64(mf)*4
-		for i := usize(0); i < mf; i++ {
-			coreWriteU32(freeStack, u64(i)*4, u32(mf-1-i))
-		}
+	cores := memMapAsSlice[ScopeCore](&s.ctrlMap)
+	if len(cores) == 0 {
+		return s
+	}
+	c := &cores[0]
+	c.maxFibers = u32(mf)
+	c.readyHead = 0
+	c.readyTail = 0
+	c.readyCount = 0
+	c.freeCount = u32(mf)
+	c.highWater = 0
+	c.pollCursor = 0
+	c.active = 0
+	c.shuttingDown = 0
+	c.workersAlive = u64(w)
+	c.slots = memMapAsSlice[FiberSlot](&s.slabMap)
 
-		coreWriteU32(core, cOffLock, 0)
-		coreWriteU32(core, cOffMaxFibers, u32(mf))
-		coreWriteU32(core, cOffReadyHead, 0)
-		coreWriteU32(core, cOffReadyTail, 0)
-		coreWriteU32(core, cOffReadyCount, 0)
-		coreWriteU32(core, cOffFreeCount, u32(mf))
-		coreWriteU32(core, cOffHighWater, 0)
-		coreWriteU32(core, cOffPollCursor, 0)
-		coreWriteU64(core, cOffActive, 0)
-		coreWriteU64(core, cOffCancelled, 0)
-		coreWriteU64(core, cOffShuttingDown, 0)
-		coreWriteU64(core, cOffWorkersAlive, u64(w))
-		coreWriteU64(core, cOffSlabBase, slabBase)
-		coreWriteU64(core, cOffSlabSize, slabSize)
-		coreWriteU64(core, cOffReadyRing, readyRing)
-		coreWriteU64(core, cOffFreeStack, freeStack)
-		coreWriteU64(core, cOffCtrlSize, ctrlSize)
+	for i := usize(0); i < mf && i < len(c.freeStack); i++ {
+		c.freeStack[i] = u32(mf - 1 - i)
+	}
 
-		var rslot u32 = 0xFFFFFFFF
-		for i := usize(0); i < maxActiveScopes; i++ {
-			if regLo[i].CompareAndSwap(0, slabBase) {
-				regHi[i].Store(slabEnd)
-				rslot = u32(i)
-				break
-			}
-		}
-		coreWriteU32(core, cOffRegSlot, rslot)
-
-		prevHost := regHostCore.Load()
-		coreWriteU64(core, cOffPrevHostCore, prevHost)
-		regHostCore.Store(core)
-
-		entryFn := cFuncPtr(fiberWorkerEntry)
-		workerStacksBase := core + 4096 + ringsBytes
-		for wi := usize(0); wi < w; wi++ {
-			stTop := workerStacksBase + u64(wi+1)*workerStackSize
-			_ = threadSpawn(stTop, entryFn, core)
+	var rslot u32 = u32(maxActiveScopes)
+	for i := usize(0); i < maxActiveScopes; i++ {
+		if gSlotUsed[i].CompareAndSwap(0, 1) {
+			gCancelled[i].Store(0)
+			rslot = u32(i)
+			break
 		}
 	}
-	return Scope{sys: rt.sys, coreAddr: core}
+	c.regSlot = rslot
+	prevHost := regHostSlot.Load()
+	c.prevHostSlot = prevHost
+	if usize(rslot) < maxActiveScopes {
+		regHostSlot.Store(rslot + 1)
+	}
+
+	wStacks := s.wStackMap.Bytes()
+	for wi := usize(0); wi < w && wi < 64; wi++ {
+		stLo := wi * workerStackSize
+		stHi := stLo + workerStackSize
+		if stHi <= len(wStacks) {
+			s.threads[wi] = threadSpawn(rt.sys, wStacks[stLo:stHi], fiberWorkerEntry, c)
+		}
+	}
+	return s
 }
 
-func (s const *Scope) Go(task send func() with Guarded) with Guarded {
-	core := s.coreAddr
-	if core == 0 {
+func (s const *Scope) Go(task send func() with Guarded where stackSizeOf(task) <= 26368 && envSizeOf(task) <= 5120) with Guarded {
+	cores := memMapAsSlice[ScopeCore](&s.ctrlMap)
+	if len(cores) == 0 {
 		return
 	}
-	var fnPtr u64 = 0
-	var envPtr u64 = 0
-	var envSz u64 = 0
-	unsafe {
-		tAddr := ptrAddr(&task)
-		fnPtr = memReadU64(tAddr)
-		envPtr = memReadU64(tAddr + 8)
-		if envPtr != 0 {
-			envSz = memReadU64(envPtr - 8)
-			if envSz > fiberEnvMaxBytes {
-				envSz = fiberEnvMaxBytes
-			}
-		}
-	}
+	c := &cores[0]
 
 	for {
-		var slot u32 = 0
-		var ok bool = false
-		var cancelled bool = false
-		unsafe {
-			coreLock(core)
-			if coreReadU64(core, cOffCancelled) != 0 {
-				cancelled = true
-			} else {
-				slot, ok = coreAllocSlotLocked(core)
-				if ok {
-					slabBase := coreReadU64(core, cOffSlabBase)
-					fb := slabBase + u64(slot)*fiberSlotSize
-					coreWriteU64(fb, fOffMagic, fiberMagic)
-					coreWriteU64(fb, fOffCoreAddr, core)
-					coreWriteU32(fb, fOffSlotIdx, slot)
-					coreWriteU32(fb, fOffState, 1)
-					coreWriteU64(fb, fOffFnPtr, fnPtr)
-					coreWriteU64(fb, fOffEnvSize, envSz)
-					coreWriteU32(fb, fOffWaitFD, 0xFFFFFFFF)
-					coreWriteU32(fb, fOffWaitEvents, 0)
-					coreWriteU32(fb, fOffWaitErr, 0)
-					for ci := u64(0); ci < 80; ci += 8 {
-						coreWriteU64(fb+fOffCont, ci, 0)
-					}
-					if envPtr != 0 && envSz > 0 {
-						words := (envSz + 7) / 8
-						for wi := u64(0); wi < words; wi++ {
-							memWriteU64(fb+fiberEnvOff+wi*8, memReadU64(envPtr+wi*8))
-						}
-					}
-					act := coreReadU64(core, cOffActive)
-					coreWriteU64(core, cOffActive, act+1)
-					corePushReadyLocked(core, slot)
-				}
-			}
-			coreUnlock(core)
-		}
-		if cancelled || ok {
+		coreLock(s.sys)
+		if coreIsCancelled(c) {
+			coreUnlock()
 			return
 		}
-		unsafe {
-			winSleep(1)
+		sl, ok := coreAllocSlotLocked(c)
+		if ok && usize(sl) < len(c.slots) {
+			fb := &c.slots[usize(sl)]
+			cloned, envOk := cloneClosure(fb.envBuf[:], task)
+			if !envOk {
+				coreFreeSlotLocked(c, sl)
+				coreUnlock()
+				return
+			}
+			fb.state = 1
+			fb.started = 0
+			fb.waitFD = -1
+			fb.waitEvents = 0
+			fb.resumeVal = 0
+			fb.task = cloned
+			c.active++
+			corePushReadyLocked(c, sl)
+			coreUnlock()
+			return
 		}
+		coreUnlock()
+		winSleep(s.sys, 1)
 	}
 }
 
 func (s const *Scope) Cancel() {
-	core := s.coreAddr
-	if core == 0 {
+	cores := memMapAsSlice[ScopeCore](&s.ctrlMap)
+	if len(cores) == 0 {
 		return
 	}
-	unsafe {
-		coreLockTotal(core)
-		coreWriteU64(core, cOffCancelled, 1)
-		coreWakeAllWaitingLocked(core)
-		coreUnlock(core)
-	}
+	c := &cores[0]
+	coreLockTotal(s.sys)
+	coreMarkCancelled(c)
+	coreWakeAllWaitingLocked(c)
+	coreUnlock()
 }
 
-func (s const *Scope) RegisterSignalFD(sigfd i32) {
-	_ = s
-	_ = sigfd
-}
-
-func CancelActive() {
-	hostCore := regHostCore.Load()
-	if hostCore != 0 {
-		unsafe {
-			coreWriteU64(hostCore, cOffCancelled, 1)
-		}
-	}
+func (s *Scope) RegisterSignalFD(sigfd FD) {
+	s.sigFD = sigfd
 }
 
 func (s const *Scope) Ready() error with Guarded {
-	core := s.coreAddr
-	if core == 0 {
+	cores := memMapAsSlice[ScopeCore](&s.ctrlMap)
+	if len(cores) == 0 {
 		return ErrCancelled
 	}
+	c := &cores[0]
 	for {
 		if IsCancelled() {
 			return ErrCancelled
 		}
-		var act u64 = 0
-		var maxF u64 = 0
-		var canc u64 = 0
-		unsafe {
-			coreLock(core)
-			act = coreReadU64(core, cOffActive)
-			maxF = u64(coreReadU32(core, cOffMaxFibers))
-			canc = coreReadU64(core, cOffCancelled)
-			coreUnlock(core)
-		}
-		if canc != 0 {
+		coreLock(s.sys)
+		act := c.active
+		maxF := u64(c.maxFibers)
+		canc := coreIsCancelled(c)
+		coreUnlock()
+		if canc {
 			return ErrCancelled
 		}
 		if act < maxF {
 			return nil
 		}
-		unsafe {
-			winSleep(1)
-		}
+		winSleep(s.sys, 1)
+		Yield()
 	}
 }
 
 func (s const *Scope) WaitTimeout(durNs u64) bool with Guarded {
-	core := s.coreAddr
-	if core == 0 {
+	cores := memMapAsSlice[ScopeCore](&s.ctrlMap)
+	if len(cores) == 0 {
 		return true
 	}
-	ticks := durNs / 1_000_000
-	if ticks == 0 {
-		ticks = 1
+	c := &cores[0]
+	var waitedMs u64 = 0
+	maxMs := durNs / 1000000
+	if maxMs == 0 && durNs > 0 {
+		maxMs = 1
 	}
-	for step := u64(0); step < ticks; step++ {
-		var act u64 = 0
-		unsafe {
-			coreLock(core)
-			act = coreReadU64(core, cOffActive)
-			coreUnlock(core)
-		}
+	for {
+		coreLock(s.sys)
+		act := c.active
+		coreUnlock()
 		if act == 0 {
 			return true
 		}
-		unsafe {
-			winSleep(1)
+		if waitedMs >= maxMs {
+			return false
 		}
+		winSleep(s.sys, 1)
+		waitedMs++
 	}
-	var actFinal u64 = 0
-	unsafe {
-		coreLock(core)
-		actFinal = coreReadU64(core, cOffActive)
-		coreUnlock(core)
-	}
-	return actFinal == 0
 }
 
 func (s const *Scope) Wait() with Guarded {
-	core := s.coreAddr
-	if core == 0 {
+	cores := memMapAsSlice[ScopeCore](&s.ctrlMap)
+	if len(cores) == 0 {
 		return
 	}
+	c := &cores[0]
 	for {
-		var act u64 = 0
-		unsafe {
-			coreLock(core)
-			act = coreReadU64(core, cOffActive)
-			coreUnlock(core)
-		}
+		coreLock(s.sys)
+		act := c.active
+		coreUnlock()
 		if act == 0 {
 			return
 		}
-		unsafe {
-			winSleep(1)
-		}
+		winSleep(s.sys, 1)
 	}
 }
 
 func (s *Scope) Drop() with Guarded {
-	core := s.coreAddr
-	if core == 0 {
-		return
-	}
-	s.coreAddr = 0
+	var rslot u32 = u32(maxActiveScopes)
+	var prevHost u32 = 0
+	if s.ctrlMap.IsValid() {
+		cores := memMapAsSlice[ScopeCore](&s.ctrlMap)
+		if len(cores) > 0 {
+			c := &cores[0]
+			for {
+				coreLock(s.sys)
+				act := c.active
+				if coreIsCancelled(c) {
+					coreWakeAllWaitingLocked(c)
+				}
+				coreUnlock()
+				if act == 0 {
+					break
+				}
+				winSleep(s.sys, 1)
+			}
 
-	unsafe {
-		coreLock(core)
-		coreWriteU64(core, cOffShuttingDown, 1)
-		coreUnlock(core)
-	}
+			coreLock(s.sys)
+			c.shuttingDown = 1
+			coreUnlock()
 
-	for {
-		var wa u64 = 0
-		unsafe {
-			coreLock(core)
-			wa = coreReadU64(core, cOffWorkersAlive)
-			coreUnlock(core)
-		}
-		if wa == 0 {
-			break
-		}
-		unsafe {
-			winSleep(1)
+			for {
+				coreLock(s.sys)
+				wa := c.workersAlive
+				coreUnlock()
+				if wa == 0 {
+					break
+				}
+				winSleep(s.sys, 1)
+			}
+			rslot = c.regSlot
+			prevHost = c.prevHostSlot
 		}
 	}
 
-	unsafe {
-		prevHost := coreReadU64(core, cOffPrevHostCore)
-		_ = regHostCore.CompareAndSwap(core, prevHost)
-		rslot := coreReadU32(core, cOffRegSlot)
-		if usize(rslot) < maxActiveScopes {
-			regHi[rslot].Store(0)
-			regLo[rslot].Store(0)
-		}
-		slabBase := coreReadU64(core, cOffSlabBase)
-		if slabBase != 0 {
-			_ = winVirtualFree(slabBase, 0, winMemRelease)
-		}
-		_ = winVirtualFree(core, 0, winMemRelease)
+	// OS-guaranteed join of every Win32 worker thread BEFORE freeing memory!
+	for wi := usize(0); wi < s.nWorkers && wi < 64; wi++ {
+		threadJoin(s.threads[wi].Take())
 	}
+	s.nWorkers = 0
+
+	if usize(rslot) < maxActiveScopes {
+		_ = regHostSlot.CompareAndSwap(rslot+1, prevHost)
+		gCancelled[usize(rslot)].Store(0)
+		gSlotUsed[usize(rslot)].Store(0)
+	}
+
+	memMapFree(s.slabMap.Take())
+	memMapFree(s.wStackMap.Take())
+	memMapFree(s.ctrlMap.Take())
 }
 
-func WaitFD(sys Syscall, fd i32, events u32) error with Guarded {
-	_ = sys
-	var fb u64 = 0
-	unsafe {
-		fb = detectCurrentFiber()
-	}
-	if fb != 0 {
-		var core u64 = 0
-		var cancelled u64 = 0
-		unsafe {
-			core = coreReadU64(fb, fOffCoreAddr)
-			cancelled = coreReadU64(core, cOffCancelled)
-		}
-		if cancelled != 0 {
+func WaitFD(sys Syscall, fdPtr const *FD, events u32) error with Guarded {
+	fd := fdPtr.Raw()
+	tag := contTag()
+	if tag != 0 {
+		idx := usize(tag - 1)
+		if idx < maxActiveScopes && gCancelled[idx].Load() != 0 {
 			return ErrCancelled
 		}
-		unsafe {
-			coreWriteU32(fb, fOffWaitFD, u32(fd))
-			coreWriteU32(fb, fOffWaitEvents, events)
-			coreWriteU32(fb, fOffWaitErr, 0)
-			_ = contYield(fb+fOffCont, opWaitFD, 0, 0)
-		}
-		var werr u32 = 0
-		unsafe {
-			werr = coreReadU32(fb, fOffWaitErr)
-		}
-		if werr == 3 {
+		errCode := contYield(opWaitFD, u64(u32(fd)), u64(events))
+		if errCode == 3 || (idx < maxActiveScopes && gCancelled[idx].Load() != 0) {
 			return ErrCancelled
 		}
-		if werr != 0 {
+		if errCode != 0 {
 			return ErrIO
 		}
 		return nil
 	}
 
-	// Host thread (outside any fiber, e.g. Listener.Accept in main):
-	// Poll with 2ms timeout loop so Ctrl+C / Scope.Cancel() wakes promptly.
-	hostCore := regHostCore.Load()
-	wev := toWinPollEvents(events)
+	ensureWSA(sys)
+	wev := epollEventsToWinPoll(events)
 	var pfd [16]byte
 	for {
-		if hostCore != 0 {
-			var c u64 = 0
-			unsafe {
-				c = coreReadU64(hostCore, cOffCancelled)
-			}
-			if c != 0 {
+		hostSlot := regHostSlot.Load()
+		if hostSlot > 0 && usize(hostSlot-1) < maxActiveScopes {
+			if gCancelled[usize(hostSlot-1)].Load() != 0 {
 				return ErrCancelled
 			}
 		}
-		var pr i32 = 0
-		unsafe {
-			baseP := ptrAddr(&pfd[0])
-			memWriteU64(baseP, u64(u32(fd)))
-			memWriteU64(baseP+8, u64(wev))
-			pr = winWSAPoll(baseP, 1, 2)
-		}
-		if pr > 0 {
+		writeU64LE(pfd[:], 0, u64(u32(fd)))
+		writeU64LE(pfd[:], 8, u64(wev))
+		r := winWSAPoll1(sys, &pfd, 1, 50)
+		if r > 0 {
 			return nil
 		}
-		if pr < 0 {
+		if r < 0 {
 			return ErrIO
 		}
 	}
 }
 
 func Yield() with Guarded {
-	var fb u64 = 0
-	unsafe {
-		fb = detectCurrentFiber()
+	if contTag() != 0 {
+		_ = contYield(opYield, 0, 0)
 	}
-	if fb != 0 {
-		unsafe {
-			_ = contYield(fb+fOffCont, opYield, 0, 0)
-		}
+}
+
+func CancelActive() {
+	hostSlot := regHostSlot.Load()
+	if hostSlot > 0 && usize(hostSlot-1) < maxActiveScopes {
+		gCancelled[usize(hostSlot-1)].Store(1)
 	}
 }
 
 func IsCancelled() bool {
-	var fb u64 = 0
-	unsafe {
-		fb = detectCurrentFiber()
+	tag := contTag()
+	if tag != 0 && usize(tag-1) < maxActiveScopes {
+		return gCancelled[usize(tag-1)].Load() != 0
 	}
-	if fb != 0 {
-		var c u64 = 0
-		unsafe {
-			core := coreReadU64(fb, fOffCoreAddr)
-			c = coreReadU64(core, cOffCancelled)
-		}
-		return c != 0
-	}
-	hostCore := regHostCore.Load()
-	if hostCore != 0 {
-		var c u64 = 0
-		unsafe {
-			c = coreReadU64(hostCore, cOffCancelled)
-		}
-		return c != 0
+	hostSlot := regHostSlot.Load()
+	if hostSlot > 0 && usize(hostSlot-1) < maxActiveScopes {
+		return gCancelled[usize(hostSlot-1)].Load() != 0
 	}
 	return false
 }

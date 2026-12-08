@@ -1,27 +1,32 @@
-// Package os implements OS capabilities in 100% pure FinCore over the single
-// root `Syscall` primitive and user-defined `scoped type` — zero compiler
-// knowledge of Clock, PID, or file descriptors.
-package os with Syscall, Unsafe
+// Package os implements OS capabilities in 100% pure, zero-`unsafe` FinCore
+// over typed `extern "syscall:NR"` ABI contracts, linear `FD` handles, and
+// user-defined `scoped type` capabilities.
+package os with Syscall
 
 const (
-	SysRead         u64 = 0
-	SysWrite        u64 = 1
-	SysClose        u64 = 3
-	SysGetPID       u64 = 39
-	SysFDataSync    u64 = 75
-	SysClockGettime u64 = 228
-	SysOpenAt       u64 = 257
-	SysRenameAt     u64 = 264
-	SysGetRandom    u64 = 318
-
-	ClockMonotonic u64 = 1
-	AtFDCwd        u64 = 0xffffffffffffff9c // -100 (AT_FDCWD)
-	OWrOnly        u64 = 0x1
-	OCreat         u64 = 0x40
-	OTrunc         u64 = 0x200
-	OAppend        u64 = 0x400
-	OCloexec       u64 = 0x80000
+	ClockMonotonic u32 = 1
+	AtFDCwd        i32 = -100 // AT_FDCWD
+	OWrOnly        u32 = 0x1
+	OCreat         u32 = 0x40
+	OTrunc         u32 = 0x200
+	OAppend        u32 = 0x400
+	OCloexec       u32 = 0x80000
 )
+
+extern "syscall:0" func osSysRead(sys Syscall, fd const *FD, buf []byte) i64
+extern "syscall:1" func osSysWrite(sys Syscall, fd const *FD, buf const []byte) i64
+extern "syscall:1" func osSysWriteRawFD(sys Syscall, fd i32, buf const []byte) i64
+extern "syscall:3" func osSysClose(sys Syscall, fd FD) i64
+extern "syscall:17" func osSysPRead64(sys Syscall, fd const *FD, buf []byte, off u64) i64
+extern "syscall:35" func osSysNanoSleep(sys Syscall, req const *timespec, rem u64) i64
+extern "syscall:39" func osSysGetPID(sys Syscall) i64
+extern "syscall:75" func osSysFDataSync(sys Syscall, fd const *FD) i64
+extern "syscall:228" func osSysClockGettime(sys Syscall, clkId u32, ts *timespec) i64
+extern "syscall:257" func osSysOpenAt(sys Syscall, dirfd i32, path const *[512]byte, flags u32, mode u32) FD
+extern "syscall:262" func osSysNewFStatAt(sys Syscall, dirfd i32, path const *[512]byte, st *linuxStat, flags u32) i64
+extern "syscall:263" func osSysUnlinkAt(sys Syscall, dirfd i32, path const *[512]byte, flags u32) i64
+extern "syscall:264" func osSysRenameAt(sys Syscall, oldDir i32, oldPath const *[512]byte, newDir i32, newPath const *[512]byte) i64
+extern "syscall:318" func osSysGetRandom(sys Syscall, dst []byte, flags u32) i64
 
 // Cap is a user-defined `scoped type` OS capability derived from `Syscall`.
 // The compiler enforces S1-S5 automatically: cannot be stored in a global var
@@ -42,15 +47,15 @@ func (c Cap) Clock() Clock {
 	return Clock{sys: c.sys}
 }
 
-func (c Cap) PID() i64 with Unsafe {
-	return c.sys.Raw6(SysGetPID, 0, 0, 0, 0, 0, 0)
+func (c Cap) PID() i64 {
+	return osSysGetPID(c.sys)
 }
 
-func (c Cap) WriteFD(fd i32, buf const []byte) (usize, i64) with Unsafe {
+func (c Cap) WriteFD(fd i32, buf const []byte) (usize, i64) {
 	if len(buf) == 0 {
 		return 0, 0
 	}
-	ret := c.sys.Raw6(SysWrite, u64(fd), slicePtr(buf), u64(len(buf)), 0, 0, 0)
+	ret := osSysWriteRawFD(c.sys, fd, buf)
 	if ret < 0 {
 		return 0, -ret
 	}
@@ -58,11 +63,11 @@ func (c Cap) WriteFD(fd i32, buf const []byte) (usize, i64) with Unsafe {
 }
 
 // GetRandom fills `dst` with cryptographic entropy from Linux `getrandom(2)`.
-func (c Cap) GetRandom(dst []byte) (usize, i64) with Unsafe {
+func (c Cap) GetRandom(dst []byte) (usize, i64) {
 	if len(dst) == 0 {
 		return 0, 0
 	}
-	ret := c.sys.Raw6(SysGetRandom, slicePtr(dst), u64(len(dst)), 0, 0, 0, 0)
+	ret := osSysGetRandom(c.sys, dst, 0)
 	if ret < 0 {
 		return 0, -ret
 	}
@@ -83,13 +88,14 @@ func makeCPath(dst []byte, s string) bool {
 
 // AppendSync appends `data` to `path` using O_APPEND|O_CREAT and flushes with
 // `fdatasync(2)` so committed WAL records survive crashes and power loss.
-func (c Cap) AppendSync(path string, data const []byte) error with Unsafe {
+func (c Cap) AppendSync(path string, data const []byte) error {
 	var pbuf [512]byte
 	if !makeCPath(pbuf[:], path) {
 		return ErrIO
 	}
-	fd := c.sys.Raw6(SysOpenAt, AtFDCwd, slicePtr(pbuf[:]), OWrOnly|OCreat|OAppend|OCloexec, 0o644, 0, 0)
-	if fd < 0 {
+	fd := osSysOpenAt(c.sys, AtFDCwd, &pbuf, OWrOnly|OCreat|OAppend|OCloexec, 0o644)
+	if !fd.IsValid() {
+		_ = osSysClose(c.sys, fd)
 		return ErrIO
 	}
 	var writeErr error = nil
@@ -98,7 +104,7 @@ func (c Cap) AppendSync(path string, data const []byte) error with Unsafe {
 		if pos >= len(data) {
 			break
 		}
-		n := c.sys.Raw6(SysWrite, u64(fd), slicePtr(data[pos:]), u64(len(data)-pos), 0, 0, 0)
+		n := osSysWrite(c.sys, &fd, data[pos:])
 		if n <= 0 {
 			writeErr = ErrIO
 			break
@@ -107,9 +113,9 @@ func (c Cap) AppendSync(path string, data const []byte) error with Unsafe {
 	}
 	var syncRet i64 = 0
 	if writeErr == nil {
-		syncRet = c.sys.Raw6(SysFDataSync, u64(fd), 0, 0, 0, 0, 0)
+		syncRet = osSysFDataSync(c.sys, &fd)
 	}
-	_ = c.sys.Raw6(SysClose, u64(fd), 0, 0, 0, 0, 0)
+	_ = osSysClose(c.sys, fd)
 	if writeErr != nil || syncRet < 0 {
 		return ErrIO
 	}
@@ -118,14 +124,15 @@ func (c Cap) AppendSync(path string, data const []byte) error with Unsafe {
 
 // WriteAtomicSync writes `data` to `tmpPath`, calls `fdatasync(2)`, and
 // atomically renames `tmpPath` over `path` (power-loss-safe checkpointing).
-func (c Cap) WriteAtomicSync(path string, tmpPath string, data const []byte) error with Unsafe {
+func (c Cap) WriteAtomicSync(path string, tmpPath string, data const []byte) error {
 	var pbuf [512]byte
 	var tbuf [512]byte
 	if !makeCPath(pbuf[:], path) || !makeCPath(tbuf[:], tmpPath) {
 		return ErrIO
 	}
-	fd := c.sys.Raw6(SysOpenAt, AtFDCwd, slicePtr(tbuf[:]), OWrOnly|OCreat|OTrunc|OCloexec, 0o644, 0, 0)
-	if fd < 0 {
+	fd := osSysOpenAt(c.sys, AtFDCwd, &tbuf, OWrOnly|OCreat|OTrunc|OCloexec, 0o644)
+	if !fd.IsValid() {
+		_ = osSysClose(c.sys, fd)
 		return ErrIO
 	}
 	var writeErr error = nil
@@ -134,7 +141,7 @@ func (c Cap) WriteAtomicSync(path string, tmpPath string, data const []byte) err
 		if pos >= len(data) {
 			break
 		}
-		n := c.sys.Raw6(SysWrite, u64(fd), slicePtr(data[pos:]), u64(len(data)-pos), 0, 0, 0)
+		n := osSysWrite(c.sys, &fd, data[pos:])
 		if n <= 0 {
 			writeErr = ErrIO
 			break
@@ -143,13 +150,13 @@ func (c Cap) WriteAtomicSync(path string, tmpPath string, data const []byte) err
 	}
 	var syncRet i64 = 0
 	if writeErr == nil {
-		syncRet = c.sys.Raw6(SysFDataSync, u64(fd), 0, 0, 0, 0, 0)
+		syncRet = osSysFDataSync(c.sys, &fd)
 	}
-	_ = c.sys.Raw6(SysClose, u64(fd), 0, 0, 0, 0, 0)
+	_ = osSysClose(c.sys, fd)
 	if writeErr != nil || syncRet < 0 {
 		return ErrIO
 	}
-	renRet := c.sys.Raw6(SysRenameAt, AtFDCwd, slicePtr(tbuf[:]), AtFDCwd, slicePtr(pbuf[:]), 0, 0)
+	renRet := osSysRenameAt(c.sys, AtFDCwd, &tbuf, AtFDCwd, &pbuf)
 	if renRet < 0 {
 		return ErrIO
 	}
@@ -161,9 +168,9 @@ type timespec struct {
 	nsec i64
 }
 
-func (clk Clock) MonotonicNs() u64 with Unsafe {
+func (clk Clock) MonotonicNs() u64 {
 	var ts timespec
-	_ = clk.sys.Raw6(SysClockGettime, ClockMonotonic, ptrAddr(&ts), 0, 0, 0, 0)
+	_ = osSysClockGettime(clk.sys, ClockMonotonic, &ts)
 	if ts.sec < 0 || ts.nsec < 0 {
 		return 0
 	}

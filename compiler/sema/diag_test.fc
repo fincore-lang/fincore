@@ -259,3 +259,73 @@ func TestPackageSignaturesOpaqueSealingBorrowInvalidationAndSendFunc(t *testing.
 	checkSnippetWithStd(fs, env, "package main\nimport (\n\t\"std/fiber\"\n\t\"std/net\"\n\t\"std/signals\"\n)\nfunc main(n net.Net, sig signals.Signals, rt fiber.Runtime) error with Guarded {\n\tln := n.ListenTCP(\"0.0.0.0:8080\")?\n\tconns := rt.NewScope(4, 10000)\n\tsig.CancelOn(&conns, signals.SIGINT, signals.SIGTERM)\n\t_ = ln.Port()\n\treturn nil\n}\n", "/tmp/injectable_caps_ok.fc")
 	t.AssertEqUint(u64(testP.DiagCount), 0, "main(n net.Net, sig signals.Signals, rt fiber.Runtime) compiles cleanly with 0 errors")
 }
+
+func TestZeroUnsafeLanguageEliminationAndTypedABI(t *testing.T) {
+	// 1. Every legacy `unsafe` / raw-memory escape hatch is completely rejected by the compiler!
+	checkSingleFileForDiagTest("package main\nfunc main() { unsafe { _ = 1 } }\n", "no_unsafe_blk.fc")
+	t.Assert(testP.DiagCount > 0, "unsafe { ... } block is rejected")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { _ = unsafe 1 }\n", "no_unsafe_expr.fc")
+	t.Assert(testP.DiagCount > 0, "unsafe <expr> is rejected")
+
+	checkSingleFileForDiagTest("package main\nfunc main() with Unsafe {}\n", "no_with_unsafe.fc")
+	t.Assert(diagHasCode(pool.E2001), "with Unsafe is rejected as undefined type")
+
+	checkSingleFileForDiagTest("package main unsafe\nfunc main() {}\n", "no_pkg_unsafe.fc")
+	t.Assert(testP.DiagCount > 0, "package main unsafe header is rejected")
+
+	checkSingleFileForDiagTest("package main\nfunc main(sys Syscall) { _ = sys.Raw6(1, 0, 0, 0, 0, 0, 0) }\n", "no_raw6.fc")
+	t.Assert(testP.DiagCount > 0, "Syscall.Raw6 is rejected")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { x := u64(1); _ = ptrAddr(&x) }\n", "no_ptraddr.fc")
+	t.Assert(diagHasCode(pool.E2001), "ptrAddr is rejected as undefined")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { var b [4]byte; _ = slicePtr(b[:]) }\n", "no_sliceptr.fc")
+	t.Assert(diagHasCode(pool.E2001), "slicePtr is rejected as undefined")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { _ = memReadU64(0) }\n", "no_memread.fc")
+	t.Assert(diagHasCode(pool.E2001), "memReadU64 is rejected as undefined")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { memWriteU64(0, 1) }\n", "no_memwrite.fc")
+	t.Assert(diagHasCode(pool.E2001), "memWriteU64 is rejected as undefined")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { _ = memViewBytes(0, 4) }\n", "no_memview.fc")
+	t.Assert(diagHasCode(pool.E2001), "memViewBytes is rejected as undefined")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { _ = mmioRead8(0x28) }\n", "no_mmior8.fc")
+	t.Assert(diagHasCode(pool.E2001), "mmioRead8 is rejected as undefined")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { mmioWrite32(0x50000000, 1) }\n", "no_mmiow32.fc")
+	t.Assert(diagHasCode(pool.E2001), "mmioWrite32 is rejected as undefined")
+
+	checkSingleFileForDiagTest("package main\nfunc main() with Guarded { contAbort(0) }\n", "no_contabort.fc")
+	t.Assert(diagHasCode(pool.E2001), "contAbort is rejected as undefined")
+
+	// 2. Typed `extern "syscall:NR"` + `where` ABI contracts: proven call passes, unproven fails E2013!
+	checkSingleFileForDiagTest("package main with Syscall\nextern \"syscall:1\" func sysWrite(sys Syscall, fd const *FD, buf const []byte where len(buf) > 0) i64\nextern \"syscall:3\" func sysClose(sys Syscall, fd FD) i64\nfunc main(sys Syscall) {\n\tfd := emptyFD()\n\tvar b [4]byte\n\t_ = sysWrite(sys, &fd, b[:])\n\t_ = sysClose(sys, fd)\n}\n", "sys_where_ok.fc")
+	t.AssertEqUint(u64(testP.DiagCount), 0, "typed syscall with proven where len(buf) > 0 compiles cleanly")
+
+	checkSingleFileForDiagTest("package main with Syscall\nextern \"syscall:1\" func sysWrite(sys Syscall, fd const *FD, buf const []byte where len(buf) > 0) i64\nfunc send(sys Syscall, fd const *FD, buf const []byte) i64 { return sysWrite(sys, fd, buf) }\nfunc main() {}\n", "sys_where_fail.fc")
+	t.Assert(diagHasCode(pool.E2013), "typed syscall with unproven where len(buf) > 0 is rejected with E2013")
+
+	// 3. Linear FD and MemMap leak & use-after-close detection (E3005)
+	checkSingleFileForDiagTest("package main\nfunc main() { fd := emptyFD(); _ = fd.IsValid() }\n", "fd_leak.fc")
+	t.Assert(diagHasCode(pool.E3005), "unconsumed linear FD emits E3005")
+
+	checkSingleFileForDiagTest("package main with Syscall\nextern \"syscall:3\" func sysClose(sys Syscall, fd FD) i64\nfunc main(sys Syscall) { fd := emptyFD(); _ = sysClose(sys, fd); _ = sysClose(sys, fd) }\n", "fd_double_close.fc")
+	t.Assert(diagHasCode(pool.E3003), "double-closing linear FD emits E3003")
+
+	checkSingleFileForDiagTest("package main\nfunc main() { m, err := memMapAlloc(4096); _ = err; _ = m.Len() }\n", "memmap_leak.fc")
+	t.Assert(diagHasCode(pool.E3005), "unconsumed linear MemMap emits E3005")
+
+	// 4. FFI effect gates extern C & ffiPtr/ffiSlicePtr (E3011 without with FFI, 0 errors with FFI)
+	checkSingleFileForDiagTest("package main\nfunc main() { x := u64(1); _ = ffiPtr(&x) }\n", "ffi_missing.fc")
+	t.Assert(diagHasCode(pool.E3011), "ffiPtr without with FFI emits E3011")
+
+	checkSingleFileForDiagTest("package main with FFI\nfunc main() with FFI { x := u64(1); var b [4]byte; _ = ffiPtr(&x); _ = ffiSlicePtr(b[:]) }\n", "ffi_ok.fc")
+	t.AssertEqUint(u64(testP.DiagCount), 0, "ffiPtr and ffiSlicePtr with FFI compile cleanly")
+
+	// 5. MMIO algebraic effect & stackSizeOf/envSizeOf compile cleanly without any unsafe
+	checkSingleFileForDiagTest("package main with MMIO\nfunc helper() {}\nfunc main(mmio MMIO) {\n\tv := mmio.Read8(0x28)\n\tmmio.Write8(0x28, v ^ 1)\n\t_ = stackSizeOf(helper) + envSizeOf(helper)\n}\n", "mmio_ok.fc")
+	t.AssertEqUint(u64(testP.DiagCount), 0, "MMIO effect and stackSizeOf/envSizeOf compile cleanly with 0 errors")
+}

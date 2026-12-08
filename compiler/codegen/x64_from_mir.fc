@@ -325,7 +325,8 @@ func (cCtx *Ctx) x64MirScanConstLocals(mf const *mir.Func) {
 				bid := u16(ins.Aux)
 				usesLoadLoc := bid == types.BFMMIORead32 || bid == types.BFMMIOWrite32 || bid == types.BFMMIORead8 || bid == types.BFMMIOWrite8 ||
 					bid == types.BFFiberPark || bid == types.BFFiberParkTimeout || bid == types.BFFiberWake ||
-					(bid >= types.BFContStartOn && bid <= types.BFThreadSpawn)
+					bid == types.BFContYield || bid == types.BFContAbort ||
+					(bid >= types.BFThreadJoin && bid <= types.BFMemMapAs) || bid == types.BFContTag
 				if !usesLoadLoc {
 					argBase := usize(ins.A)
 					for k := usize(0); k < usize(ins.B); k++ {
@@ -1092,7 +1093,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	// Automatic Large-Local Offload (Auto-Slab): when a host function explicitly holds `Mem`
 	// capability, large static locals (>= 64 KiB) are automatically placed in a single
 	// demand-paged scoped OS slab instead of overflowing the 8 MiB thread stack.
-	isFiber := it.LitNode != 0 && (cCtx.isNodeGoLitGlobal(it.LitNode) || cCtx.isNodeParForEachLitGlobal(it.LitNode))
+	isFiber := cCtx.isMonoItemFiber(it)
 	hasMemCap := false
 	for pi := u32(0); pi < f.nParams; pi++ {
 		if cCtx.T.Under(f.params[pi]) == types.TYMem {
@@ -1254,6 +1255,180 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	f.emitFinishedFunc(promoCands[:nPromoCands], floatCands[:nFloatCands])
 	cCtx.Cg.Asm.MirEmittedCount++
 	return true
+}
+
+func (cCtx *Ctx) x64MirEmitOSResourceBuiltin(mf const *mir.Func, locOff []i64, ins mir.Inst, dst1 u16) bool {
+	bid := u16(ins.Aux)
+	if bid == types.BFThreadJoin {
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+		cCtx.miCallRt("_fc_rt_os_thread_join")
+		return true
+	}
+	if bid == types.BFEmptyFD {
+		if ins.Dst != 0 {
+			cCtx.miMovIF(8, -1, locOff[ins.Dst])
+		}
+		return true
+	}
+	if bid == types.BFEmptyMemMap || bid == types.BFEmptyThread {
+		if ins.Dst != 0 {
+			cCtx.miMovIF(8, 0, locOff[ins.Dst])
+		}
+		return true
+	}
+	if bid == types.BFMemMapAlloc {
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+		cCtx.miCallRt("_fc_rt_memmap_alloc")
+		if ins.Dst != 0 {
+			cCtx.miMovRF(8, MRax, locOff[ins.Dst])
+		}
+		if dst1 != 0 {
+			cCtx.miMovRF(8, MRdx, locOff[dst1])
+		}
+		return true
+	}
+	if bid == types.BFMemMapFree {
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+		cCtx.miCallRt("_fc_rt_memmap_free")
+		return true
+	}
+	if bid == types.BFContStartOn {
+		contOff := locOff[mf.Args[usize(ins.A)]]
+		stkOff := locOff[mf.Args[usize(ins.A)+1]]
+		tskOff := locOff[mf.Args[usize(ins.A)+2]]
+		cCtx.miMovFR(8, contOff, MRdi)
+		cCtx.miMovFR(8, contOff+8, MRax)
+		cCtx.miAluIR(7, 8, 96, MRax)
+		okLbl := cCtx.freshLabel()
+		cCtx.miJcc(MCCAE, okLbl)
+		cCtx.miAluRR(6, 4, MRdi, MRdi)
+		cCtx.miLbl(okLbl)
+		cCtx.miMovFR(8, stkOff, MRsi)
+		cCtx.miMovFR(8, stkOff+8, MRdx)
+		cCtx.miAluRR(0, 8, MRsi, MRdx) // rdx = stack_lo + stack_len
+		cCtx.miMovFR(8, tskOff, MRcx)
+		cCtx.miMovFR(8, tskOff+8, MR8)
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+3], MR9)
+		cCtx.miCallRt("_fc_rt_cont_start_on_typed")
+		if ins.Dst != 0 {
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+		}
+		return true
+	}
+	if bid == types.BFContYield {
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+2], MRdx)
+		cCtx.miCallRt("_fc_rt_cont_yield_cur")
+		if ins.Dst != 0 {
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+		}
+		return true
+	}
+	if bid == types.BFContResume {
+		contOff := locOff[mf.Args[usize(ins.A)]]
+		cCtx.miMovFR(8, contOff, MRdi)
+		cCtx.miMovFR(8, contOff+8, MRax)
+		cCtx.miAluIR(7, 8, 96, MRax)
+		okLbl := cCtx.freshLabel()
+		cCtx.miJcc(MCCAE, okLbl)
+		cCtx.miAluRR(6, 4, MRdi, MRdi)
+		cCtx.miLbl(okLbl)
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
+		cCtx.miCallRt("_fc_rt_cont_resume_val")
+		if ins.Dst != 0 {
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+		}
+		return true
+	}
+	if bid == types.BFContTag {
+		cCtx.miCallRt("_fc_rt_cont_tag")
+		if ins.Dst != 0 {
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+		}
+		return true
+	}
+	if bid == types.BFContWaitReady {
+		if ins.Dst != 0 {
+			cCtx.miMovIF(1, 0, locOff[ins.Dst])
+		}
+		return true
+	}
+	if bid == types.BFCloneClosure {
+		dstOff := locOff[mf.Args[usize(ins.A)]]
+		tskOff := locOff[mf.Args[usize(ins.A)+1]]
+		cCtx.miMovFR(8, dstOff, MRdi)
+		cCtx.miMovFR(8, dstOff+8, MRsi)
+		cCtx.miMovFR(8, tskOff+8, MRdx)
+		cCtx.miCallRt("_fc_rt_clone_closure")
+		if ins.Dst != 0 {
+			cCtx.miMovFR(8, tskOff, MRcx)
+			cCtx.miMovRF(8, MRcx, locOff[ins.Dst])
+			cCtx.miMovRF(8, MRax, locOff[ins.Dst]+8)
+		}
+		if dst1 != 0 {
+			cCtx.miMovRF(1, MRdx, locOff[dst1])
+		}
+		return true
+	}
+	if bid == types.BFThreadSpawn {
+		stkOff := locOff[mf.Args[usize(ins.A)+1]]
+		fnOff := locOff[mf.Args[usize(ins.A)+2]]
+		cCtx.miMovFR(8, stkOff, MRdi)
+		cCtx.miMovFR(8, stkOff+8, MRax)
+		cCtx.miAluRR(0, 8, MRax, MRdi) // rdi = stack_top
+		cCtx.miMovFR(8, fnOff, MRsi)   // rsi = entry_fn
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdx)
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+3], MRcx)
+		cCtx.miCallRt("_fc_rt_os_thread_spawn_typed")
+		if ins.Dst != 0 {
+			cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+		}
+		return true
+	}
+	if bid == types.BFMemMapAs {
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRax)
+		cCtx.miMovMR(8, MRax, 0, MRax)
+		cCtx.miAluIR(0, 8, 16, MRax)
+		if ins.Dst != 0 {
+			cCtx.miMovRF(8, MRax, locOff[ins.Dst])
+		}
+		return true
+	}
+	if bid == types.BFMemMapAsSlice {
+		elemTy := cCtx.T.Types[cCtx.T.Under(ins.TypeID)].A
+		elemSz, _ := cCtx.T.LayoutOf(elemTy)
+		if elemSz == 0 {
+			elemSz = 1
+		}
+		cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRax)
+		cCtx.miMovMR(8, MRax, 0, MRax)
+		cCtx.miTestRR(8, MRax, MRax)
+		nilLbl := cCtx.freshLabel()
+		doneLbl := cCtx.freshLabel()
+		cCtx.miJcc(MCCE, nilLbl)
+		cCtx.miMovRR(8, MRax, MRsi)
+		cCtx.miAluIR(0, 8, 16, MRsi) // ptr = handle + 16
+		cCtx.miMovMR(8, MRax, 0, MRax) // rax = byteLen
+		cCtx.miAluRR(6, 4, MRdx, MRdx)
+		cCtx.miMovIR(8, i64(elemSz), MRcx)
+		cCtx.miUnaryR(6, 8, MRcx) // rax = byteLen / elemSz
+		if ins.Dst != 0 {
+			cCtx.miMovRF(8, MRsi, locOff[ins.Dst])
+			cCtx.miMovRF(8, MRax, locOff[ins.Dst]+8)
+			cCtx.miMovRF(8, MRax, locOff[ins.Dst]+16)
+		}
+		cCtx.miJmp(doneLbl)
+		cCtx.miLbl(nilLbl)
+		if ins.Dst != 0 {
+			cCtx.miMovIF(8, 0, locOff[ins.Dst])
+			cCtx.miMovIF(8, 0, locOff[ins.Dst]+8)
+			cCtx.miMovIF(8, 0, locOff[ins.Dst]+16)
+		}
+		cCtx.miLbl(doneLbl)
+		return true
+	}
+	return false
 }
 
 // x64CollectMIRPromoteCands selects up to 32 hot, non-address-taken, 8-byte
@@ -2639,49 +2814,18 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				cCtx.miCallRt("_fc_rt_fiber_wake")
 				continue
 			}
-			if bid == types.BFContStartOn {
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+2], MRdx)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+3], MRcx)
-				cCtx.miCallRt("_fc_rt_cont_start_on")
-				if ins.Dst != 0 {
-					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
-				}
-				continue
-			}
-			if bid == types.BFContYield {
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+2], MRdx)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+3], MRcx)
-				cCtx.miCallRt("_fc_rt_cont_yield")
-				if ins.Dst != 0 {
-					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
-				}
-				continue
-			}
-			if bid == types.BFContResume {
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
-				cCtx.miCallRt("_fc_rt_cont_resume")
-				if ins.Dst != 0 {
-					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
-				}
-				continue
-			}
 			if bid == types.BFContAbort {
 				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
 				cCtx.miCallRt("_fc_rt_cont_abort")
 				continue
 			}
-			if bid == types.BFThreadSpawn {
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)], MRdi)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+1], MRsi)
-				cCtx.x64MirLoadLoc(mf, locOff, mf.Args[usize(ins.A)+2], MRdx)
-				cCtx.miCallRt("_fc_rt_os_thread_spawn")
-				if ins.Dst != 0 {
-					cCtx.x64MirStoreLoc(mf, locOff, ins.Dst, MRax)
+			if (bid >= types.BFContStartOn && bid <= types.BFContWaitReady) && bid != types.BFContAbort {
+				var d1 u16 = 0
+				if (bid == types.BFMemMapAlloc || bid == types.BFCloneClosure) && idx+1 < mf.NumInsts && mf.Insts[idx+1].Op == mir.Opcode.MultiRetGet {
+					idx++
+					d1 = mf.Insts[idx].Dst
 				}
+				_ = cCtx.x64MirEmitOSResourceBuiltin(mf, locOff, ins, d1)
 				continue
 			}
 			if bid == 911 && ins.B >= 1 {
@@ -3195,7 +3339,15 @@ func (f *FnGen) x64MirEmitBody(mf const *mir.Func, locOff []i64, isSlab const []
 				if ins.Dst != 0 {
 					eDst0 = locOff[ins.Dst]
 				}
-				f.emitExternCallFromSlots(cSymStr, csig, ePtypes[:usize(nEA)], eArgSlots[:usize(nEA)], eArgIsFloat[:usize(nEA)], eDst0)
+				var eDst1 i64 = 0
+				if csig.D >= 2 && idx+1 < mf.NumInsts && mf.Insts[idx+1].Op == mir.Opcode.MultiRetGet {
+					idx++
+					mr := mf.Insts[idx]
+					if mr.Dst != 0 {
+						eDst1 = locOff[mr.Dst]
+					}
+				}
+				f.emitExternCallFromSlots(cSymStr, csig, ePtypes[:usize(nEA)], eArgSlots[:usize(nEA)], eArgIsFloat[:usize(nEA)], eDst0, eDst1)
 				continue
 			}
 			var cmi u32 = 0

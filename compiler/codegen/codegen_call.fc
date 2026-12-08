@@ -8,8 +8,114 @@ import (
 // Slot-based x86_64 runtime, FFI, formatTo, reflection, and capability method
 // helpers shared by the unified MIR x86_64 backend (`x64_from_mir.fc`).
 
-func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u32, argSlots []i64, argIsFloat []bool, dst0 i64) {
-	nArgs := u32(len(argSlots))
+func parseSyscallNr(name const []byte) (u64, bool) {
+	if len(name) < 9 || name[0] != 's' || name[1] != 'y' || name[2] != 's' || name[3] != 'c' || name[4] != 'a' || name[5] != 'l' || name[6] != 'l' || name[7] != ':' {
+		return 0, false
+	}
+	var nr u64 = 0
+	for i := usize(8); i < len(name); i++ {
+		ch := name[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		nr = nr*10 + u64(ch-'0')
+	}
+	return nr, true
+}
+
+func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u32, argSlots []i64, argIsFloat []bool, dst0 i64, dst1 i64) {
+	// Flatten ABI arguments: skip zero-sized effects (Syscall/FFI), expand []T / const []T / string
+	// into atomic (ptr, len) register pairs, and dereference borrowed `const *FD` to raw fd value.
+	var flatTypes [24]u32
+	var flatSlots [24]i64
+	var flatIsFloat [24]bool
+	var flatDerefFD [24]bool
+	var nFlat u32 = 0
+	origArgs := u32(len(argSlots))
+	for i := u32(0); i < origArgs && nFlat < 24; i++ {
+		pu := f.x.T.Under(ptypes[i])
+		pk := f.x.T.Types[pu].Kind
+		if pk == types.TKindEffect {
+			continue
+		}
+		if pk == types.TKindSlice || pu == types.TYString {
+			if nFlat+2 <= 24 {
+				flatTypes[nFlat] = types.TYU64
+				flatSlots[nFlat] = argSlots[i]
+				flatIsFloat[nFlat] = false
+				flatDerefFD[nFlat] = false
+				nFlat++
+				flatTypes[nFlat] = types.TYU64
+				flatSlots[nFlat] = argSlots[i] + 8
+				flatIsFloat[nFlat] = false
+				flatDerefFD[nFlat] = false
+				nFlat++
+			}
+			continue
+		}
+		isConstFDPtr := pk == types.TKindPtr && (f.x.T.Types[pu].Flags&1) != 0 && f.x.T.Under(f.x.T.Types[pu].A) == types.TYFD
+		flatTypes[nFlat] = ptypes[i]
+		flatSlots[nFlat] = argSlots[i]
+		flatIsFloat[nFlat] = argIsFloat[i]
+		flatDerefFD[nFlat] = isConstFDPtr
+		nFlat++
+	}
+
+	// Direct Linux x86_64 kernel syscall ABI: `extern "syscall:NR" func ...`
+	if sysNr, isSys := parseSyscallNr(f.x.P.StrSlice(cSymStr)); isSys {
+		packOff := f.allocLocal(56, 8)
+		f.x.miMovIF(8, i64(sysNr), packOff)
+		for k := u32(0); k < 6; k++ {
+			if k < nFlat {
+				f.emitLoadScalarFromFrame(flatSlots[k], flatTypes[k])
+				if flatDerefFD[k] {
+					f.x.miMovMR(8, MRax, 0, MRax)
+				}
+				f.x.miMovRF(8, MRax, packOff+i64(u64(k+1)*8))
+			} else {
+				f.x.miMovIF(8, 0, packOff+i64(u64(k+1)*8))
+			}
+		}
+		f.x.miLeaF(packOff, MRdi)
+		f.x.miCallRt("_fc_rt_syscall6")
+		if sig.D == 2 {
+			r0u := f.x.T.Under(f.subst(f.x.T.TypeList[sig.C]))
+			r1u := f.x.T.Under(f.subst(f.x.T.TypeList[sig.C+1]))
+			if r0u == types.TYFD {
+				okLbl := f.x.freshLabel()
+				doneLbl := f.x.freshLabel()
+				f.x.miTestRR(8, MRax, MRax)
+				f.x.miJcc(MCCGE, okLbl)
+				if dst0 != 0 {
+					f.x.miMovIF(8, -1, dst0)
+				}
+				if dst1 != 0 {
+					if r1u == types.TYError {
+						f.x.miMovIF(8, i64(types.ErrIDIO), dst1)
+					} else {
+						f.x.miMovRF(8, MRax, dst1)
+					}
+				}
+				f.x.miJmp(doneLbl)
+				f.x.miLbl(okLbl)
+				if dst0 != 0 {
+					f.x.miMovRF(8, MRax, dst0)
+				}
+				if dst1 != 0 {
+					f.x.miMovIF(8, 0, dst1)
+				}
+				f.x.miLbl(doneLbl)
+				return
+			}
+		}
+		if sig.D > 0 && dst0 != 0 {
+			rt := f.subst(f.x.T.TypeList[sig.C])
+			f.emitStoreScalarToFrame(dst0, rt)
+		}
+		return
+	}
+
+	nArgs := nFlat
 	// Microsoft x64 ABI for Windows DLL externs (non-_fc_rt_):
 	// Positional slots 0..3 -> %rcx/%xmm0, %rdx/%xmm1, %r8/%xmm2, %r9/%xmm3;
 	// args >= 4 at 32+(i-4)*8(%rsp); always >= 32B shadow space; call *__imp_<sym>(%rip).
@@ -21,7 +127,10 @@ func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u3
 		stackBytes := types.AlignUp64Safe(32+extraArgs, 16)
 		f.x.miAluIR(5, 8, i64(stackBytes), MRsp)
 		for i := u32(4); i < nArgs; i++ {
-			f.emitLoadScalarFromFrame(argSlots[i], ptypes[i])
+			f.emitLoadScalarFromFrame(flatSlots[i], flatTypes[i])
+			if flatDerefFD[i] {
+				f.x.miMovMR(8, MRax, 0, MRax)
+			}
 			f.x.miMovRS(8, MRax, i64(32+u64(i-4)*8))
 		}
 		winRegs := [4]u8{MRcx, MRdx, MR8, MR9}
@@ -30,14 +139,17 @@ func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u3
 			lim = 4
 		}
 		for i := u32(0); i < lim; i++ {
-			if argIsFloat[i] {
+			if flatIsFloat[i] {
 				var fsz u8 = 8
-				if f.x.T.Under(ptypes[i]) == types.TYF32 {
+				if f.x.T.Under(flatTypes[i]) == types.TYF32 {
 					fsz = 4
 				}
-				f.x.miSseMovFX(fsz, argSlots[i], u8(i))
+				f.x.miSseMovFX(fsz, flatSlots[i], u8(i))
 			} else {
-				f.emitLoadScalarFromFrame(argSlots[i], ptypes[i])
+				f.emitLoadScalarFromFrame(flatSlots[i], flatTypes[i])
+				if flatDerefFD[i] {
+					f.x.miMovMR(8, MRax, 0, MRax)
+				}
 				f.x.miMovRR(8, MRax, winRegs[i])
 			}
 		}
@@ -60,10 +172,10 @@ func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u3
 	// Count stack-spilled args (int args >= 6, float args >= 8)
 	var intCnt u32 = 0
 	var fltCnt u32 = 0
-	var stackIdx [16]u32
+	var stackIdx [24]u32
 	var nStack u32 = 0
 	for i := u32(0); i < nArgs; i++ {
-		if argIsFloat[i] {
+		if flatIsFloat[i] {
 			if fltCnt >= 8 {
 				stackIdx[nStack] = i
 				nStack++
@@ -84,7 +196,10 @@ func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u3
 		f.x.miAluIR(5, 8, i64(stackBytes), MRsp)
 		for si := u32(0); si < nStack; si++ {
 			ai := stackIdx[si]
-			f.emitLoadScalarFromFrame(argSlots[ai], ptypes[ai])
+			f.emitLoadScalarFromFrame(flatSlots[ai], flatTypes[ai])
+			if flatDerefFD[ai] {
+				f.x.miMovMR(8, MRax, 0, MRax)
+			}
 			f.x.miMovRS(8, MRax, i64(u64(si)*8))
 		}
 	}
@@ -92,13 +207,13 @@ func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u3
 	// Load float args into %xmm0..%xmm7
 	var fi u32 = 0
 	for i := u32(0); i < nArgs; i++ {
-		if argIsFloat[i] {
+		if flatIsFloat[i] {
 			if fi < 8 {
 				var fsz u8 = 8
-				if f.x.T.Under(ptypes[i]) == types.TYF32 {
+				if f.x.T.Under(flatTypes[i]) == types.TYF32 {
 					fsz = 4
 				}
-				f.x.miSseMovFX(fsz, argSlots[i], u8(fi))
+				f.x.miSseMovFX(fsz, flatSlots[i], u8(fi))
 			}
 			fi++
 		}
@@ -108,9 +223,12 @@ func (f *FnGen) emitExternCallFromSlots(cSymStr u32, sig types.Type, ptypes []u3
 	intRegs := [6]u8{MRdi, MRsi, MRdx, MRcx, MR8, MR9}
 	var ii u32 = 0
 	for i := u32(0); i < nArgs; i++ {
-		if !argIsFloat[i] {
+		if !flatIsFloat[i] {
 			if ii < 6 {
-				f.emitLoadScalarFromFrame(argSlots[i], ptypes[i])
+				f.emitLoadScalarFromFrame(flatSlots[i], flatTypes[i])
+				if flatDerefFD[i] {
+					f.x.miMovMR(8, MRax, 0, MRax)
+				}
 				f.x.miMovRR(8, MRax, intRegs[ii])
 			}
 			ii++
@@ -1063,6 +1181,93 @@ func (f *FnGen) emitBuiltinMethodFromSlots(bm u16, recvOff i64, argOffs []i64, d
 		if dst0 != 0 {
 			f.x.miMovRF(8, MRax, dst0)
 		}
+		return
+	}
+	if bm == types.BMFDIsValid {
+		f.x.miMovFR(8, recvOff, MRax)
+		f.x.miTestRR(8, MRax, MRax)
+		if dst0 != 0 {
+			f.x.miSetccF(MCCGE, dst0)
+		}
+		return
+	}
+	if bm == types.BMFDRaw {
+		f.x.miMovFR(4, recvOff, MRax)
+		if dst0 != 0 {
+			f.x.miMovRF(4, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMFDTake {
+		f.x.miMovFR(8, recvOff, MRdi)
+		f.x.miMovMR(8, MRdi, 0, MRax)
+		f.x.miMovIM(8, -1, MRdi, 0)
+		if dst0 != 0 {
+			f.x.miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMMemMapBytes {
+		f.x.miMovFR(8, recvOff, MRdi)
+		f.x.miCallRt("_fc_rt_memmap_bytes")
+		if dst0 != 0 {
+			f.x.miMovRF(8, MRax, dst0)
+			f.x.miMovRF(8, MRdx, dst0+8)
+			f.x.miMovRF(8, MRdx, dst0+16)
+		}
+		return
+	}
+	if bm == types.BMMemMapLen {
+		f.x.miMovFR(8, recvOff, MRdi)
+		f.x.miCallRt("_fc_rt_memmap_len")
+		if dst0 != 0 {
+			f.x.miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMMemMapIsValid || bm == types.BMThreadIsValid {
+		f.x.miMovFR(8, recvOff, MRax)
+		f.x.miTestRR(8, MRax, MRax)
+		if dst0 != 0 {
+			f.x.miSetccF(MCCNE, dst0)
+		}
+		return
+	}
+	if bm == types.BMMemMapTake || bm == types.BMThreadTake {
+		f.x.miMovFR(8, recvOff, MRdi)
+		f.x.miMovMR(8, MRdi, 0, MRax)
+		f.x.miMovIM(8, 0, MRdi, 0)
+		if dst0 != 0 {
+			f.x.miMovRF(8, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMMMIORead8 {
+		f.x.miMovZXFR(0, argOffs[0], MRax)
+		f.x.miMovZXMR(0, MRax, 0, MRax)
+		if dst0 != 0 {
+			f.x.miMovRF(1, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMMMIOWrite8 {
+		f.x.miMovZXFR(0, argOffs[0], MRdi)
+		f.x.miMovFR(1, argOffs[1], MRax)
+		f.x.miMovRM(1, MRax, MRdi, 0)
+		return
+	}
+	if bm == types.BMMMIORead32 {
+		f.x.miMovZXFR(0, argOffs[0], MRax)
+		f.x.miMovMR(4, MRax, 0, MRax)
+		if dst0 != 0 {
+			f.x.miMovRF(4, MRax, dst0)
+		}
+		return
+	}
+	if bm == types.BMMMIOWrite32 {
+		f.x.miMovZXFR(0, argOffs[0], MRdi)
+		f.x.miMovFR(4, argOffs[1], MRax)
+		f.x.miMovRM(4, MRax, MRdi, 0)
 		return
 	}
 	if bm == types.BMScopeCancel {

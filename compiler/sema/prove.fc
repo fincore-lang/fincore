@@ -254,6 +254,12 @@ func (c *Checker) atomFromExpr(en u32) FactAtom decreases(MaxProveDepth - c.x.Se
 	if n.Kind == syntax.NKCall && c.x.T.NodeCall[en] != 0 && c.x.T.Calls[c.x.T.NodeCall[en]].Kind == types.CKConv && n.C == 1 {
 		return c.atomFromExpr(c.x.S.ListPool[n.B])
 	}
+	if n.Kind == syntax.NKCall && c.x.T.NodeCall[en] != 0 && c.x.T.Calls[c.x.T.NodeCall[en]].Kind == types.CKBuiltinMeth && n.C == 0 {
+		ci := c.x.T.Calls[c.x.T.NodeCall[en]]
+		if (ci.BuiltinID == types.BMMemMapLen || ci.BuiltinID == types.BMSlabLen) && ci.RecvExpr != 0 && c.x.S.Nodes[ci.RecvExpr].Kind == syntax.NKIdent && c.x.T.NodeSym[ci.RecvExpr] != 0 {
+			return FactAtom{Kind: AtomLen, sym: c.x.T.NodeSym[ci.RecvExpr]}
+		}
+	}
 	if n.Kind == syntax.NKCall && c.x.T.NodeCall[en] != 0 && c.x.T.Calls[c.x.T.NodeCall[en]].Kind == types.CKBuiltin && c.x.T.Calls[c.x.T.NodeCall[en]].BuiltinID == types.BFLen && n.C == 1 {
 		arg := c.x.S.ListPool[n.B]
 		at := c.x.T.NodeType[arg]
@@ -624,8 +630,53 @@ func (c *Checker) substWhereAtom(en u32, callNode u32, fnDecl u32, tpSyms []u32,
 		}
 		return FactAtom{}
 	}
+	if n.Kind == syntax.NKUnary && n.Op == syntax.TKMul && c.x.S.Nodes[n.A].Kind == syntax.NKIdent {
+		// Pointer parameter deref in ABI `where` (e.g. `where *slen <= 16` with caller passing `&slen`)
+		sn := c.x.S.Nodes[c.x.S.Nodes[fnDecl].C]
+		cn := c.x.S.Nodes[callNode]
+		nP := sn.D
+		if cn.C < nP {
+			nP = cn.C
+		}
+		for i := u32(0); i < nP; i++ {
+			pn := c.x.S.ListPool[sn.C+i]
+			if c.x.S.Nodes[pn].A == c.x.S.Nodes[n.A].A {
+				arg := c.x.S.ListPool[cn.B+i]
+				if arg != 0 && c.x.S.Nodes[arg].Kind == syntax.NKUnary && c.x.S.Nodes[arg].Op == syntax.TKAnd {
+					return c.atomFromExpr(c.x.S.Nodes[arg].A)
+				}
+			}
+		}
+		return FactAtom{}
+	}
 	if n.Kind == syntax.NKCall && c.x.S.Nodes[n.A].Kind == syntax.NKIdent && n.C == 1 {
-		if pool.SliceEq(c.x.P.StrSlice(c.x.S.Nodes[n.A].A), const []byte("len")) {
+		fnNm := c.x.P.StrSlice(c.x.S.Nodes[n.A].A)
+		if pool.SliceEq(fnNm, const []byte("i64")) || pool.SliceEq(fnNm, const []byte("u64")) ||
+			pool.SliceEq(fnNm, const []byte("usize")) || pool.SliceEq(fnNm, const []byte("u32")) ||
+			pool.SliceEq(fnNm, const []byte("i32")) || pool.SliceEq(fnNm, const []byte("int")) {
+			return c.substWhereAtom(c.x.S.ListPool[n.B], callNode, fnDecl, tpSyms, targs)
+		}
+		if pool.SliceEq(fnNm, const []byte("envSizeOf")) {
+			inner := c.x.S.ListPool[n.B]
+			if c.x.S.Nodes[inner].Kind == syntax.NKIdent {
+				sn := c.x.S.Nodes[c.x.S.Nodes[fnDecl].C]
+				cn := c.x.S.Nodes[callNode]
+				nP := sn.D
+				if cn.C < nP {
+					nP = cn.C
+				}
+				for i := u32(0); i < nP; i++ {
+					pn := c.x.S.ListPool[sn.C+i]
+					if c.x.S.Nodes[pn].A == c.x.S.Nodes[inner].A {
+						if sz, ok := c.evalFnEnvSize(c.x.S.ListPool[cn.B+i]); ok {
+							return FactAtom{Kind: AtomConst, Val: sz}
+						}
+					}
+				}
+			}
+			return FactAtom{}
+		}
+		if pool.SliceEq(fnNm, const []byte("len")) {
 			inner := c.x.S.ListPool[n.B]
 			if c.x.S.Nodes[inner].Kind == syntax.NKIdent {
 				sn := c.x.S.Nodes[c.x.S.Nodes[fnDecl].C]
@@ -691,6 +742,140 @@ func (c *Checker) substWhereAtom(en u32, callNode u32, fnDecl u32, tpSyms []u32,
 	return FactAtom{}
 }
 
+func (c *Checker) evalFnEnvSize(argNode u32) (u64, bool) {
+	if argNode == 0 {
+		return 0, false
+	}
+	n := c.x.S.Nodes[argNode]
+	if n.Kind == syntax.NKFuncLit {
+		cc := c.x.T.LitCapCount[argNode]
+		cs := c.x.T.LitCapStart[argNode]
+		var off u64 = 0
+		for ci := u32(0); ci < cc && ci < 64; ci++ {
+			csym := c.x.T.CapPool[cs+ci]
+			cty := c.x.T.Syms[csym].TypeID
+			var sz u64 = 8
+			var al u64 = 8
+			if !c.x.T.IsCaptureByPtr(c.x.P, cty) {
+				sz, al = c.x.T.LayoutOf(cty)
+			}
+			off = types.AlignUp64Safe(off, al)
+			off += sz
+		}
+		return off, true
+	}
+	if n.Kind == syntax.NKIdent || n.Kind == syntax.NKSelector {
+		sym := c.x.T.NodeSym[argNode]
+		if sym != 0 && c.x.T.Syms[sym].Kind == types.SymFunc {
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
+func (c *Checker) extractStackSizeOfArg(exprNode u32, callNode u32, fnDecl u32) (u32, u32, u64, bool) decreases(MaxProveDepth - c.x.Sem.proveDepth) {
+	if exprNode == 0 || c.x.Sem.proveDepth >= MaxProveDepth {
+		return 0, 0, 0, false
+	}
+	c.x.Sem.proveDepth++
+	l, s, k, ok := c.extractStackSizeOfArgInner(exprNode, callNode, fnDecl)
+	c.x.Sem.proveDepth--
+	return l, s, k, ok
+}
+
+func (c *Checker) extractStackSizeOfArgInner(exprNode u32, callNode u32, fnDecl u32) (u32, u32, u64, bool) decreases(MaxProveDepth - c.x.Sem.proveDepth) {
+	n := c.x.S.Nodes[exprNode]
+	var callExpr u32 = 0
+	var extraK u64 = 0
+	if n.Kind == syntax.NKBinary && n.Op == syntax.TKAdd {
+		if l1, s1, k1, ok1 := c.extractStackSizeOfArg(n.A, callNode, fnDecl); ok1 {
+			ra := c.atomFromExpr(n.B)
+			if ra.Kind == AtomConst {
+				return l1, s1, k1 + ra.Val, true
+			}
+			return 0, 0, 0, false
+		}
+		if l2, s2, k2, ok2 := c.extractStackSizeOfArg(n.B, callNode, fnDecl); ok2 {
+			la := c.atomFromExpr(n.A)
+			if la.Kind == AtomConst {
+				return l2, s2, k2 + la.Val, true
+			}
+			return 0, 0, 0, false
+		}
+		return 0, 0, 0, false
+	}
+	if n.Kind == syntax.NKCall && c.x.S.Nodes[n.A].Kind == syntax.NKIdent && n.C == 1 && pool.SliceEq(c.x.P.StrSlice(c.x.S.Nodes[n.A].A), const []byte("stackSizeOf")) {
+		callExpr = exprNode
+	}
+	if callExpr == 0 {
+		return 0, 0, 0, false
+	}
+	inner := c.x.S.ListPool[c.x.S.Nodes[callExpr].B]
+	if c.x.S.Nodes[inner].Kind != syntax.NKIdent {
+		return 0, 0, 0, false
+	}
+	sn := c.x.S.Nodes[c.x.S.Nodes[fnDecl].C]
+	cn := c.x.S.Nodes[callNode]
+	nP := sn.D
+	if cn.C < nP {
+		nP = cn.C
+	}
+	for i := u32(0); i < nP; i++ {
+		pn := c.x.S.ListPool[sn.C+i]
+		if c.x.S.Nodes[pn].A == c.x.S.Nodes[inner].A {
+			arg := c.x.S.ListPool[cn.B+i]
+			if arg == 0 {
+				return 0, 0, 0, false
+			}
+			an := c.x.S.Nodes[arg]
+			if an.Kind == syntax.NKFuncLit {
+				return arg, 0, extraK, true
+			}
+			if an.Kind == syntax.NKIdent || an.Kind == syntax.NKSelector {
+				sym := c.x.T.NodeSym[arg]
+				if sym != 0 && c.x.T.Syms[sym].Kind == types.SymFunc {
+					return 0, sym, extraK, true
+				}
+			}
+			return 0, 0, 0, false
+		}
+	}
+	return 0, 0, 0, false
+}
+
+func (c *Checker) atomStaticLowerBound(a FactAtom) (u64, bool) {
+	if a.Kind == AtomConst {
+		return a.Val, true
+	}
+	if a.Kind == AtomDim && c.x.T.DimExprs[a.sym].Kind == types.DimConst {
+		return c.x.T.DimExprs[a.sym].Val, true
+	}
+	found := false
+	var best u64 = 0
+	for i := u32(0); i < c.nFacts; i++ {
+		f := c.facts[i]
+		var cand u64 = 0
+		ok := false
+		if c.x.atomEq(f.rhs, a) && f.lhs.Kind == AtomConst {
+			if f.Op == syntax.TKLeq || f.Op == syntax.TKEql {
+				cand = f.lhs.Val
+				ok = true
+			} else if f.Op == syntax.TKLss {
+				cand = f.lhs.Val + 1
+				ok = true
+			}
+		} else if c.x.atomEq(f.lhs, a) && f.rhs.Kind == AtomConst && f.Op == syntax.TKEql {
+			cand = f.rhs.Val
+			ok = true
+		}
+		if ok && (!found || cand > best) {
+			best = cand
+			found = true
+		}
+	}
+	return best, found
+}
+
 func (c *Checker) proveWhereClauseAtCall(whNode u32, callNode u32, fnDecl u32, tpSyms []u32, targs []u32) bool decreases(MaxProveDepth - c.x.Sem.proveDepth) {
 	if whNode == 0 {
 		return true
@@ -701,11 +886,81 @@ func (c *Checker) proveWhereClauseAtCall(whNode u32, callNode u32, fnDecl u32, t
 		c.proveWhereClauseAtCall(n.B, callNode, fnDecl, tpSyms, targs)
 	}
 	if n.Kind == syntax.NKBinary && (n.Op == syntax.TKLss || n.Op == syntax.TKLeq || n.Op == syntax.TKGtr || n.Op == syntax.TKGeq || n.Op == syntax.TKEql || n.Op == syntax.TKNeq) {
+		// General dependent stack-size contract: `stackSizeOf(fn) (+ K) <= Limit` or `Limit >= stackSizeOf(fn) (+ K)`
+		if n.Op == syntax.TKLeq || n.Op == syntax.TKLss {
+			if litN, fnS, extraK, ok := c.extractStackSizeOfArg(n.A, callNode, fnDecl); ok {
+				ra := c.substWhereAtom(n.B, callNode, fnDecl, tpSyms, targs)
+				if lim, okLim := c.atomStaticLowerBound(ra); okLim {
+					if n.Op == syntax.TKLss {
+						if lim == 0 {
+							return false
+						}
+						lim--
+					}
+					if lim < extraK {
+						return false
+					}
+					cn := c.x.S.Nodes[callNode]
+					c.x.T.AddStackBoundOblig(types.StackBoundOblig{
+						LitNode:       litN,
+						FuncSym:       fnS,
+						FileID:        cn.FileID,
+						Off:           cn.Off,
+						MaxStackBytes: lim - extraK,
+					})
+					return true
+				}
+				return false
+			}
+		}
+		if n.Op == syntax.TKGeq || n.Op == syntax.TKGtr {
+			if litN, fnS, extraK, ok := c.extractStackSizeOfArg(n.B, callNode, fnDecl); ok {
+				la := c.substWhereAtom(n.A, callNode, fnDecl, tpSyms, targs)
+				if lim, okLim := c.atomStaticLowerBound(la); okLim {
+					if n.Op == syntax.TKGtr {
+						if lim == 0 {
+							return false
+						}
+						lim--
+					}
+					if lim < extraK {
+						return false
+					}
+					cn := c.x.S.Nodes[callNode]
+					c.x.T.AddStackBoundOblig(types.StackBoundOblig{
+						LitNode:       litN,
+						FuncSym:       fnS,
+						FileID:        cn.FileID,
+						Off:           cn.Off,
+						MaxStackBytes: lim - extraK,
+					})
+					return true
+				}
+				return false
+			}
+		}
 		la := c.substWhereAtom(n.A, callNode, fnDecl, tpSyms, targs)
 		ra := c.substWhereAtom(n.B, callNode, fnDecl, tpSyms, targs)
 		return c.proveRel(la, n.Op, ra)
 	}
 	return false
+}
+
+func (c *Checker) proveMemMapMinSize(ptrArg u32, minBytes u64) bool {
+	if ptrArg == 0 || minBytes == 0 {
+		return false
+	}
+	an := c.x.S.Nodes[ptrArg]
+	var sym u32 = 0
+	if an.Kind == syntax.NKUnary && an.Op == syntax.TKAnd && c.x.S.Nodes[an.A].Kind == syntax.NKIdent {
+		sym = c.x.T.NodeSym[an.A]
+	} else if an.Kind == syntax.NKIdent {
+		sym = c.x.T.NodeSym[ptrArg]
+	}
+	if sym == 0 {
+		return false
+	}
+	return c.proveRel(FactAtom{Kind: AtomLen, sym: sym}, syntax.TKGeq, FactAtom{Kind: AtomConst, Val: minBytes})
 }
 
 // isConstLValue reports whether assigning to lvalue `en` would mutate through a `const []T` or `const *T` view.
@@ -1166,6 +1421,14 @@ func (c *Checker) pushCallRetWhereClause(whNode u32, retName u32, lhsSym u32, ca
 }
 
 func (c *Checker) pushCallReturnWhereFacts(callNode u32, lhsNodes u32, lhsCount u32) decreases(MaxProveDepth - c.x.Sem.proveDepth) {
+	if callNode == 0 {
+		return
+	}
+	wasTry := false
+	if c.x.S.Nodes[callNode].Kind == syntax.NKTry {
+		wasTry = true
+		callNode = c.x.S.Nodes[callNode].A
+	}
 	if callNode == 0 || c.x.S.Nodes[callNode].Kind != syntax.NKCall {
 		return
 	}
@@ -1174,6 +1437,24 @@ func (c *Checker) pushCallReturnWhereFacts(callNode u32, lhsNodes u32, lhsCount 
 		return
 	}
 	ci := c.x.T.Calls[cid]
+	if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFMemMapAlloc && wasTry && lhsCount >= 1 && c.x.S.Nodes[callNode].C >= 1 {
+		ln := c.x.S.ListPool[lhsNodes]
+		lsym := c.x.T.NodeSym[ln]
+		szAtom := c.atomFromExpr(c.x.S.ListPool[c.x.S.Nodes[callNode].B])
+		if lsym != 0 && szAtom.Kind != AtomNone {
+			c.pushFact(FactAtom{Kind: AtomLen, sym: lsym}, syntax.TKEql, szAtom)
+		}
+		return
+	}
+	if ci.Kind == types.CKBuiltinMeth && (ci.BuiltinID == types.BMMemMapBytes || ci.BuiltinID == types.BMSlabBytes) && lhsCount >= 1 && ci.RecvExpr != 0 && c.x.S.Nodes[ci.RecvExpr].Kind == syntax.NKIdent {
+		ln := c.x.S.ListPool[lhsNodes]
+		lsym := c.x.T.NodeSym[ln]
+		rsym := c.x.T.NodeSym[ci.RecvExpr]
+		if lsym != 0 && rsym != 0 {
+			c.pushFact(FactAtom{Kind: AtomLen, sym: lsym}, syntax.TKEql, FactAtom{Kind: AtomLen, sym: rsym})
+		}
+		return
+	}
 	if (ci.Kind != types.CKFunc && ci.Kind != types.CKMethod) || ci.CalleeSym == 0 {
 		return
 	}

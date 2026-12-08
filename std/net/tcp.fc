@@ -1,46 +1,21 @@
-// Package net implements a 100% pure-FinCore Linux TCP stack over root `Syscall`
-// and `std/fiber` cooperative epoll scheduling — zero libc, zero GC, zero net.s!
-//
-// Sealed by `net.fci` (SML opaque `:>`):
-//   - `Net` is a zero-sized `scoped type` (automatically injectable into `main(n net.Net)`)
-//   - `Listener` and `Conn` are opaque `linear type`s with deterministic `Drop()` (AutoDrop)
-//   - `Conn.Read()` returns `(const []byte, error)` directly from `Conn`'s internal 4 KiB buffer
-//     (with compile-time borrow invalidation on subsequent `Read()` — zero `<'a>` lifetimes!)
+// Package net implements a 100% pure-FinCore, ZERO-unsafe Linux TCP stack over
+// typed dependent-contract `extern "syscall:NR"` kernel ABI declarations, linear `FD`
+// and `MemMap` handles, and `std/fiber` cooperative epoll scheduling.
 package net on linux
 
 import "std/fiber"
 
 const (
-	sysRead        u64 = 0
-	sysWrite       u64 = 1
-	sysClose       u64 = 3
-	sysMmap        u64 = 9
-	sysMunmap      u64 = 11
-	sysSocket      u64 = 41
-	sysConnect     u64 = 42
-	sysShutdown    u64 = 48
-	sysBind        u64 = 49
-	sysListen      u64 = 50
-	sysGetSockName u64 = 51
-	sysGetPeerName u64 = 52
-	sysSetSockOpt  u64 = 54
-	sysGetSockOpt  u64 = 55
-	sysSendTo      u64 = 44
-	sysRecvFrom    u64 = 45
-	sysAccept4     u64 = 288
-
-	protRW       u64 = 3
-	mapAnonPriv  u64 = 0x22
-	afInet       u64 = 2
-	sockStream   u64 = 1
-	sockDgram    u64 = 2
-	sockNonblock u64 = 0x800
-	sockCloexec  u64 = 0x80000
-	solSocket    u64 = 1
-	soReuseAddr  u64 = 2
-	soError      u64 = 4
-	msgDontWait  u64 = 0x40
-	shutWr       u64 = 1
+	afInet       u32 = 2
+	sockStream   u32 = 1
+	sockDgram    u32 = 2
+	sockNonblock u32 = 0x800
+	sockCloexec  u32 = 0x80000
+	solSocket    i32 = 1
+	soReuseAddr  i32 = 2
+	soError      i32 = 4
+	msgDontWait  u32 = 0x40
+	shutWr       u32 = 1
 
 	errIntr        i64 = 4
 	errAgain       i64 = 11
@@ -50,20 +25,37 @@ const (
 	ReadBufSize usize = 4096
 )
 
+// Typed Linux x86_64 kernel ABI contracts (man 2 syscalls) with dependent `where` proofs.
+extern "syscall:0"   func sysRead(sys Syscall, fd const *FD, buf []byte) (n i64 where n <= i64(len(buf)))
+extern "syscall:1"   func sysWrite(sys Syscall, fd const *FD, buf const []byte) (n i64 where n <= i64(len(buf)))
+extern "syscall:3"   func sysClose(sys Syscall, fd FD) i64
+extern "syscall:41"  func sysSocket(sys Syscall, domain u32, typ u32, proto u32) (FD, error)
+extern "syscall:42"  func sysConnect(sys Syscall, fd const *FD, addr const []byte where len(addr) >= 16) i64
+extern "syscall:44"  func sysSendTo(sys Syscall, fd const *FD, buf const []byte, flags u32, dest u64, dlen u32) (n i64 where n <= i64(len(buf)))
+extern "syscall:45"  func sysRecvFrom(sys Syscall, fd const *FD, buf []byte, flags u32, src u64, slen u64) (n i64 where n <= i64(len(buf)))
+extern "syscall:48"  func sysShutdown(sys Syscall, fd const *FD, how u32) i64
+extern "syscall:49"  func sysBind(sys Syscall, fd const *FD, addr const []byte where len(addr) >= 16) i64
+extern "syscall:50"  func sysListen(sys Syscall, fd const *FD, backlog i32) i64
+extern "syscall:51"  func sysGetSockName(sys Syscall, fd const *FD, addr *[16]byte, slen *u32 where *slen <= 16) i64
+extern "syscall:52"  func sysGetPeerName(sys Syscall, fd const *FD, addr *[16]byte, slen *u32 where *slen <= 16) i64
+extern "syscall:54"  func sysSetSockOptI32(sys Syscall, fd const *FD, level i32, opt i32, val const *i32, vlen u32 where vlen == 4) i64
+extern "syscall:55"  func sysGetSockOptI32(sys Syscall, fd const *FD, level i32, opt i32, val *i32, vlen *u32 where *vlen <= 4) i64
+extern "syscall:288" func sysAccept4(sys Syscall, fd const *FD, addr u64, alen u64, flags u32) (FD, i64)
+
 scoped type Net struct {
 	sys Syscall
 }
 
 linear type Listener struct {
 	sys  Syscall
-	fd   i32
+	fd   FD
 	port u16
 }
 
 linear type Conn struct {
-	sys      Syscall
-	fd       i32
-	rbufAddr u64 // lazily mapped 4 KiB read page, freed deterministically in Drop()
+	sys  Syscall
+	fd   FD
+	rbuf MemMap // lazily mapped 4 KiB read page, freed deterministically in Drop()
 }
 
 func FromSyscall(sys Syscall) Net {
@@ -74,7 +66,6 @@ func parseIPv4Port(addr string) ([4]u8, u16, bool) {
 	var ip [4]u8
 	b := const []byte(addr)
 	n := len(b)
-	// Find last ':' separating host and port
 	colon := n
 	for i := usize(0); i < n; i++ {
 		if b[i] == ':' {
@@ -84,7 +75,6 @@ func parseIPv4Port(addr string) ([4]u8, u16, bool) {
 	if colon >= n || colon+1 >= n {
 		return ip, 0, false
 	}
-	// Parse port [0..65535]
 	var port u32 = 0
 	for i := colon + 1; i < n; i++ {
 		ch := b[i]
@@ -96,7 +86,6 @@ func parseIPv4Port(addr string) ([4]u8, u16, bool) {
 			return ip, 0, false
 		}
 	}
-	// Parse host: "" or "0.0.0.0" -> 0.0.0.0; "localhost" -> 127.0.0.1; dotted IPv4
 	if colon == 0 {
 		return ip, u16(port), true
 	}
@@ -149,52 +138,34 @@ func makeSockaddr(ip [4]u8, port u16) [16]byte {
 }
 
 func (n Net) listenIPv4(ip [4]u8, port u16) (Listener, error) {
-	var fd i64 = -1
-	unsafe {
-		fd = n.sys.Raw6(sysSocket, afInet, sockStream|sockCloexec|sockNonblock, 0, 0, 0, 0)
-	}
-	if fd < 0 {
-		return Listener{sys: n.sys, fd: -1, port: 0}, ErrIO
+	fd, err := sysSocket(n.sys, afInet, sockStream|sockCloexec|sockNonblock, 0)
+	if err != nil {
+		_ = sysClose(n.sys, fd)
+		return Listener{sys: n.sys, fd: emptyFD(), port: 0}, ErrIO
 	}
 	var one i32 = 1
-	unsafe {
-		_ = n.sys.Raw6(sysSetSockOpt, u64(fd), solSocket, soReuseAddr, ptrAddr(&one), 4, 0)
-	}
+	_ = sysSetSockOptI32(n.sys, &fd, solSocket, soReuseAddr, &one, 4)
 	sa := makeSockaddr(ip, port)
-	var bres i64 = 0
-	unsafe {
-		bres = n.sys.Raw6(sysBind, u64(fd), ptrAddr(&sa[0]), 16, 0, 0, 0)
+	if sysBind(n.sys, &fd, sa[:]) < 0 {
+		_ = sysClose(n.sys, fd)
+		return Listener{sys: n.sys, fd: emptyFD(), port: 0}, ErrIO
 	}
-	if bres < 0 {
-		unsafe {
-			_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
-		}
-		return Listener{sys: n.sys, fd: -1, port: 0}, ErrIO
-	}
-	var lres i64 = 0
-	unsafe {
-		lres = n.sys.Raw6(sysListen, u64(fd), 4096, 0, 0, 0, 0)
-	}
-	if lres < 0 {
-		unsafe {
-			_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
-		}
-		return Listener{sys: n.sys, fd: -1, port: 0}, ErrIO
+	if sysListen(n.sys, &fd, 4096) < 0 {
+		_ = sysClose(n.sys, fd)
+		return Listener{sys: n.sys, fd: emptyFD(), port: 0}, ErrIO
 	}
 	var bound [16]byte
 	var blen u32 = 16
-	unsafe {
-		_ = n.sys.Raw6(sysGetSockName, u64(fd), ptrAddr(&bound[0]), ptrAddr(&blen), 0, 0, 0)
-	}
+	_ = sysGetSockName(n.sys, &fd, &bound, &blen)
 	actualPort := (u16(bound[2]) << 8) | u16(bound[3])
-	return Listener{sys: n.sys, fd: i32(fd), port: actualPort}, nil
+	return Listener{sys: n.sys, fd: fd, port: actualPort}, nil
 }
 
 // ListenTCP binds a non-blocking TCP listener on `"host:port"` (e.g. `"0.0.0.0:8080"` or `"127.0.0.1:0"`).
 func (n Net) ListenTCP(addr string) (Listener, error) {
 	ip, port, ok := parseIPv4Port(addr)
 	if !ok {
-		return Listener{sys: n.sys, fd: -1, port: 0}, ErrParse
+		return Listener{sys: n.sys, fd: emptyFD(), port: 0}, ErrParse
 	}
 	return n.listenIPv4(ip, port)
 }
@@ -214,7 +185,7 @@ func (n Net) ListenLoopbackNonblock(port u16) (Listener, error) {
 func (n Net) DialTCP(addr string) (Conn, error) with Guarded {
 	ip, port, ok := parseIPv4Port(addr)
 	if !ok {
-		return Conn{sys: n.sys, fd: -1}, ErrParse
+		return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrParse
 	}
 	return n.dialIPv4(ip, port)
 }
@@ -223,27 +194,19 @@ func (n Net) DialTCP(addr string) (Conn, error) with Guarded {
 func (n Net) DialUDP(addr string) (Conn, error) {
 	ip, port, ok := parseIPv4Port(addr)
 	if !ok {
-		return Conn{sys: n.sys, fd: -1}, ErrParse
+		return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrParse
 	}
-	var fd i64 = -1
-	unsafe {
-		fd = n.sys.Raw6(sysSocket, afInet, sockDgram|sockCloexec|sockNonblock, 0, 0, 0, 0)
-	}
-	if fd < 0 {
-		return Conn{sys: n.sys, fd: -1}, ErrIO
+	fd, err := sysSocket(n.sys, afInet, sockDgram|sockCloexec|sockNonblock, 0)
+	if err != nil {
+		_ = sysClose(n.sys, fd)
+		return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrIO
 	}
 	sa := makeSockaddr(ip, port)
-	var cres i64 = 0
-	unsafe {
-		cres = n.sys.Raw6(sysConnect, u64(fd), ptrAddr(&sa[0]), 16, 0, 0, 0)
+	if sysConnect(n.sys, &fd, sa[:]) < 0 {
+		_ = sysClose(n.sys, fd)
+		return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrIO
 	}
-	if cres < 0 {
-		unsafe {
-			_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
-		}
-		return Conn{sys: n.sys, fd: -1}, ErrIO
-	}
-	return Conn{sys: n.sys, fd: i32(fd)}, nil
+	return Conn{sys: n.sys, fd: fd, rbuf: emptyMemMap()}, nil
 }
 
 func (n Net) DialLoopback(port u16) (Conn, error) with Guarded {
@@ -254,46 +217,33 @@ func (n Net) DialLoopback(port u16) (Conn, error) with Guarded {
 }
 
 func (n Net) dialIPv4(ip [4]u8, port u16) (Conn, error) with Guarded {
-	var fd i64 = -1
-	unsafe {
-		fd = n.sys.Raw6(sysSocket, afInet, sockStream|sockCloexec|sockNonblock, 0, 0, 0, 0)
-	}
-	if fd < 0 {
-		return Conn{sys: n.sys, fd: -1}, ErrIO
+	fd, err := sysSocket(n.sys, afInet, sockStream|sockCloexec|sockNonblock, 0)
+	if err != nil {
+		_ = sysClose(n.sys, fd)
+		return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrIO
 	}
 	sa := makeSockaddr(ip, port)
-	var cres i64 = 0
-	unsafe {
-		cres = n.sys.Raw6(sysConnect, u64(fd), ptrAddr(&sa[0]), 16, 0, 0, 0)
-	}
+	cres := sysConnect(n.sys, &fd, sa[:])
 	if cres < 0 {
 		e := -cres
 		if e == errInProgress || e == errAgain {
-			if werr := fiber.WaitFD(n.sys, i32(fd), fiber.EpollOut); werr != nil {
-				unsafe {
-					_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
-				}
-				return Conn{sys: n.sys, fd: -1}, werr
+			if werr := fiber.WaitFD(n.sys, &fd, fiber.EpollOut); werr != nil {
+				_ = sysClose(n.sys, fd)
+				return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, werr
 			}
 			var soErr i32 = 0
 			var slen u32 = 4
-			unsafe {
-				_ = n.sys.Raw6(sysGetSockOpt, u64(fd), solSocket, soError, ptrAddr(&soErr), ptrAddr(&slen), 0)
-			}
+			_ = sysGetSockOptI32(n.sys, &fd, solSocket, soError, &soErr, &slen)
 			if soErr != 0 {
-				unsafe {
-					_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
-				}
-				return Conn{sys: n.sys, fd: -1}, ErrIO
+				_ = sysClose(n.sys, fd)
+				return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrIO
 			}
 		} else {
-			unsafe {
-				_ = n.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
-			}
-			return Conn{sys: n.sys, fd: -1}, ErrIO
+			_ = sysClose(n.sys, fd)
+			return Conn{sys: n.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrIO
 		}
 	}
-	return Conn{sys: n.sys, fd: i32(fd)}, nil
+	return Conn{sys: n.sys, fd: fd, rbuf: emptyMemMap()}, nil
 }
 
 func (l const *Listener) Port() u16 {
@@ -307,12 +257,12 @@ func (l const *Listener) Addr(dst []byte) string {
 
 // PeerAddr formats the remote IPv4 peer `"a.b.c.d:port"` into `dst` (zero allocs).
 func (c const *Conn) PeerAddr(dst []byte) string {
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return ""
 	}
 	var sa [16]byte
 	var slen u32 = 16
-	res := unsafe c.sys.Raw6(sysGetPeerName, u64(c.fd), ptrAddr(&sa[0]), ptrAddr(&slen), 0, 0, 0)
+	res := sysGetPeerName(c.sys, &c.fd, &sa, &slen)
 	if res < 0 || slen < 8 {
 		return ""
 	}
@@ -323,56 +273,56 @@ func (c const *Conn) PeerAddr(dst []byte) string {
 
 // TryAccept polls the listener without blocking (Layer-2 Total).
 func (l const *Listener) TryAccept() (Conn, bool, error) {
-	if l.fd < 0 {
-		return Conn{sys: l.sys, fd: -1}, false, ErrClosed
+	if !l.fd.IsValid() {
+		return Conn{sys: l.sys, fd: emptyFD(), rbuf: emptyMemMap()}, false, ErrClosed
 	}
-	cfd := unsafe l.sys.Raw6(sysAccept4, u64(l.fd), 0, 0, sockCloexec|sockNonblock, 0, 0)
-	if cfd < 0 {
-		e := -cfd
+	cfd, cerr := sysAccept4(l.sys, &l.fd, 0, 0, sockCloexec|sockNonblock)
+	if cerr < 0 {
+		_ = sysClose(l.sys, cfd)
+		e := -cerr
 		if e == errAgain {
-			return Conn{sys: l.sys, fd: -1}, false, nil
+			return Conn{sys: l.sys, fd: emptyFD(), rbuf: emptyMemMap()}, false, nil
 		}
-		return Conn{sys: l.sys, fd: -1}, false, ErrIO
+		return Conn{sys: l.sys, fd: emptyFD(), rbuf: emptyMemMap()}, false, ErrIO
 	}
-	return Conn{sys: l.sys, fd: i32(cfd)}, true, nil
+	return Conn{sys: l.sys, fd: cfd, rbuf: emptyMemMap()}, true, nil
 }
 
 // Accept waits cooperatively on `std/fiber` epoll for the next incoming connection.
 // Automatically retries transient EINTR/ECONNABORTED and returns ErrCancelled on shutdown.
 func (l const *Listener) Accept() (Conn, error) with Guarded {
-	if l.fd < 0 {
-		return Conn{sys: l.sys, fd: -1}, ErrClosed
+	if !l.fd.IsValid() {
+		return Conn{sys: l.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrClosed
 	}
 	for {
 		if fiber.IsCancelled() {
-			return Conn{sys: l.sys, fd: -1}, ErrCancelled
+			return Conn{sys: l.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrCancelled
 		}
-		cfd := unsafe l.sys.Raw6(sysAccept4, u64(l.fd), 0, 0, sockCloexec|sockNonblock, 0, 0)
-		if cfd >= 0 {
-			return Conn{sys: l.sys, fd: i32(cfd)}, nil
+		cfd, cerr := sysAccept4(l.sys, &l.fd, 0, 0, sockCloexec|sockNonblock)
+		if cerr >= 0 {
+			return Conn{sys: l.sys, fd: cfd, rbuf: emptyMemMap()}, nil
 		}
-		e := -cfd
+		_ = sysClose(l.sys, cfd)
+		e := -cerr
 		if e == errIntr || e == errConnAborted {
 			fiber.Yield()
 			continue
 		}
 		if e == errAgain {
-			if werr := fiber.WaitFD(l.sys, l.fd, fiber.EpollIn); werr != nil {
-				return Conn{sys: l.sys, fd: -1}, werr
+			if werr := fiber.WaitFD(l.sys, &l.fd, fiber.EpollIn); werr != nil {
+				return Conn{sys: l.sys, fd: emptyFD(), rbuf: emptyMemMap()}, werr
 			}
 			continue
 		}
-		return Conn{sys: l.sys, fd: -1}, ErrIO
+		return Conn{sys: l.sys, fd: emptyFD(), rbuf: emptyMemMap()}, ErrIO
 	}
 }
 
 func (l *Listener) Close() error {
-	if l.fd < 0 {
+	if !l.fd.IsValid() {
 		return nil
 	}
-	fd := l.fd
-	l.fd = -1
-	res := unsafe l.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
+	res := sysClose(l.sys, l.fd.Take())
 	if res < 0 {
 		return ErrIO
 	}
@@ -383,32 +333,34 @@ func (l *Listener) Drop() {
 	_ = l.Close()
 }
 
-// Read cooperatively reads the next chunk into `c`'s internal 4 KiB read page and
-// returns it directly as `const []byte` (zero caller buffer mutation, zero GC).
+// Read cooperatively reads the next chunk into `c`'s internal 4 KiB MemMap page and
+// returns it directly as `const []byte` (zero caller buffer mutation, zero GC, zero unsafe).
 // Returns an empty slice (`len(data) == 0, nil`) on clean peer EOF.
 func (c *Conn) Read() (const []byte, error) with Guarded {
 	empty := const []byte("")
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return empty, ErrClosed
 	}
-	if c.rbufAddr == 0 {
-		addr := unsafe c.sys.Raw6(sysMmap, 0, u64(ReadBufSize), protRW, mapAnonPriv, u64(0)-1, 0)
-		if addr < 0 {
+	if !c.rbuf.IsValid() {
+		m, err := memMapAlloc(ReadBufSize)
+		if err != nil {
+			memMapFree(m)
 			return empty, ErrArenaFull
 		}
-		c.rbufAddr = u64(addr)
+		c.rbuf = m
 	}
+	rb := c.rbuf.Bytes()
 	for {
 		if fiber.IsCancelled() {
 			return empty, ErrCancelled
 		}
-		r := unsafe c.sys.Raw6(sysRead, u64(c.fd), c.rbufAddr, u64(ReadBufSize), 0, 0, 0)
+		r := sysRead(c.sys, &c.fd, rb)
 		if r >= 0 {
 			n := usize(r)
-			if n > ReadBufSize {
-				n = ReadBufSize
+			if n > len(rb) {
+				n = len(rb)
 			}
-			return unsafe memViewBytes(c.rbufAddr, n), nil
+			return rb[:n], nil
 		}
 		e := -r
 		if e == errIntr {
@@ -416,7 +368,7 @@ func (c *Conn) Read() (const []byte, error) with Guarded {
 			continue
 		}
 		if e == errAgain {
-			if werr := fiber.WaitFD(c.sys, c.fd, fiber.EpollIn); werr != nil {
+			if werr := fiber.WaitFD(c.sys, &c.fd, fiber.EpollIn); werr != nil {
 				return empty, werr
 			}
 			continue
@@ -426,7 +378,7 @@ func (c *Conn) Read() (const []byte, error) with Guarded {
 }
 
 func (c const *Conn) ReadInto(buf []byte) (usize, error) with Guarded {
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return 0, ErrClosed
 	}
 	if len(buf) == 0 {
@@ -436,7 +388,7 @@ func (c const *Conn) ReadInto(buf []byte) (usize, error) with Guarded {
 		if fiber.IsCancelled() {
 			return 0, ErrCancelled
 		}
-		r := unsafe c.sys.Raw6(sysRead, u64(c.fd), slicePtr(buf), u64(len(buf)), 0, 0, 0)
+		r := sysRead(c.sys, &c.fd, buf)
 		if r >= 0 {
 			return usize(r), nil
 		}
@@ -446,7 +398,7 @@ func (c const *Conn) ReadInto(buf []byte) (usize, error) with Guarded {
 			continue
 		}
 		if e == errAgain {
-			if werr := fiber.WaitFD(c.sys, c.fd, fiber.EpollIn); werr != nil {
+			if werr := fiber.WaitFD(c.sys, &c.fd, fiber.EpollIn); werr != nil {
 				return 0, werr
 			}
 			continue
@@ -456,13 +408,13 @@ func (c const *Conn) ReadInto(buf []byte) (usize, error) with Guarded {
 }
 
 func (c const *Conn) TryRead(buf []byte) (usize, bool, error) {
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return 0, false, ErrClosed
 	}
 	if len(buf) == 0 {
 		return 0, true, nil
 	}
-	r := unsafe c.sys.Raw6(sysRecvFrom, u64(c.fd), slicePtr(buf), u64(len(buf)), msgDontWait, 0, 0)
+	r := sysRecvFrom(c.sys, &c.fd, buf, msgDontWait, 0, 0)
 	if r < 0 {
 		e := -r
 		if e == errAgain {
@@ -474,14 +426,14 @@ func (c const *Conn) TryRead(buf []byte) (usize, bool, error) {
 }
 
 func (c const *Conn) Write(buf const []byte) (usize, error) with Guarded {
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return 0, ErrClosed
 	}
 	if len(buf) == 0 {
 		return 0, nil
 	}
 	for {
-		w := unsafe c.sys.Raw6(sysWrite, u64(c.fd), slicePtr(buf), u64(len(buf)), 0, 0, 0)
+		w := sysWrite(c.sys, &c.fd, buf)
 		if w >= 0 {
 			return usize(w), nil
 		}
@@ -491,7 +443,7 @@ func (c const *Conn) Write(buf const []byte) (usize, error) with Guarded {
 			continue
 		}
 		if e == errAgain {
-			if werr := fiber.WaitFD(c.sys, c.fd, fiber.EpollOut); werr != nil {
+			if werr := fiber.WaitFD(c.sys, &c.fd, fiber.EpollOut); werr != nil {
 				return 0, werr
 			}
 			continue
@@ -521,13 +473,13 @@ func (c const *Conn) WriteAll(data const []byte) error with Guarded {
 }
 
 func (c const *Conn) TryWrite(buf const []byte) (usize, bool, error) {
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return 0, false, ErrClosed
 	}
 	if len(buf) == 0 {
 		return 0, true, nil
 	}
-	w := unsafe c.sys.Raw6(sysSendTo, u64(c.fd), slicePtr(buf), u64(len(buf)), msgDontWait, 0, 0)
+	w := sysSendTo(c.sys, &c.fd, buf, msgDontWait, 0, 0)
 	if w < 0 {
 		e := -w
 		if e == errAgain {
@@ -539,10 +491,10 @@ func (c const *Conn) TryWrite(buf const []byte) (usize, bool, error) {
 }
 
 func (c const *Conn) CloseWrite() error {
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return nil
 	}
-	res := unsafe c.sys.Raw6(sysShutdown, u64(c.fd), shutWr, 0, 0, 0, 0)
+	res := sysShutdown(c.sys, &c.fd, shutWr)
 	if res < 0 {
 		return ErrIO
 	}
@@ -550,17 +502,13 @@ func (c const *Conn) CloseWrite() error {
 }
 
 func (c *Conn) Close() error {
-	if c.rbufAddr != 0 {
-		addr := c.rbufAddr
-		c.rbufAddr = 0
-		_ = unsafe c.sys.Raw6(sysMunmap, addr, u64(ReadBufSize), 0, 0, 0, 0)
+	if c.rbuf.IsValid() {
+		memMapFree(c.rbuf.Take())
 	}
-	if c.fd < 0 {
+	if !c.fd.IsValid() {
 		return nil
 	}
-	fd := c.fd
-	c.fd = -1
-	res := unsafe c.sys.Raw6(sysClose, u64(fd), 0, 0, 0, 0, 0)
+	res := sysClose(c.sys, c.fd.Take())
 	if res < 0 {
 		return ErrIO
 	}
