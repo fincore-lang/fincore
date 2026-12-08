@@ -1,0 +1,161 @@
+package http
+
+import (
+	"std/fiber"
+	"std/net"
+	"std/strings"
+	"std/testing"
+)
+
+func testHttpHandler(req const *Request, w *ResponseWriter) {
+	if req.MethodIs("GET") && req.PathIs("/ping") {
+		w.SetHeader("X-Runtime", "std-fiber")
+		w.WriteText(StatusOK, "pong")
+		return
+	}
+	if req.MethodIs("POST") && req.PathIs("/echo") {
+		w.WriteBytes(StatusCreated, "text/plain", req.Body())
+		return
+	}
+	w.WriteText(StatusNotFound, "missing")
+}
+
+func testSseHandler(req const *Request, sw *StreamWriter) with Guarded {
+	if req.PathIs("/health") {
+		sw.WriteText(StatusOK, "ok")
+		return
+	}
+	if req.PathIs("/events") {
+		sse, err := sw.StartSSE()
+		if err != nil {
+			return
+		}
+		_ = sse.SetRetry(1000)
+		_ = sse.SendID("1", "msg", const []byte("hello-fiber-sse"))
+		_ = sse.SendData(const []byte("second"))
+		_ = sse.Finish()
+		return
+	}
+	sw.WriteText(StatusNotFound, "not found")
+}
+
+func TestPureFinCoreHTTPKeepAliveAndClient(t *testing.T, sys Syscall) with Guarded {
+	netCap := net.FromSyscall(sys)
+	rt := fiber.FromSyscall(sys)
+
+	ln, lerr := netCap.ListenTCP("127.0.0.1:0")
+	t.Assert(lerr == nil, "ListenTCP succeeded")
+	var lnPtr const *net.Listener = &ln
+	var addrBuf [64]byte
+	addr := ln.Addr(addrBuf[:])
+
+	var srv Server
+	srv.Workers = 2
+	srv.MaxConns = 32
+	srvPtr := &srv
+
+	var getOk Atomic[u64]
+	var postOk Atomic[u64]
+	var kaOk Atomic[u64]
+
+	{
+		bg := rt.NewScope(2, 16)
+		bg.Go(func() with Guarded {
+			_ = srvPtr.Serve(rt, lnPtr, testHttpHandler)
+		})
+
+		// 1. http.Get + http.Post over pure-FinCore std/net
+		var r1 ClientResponse
+		if e1 := Get(netCap, addr, "/ping", &r1); e1 == nil {
+			hv, hok := r1.Header("x-runtime")
+			if r1.StatusCode == StatusOK && hok && strings.EqualStr(hv, "std-fiber") && strings.EqualStr(r1.Body(), "pong") {
+				_ = getOk.Add(1)
+			}
+		}
+
+		var r2 ClientResponse
+		if e2 := Post(netCap, addr, "/echo", "text/plain", const []byte("pure-fincore"), &r2); e2 == nil {
+			if r2.StatusCode == StatusCreated && strings.EqualStr(r2.Body(), "pure-fincore") {
+				_ = postOk.Add(1)
+			}
+		}
+
+		// 2. Keep-Alive: 2 sequential requests on a single TCP connection
+		conn, cerr := netCap.DialTCP(addr)
+		if cerr == nil {
+			var rbuf [1024]byte
+			_ = conn.WriteAll(const []byte("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+			n1, e1 := conn.ReadInto(rbuf[:])
+			ok1 := e1 == nil && strings.ContainsStr(rbuf[:n1], "200 OK") && strings.ContainsStr(rbuf[:n1], "pong")
+			_ = conn.WriteAll(const []byte("GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+			n2, e2 := conn.ReadInto(rbuf[:])
+			ok2 := e2 == nil && strings.ContainsStr(rbuf[:n2], "404 Not Found")
+			if ok1 && ok2 {
+				_ = kaOk.Add(1)
+			}
+		}
+
+		bg.Cancel()
+	}
+
+	t.AssertEqUint(getOk.Load(), 1, "http.Get succeeded")
+	t.AssertEqUint(postOk.Load(), 1, "http.Post succeeded")
+	t.AssertEqUint(kaOk.Load(), 1, "HTTP/1.1 Keep-Alive over pure-FinCore std/fiber succeeded")
+	t.Assert(srv.TotalRequests.Load() >= 4, "TotalRequests counter incremented")
+}
+
+func TestPureFinCoreHTTPSSE(t *testing.T, sys Syscall) with Guarded {
+	netCap := net.FromSyscall(sys)
+	rt := fiber.FromSyscall(sys)
+
+	ln, lerr := netCap.ListenTCP("127.0.0.1:0")
+	t.Assert(lerr == nil, "ListenTCP succeeded for SSE")
+	var lnPtr const *net.Listener = &ln
+	var addrBuf [64]byte
+	addr := ln.Addr(addrBuf[:])
+
+	var srv Server
+	srv.Workers = 2
+	srv.MaxConns = 16
+	srvPtr := &srv
+
+	healthOk := false
+	retryOk := false
+	evCount := u32(0)
+	ev1Ok := false
+	ev2Ok := false
+
+	{
+		bg := rt.NewScope(2, 16)
+		bg.Go(func() with Guarded {
+			_ = srvPtr.ServeStream(rt, lnPtr, testSseHandler)
+		})
+
+		var hResp ClientResponse
+		if herr := Get(netCap, addr, "/health", &hResp); herr == nil {
+			healthOk = hResp.StatusCode == StatusOK && strings.EqualStr(hResp.Body(), "ok")
+		}
+
+		_ = SubscribeSSE(netCap, addr, "/events", func(ev const *SSEEvent) bool {
+			if ev.HasRetry {
+				retryOk = ev.RetryMs == 1000
+				return true
+			}
+			evCount++
+			if evCount == 1 {
+				ev1Ok = ev.EventIs("msg") && strings.EqualStr(ev.IDBytes(), "1") && strings.EqualStr(ev.DataBytes(), "hello-fiber-sse")
+			} else if evCount == 2 {
+				ev2Ok = ev.EventIs("message") && strings.EqualStr(ev.DataBytes(), "second")
+			}
+			return true
+		})
+
+		bg.Cancel()
+	}
+
+	t.Assert(healthOk, "buffered GET /health works alongside SSE")
+	t.Assert(retryOk, "SSE retry directive parsed")
+	t.AssertEqUint(u64(evCount), 2, "received both SSE events")
+	t.Assert(ev1Ok, "first named SSE event matched")
+	t.Assert(ev2Ok, "second default SSE event matched")
+}

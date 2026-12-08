@@ -1,0 +1,265 @@
+// Package fiber implements a 100% pure-FinCore cooperative fiber scheduler
+// for WebAssembly 3.0 (`wasm32` and `web`) over FinCore's one-shot delimited
+// continuations (`contStartOn` / `contYield` / `contResume` compiled via
+// WASM 3.0 `try_table` + `throw` + `br_table` + `call_indirect`) — ZERO
+// JavaScript glue, ZERO external runtime, ZERO experimental flags!
+//
+// `Scope` is an opaque `linear scoped type` with `Drop()` (AutoDrop), giving
+// structured concurrency without any `scope` language keyword.
+package fiber on wasm32 || web
+
+const (
+	EpollIn      u32 = 1
+	EpollOut     u32 = 4
+	EpollErr     u32 = 8
+	EpollHup     u32 = 16
+	EpollOneshot u32 = 0x40000000
+
+	// 16 fiber slots * 4096 B stack each = 64 KiB zero-cost BSS in linear memory
+	wMaxSlots   usize = 16
+	wFiberStkSz u32   = 4096
+	wContBytes  usize = 64
+
+	stFree           u8 = 0
+	stReadyFresh     u8 = 1
+	stReadySusp      u8 = 2
+	stSleeping       u8 = 3
+	stBlocked        u8 = 4
+	stBlockedTimeout u8 = 5
+
+	opYield       u32 = 1
+	opSleepUs     u32 = 3
+	opPark        u32 = 4
+	opParkTimeout u32 = 5
+)
+
+type Sched effect {
+	WaitFD(fd i32, events u32) error
+	Yield()
+}
+
+scoped type Runtime struct {
+	sys Syscall
+}
+
+linear scoped type Scope struct {
+	sys    Syscall
+	active u8
+}
+
+var (
+	wStackPool [wMaxSlots * usize(wFiberStkSz)]byte
+	wContPool  [wMaxSlots * wContBytes]byte
+	wStackTop  [wMaxSlots]u32
+	wFnPtr     [wMaxSlots]u32
+	wEnvPtr    [wMaxSlots]u32
+	wState     [wMaxSlots]u8
+	wWakeAt    [wMaxSlots]u32
+	wWaitPtr   [wMaxSlots]u32
+	wMaxF      u8
+	wActive    u8
+	wCancelled u8
+	wCurSlot   u8
+	wCursor    u8
+	wNowUs     u32
+)
+
+func FromSyscall(sys Syscall) Runtime {
+	return Runtime{sys: sys}
+}
+
+func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, maxFibers usize where maxFibers >= 1 && maxFibers <= 100000) Scope {
+	_ = workers
+	mf := u8(maxFibers)
+	if mf > u8(wMaxSlots) {
+		mf = u8(wMaxSlots)
+	}
+	if mf < 1 {
+		mf = 1
+	}
+	base := u32(unsafe ptrAddr(&wStackPool[0]))
+	// 16-byte aligned stack top per slot
+	top := (base + wFiberStkSz) & ^u32(15)
+	for i := u8(0); i < u8(wMaxSlots); i++ {
+		wState[usize(i)] = stFree
+		wStackTop[usize(i)] = top
+		top += wFiberStkSz
+	}
+	wMaxF = mf
+	wActive = 0
+	wCancelled = 0
+	wCurSlot = 0xFF
+	wCursor = 0
+	return Scope{sys: rt.sys, active: 1}
+}
+
+func (s const *Scope) Go(task send func() with Guarded) with Guarded {
+	if s.active == 0 {
+		return
+	}
+	tp := u32(unsafe ptrAddr(&task))
+	fnPtr := unsafe mmioRead32(tp)
+	envPtr := unsafe mmioRead32(tp + 4)
+	for i := u8(0); i < wMaxF; i++ {
+		idx := usize(i)
+		if wState[idx] == stFree {
+			wFnPtr[idx] = fnPtr
+			wEnvPtr[idx] = envPtr
+			wState[idx] = stReadyFresh
+			wActive++
+			return
+		}
+	}
+}
+
+func wPickNext(now u32) u8 {
+	for step := u8(0); step < wMaxF; step++ {
+		idx := wCursor
+		wCursor++
+		if wCursor >= wMaxF {
+			wCursor = 0
+		}
+		i := usize(idx)
+		st := wState[i]
+		if st == stReadyFresh || st == stReadySusp {
+			return idx
+		}
+		if st != stFree {
+			var sig u8 = 0
+			if st == stBlocked || st == stBlockedTimeout {
+				sig = unsafe mmioRead8(wWaitPtr[i])
+			}
+			if sig != 0 || ((st == stSleeping || st == stBlockedTimeout) && i32(now-wWakeAt[i]) >= 0) {
+				wState[i] = stReadySusp
+				return idx
+			}
+		}
+	}
+	return 0xFF
+}
+
+func wAdvanceVirtualClock() bool {
+	found := false
+	var bestWake u32 = 0
+	for i := u8(0); i < wMaxF; i++ {
+		st := wState[usize(i)]
+		if st == stSleeping || st == stBlockedTimeout {
+			wt := wWakeAt[usize(i)]
+			if !found || i32(wt-bestWake) < 0 {
+				bestWake = wt
+				found = true
+			}
+		}
+	}
+	if found {
+		if i32(bestWake-wNowUs) > 0 {
+			wNowUs = bestWake
+		} else {
+			wNowUs++
+		}
+		return true
+	}
+	return false
+}
+
+func wHandleYield(pi usize, contAddr u32, op u32) {
+	if op == 0 {
+		wState[pi] = stFree
+		if wActive > 0 {
+			wActive--
+		}
+		return
+	}
+	if op == opYield {
+		wState[pi] = stReadySusp
+		return
+	}
+	if op == opPark || op == opParkTimeout {
+		wWaitPtr[pi] = unsafe mmioRead32(contAddr + 16)
+	}
+	if op == opSleepUs || op == opParkTimeout {
+		durUs := unsafe mmioRead32(contAddr + 20)
+		wWakeAt[pi] = wNowUs + durUs
+	}
+	if op == opSleepUs {
+		wState[pi] = stSleeping
+	} else if op == opPark {
+		wState[pi] = stBlocked
+	} else if op == opParkTimeout {
+		wState[pi] = stBlockedTimeout
+	} else {
+		wState[pi] = stReadySusp
+	}
+}
+
+func wRunScheduler(sys Syscall) with Guarded {
+	_ = sys
+	contBase := u32(unsafe ptrAddr(&wContPool[0]))
+	for wActive > 0 {
+		picked := wPickNext(wNowUs)
+		if picked == 0xFF {
+			if !wAdvanceVirtualClock() {
+				break
+			}
+			_ = unsafe sys.Raw6(0, 0, 0, 0, 0, 0, 0)
+			continue
+		}
+
+		pi := usize(picked)
+		contAddr := contBase + u32(picked)*u32(wContBytes)
+		var op u32 = 0
+		wCurSlot = picked
+		if wState[pi] == stReadyFresh {
+			op = u32(unsafe contStartOn(u64(contAddr), u64(wStackTop[pi]), u64(wFnPtr[pi]), u64(wEnvPtr[pi])))
+		} else {
+			op = u32(unsafe contResume(u64(contAddr)))
+		}
+		wCurSlot = 0xFF
+		wHandleYield(pi, contAddr, op)
+	}
+}
+
+func (s const *Scope) Cancel() {
+	wCancelled = 1
+}
+
+func (s const *Scope) Wait() with Guarded {
+	if s.active == 0 {
+		return
+	}
+	wRunScheduler(s.sys)
+}
+
+func (s *Scope) Drop() with Guarded {
+	if s.active == 0 {
+		return
+	}
+	wRunScheduler(s.sys)
+	s.active = 0
+}
+
+func (s const *Scope) RegisterSignalFD(sigfd i32) {
+	_ = sigfd
+}
+
+func CancelActive() {
+	wCancelled = 1
+}
+
+func WaitFD(sys Syscall, fd i32, events u32) error with Guarded {
+	_ = sys
+	_ = fd
+	_ = events
+	Yield()
+	return nil
+}
+
+func Yield() with Guarded {
+	if wCurSlot != 0xFF {
+		_ = unsafe contYield(0, u64(opYield), 0, 0)
+	}
+}
+
+func IsCancelled() bool {
+	return wCancelled != 0
+}

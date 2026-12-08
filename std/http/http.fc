@@ -1,9 +1,15 @@
 // Package http provides a zero-GC, zero-libc, zero-allocation HTTP/1.1 server
-// built on FinCore's M:N epoll FiberScope ("FinCore Eio") with Keep-Alive,
-// zero-copy request parsing, graceful drain, and lock-free Atomic[u64] metrics.
-package http with Net, Listener, Conn, Signals, Guarded
+// built on pure-FinCore `std/fiber` (M:N epoll cooperative fibers), `std/net`,
+// and `std/signals` with Keep-Alive, zero-copy request parsing, AutoDrop RAII,
+// and lock-free Atomic[u64] metrics.
+package http with Guarded
 
-import "std/strings"
+import (
+	"std/fiber"
+	"std/net"
+	"std/signals"
+	"std/strings"
+)
 
 const (
 	StatusOK                  u16 = 200
@@ -331,18 +337,7 @@ func ParseRequest(r *Request) (usize, bool, bool) {
 	return totalNeed, true, true
 }
 
-func writeAll(conn Conn, data const []byte) error {
-	for rem := data; len(rem) > 0; {
-		n := conn.Write(rem)?
-		if n == 0 {
-			return ErrZeroWrite
-		}
-		rem = rem[n:]
-	}
-	return nil
-}
-
-func sendResponse(conn Conn, w *ResponseWriter, keepAlive bool) error {
+func sendResponse(conn *net.Conn, w *ResponseWriter, keepAlive bool) error with Guarded {
 	if !w.written {
 		w.WriteText(StatusOK, "")
 	}
@@ -375,43 +370,35 @@ func sendResponse(conn Conn, w *ResponseWriter, keepAlive bool) error {
 		for i := usize(0); i < w.bodyLen; i++ {
 			hdr[n+i] = w.bodyBuf[i]
 		}
-		return writeAll(conn, hdr[:n+w.bodyLen])
+		return conn.WriteAll(hdr[:n+w.bodyLen])
 	}
-	writeAll(conn, hdr[:n])?
+	conn.WriteAll(hdr[:n])?
 	if w.bodyLen > 0 {
-		return writeAll(conn, w.bodyBuf[:w.bodyLen])
+		return conn.WriteAll(w.bodyBuf[:w.bodyLen])
 	}
 	return nil
 }
 
 func serveConn(
-	conn Conn,
-	idleTimeout u64,
-	drainHorizon u64,
-	handler func(const *Request, *ResponseWriter),
+	conn net.Conn,
+	handler send func(const *Request, *ResponseWriter),
 	totalReqs *Atomic[u64],
 ) with Guarded {
 	var req Request
 	var rw ResponseWriter
 	req.bufLen = 0
 
-	for Cancelled() == nil {
+	for !fiber.IsCancelled() {
 		// Try parsing buffered pipelined/partial bytes first
 		consumed, complete, ok := ParseRequest(&req)
 		if !ok {
 			rw.reset()
 			rw.WriteText(StatusBadRequest, "bad request\n")
-			shield(drainHorizon) {
-				_ = sendResponse(conn, &rw, false)
-			}
+			_ = sendResponse(&conn, &rw, false)
 			return
 		}
 		if !complete {
-			var n usize = 0
-			var err error = nil
-			timeout(idleTimeout) {
-				n, err = conn.Read(req.buf[req.bufLen:])
-			}
+			n, err := conn.ReadInto(req.buf[req.bufLen:])
 			if err != nil || n == 0 {
 				return
 			}
@@ -424,12 +411,8 @@ func serveConn(
 		handler(&req, &rw)
 		_ = totalReqs.Add(1)
 
-		keep := req.keepAlive && Cancelled() == nil
-		var werr error = nil
-		shield(drainHorizon) {
-			werr = sendResponse(conn, &rw, keep)
-		}
-		if werr != nil {
+		keep := req.keepAlive && !fiber.IsCancelled()
+		if werr := sendResponse(&conn, &rw, keep); werr != nil {
 			return
 		}
 		if !keep {
@@ -443,11 +426,11 @@ func serveConn(
 			}
 		}
 		req.bufLen = rem
-		FiberYield()
+		fiber.Yield()
 	}
 }
 
-// Server configures and runs a bounded, zero-GC M:N FiberScope HTTP/1.1 server.
+// Server configures and runs a bounded, zero-GC M:N std/fiber HTTP/1.1 server.
 type Server struct {
 	Addr          string
 	Workers       usize
@@ -462,77 +445,67 @@ const (
 	MaxServerConns   usize = 16384
 )
 
-// Serve accepts connections on an already-bound Listener until the enclosing
-// scope/timeout is cancelled or ln is closed.
+// Serve accepts connections on an already-bound `net.Listener` until the enclosing
+// `fiber.Scope` is cancelled or `ln` is closed.
 // Ideal for both production servers and embedded tests (with "127.0.0.1:0").
 func (s *Server) Serve(
-	ln Listener,
-	handler func(const *Request, *ResponseWriter),
+	rt fiber.Runtime,
+	ln const *net.Listener,
+	handler send func(const *Request, *ResponseWriter),
 ) error with Guarded {
 	workers := s.Workers
-	if workers == 0 {
+	if workers < 1 {
 		workers = 4
 	}
-	if workers > MaxServerWorkers {
-		workers = MaxServerWorkers
+	if workers > 64 {
+		workers = 64
 	}
 	maxConns := s.MaxConns
-	if maxConns == 0 {
+	if maxConns < 1 {
 		maxConns = 1024
 	}
-	if maxConns > MaxServerConns {
-		maxConns = MaxServerConns
-	}
-	idleTimeout := s.IdleTimeout
-	if idleTimeout == 0 {
-		idleTimeout = 30 * Second
-	}
-	drainHorizon := s.DrainHorizon
-	if drainHorizon == 0 {
-		drainHorizon = 5 * Second
+	if maxConns > 16384 {
+		maxConns = 16384
 	}
 
 	reqCounter := &s.TotalRequests
 
-	scope conns := NewFiberScope(workers, maxConns) {
-		for {
-			if err := conns.Ready(); err != nil {
-				break
-			}
+	if workers >= 1 && workers <= 64 && maxConns >= 1 && maxConns <= 16384 {
+		conns := rt.NewScope(workers, maxConns)
+		var connsPtr const *fiber.Scope = &conns
+		for !fiber.IsCancelled() {
 			conn, err := ln.Accept()
 			if err != nil {
-				if Cancelled() != nil {
+				if fiber.IsCancelled() {
 					break
 				}
 				continue
 			}
-			if err := conns.Go(|| {
-					serveConn(conn, idleTimeout, drainHorizon, handler, reqCounter)
-			}); err != nil {
-				break
-			}
+			connsPtr.Go(func() with Guarded {
+				serveConn(conn, handler, reqCounter)
+			})
 		}
-		if !conns.WaitTimeout(drainHorizon) {
-			conns.Cancel()
-			conns.Wait()
-		}
+		conns.Cancel()
 	}
+	// AutoDrop calls conns.Drop() -> drains all active fibers and unmaps stacks cleanly.
 	return nil
 }
 
 // ListenAndServe binds s.Addr, wires SIGINT/SIGTERM graceful shutdown, and serves HTTP/1.1.
 func (s *Server) ListenAndServe(
-	net Net,
-	sig Signals,
-	handler func(const *Request, *ResponseWriter),
+	netCap net.Net,
+	rt fiber.Runtime,
+	sig signals.Signals,
+	handler send func(const *Request, *ResponseWriter),
 ) error with Guarded {
-	ln := net.ListenTCP(s.Addr)?
-	scope srv := NewFiberScope(1, 1) {
-		sig.CancelOn(srv, SIGINT, SIGTERM)
-		_ = srv.Go(|| {
-				_ = s.Serve(ln, handler)
-		})
-	}
+	ln := netCap.ListenTCP(s.Addr)?
+	var lnPtr const *net.Listener = &ln
+	sPtr := s
+	srv := rt.NewScope(1, 2)
+	sig.CancelOn(&srv, signals.SIGINT, signals.SIGTERM)
+	srv.Go(func() with Guarded {
+		_ = sPtr.Serve(rt, lnPtr, handler)
+	})
 	return nil
 }
 
@@ -673,7 +646,7 @@ func parseClientResponse(r *ClientResponse) (bool, bool) {
 
 // Do executes a single HTTP/1.1 request to addr (e.g. "127.0.0.1:8080") and populates out.
 func Do(
-	net Net,
+	netCap net.Net,
 	method string,
 	addr string,
 	path string,
@@ -687,7 +660,7 @@ func Do(
 	out.bodyLen = 0
 	out.nHeaders = 0
 
-	conn := net.DialTCP(addr)?
+	conn := netCap.DialTCP(addr)?
 
 	var reqHdr [1024]byte
 	var hn usize = 0
@@ -698,9 +671,9 @@ func Do(
 		hn = formatTo(reqHdr[:], "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
 			method, path, addr)
 	}
-	writeAll(conn, reqHdr[:hn])?
+	conn.WriteAll(reqHdr[:hn])?
 	if len(body) > 0 {
-		writeAll(conn, body)?
+		conn.WriteAll(body)?
 	}
 
 	for {
@@ -714,7 +687,7 @@ func Do(
 		if out.bufLen >= MaxRespBuf {
 			return ErrArenaFull
 		}
-		n, rerr := conn.Read(out.buf[out.bufLen:])
+		n, rerr := conn.ReadInto(out.buf[out.bufLen:])
 		if rerr == ErrEOF || n == 0 {
 			_, okFinal := parseClientResponse(out)
 			if okFinal && out.StatusCode != 0 {
@@ -730,11 +703,11 @@ func Do(
 }
 
 // Get performs an HTTP/1.1 GET request.
-func Get(net Net, addr string, path string, out *ClientResponse) error with Guarded {
-	return Do(net, "GET", addr, path, "", const []byte(""), out)
+func Get(netCap net.Net, addr string, path string, out *ClientResponse) error with Guarded {
+	return Do(netCap, "GET", addr, path, "", const []byte(""), out)
 }
 
 // Post performs an HTTP/1.1 POST request with the given Content-Type and body.
-func Post(net Net, addr string, path string, contentType string, body const []byte, out *ClientResponse) error with Guarded {
-	return Do(net, "POST", addr, path, contentType, body, out)
+func Post(netCap net.Net, addr string, path string, contentType string, body const []byte, out *ClientResponse) error with Guarded {
+	return Do(netCap, "POST", addr, path, contentType, body, out)
 }

@@ -1,21 +1,20 @@
 // Server-Sent Events (SSE, WHATWG EventSource / HTTP/1.1 chunked streaming)
 // for both http.Server (ServeStream / StreamWriter / SSEStream) and
-// http.Client (SubscribeSSE / SSEEvent) — 100% zero-GC, zero heap allocation.
-package http with Net, Listener, Conn, Signals, Guarded
+// http.Client (SubscribeSSE / SSEEvent) — 100% zero-GC, zero heap allocation,
+// built on pure-FinCore `std/fiber` + `std/net` + `std/signals`.
+package http with Guarded
 
-import "std/strings"
+import (
+	"std/fiber"
+	"std/net"
+	"std/signals"
+	"std/strings"
+)
 
 const MaxSSEFrame usize = 8192
 
-func writeAllPtr(conn *Conn, data const []byte) error {
-	for rem := data; len(rem) > 0; {
-		n := (*conn).Write(rem)?
-		if n == 0 {
-			return ErrZeroWrite
-		}
-		rem = rem[n:]
-	}
-	return nil
+func writeAllPtr(conn *net.Conn, data const []byte) error with Guarded {
+	return conn.WriteAll(data)
 }
 
 func sseAppend(dst []byte, pos usize, src const []byte) usize {
@@ -39,25 +38,20 @@ func sseAppendStr(dst []byte, pos usize, s string) usize {
 // SSEStream writes Server-Sent Events directly to the client socket as
 // flushed HTTP/1.1 chunked frames (zero heap allocation).
 type SSEStream struct {
-	conn     *Conn
+	conn     *net.Conn
 	finished *bool
 }
 
-func (s *SSEStream) writeChunk(frame const []byte) error {
+func (s *SSEStream) writeChunk(frame const []byte) error with Guarded {
 	if len(frame) == 0 {
 		return nil
 	}
-	var wire [MaxSSEFrame + 32]byte
-	// HTTP/1.1 chunk header: "<hexLen>\r\n" + payload + "\r\n"
-	p := formatTo(wire[:], "%x\r\n", len(frame))
-	if p+len(frame)+2 > len(wire) {
-		return ErrArenaFull
-	}
-	p = sseAppend(wire[:], p, frame)
-	wire[p] = '\r'
-	wire[p+1] = '\n'
-	p += 2
-	return writeAllPtr(s.conn, wire[:p])
+	var hdr [32]byte
+	// HTTP/1.1 chunk header: "<hexLen>\r\n" + payload + "\r\n" (zero 8 KiB stack copy)
+	p := formatTo(hdr[:], "%x\r\n", len(frame))
+	writeAllPtr(s.conn, hdr[:p])?
+	writeAllPtr(s.conn, frame)?
+	return writeAllPtr(s.conn, const []byte("\r\n"))
 }
 
 func buildSSEDataLines(dst []byte, pos usize, data const []byte) usize {
@@ -87,7 +81,7 @@ func buildSSEDataLines(dst []byte, pos usize, data const []byte) usize {
 }
 
 // SendID flushes an SSE event with optional id, optional event name, and data payload.
-func (s *SSEStream) SendID(id string, event string, data const []byte) error {
+func (s *SSEStream) SendID(id string, event string, data const []byte) error with Guarded {
 	if *s.finished {
 		return ErrClosed
 	}
@@ -109,22 +103,22 @@ func (s *SSEStream) SendID(id string, event string, data const []byte) error {
 }
 
 // Send flushes a named SSE event (`event: <name>\ndata: ...\n\n`).
-func (s *SSEStream) Send(event string, data const []byte) error {
+func (s *SSEStream) Send(event string, data const []byte) error with Guarded {
 	return s.SendID("", event, data)
 }
 
 // SendText flushes a named SSE event with a string payload.
-func (s *SSEStream) SendText(event string, text string) error {
+func (s *SSEStream) SendText(event string, text string) error with Guarded {
 	return s.SendID("", event, const []byte(text))
 }
 
 // SendData flushes an unnamed SSE data event (`data: ...\n\n`).
-func (s *SSEStream) SendData(data const []byte) error {
+func (s *SSEStream) SendData(data const []byte) error with Guarded {
 	return s.SendID("", "", data)
 }
 
 // SetRetry sends a reconnection-time directive (`retry: <ms>\n\n`).
-func (s *SSEStream) SetRetry(ms u64) error {
+func (s *SSEStream) SetRetry(ms u64) error with Guarded {
 	if *s.finished {
 		return ErrClosed
 	}
@@ -134,7 +128,7 @@ func (s *SSEStream) SetRetry(ms u64) error {
 }
 
 // Comment sends an SSE comment line (`: <text>\n\n`), ideal for keep-alive heartbeats.
-func (s *SSEStream) Comment(text string) error {
+func (s *SSEStream) Comment(text string) error with Guarded {
 	if *s.finished {
 		return ErrClosed
 	}
@@ -146,7 +140,7 @@ func (s *SSEStream) Comment(text string) error {
 }
 
 // Finish writes the HTTP/1.1 chunked stream terminator (`0\r\n\r\n`).
-func (s *SSEStream) Finish() error {
+func (s *SSEStream) Finish() error with Guarded {
 	if *s.finished {
 		return nil
 	}
@@ -158,7 +152,7 @@ func (s *SSEStream) Finish() error {
 // SSE streaming (via StartSSE) in a single ServeStream handler.
 type StreamWriter struct {
 	rw       *ResponseWriter
-	conn     *Conn
+	conn     *net.Conn
 	streamed bool
 	finished bool
 }
@@ -185,7 +179,7 @@ func (sw *StreamWriter) WriteStatus(status u16) {
 
 // StartSSE sends HTTP/1.1 200 OK headers for `text/event-stream` with
 // `Transfer-Encoding: chunked` and returns a live SSEStream.
-func (sw *StreamWriter) StartSSE() (SSEStream, error) {
+func (sw *StreamWriter) StartSSE() (SSEStream, error) with Guarded {
 	var hdr [1536]byte
 	p := sseAppendStr(hdr[:], 0,
 		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nX-Accel-Buffering: no\r\n")
@@ -203,32 +197,24 @@ func (sw *StreamWriter) StartSSE() (SSEStream, error) {
 }
 
 func serveConnStream(
-	conn Conn,
-	idleTimeout u64,
-	drainHorizon u64,
-	handler func(const *Request, *StreamWriter) with Guarded,
+	conn net.Conn,
+	handler send func(const *Request, *StreamWriter) with Guarded,
 	totalReqs *Atomic[u64],
 ) with Guarded {
 	var req Request
 	var rw ResponseWriter
 	req.bufLen = 0
 
-	for Cancelled() == nil {
+	for !fiber.IsCancelled() {
 		consumed, complete, ok := ParseRequest(&req)
 		if !ok {
 			rw.reset()
 			rw.WriteText(StatusBadRequest, "bad request\n")
-			shield(drainHorizon) {
-				_ = sendResponse(conn, &rw, false)
-			}
+			_ = sendResponse(&conn, &rw, false)
 			return
 		}
 		if !complete {
-			var n usize = 0
-			var err error = nil
-			timeout(idleTimeout) {
-				n, err = conn.Read(req.buf[req.bufLen:])
-			}
+			n, err := conn.ReadInto(req.buf[req.bufLen:])
 			if err != nil || n == 0 {
 				return
 			}
@@ -244,19 +230,13 @@ func serveConnStream(
 		if sw.streamed {
 			if !sw.finished {
 				sse := SSEStream{conn: &conn, finished: &sw.finished}
-				shield(drainHorizon) {
-					_ = sse.Finish()
-				}
+				_ = sse.Finish()
 			}
 			return
 		}
 
-		keep := req.keepAlive && Cancelled() == nil
-		var werr error = nil
-		shield(drainHorizon) {
-			werr = sendResponse(conn, &rw, keep)
-		}
-		if werr != nil {
+		keep := req.keepAlive && !fiber.IsCancelled()
+		if werr := sendResponse(&conn, &rw, keep); werr != nil {
 			return
 		}
 		if !keep {
@@ -269,62 +249,50 @@ func serveConnStream(
 			}
 		}
 		req.bufLen = rem
+		fiber.Yield()
 	}
 }
 
 // ServeStream serves HTTP/1.1 connections using a driver handler that supports
 // both normal buffered responses and live Server-Sent Events (StartSSE).
 func (s *Server) ServeStream(
-	ln Listener,
-	handler func(const *Request, *StreamWriter) with Guarded,
+	rt fiber.Runtime,
+	ln const *net.Listener,
+	handler send func(const *Request, *StreamWriter) with Guarded,
 ) error with Guarded {
 	workers := s.Workers
-	if workers == 0 {
+	if workers < 1 {
 		workers = 4
 	}
-	if workers > MaxServerWorkers {
-		workers = MaxServerWorkers
+	if workers > 64 {
+		workers = 64
 	}
 	maxConns := s.MaxConns
-	if maxConns == 0 {
+	if maxConns < 1 {
 		maxConns = 1024
 	}
-	if maxConns > MaxServerConns {
-		maxConns = MaxServerConns
-	}
-	idleTimeout := s.IdleTimeout
-	if idleTimeout == 0 {
-		idleTimeout = 30 * Second
-	}
-	drainHorizon := s.DrainHorizon
-	if drainHorizon == 0 {
-		drainHorizon = 5 * Second
+	if maxConns > 16384 {
+		maxConns = 16384
 	}
 
 	reqCounter := &s.TotalRequests
 
-	scope conns := NewFiberScope(workers, maxConns) {
-		for {
-			if err := conns.Ready(); err != nil {
-				break
-			}
+	if workers >= 1 && workers <= 64 && maxConns >= 1 && maxConns <= 16384 {
+		conns := rt.NewScope(workers, maxConns)
+		var connsPtr const *fiber.Scope = &conns
+		for !fiber.IsCancelled() {
 			conn, err := ln.Accept()
 			if err != nil {
-				if Cancelled() != nil {
+				if fiber.IsCancelled() {
 					break
 				}
 				continue
 			}
-			if err := conns.Go(|| {
-					serveConnStream(conn, idleTimeout, drainHorizon, handler, reqCounter)
-			}); err != nil {
-				break
-			}
+			connsPtr.Go(func() with Guarded {
+				serveConnStream(conn, handler, reqCounter)
+			})
 		}
-		if !conns.WaitTimeout(drainHorizon) {
-			conns.Cancel()
-			conns.Wait()
-		}
+		conns.Cancel()
 	}
 	return nil
 }
@@ -332,17 +300,19 @@ func (s *Server) ServeStream(
 // ListenAndServeStream binds s.Addr, wires SIGINT/SIGTERM graceful shutdown,
 // and serves HTTP/1.1 + Server-Sent Events.
 func (s *Server) ListenAndServeStream(
-	net Net,
-	sig Signals,
-	handler func(const *Request, *StreamWriter) with Guarded,
+	netCap net.Net,
+	rt fiber.Runtime,
+	sig signals.Signals,
+	handler send func(const *Request, *StreamWriter) with Guarded,
 ) error with Guarded {
-	ln := net.ListenTCP(s.Addr)?
-	scope srv := NewFiberScope(1, 1) {
-		sig.CancelOn(srv, SIGINT, SIGTERM)
-		_ = srv.Go(|| {
-				_ = s.ServeStream(ln, handler)
-		})
-	}
+	ln := netCap.ListenTCP(s.Addr)?
+	var lnPtr const *net.Listener = &ln
+	sPtr := s
+	srv := rt.NewScope(1, 2)
+	sig.CancelOn(&srv, signals.SIGINT, signals.SIGTERM)
+	srv.Go(func() with Guarded {
+		_ = sPtr.ServeStream(rt, lnPtr, handler)
+	})
 	return nil
 }
 
@@ -494,20 +464,20 @@ func feedSSEBytes(
 }
 
 // SubscribeSSE connects to an HTTP/1.1 Server-Sent Events endpoint and invokes
-// onEvent for each received event until the stream ends, the enclosing scope/timeout
+// onEvent for each received event until the stream ends, the enclosing scope
 // is cancelled, or onEvent returns false.
 func SubscribeSSE(
-	net Net,
+	netCap net.Net,
 	addr string,
 	path string,
 	onEvent func(const *SSEEvent) bool,
 ) error with Guarded {
-	conn := net.DialTCP(addr)?
+	conn := netCap.DialTCP(addr)?
 
 	var reqHdr [1024]byte
 	hn := formatTo(reqHdr[:], "GET %s HTTP/1.1\r\nHost: %s\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
 		path, addr)
-	writeAll(conn, reqHdr[:hn])?
+	conn.WriteAll(reqHdr[:hn])?
 
 	var rbuf [MaxRespBuf]byte
 	var rLen usize = 0
@@ -520,7 +490,7 @@ func SubscribeSSE(
 		if rLen >= MaxRespBuf {
 			return ErrArenaFull
 		}
-		n, rerr := conn.Read(rbuf[rLen:])
+		n, rerr := conn.ReadInto(rbuf[rLen:])
 		if rerr != nil || n == 0 {
 			return ErrParse
 		}
@@ -553,7 +523,7 @@ func SubscribeSSE(
 			}
 		}
 		for {
-			n, rerr := conn.Read(rbuf[:])
+			n, rerr := conn.ReadInto(rbuf[:])
 			if rerr == ErrEOF || n == 0 {
 				return nil
 			}
@@ -573,7 +543,7 @@ func SubscribeSSE(
 			if rLen >= MaxRespBuf {
 				return ErrArenaFull
 			}
-			n, rerr := conn.Read(rbuf[rLen:])
+			n, rerr := conn.ReadInto(rbuf[rLen:])
 			if rerr == ErrEOF || n == 0 {
 				return nil
 			}
@@ -595,7 +565,7 @@ func SubscribeSSE(
 			return ErrArenaFull
 		}
 		if rLen < need {
-			n, rerr := conn.Read(rbuf[rLen:])
+			n, rerr := conn.ReadInto(rbuf[rLen:])
 			if rerr == ErrEOF || n == 0 {
 				return nil
 			}
@@ -614,6 +584,6 @@ func SubscribeSSE(
 			rbuf[i] = rbuf[need+i]
 		}
 		rLen = left
-		FiberYield()
+		fiber.Yield()
 	}
 }
