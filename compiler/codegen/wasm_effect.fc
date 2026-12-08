@@ -292,6 +292,20 @@ func (cCtx *Ctx) wasmNodeCanSuspend(nid u32) bool decreases(MaxCodegenDepth - cC
 		res = cCtx.wasmNodeCanSuspend(n.A) || cCtx.wasmNodeCanSuspend(n.B) || cCtx.wasmNodeCanSuspend(n.C) || cCtx.wasmNodeCanSuspend(n.D)
 	} else if k == syntax.NKForRange {
 		res = cCtx.wasmNodeCanSuspend(n.C) || cCtx.wasmNodeCanSuspend(n.D)
+	} else if k == syntax.NKSelect {
+		hasDef := false
+		for i := u32(0); i < n.B; i++ {
+			arm := cCtx.S.Nodes[cCtx.S.ListPool[n.A+i]]
+			if arm.Op == syntax.SelDefault {
+				hasDef = true
+			}
+			if cCtx.wasmNodeCanSuspend(arm.D) {
+				res = true
+			}
+		}
+		if !hasDef {
+			res = true
+		}
 	} else if k == syntax.NKHandleStmt || k == syntax.NKHandleExpr {
 		res = cCtx.wasmNodeCanSuspend(n.A)
 	}
@@ -1874,6 +1888,75 @@ func (cCtx *Ctx) wasmSmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDe
 		}
 		return
 	}
+	if s.Kind == syntax.NKSelect {
+		// State-machine blocking select: poll arms; if none ready & no default, yield via contYield(0,1,0,0) and retry!
+		pollBlk := cCtx.wasmSmAllocBlk()
+		doneBlk := cCtx.wasmSmAllocBlk()
+		cCtx.wasmSmJumpTo(pollBlk)
+		cCtx.Cg.Wasm.wasmSmCurBlk = pollBlk
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(pollBlk))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmSmSiteLocal))
+		var chanArms [32]u32
+		nChan := u32(0)
+		var defArmNode u32 = 0
+		for i := u32(0); i < s.B; i++ {
+			an := cCtx.S.ListPool[s.A+i]
+			arm := cCtx.S.Nodes[an]
+			if arm.Op == syntax.SelDefault {
+				defArmNode = an
+			} else if arm.Op == syntax.SelCancelled {
+			} else if nChan < 32 {
+				chanArms[nChan] = an
+				nChan++
+			}
+		}
+		firedLoc := cCtx.wasmNewTemp(WasmValI32)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0)
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(firedLoc))
+		cCtx.wEmitB(WOpBlock); cCtx.wEmitB(0x40)
+		cCtx.Cg.Wasm.wasmBlockDepth++
+		armDoneD := cCtx.Cg.Wasm.wasmBlockDepth
+		for i := u32(0); i < nChan; i++ {
+			cCtx.wasmEmitSelectArm(chanArms[i], armDoneD)
+		}
+		if defArmNode != 0 {
+			defArm := cCtx.S.Nodes[defArmNode]
+			if cCtx.S.Nodes[defArm.D].Kind == syntax.NKBlock {
+				cCtx.wasmEmitBlock(defArm.D, addrTaken)
+			} else {
+				cCtx.wasmEmitStmt(defArm.D, addrTaken)
+			}
+			cCtx.wEmitB(WOpBr); cCtx.wEmitUleb(0)
+		} else {
+			cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(1)
+			cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(firedLoc))
+		}
+		cCtx.wEmitB(WOpEnd)
+		cCtx.Cg.Wasm.wasmBlockDepth--
+		// If firedLoc == 1 (none ready), yield cooperatively and loop back to pollBlk!
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(firedLoc))
+		cCtx.wEmitB(WOpIf); cCtx.wEmitB(0x40)
+		if cCtx.Cg.Wasm.WasmContEnabled {
+			cCtx.wEmitB(WOpGlobalGet); cCtx.wEmitUleb(u64(WasmGlobCurCont))
+			cCtx.wEmitB(WOpIf); cCtx.wEmitB(0x40)
+			cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0)
+			cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(1)
+			cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0)
+			cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0)
+			cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFnContYield))
+			cCtx.wEmitB(WOpDrop)
+			cCtx.wEmitB(WOpEnd)
+		}
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(pollBlk))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmSmPcLocal))
+		cCtx.wEmitB(WOpElse)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(doneBlk))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmSmPcLocal))
+		cCtx.wEmitB(WOpEnd)
+		cCtx.wasmSmSealBlk(0)
+		cCtx.Cg.Wasm.wasmSmCurBlk = doneBlk
+		return
+	}
 	if s.Kind == syntax.NKExprStmt {
 		if cCtx.S.Nodes[s.A].Kind == syntax.NKCall {
 			cCtx.wasmSmEvalToMem(s.A, 0, 0)
@@ -1906,10 +1989,14 @@ func (cCtx *Ctx) wasmAssembleSuspendableFunc(feIdx usize, parCount u32, paramOff
 
 	var fullBuf [36000]byte
 	fullLen := usize(0)
-	// Local declarations
+	// Local declarations: first 7 are fixed i32 scratch (fp, tmpA, tmpB, tmpC, savedSp, smPc, smSite)
 	extraCount := cCtx.Cg.Wasm.wasmNextLocal - parCount
 	wPushUleb(fullBuf[:], &fullLen, u64(extraCount))
-	for lidx := parCount; lidx < cCtx.Cg.Wasm.wasmNextLocal; lidx++ {
+	for k := u32(0); k < 7 && parCount+k < cCtx.Cg.Wasm.wasmNextLocal; k++ {
+		wPushUleb(fullBuf[:], &fullLen, 1)
+		wPushB(fullBuf[:], &fullLen, WasmValI32)
+	}
+	for lidx := parCount + 7; lidx < cCtx.Cg.Wasm.wasmNextLocal; lidx++ {
 		var lvt u8 = WasmValI32
 		if usize(lidx) < len(cCtx.Cg.Wasm.wasmLocalTypes) && cCtx.Cg.Wasm.wasmLocalTypes[usize(lidx)] != 0 {
 			lvt = cCtx.Cg.Wasm.wasmLocalTypes[usize(lidx)]

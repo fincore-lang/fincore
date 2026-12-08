@@ -182,14 +182,6 @@ _fc_rt_syscall6:
 # ---------------------------------------------------------------------------
 # Memory & String Helpers (OS-independent CPU code)
 
-.global _fc_rt_memcpy
-_fc_rt_memcpy:
-    movq    %rdi, %rax
-    movq    %rdx, %rcx
-    cld
-    rep movsb
-    ret
-
 .global _fc_rt_memmove
 _fc_rt_memmove:
     movq    %rdi, %rax
@@ -2520,12 +2512,8 @@ _fc_rt_fs_mkdir_all:
 .section .bss
 .balign 8
 .global _fc_rt_argc
-.global _fc_rt_argv
-.global _fc_rt_envp
 .global _fc_rt_stderr_written
 _fc_rt_argc:           .skip 8
-_fc_rt_argv:           .skip 8
-_fc_rt_envp:           .skip 8
 _fc_rt_stderr_written: .skip 8
 _fc_win_stdin:         .skip 8
 _fc_win_stdout:        .skip 8
