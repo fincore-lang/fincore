@@ -662,7 +662,7 @@ _fc_rt_os_thread_spawn_typed:
     xorq    %rax, %rax
     ret
 
-# _fc_rt_hot_apply_patch(%rdi = sys_ev, %rsi = data_ptr, %rdx = data_len) -> %rax = num_patched or -1
+# _fc_rt_hot_apply_patch(%rdi = data_ptr, %rsi = data_len) -> %rax = num_patched or -1
 .global _fc_rt_hot_apply_patch
 _fc_rt_hot_apply_patch:
     pushq   %rbx
@@ -670,8 +670,8 @@ _fc_rt_hot_apply_patch:
     pushq   %r13
     pushq   %r14
     pushq   %r15
-    movq    %rsi, %r12          # data_ptr
-    movq    %rdx, %r13          # data_len
+    movq    %rdi, %r12          # data_ptr
+    movq    %rsi, %r13          # data_len
     cmpq    $24, %r13
     jb      .L_hap_fail
     cmpl    $0x50484346, 0(%r12)
