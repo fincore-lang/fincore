@@ -26,9 +26,10 @@ const (
 	MaxHelperCtxs    = 256
 	MaxHandleHelpers = 512
 
-	HHKArm  u8 = 1 // Tier 1 tail-resumptive arm thunk (_fc_harm_<n>)
-	HHKBody u8 = 2 // Tier 2/3 handled body thunk (_fc_hbody_<n>)
-	HHKDisp u8 = 3 // Tier 2/3 dispatch function (_fc_hdisp_<n>)
+	HHKArm      u8 = 1 // Tier 1 tail-resumptive arm thunk (_fc_harm_<n>)
+	HHKBody     u8 = 2 // Tier 2/3 handled body thunk (_fc_hbody_<n>)
+	HHKDisp     u8 = 3 // Tier 2/3 dispatch function (_fc_hdisp_<n>)
+	HHKWildcard u8 = 4 // Tier 1 wildcard `...` delegation/stub thunk (_fc_hwild_<n>)
 )
 
 type HelperCtx struct {
@@ -210,9 +211,16 @@ func (f *FnGen) emitHandle(hn u32, isExpr bool, dstOff i64, wantTy u32) decrease
 		f.x.miMovRF(8, MRbp, evBufOff+8)
 
 		ctxID := f.x.snapshotFnCtx(f, 0, 0, 0)
+		var handledMask u64 = 0
 		for i := u32(0); i < n.C; i++ {
 			an := f.x.S.ListPool[n.B+i]
+			if (f.x.S.Nodes[an].Flags & 1) != 0 {
+				continue
+			}
 			opIdx := f.x.T.HandleArmOpIdx[an]
+			if opIdx < 64 {
+				handledMask |= (u64(1) << opIdx)
+			}
 			lbl := f.x.freshLabel()
 			_ = f.x.queueHandleHelper(HandleHelper{
 				Kind:       HHKArm,
@@ -223,6 +231,23 @@ func (f *FnGen) emitHandle(hn u32, isExpr bool, dstOff i64, wantTy u32) decrease
 			})
 			f.x.miLeaSym(MSymHelper, (u32(HHKArm)<<24)|lbl, MRax)
 			f.x.miMovRF(8, MRax, evBufOff+16+i64(opIdx)*8)
+		}
+		if hi.HasWildcard {
+			for opIdx := u32(0); opIdx < numOps && opIdx < 64; opIdx++ {
+				if (handledMask & (u64(1) << opIdx)) != 0 {
+					continue
+				}
+				lbl := f.x.freshLabel()
+				_ = f.x.queueHandleHelper(HandleHelper{
+					Kind:       HHKWildcard,
+					LabelNum:   lbl,
+					handleNode: hn,
+					armIdx:     opIdx,
+					ctxID:      ctxID,
+				})
+				f.x.miLeaSym(MSymHelper, (u32(HHKWildcard)<<24)|lbl, MRax)
+				f.x.miMovRF(8, MRax, evBufOff+16+i64(opIdx)*8)
+			}
 		}
 		// evLocalSym = &evBuf
 		f.x.miLeaF(evBufOff, MRax)
@@ -440,9 +465,14 @@ func (f *FnGen) emitEffectOpCallFromSlots(ci types.CallInfo, evSlot i64, argSlot
 		aLbl = f.epilogueLbl
 	}
 	f.x.miJcc(MCCNE, aLbl)
-	if nR > 0 && len(dsts) > 0 && dsts[0] != 0 {
-		rsz, _ := f.x.T.LayoutOf(rtypes[0])
-		f.emitCopyFrame(dsts[0], packOff+i64(abi.retOffs[0]), rsz)
+	for i := u32(0); i < nR; i++ {
+		if !(usize(i) < len(dsts)) {
+			break
+		}
+		if dsts[i] != 0 {
+			rsz, _ := f.x.T.LayoutOf(rtypes[i])
+			f.emitCopyFrame(dsts[i], packOff+i64(abi.retOffs[i]), rsz)
+		}
 	}
 	f.x.miLbl(doneLbl)
 }
@@ -597,8 +627,11 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 			cfg := mir.ConfigForArch(cCtx.T.TargetArch)
 			cfg.EmitLoc = cCtx.Cg.Asm.EmitDebugInfo
 			var opRetTy u32 = 0
-			if f.nResults >= 1 {
+			if f.nResults == 1 {
 				opRetTy = f.results[0]
+			} else if f.nResults >= 2 {
+				ts, tc := cCtx.T.PushTypeList(f.results[:usize(f.nResults)])
+				opRetTy = cCtx.T.NewType(types.Type{Kind: types.TKindTuple, A: ts, B: tc})
 			}
 			var emptyU32 [0]u32
 			ok := mir.LowerHandleFragRaw(
@@ -610,11 +643,13 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 			)
 			if ok {
 				mir.OptimizeFunc(cCtx.T, mf, cfg)
-				var retD [1]i64
-				nRD := usize(0)
-				if f.nResults >= 1 {
-					retD[0] = 16 + i64(f.abi.retOffs[0])
-					nRD = 1
+				var retD [16]i64
+				nRD := usize(f.nResults)
+				if nRD > 16 {
+					nRD = 16
+				}
+				for ri := usize(0); ri < nRD; ri++ {
+					retD[ri] = 16 + i64(f.abi.retOffs[ri])
 				}
 				f.x64EmitMirFragment(mf, pOffs[:usize(nP)], retD[:nRD], f.epilogueLbl)
 			} else {
@@ -625,6 +660,68 @@ func (cCtx *Ctx) emitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.A
 			cCtx.P.AddDiagStr(pool.E4001, arm.FileID, arm.Off, "MIR handle fragment nesting depth exceeded")
 		}
 		f.emitFinishedHelper(HHKArm, hh.LabelNum)
+		return
+	}
+
+	if hh.Kind == HHKWildcard {
+		// TIER 1 WILDCARD `...` THUNK: delegate to enclosing OuterEvSym if present, else return safe zero/ErrIO!
+		f.isHandleArm = true
+		opIdx := hh.armIdx
+		_, opSig, _ := cCtx.T.EffectOpAt(effTy, opIdx)
+		sig := cCtx.T.Types[opSig]
+		f.nParams = sig.B
+		if 32 < f.nParams {
+			f.nParams = 32
+		}
+		for i := u32(0); i < f.nParams; i++ {
+			f.params[i] = f.subst(cCtx.T.TypeList[sig.A+i])
+		}
+		f.nResults = sig.D
+		if 16 < f.nResults {
+			f.nResults = 16
+		}
+		for i := u32(0); i < f.nResults; i++ {
+			f.results[i] = f.subst(cCtx.T.TypeList[sig.C+i])
+		}
+		f.abi = cCtx.computeCallABI(0, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+		cCtx.mResetFunc()
+		var argSlots [32]i64
+		for i := u32(0); i < f.nParams; i++ {
+			argSlots[i] = 16 + i64(f.abi.argOffs[i])
+		}
+		var retSlots [16]i64
+		for i := u32(0); i < f.nResults; i++ {
+			retSlots[i] = 16 + i64(f.abi.retOffs[i])
+		}
+		if hi.OuterEvSym != 0 && f.emitParentSymAddr(hi.OuterEvSym) {
+			outerEvOff := f.allocLocal(8, 8)
+			cCtx.miMovMR(8, MRax, 0, MRax)
+			cCtx.miMovRF(8, MRax, outerEvOff)
+			f.emitEffectOpCallFromSlots(types.CallInfo{
+				Kind:     types.CKEffectOp,
+				RecvType: effTy,
+				VarIdx:   opIdx,
+				SigType:  opSig,
+			}, outerEvOff, argSlots[:usize(f.nParams)], retSlots[:usize(f.nResults)])
+		} else {
+			for i := u32(0); i < f.nResults; i++ {
+				rt := cCtx.T.Under(f.results[i])
+				rsz, _ := cCtx.T.LayoutOf(rt)
+				if rt == types.TYError {
+					cCtx.miMovIF(8, i64(types.ErrIDIO), retSlots[i])
+				} else if rsz > 0 {
+					var zo u64 = 0
+					for ; zo+8 <= rsz; zo += 8 {
+						cCtx.miMovIF(8, 0, retSlots[i]+i64(zo))
+					}
+					for ; zo < rsz; zo++ {
+						cCtx.miMovIF(1, 0, retSlots[i]+i64(zo))
+					}
+				}
+			}
+		}
+		cCtx.miJmp(f.epilogueLbl)
+		f.emitFinishedHelper(HHKWildcard, hh.LabelNum)
 		return
 	}
 
@@ -849,4 +946,305 @@ func (f *FnGen) emitFinishedHelper(kind u8, labelNum u32) decreases(MaxCodegenDe
 
 	f.x.mOptPeephole()
 	f.x.mEmitFnWithPrologue(false, MSymHelper, (u32(kind)<<24)|labelNum, frameBytes, f.envSaveOff, 0, 0, true)
+}
+
+// ---------------------------------------------------------------------------
+// Default OS Effect Evidence Tables & Adapter Thunks (x86_64 Linux + Windows)
+//
+// Each OS capability (`FS`, `ReadFS`, `WriteFS`, `Stdio`, `Clock`, `Env`, `Exec`,
+// `Net`, `Mem`, `Signals`, `Syscall`) is an ordinary `TKindEffect` type whose
+// default implementation is provided at `_fc_entry` via a static `.rodata`
+// Tier-1 evidence table (`[0, 0, &__fc_os_op_<bm0>, ...]`). Programs that never
+// request an OS capability emit zero adapter thunks and zero evidence tables.
+
+func osDefEvBit(u u32) u32 {
+	if u == types.TYReadFS {
+		return 0
+	}
+	if u == types.TYWriteFS {
+		return 1
+	}
+	if u == types.TYFS {
+		return 2
+	}
+	if u == types.TYStdio {
+		return 3
+	}
+	if u == types.TYClock {
+		return 4
+	}
+	if u == types.TYEnv {
+		return 5
+	}
+	if u == types.TYExec {
+		return 6
+	}
+	if u == types.TYNet {
+		return 7
+	}
+	if u == types.TYMem {
+		return 8
+	}
+	if u == types.TYSignals {
+		return 9
+	}
+	if u == types.TYSyscall {
+		return 10
+	}
+	return 31
+}
+
+func osDefEvTypeForBit(bit u32) u32 {
+	if bit == 0 {
+		return types.TYReadFS
+	}
+	if bit == 1 {
+		return types.TYWriteFS
+	}
+	if bit == 2 {
+		return types.TYFS
+	}
+	if bit == 3 {
+		return types.TYStdio
+	}
+	if bit == 4 {
+		return types.TYClock
+	}
+	if bit == 5 {
+		return types.TYEnv
+	}
+	if bit == 6 {
+		return types.TYExec
+	}
+	if bit == 7 {
+		return types.TYNet
+	}
+	if bit == 8 {
+		return types.TYMem
+	}
+	if bit == 9 {
+		return types.TYSignals
+	}
+	if bit == 10 {
+		return types.TYSyscall
+	}
+	return 0
+}
+
+func (cCtx *Ctx) osDefEvSymID(u u32) u32 {
+	if u == types.TYReadFS {
+		return cCtx.P.InternStr("__fc_def_ev_ReadFS")
+	}
+	if u == types.TYWriteFS {
+		return cCtx.P.InternStr("__fc_def_ev_WriteFS")
+	}
+	if u == types.TYFS {
+		return cCtx.P.InternStr("__fc_def_ev_FS")
+	}
+	if u == types.TYStdio {
+		return cCtx.P.InternStr("__fc_def_ev_Stdio")
+	}
+	if u == types.TYClock {
+		return cCtx.P.InternStr("__fc_def_ev_Clock")
+	}
+	if u == types.TYEnv {
+		return cCtx.P.InternStr("__fc_def_ev_Env")
+	}
+	if u == types.TYExec {
+		return cCtx.P.InternStr("__fc_def_ev_Exec")
+	}
+	if u == types.TYNet {
+		return cCtx.P.InternStr("__fc_def_ev_Net")
+	}
+	if u == types.TYMem {
+		return cCtx.P.InternStr("__fc_def_ev_Mem")
+	}
+	if u == types.TYSignals {
+		return cCtx.P.InternStr("__fc_def_ev_Signals")
+	}
+	if u == types.TYSyscall {
+		return cCtx.P.InternStr("__fc_def_ev_Syscall")
+	}
+	return 0
+}
+
+func (cCtx *Ctx) osOpAdapterSymID(bm u16) u32 {
+	var buf [32]byte
+	pfx := "__fc_os_op_"
+	var n usize = 0
+	for i := usize(0); i < len(pfx); i++ {
+		buf[n] = pfx[i]
+		n++
+	}
+	v := u32(bm)
+	if v >= 100 {
+		buf[n] = byte('0' + (v/100)%10)
+		n++
+	}
+	if v >= 10 {
+		buf[n] = byte('0' + (v/10)%10)
+		n++
+	}
+	buf[n] = byte('0' + v%10)
+	n++
+	return cCtx.P.InternBytes(buf[:n])
+}
+
+// emitInitMainCapParam initializes a `main` parameter slot (at `rspOff(%rsp)`)
+// with default OS effect evidence pointers, recursing into injectable wrapper
+// structs (`net.Net`, `fiber.Runtime`, `signals.Signals`, etc.).
+func (cCtx *Ctx) emitInitMainCapParam(ty u32, rspOff i64) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	if ty == 0 || cCtx.Cg.Asm.codegenRecDepth >= MaxCodegenDepth-1 {
+		return
+	}
+	cCtx.Cg.Asm.codegenRecDepth++
+	u := cCtx.T.Under(ty)
+	if types.IsCapabilityType(u) {
+		bit := osDefEvBit(u)
+		if bit < 31 {
+			cCtx.Cg.Asm.osDefEvMask |= (u32(1) << bit)
+			symID := cCtx.osDefEvSymID(u)
+			cCtx.miLeaSym(MSymStrID, symID, MRax)
+			cCtx.miMovRS(8, MRax, rspOff)
+		}
+		cCtx.Cg.Asm.codegenRecDepth--
+		return
+	}
+	if cCtx.T.Types[u].Kind == types.TKindStruct {
+		sz, _ := cCtx.T.LayoutOf(u)
+		// Zero-init non-capability padding/fields first
+		for zo := u64(0); zo+8 <= sz; zo += 8 {
+			cCtx.miMovIS(8, 0, rspOff+i64(zo))
+		}
+		if (sz & 7) != 0 {
+			for zo := sz & ^u64(7); zo < sz; zo++ {
+				cCtx.miMovIS(1, 0, rspOff+i64(zo))
+			}
+		}
+		fstart := cCtx.T.Types[u].A
+		nf := cCtx.T.Types[u].B
+		for fi := u32(0); fi < nf; fi++ {
+			fld := cCtx.T.Fields[fstart+fi]
+			foff := i64(cCtx.T.StructFieldOffset(u, fi))
+			cCtx.emitInitMainCapParam(fld.TypeID, rspOff+foff)
+		}
+	}
+	cCtx.Cg.Asm.codegenRecDepth--
+}
+
+func (cCtx *Ctx) emitOSEffectOpAdapter(bm u16, opSig u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	sig := cCtx.T.Types[opSig]
+	f := FnGen{x: cCtx}
+	f.epilogueLbl = cCtx.freshLabel()
+	f.nParams = sig.B
+	if 32 < f.nParams {
+		f.nParams = 32
+	}
+	for i := u32(0); i < f.nParams; i++ {
+		f.params[i] = cCtx.T.TypeList[sig.A+i]
+	}
+	f.nResults = sig.D
+	if 16 < f.nResults {
+		f.nResults = 16
+	}
+	for i := u32(0); i < f.nResults; i++ {
+		f.results[i] = cCtx.T.TypeList[sig.C+i]
+	}
+	f.abi = cCtx.computeCallABI(0, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+
+	var argOffs [32]i64
+	for i := u32(0); i < f.nParams; i++ {
+		argOffs[i] = 16 + i64(f.abi.argOffs[i])
+	}
+	var retOffs [16]i64
+	for i := u32(0); i < f.nResults; i++ {
+		retOffs[i] = 16 + i64(f.abi.retOffs[i])
+	}
+
+	cCtx.mResetFunc()
+	f.emitBuiltinMethodFromSlots(bm, 0, argOffs[:usize(f.nParams)], retOffs[:usize(f.nResults)])
+	frameBytes := types.AlignUp64Safe(f.maxFrame, 16)
+	cCtx.miLbl(f.epilogueLbl)
+	symID := cCtx.osOpAdapterSymID(bm)
+	if cCtx.Cg.X64.DirectBinMode {
+		var noCands [0]i64
+		cCtx.mParQueueJob(false, false, false, MSymStrID, symID, 0, frameBytes, 0, 0, noCands[:], noCands[:])
+		return
+	}
+	if frameBytes > 0 {
+		cCtx.miAluIR(0, 8, i64(frameBytes), MRsp)
+	}
+	cCtx.miPopR(MR12)
+	cCtx.miPopR(MRbx)
+	cCtx.miPopR(MRbp)
+	cCtx.miRet()
+	cCtx.mOptPeephole()
+	cCtx.mEmitFnWithPrologue(false, MSymStrID, symID, frameBytes, 0, 0, 0, true)
+}
+
+func (cCtx *Ctx) emitNeededOSEffectTables() decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	mask := cCtx.Cg.Asm.osDefEvMask
+	if mask == 0 {
+		return
+	}
+	// Pre-scan actual OS effect operations called in the program so uncalled OS ops
+	// emit zero adapter thunks and never pull in unused runtime assembly units (net.s, etc.).
+	var usedOp [128]bool
+	for cid := u32(1); cid < cCtx.T.CallCount; cid++ {
+		ci := cCtx.T.Calls[cid]
+		if ci.Kind == types.CKEffectOp {
+			bm := cCtx.T.OSEffectOpBuiltinID(ci.RecvType, ci.VarIdx)
+			if bm != types.BMNone && usize(bm) < len(usedOp) {
+				usedOp[bm] = true
+			}
+		}
+	}
+	var emittedOp [128]bool
+	for bit := u32(0); bit < 11; bit++ {
+		if (mask & (u32(1) << bit)) == 0 {
+			continue
+		}
+		effTy := osDefEvTypeForBit(bit)
+		esym := cCtx.T.Types[effTy].A
+		numOps := cCtx.T.SymEffOpCount[esym]
+		evSymID := cCtx.osDefEvSymID(effTy)
+
+		// 1. Emit any adapter thunks actually used by the program
+		for opIdx := u32(0); opIdx < numOps; opIdx++ {
+			bm := cCtx.T.OSEffectOpBuiltinID(effTy, opIdx)
+			if bm == types.BMNone || usize(bm) >= len(emittedOp) || !usedOp[bm] {
+				continue
+			}
+			if !emittedOp[bm] {
+				emittedOp[bm] = true
+				_, opSig, ok := cCtx.T.EffectOpAt(effTy, opIdx)
+				if ok {
+					cCtx.emitOSEffectOpAdapter(bm, opSig)
+				}
+			}
+		}
+
+		// 2. Emit static Tier-1 evidence table in .rodata: [0, 0, &op0, &op1, ...]
+		if cCtx.Cg.X64.DirectBinMode {
+			saved := cCtx.Cg.X64.xCurSec
+			cCtx.Cg.X64.xCurSec = XSecRodata
+			cCtx.xAlign(8)
+			cCtx.mDefineSymAtCur(MSymStrID, evSymID, false)
+			cCtx.Cg.X64.xCurSec = saved
+		} else {
+			cCtx.secWriteStr(SecRodata, ".balign 8\n")
+			cCtx.mPrintSym(SecRodata, MSymStrID, evSymID, false)
+			cCtx.secWriteStr(SecRodata, ":\n")
+		}
+		cCtx.dataEmitU64(SecRodata, 0) // cont_ptr = 0 (Tier 1)
+		cCtx.dataEmitU64(SecRodata, 0) // env_ptr  = 0 (stateless OS default)
+		for opIdx := u32(0); opIdx < numOps; opIdx++ {
+			bm := cCtx.T.OSEffectOpBuiltinID(effTy, opIdx)
+			if bm == types.BMNone || usize(bm) >= len(usedOp) || !usedOp[bm] {
+				cCtx.dataEmitU64(SecRodata, 0)
+			} else {
+				cCtx.dataEmitSym64(SecRodata, MSymStrID, cCtx.osOpAdapterSymID(bm))
+			}
+		}
+	}
 }

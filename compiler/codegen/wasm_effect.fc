@@ -29,10 +29,11 @@ const (
 	WasmTagAbort   u32 = 0 // (i32) -> (): carries handlerID for Tier 2 abortive effects
 	WasmTagSuspend u32 = 1 // (i32) -> (): carries contPtr for Tier 3 / fiber suspend
 
-	WasmHKClosure u8 = 1 // NKFuncLit closure helper
-	WasmHKEffArm  u8 = 2 // Tier 1/2 effect arm helper: (parentFP, evPtr, argBuf, retPtr) -> ()
-	WasmHKEffBody u8 = 3 // Tier 3 handle body thunk: () -> () [env = parentFP, suspendable]
-	WasmHKEffDisp u8 = 4 // Tier 3 handle dispatcher: (parentFP, contPtr, op) -> ()
+	WasmHKClosure  u8 = 1 // NKFuncLit closure helper
+	WasmHKEffArm   u8 = 2 // Tier 1/2 effect arm helper: (parentFP, evPtr, argBuf, retPtr) -> ()
+	WasmHKEffBody  u8 = 3 // Tier 3 handle body thunk: () -> () [env = parentFP, suspendable]
+	WasmHKEffDisp  u8 = 4 // Tier 3 handle dispatcher: (parentFP, contPtr, op) -> ()
+	WasmHKEffWild  u8 = 5 // Tier 1 wildcard `...` delegation/stub helper: (parentFP, evPtr, argBuf, retPtr) -> ()
 
 	WasmContBytes        u32 = 64
 	WasmHandleContStkSz  u32 = 2048
@@ -941,7 +942,7 @@ func (cCtx *Ctx) wasmEmitHandle(hn u32, isExpr bool, dstOff u32, wantTy u32, wan
 	evSym := hi.EvLocalSym
 	var evLocIdx u32 = 0
 	if evSym != 0 {
-		lidx := cCtx.wasmAllocLocalSlot(evSym, types.TYU32, true)
+		lidx := cCtx.wasmAllocLocalSlot(evSym, hi.EffType, true)
 		lv := cCtx.Cg.Wasm.wasmLocals[lidx]
 		evLocIdx = lv.frameOff
 		cCtx.wEmitB(WOpLocalGet)
@@ -1163,7 +1164,13 @@ func (cCtx *Ctx) wasmEmitHandle(hn u32, isExpr bool, dstOff u32, wantTy u32, wan
 func (cCtx *Ctx) wasmQueueAndStoreArmHelpers(hn u32, hnode syntax.Node, ctxID u32, evOff u32, resOff u32, resFcTy u32, isAbortive bool) {
 	armSig := cCtx.wasmSigForEffArm()
 	base := 1 + cCtx.Cg.Wasm.wasmImportCount
+	var handledMask u64 = 0
 	for ai := u32(0); ai < hnode.C && ai < 16; ai++ {
+		armNode := cCtx.S.ListPool[hnode.B+ai]
+		arm := cCtx.S.Nodes[armNode]
+		if (arm.Flags & 1) != 0 {
+			continue
+		}
 		feIdx := cCtx.Cg.Wasm.wasmFuncCount
 		fidx := u32(base + feIdx)
 		if feIdx < len(cCtx.Cg.Wasm.wasmFuncs) {
@@ -1187,11 +1194,49 @@ func (cCtx *Ctx) wasmQueueAndStoreArmHelpers(hn u32, hnode syntax.Node, ctxID u3
 			EvOff:        evOff,
 			IsAbortive:   isAbortive,
 		})
-		// Find opIdx for this arm!
-		armNode := cCtx.S.ListPool[hnode.B+ai]
-		arm := cCtx.S.Nodes[armNode]
 		opIdx := cCtx.wasmArmOpIdx(hn, arm)
 		if opIdx < 16 {
+			handledMask |= (u64(1) << opIdx)
+			cCtx.wEmitB(WOpLocalGet)
+			cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+			cCtx.wEmitB(WOpI32Const)
+			cCtx.wEmitSleb(i64(slot))
+			cCtx.wEmitB(WOpI32Store)
+			cCtx.wEmitMemArg(2, evOff+16+opIdx*4)
+		}
+	}
+	hid := cCtx.T.NodeHandle[hn]
+	hi := cCtx.T.Handles[hid]
+	if hi.HasWildcard && hi.EffType != 0 {
+		esym := cCtx.T.Types[hi.EffType].A
+		numOps := cCtx.T.SymEffOpCount[esym]
+		for opIdx := u32(0); opIdx < numOps && opIdx < 16; opIdx++ {
+			if (handledMask & (u64(1) << opIdx)) != 0 {
+				continue
+			}
+			feIdx := cCtx.Cg.Wasm.wasmFuncCount
+			fidx := u32(base + feIdx)
+			if feIdx < len(cCtx.Cg.Wasm.wasmFuncs) {
+				cCtx.Cg.Wasm.wasmFuncs[feIdx] = WasmFuncEntry{
+					symID:    0,
+					sigIdx:   armSig,
+					isHelper: true,
+				}
+				cCtx.Cg.Wasm.wasmFuncCount++
+			}
+			slot := cCtx.wasmAddTableFunc(fidx)
+			cCtx.wasmPushHelper(WasmHelper{
+				Kind:         WasmHKEffWild,
+				FuncEntryIdx: u32(feIdx),
+				TableSlot:    slot,
+				Node:         hn,
+				ArmIdx:       opIdx,
+				CtxID:        ctxID,
+				ResOff:       resOff,
+				ResFcTy:      resFcTy,
+				EvOff:        evOff,
+				IsAbortive:   isAbortive,
+			})
 			cCtx.wEmitB(WOpLocalGet)
 			cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
 			cCtx.wEmitB(WOpI32Const)
@@ -1369,6 +1414,7 @@ func (cCtx *Ctx) wasmEmitEffectOpCall(en u32, ci types.CallInfo, dstOff u32, tar
 	cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(evLoc))
 	cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 16+ci.VarIdx*4)
 	armSig := cCtx.wasmSigForEffArm()
+	cCtx.Cg.Wasm.wasmNeedTable = true
 	cCtx.wEmitB(WOpCallIndirect); cCtx.wEmitUleb(u64(armSig)); cCtx.wEmitUleb(0)
 
 	if cCtx.Cg.Wasm.WasmContEnabled {
@@ -1413,8 +1459,39 @@ func (cCtx *Ctx) wasmEmitLoadEvSym(evSym u32) {
 
 func (cCtx *Ctx) wasmEmitResumeCall(en u32, dstOff u32, targetTy u32, wantScalar bool) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
 	n := cCtx.S.Nodes[en]
-	// Case 1: Tier 1 arm helper (param 3 = retPtr) -> write value to retPtr and return!
+	// Case 1: Tier 1 arm helper (param 3 = retPtr) -> write value(s) to retPtr and return!
 	if cCtx.Cg.Wasm.wasmCurIsHandleArm {
+		if n.C >= 2 && cCtx.Cg.Wasm.wasmCurArmOpSig != 0 {
+			opSig := cCtx.T.Types[cCtx.Cg.Wasm.wasmCurArmOpSig]
+			_, roffs := cCtx.wasmRetTupleLayout(cCtx.Cg.Wasm.wasmCurArmOpSig)
+			for ri := u32(0); ri < n.C && ri < opSig.D && ri < 16; ri++ {
+				arg := cCtx.S.ListPool[n.B+ri]
+				rt := cCtx.T.TypeList[opSig.C+ri]
+				if cCtx.wasmIsScalar(rt) {
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3) // retPtr
+					cCtx.wasmEmitScalar(arg, rt)
+					cCtx.wasmEmitStoreScalarAt(rt, roffs[ri])
+				} else {
+					sz, al := cCtx.T.LayoutOf(rt)
+					tmp := cCtx.wasmAllocFrame(sz, al)
+					cCtx.wasmEmitExprToMem(arg, tmp, rt)
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+					if roffs[ri] > 0 {
+						cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(roffs[ri])); cCtx.wEmitB(WOpI32Add)
+					}
+					cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32A))
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+					if tmp > 0 {
+						cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(tmp)); cCtx.wEmitB(WOpI32Add)
+					}
+					cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32B))
+					cCtx.wasmEmitMemCopyConst(sz)
+				}
+			}
+			cCtx.wasmEmitEpilogue()
+			cCtx.wEmitB(WOpReturn)
+			return
+		}
 		if n.C >= 1 {
 			arg := cCtx.S.ListPool[n.B]
 			at := cCtx.T.NodeType[arg]
@@ -2161,22 +2238,24 @@ func (cCtx *Ctx) wasmAssembleSuspendableFunc(feIdx usize, parCount u32, paramOff
 		cCtx.Cg.Wasm.wasmFrameSize += 16 - rem
 	}
 
-	var fullBuf [36000]byte
+	if cCtx.Cg.Wasm.wasmFrameSize > cCtx.Cg.Wasm.wasmMaxFrameSize {
+		cCtx.Cg.Wasm.wasmMaxFrameSize = cCtx.Cg.Wasm.wasmFrameSize
+	}
 	fullLen := usize(0)
 	// Local declarations: first 7 are fixed i32 scratch (fp, tmpA, tmpB, tmpC, savedSp, smPc, smSite)
 	extraCount := cCtx.Cg.Wasm.wasmNextLocal - parCount
-	wPushUleb(fullBuf[:], &fullLen, u64(extraCount))
+	wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, u64(extraCount))
 	for k := u32(0); k < 7 && parCount+k < cCtx.Cg.Wasm.wasmNextLocal; k++ {
-		wPushUleb(fullBuf[:], &fullLen, 1)
-		wPushB(fullBuf[:], &fullLen, WasmValI32)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, 1)
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WasmValI32)
 	}
 	for lidx := parCount + 7; lidx < cCtx.Cg.Wasm.wasmNextLocal; lidx++ {
 		var lvt u8 = WasmValI32
 		if usize(lidx) < len(cCtx.Cg.Wasm.wasmLocalTypes) && cCtx.Cg.Wasm.wasmLocalTypes[usize(lidx)] != 0 {
 			lvt = cCtx.Cg.Wasm.wasmLocalTypes[usize(lidx)]
 		}
-		wPushUleb(fullBuf[:], &fullLen, 1)
-		wPushB(fullBuf[:], &fullLen, lvt)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, 1)
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, lvt)
 	}
 
 	// Build prologue + loop + try_table into wasmCurBody, then append to fullBuf
@@ -2340,13 +2419,13 @@ func (cCtx *Ctx) wasmAssembleSuspendableFunc(feIdx usize, parCount u32, paramOff
 	cCtx.wEmitB(WOpGlobalSet); cCtx.wEmitUleb(0)
 	cCtx.wEmitB(WOpEnd)
 
-	wPushBytes(fullBuf[:], &fullLen, cCtx.Cg.Wasm.wasmCurBody[:cCtx.Cg.Wasm.wasmCurBodyLen])
+	// Prologue + state machine done
+	wPushBytes(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, cCtx.Cg.Wasm.wasmCurBody[:cCtx.Cg.Wasm.wasmCurBodyLen])
 	off := cCtx.Cg.Wasm.wasmBodyPoolLen
-	wPushBytes(cCtx.Cg.Wasm.wasmBodyPool[:], &cCtx.Cg.Wasm.wasmBodyPoolLen, fullBuf[:fullLen])
+	wPushBytes(cCtx.Cg.Wasm.wasmBodyPool[:], &cCtx.Cg.Wasm.wasmBodyPoolLen, cCtx.Cg.Wasm.wasmFullBuf[:fullLen])
 	cCtx.Cg.Wasm.wasmFuncs[feIdx].bodyOff = off
 	cCtx.Cg.Wasm.wasmFuncs[feIdx].bodyLen = fullLen
 }
-
 // ---------------------------------------------------------------------------
 // Compile All Queued Helper Functions (Closures, Tier 1/2 Arms, Tier 3 Body & Disp)
 
@@ -2395,6 +2474,10 @@ func (cCtx *Ctx) wasmCompileHelper(hIdx usize) decreases(MaxCodegenDepth - cCtx.
 	}
 	if h.Kind == WasmHKEffArm {
 		cCtx.wasmCompileEffArmHelper(feIdx, h)
+		return
+	}
+	if h.Kind == WasmHKEffWild {
+		cCtx.wasmCompileEffWildHelper(feIdx, h)
 		return
 	}
 	if h.Kind == WasmHKEffBody {
@@ -2549,6 +2632,7 @@ func (cCtx *Ctx) wasmCompileEffArmHelper(feIdx usize, h WasmHelper) decreases(Ma
 	cCtx.Cg.Wasm.wasmCurCtxID = h.CtxID
 	cCtx.Cg.Wasm.wasmCurIsHandleArm = true
 	cCtx.Cg.Wasm.wasmCurArmAbortive = h.IsAbortive
+	cCtx.Cg.Wasm.wasmCurArmOpSig = opSigTy
 	cCtx.Cg.Wasm.wasmCurHandleNode = h.Node
 	cCtx.Cg.Wasm.wasmCurResOff = h.ResOff
 	cCtx.Cg.Wasm.wasmCurRetFcTy = h.ResFcTy
@@ -2672,6 +2756,81 @@ func (cCtx *Ctx) wasmCompileEffArmHelper(feIdx usize, h WasmHelper) decreases(Ma
 		cCtx.wasmEmitEpilogue()
 		cCtx.wEmitB(WOpEnd)
 	}
+	cCtx.wasmFinalizeNormalFunc(feIdx, parCount)
+}
+
+func (cCtx *Ctx) wasmCompileEffWildHelper(feIdx usize, h WasmHelper) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	// Signature: (0:parentFP, 1:evPtr, 2:argBufPtr, 3:retPtr) -> ()
+	hid := cCtx.T.NodeHandle[h.Node]
+	hi := cCtx.T.Handles[hid]
+	opIdx := h.ArmIdx
+	_, opSigTy, _ := cCtx.T.EffectOpAt(hi.EffType, opIdx)
+	opSig := cCtx.T.Types[opSigTy]
+
+	cCtx.Cg.Wasm.wasmCurCtxID = h.CtxID
+	cCtx.Cg.Wasm.wasmCurIsHandleArm = true
+	cCtx.Cg.Wasm.wasmCurArmAbortive = false
+	cCtx.Cg.Wasm.wasmCurArmOpSig = opSigTy
+	cCtx.Cg.Wasm.wasmCurHandleNode = h.Node
+
+	var parCount u32 = 4
+	cCtx.Cg.Wasm.wasmFpLocal = parCount
+	cCtx.Cg.Wasm.wasmTmpI32A = parCount + 1
+	cCtx.Cg.Wasm.wasmTmpI32B = parCount + 2
+	cCtx.Cg.Wasm.wasmTmpI32C = parCount + 3
+	cCtx.Cg.Wasm.wasmSavedSpLocal = parCount + 4
+	cCtx.Cg.Wasm.wasmNextLocal = parCount + 5
+
+	// Save parentFP at [fp + 0]
+	cCtx.Cg.Wasm.wasmCurParentFpOff = cCtx.wasmAllocFrame(4, 4)
+	cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+	cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(0)
+	cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, cCtx.Cg.Wasm.wasmCurParentFpOff)
+
+	if hi.OuterEvSym != 0 && cCtx.wasmEmitParentSymAddr(hi.OuterEvSym) {
+		outerEvLoc := cCtx.wasmNewTemp(WasmValI32)
+		cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(outerEvLoc))
+		// Delegate directly: outerArm(outerEv.parentFP, outerEv, argBufPtr, retPtr)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(outerEvLoc))
+		cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(outerEvLoc))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(outerEvLoc))
+		cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 16+opIdx*4)
+		armSig := cCtx.wasmSigForEffArm()
+		cCtx.Cg.Wasm.wasmNeedTable = true
+		cCtx.wEmitB(WOpCallIndirect); cCtx.wEmitUleb(u64(armSig)); cCtx.wEmitUleb(0)
+	} else if opSig.D >= 1 {
+		_, roffs := cCtx.wasmRetTupleLayout(opSigTy)
+		for ri := u32(0); ri < opSig.D && ri < 16; ri++ {
+			rt := cCtx.T.Under(cCtx.T.TypeList[opSig.C+ri])
+			if rt == types.TYError {
+				cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+				cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(i64(types.ErrIDIO))
+				cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[ri])
+			} else if cCtx.wasmIsScalar(rt) {
+				cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+				cCtx.wasmEmitZero(rt)
+				cCtx.wasmEmitStoreScalarAt(rt, roffs[ri])
+			} else {
+				sz, _ := cCtx.T.LayoutOf(rt)
+				if sz > 0 {
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+					if roffs[ri] > 0 {
+						cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(roffs[ri])); cCtx.wEmitB(WOpI32Add)
+					}
+					cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0)
+					cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(sz))
+					cCtx.wEmitB(WOpMiscPrefix); cCtx.wEmitUleb(11) // memory.fill
+					cCtx.wEmitB(0)
+				}
+			}
+		}
+	}
+	cCtx.wasmEmitEpilogue()
+	cCtx.wEmitB(WOpEnd)
 	cCtx.wasmFinalizeNormalFunc(feIdx, parCount)
 }
 
@@ -2849,39 +3008,430 @@ func (cCtx *Ctx) wasmFinalizeNormalFunc(feIdx usize, parCount u32) {
 			cCtx.Cg.Wasm.wasmFrameSize += 16 - rem
 		}
 	}
-	var fullBuf [36000]byte
+	if cCtx.Cg.Wasm.wasmFrameSize > cCtx.Cg.Wasm.wasmMaxFrameSize {
+		cCtx.Cg.Wasm.wasmMaxFrameSize = cCtx.Cg.Wasm.wasmFrameSize
+	}
 	fullLen := usize(0)
 	extraCount := cCtx.Cg.Wasm.wasmNextLocal - parCount
-	wPushUleb(fullBuf[:], &fullLen, u64(extraCount))
+	wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, u64(extraCount))
 	for k := u32(0); k < 5; k++ {
-		wPushUleb(fullBuf[:], &fullLen, 1)
-		wPushB(fullBuf[:], &fullLen, WasmValI32)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, 1)
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WasmValI32)
 	}
 	for lidx := parCount + 5; lidx < cCtx.Cg.Wasm.wasmNextLocal; lidx++ {
 		var lvt u8 = WasmValI32
 		if usize(lidx) < len(cCtx.Cg.Wasm.wasmLocalTypes) && cCtx.Cg.Wasm.wasmLocalTypes[usize(lidx)] != 0 {
 			lvt = cCtx.Cg.Wasm.wasmLocalTypes[usize(lidx)]
 		}
-		wPushUleb(fullBuf[:], &fullLen, 1)
-		wPushB(fullBuf[:], &fullLen, lvt)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, 1)
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, lvt)
 	}
 	// Prologue: save $sp into wasmSavedSpLocal, allocate frame if wasmFrameSize > 0
 	if cCtx.Cg.Wasm.wasmFrameSize > 0 {
-		wPushB(fullBuf[:], &fullLen, WOpGlobalGet)
-		wPushUleb(fullBuf[:], &fullLen, 0)
-		wPushB(fullBuf[:], &fullLen, WOpLocalTee)
-		wPushUleb(fullBuf[:], &fullLen, u64(cCtx.Cg.Wasm.wasmSavedSpLocal))
-		wPushB(fullBuf[:], &fullLen, WOpI32Const)
-		wPushSleb(fullBuf[:], &fullLen, i64(cCtx.Cg.Wasm.wasmFrameSize))
-		wPushB(fullBuf[:], &fullLen, WOpI32Sub)
-		wPushB(fullBuf[:], &fullLen, WOpLocalTee)
-		wPushUleb(fullBuf[:], &fullLen, u64(cCtx.Cg.Wasm.wasmFpLocal))
-		wPushB(fullBuf[:], &fullLen, WOpGlobalSet)
-		wPushUleb(fullBuf[:], &fullLen, 0)
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WOpGlobalGet)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, 0)
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WOpLocalTee)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, u64(cCtx.Cg.Wasm.wasmSavedSpLocal))
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WOpI32Const)
+		wPushSleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, i64(cCtx.Cg.Wasm.wasmFrameSize))
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WOpI32Sub)
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WOpLocalTee)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, u64(cCtx.Cg.Wasm.wasmFpLocal))
+		wPushB(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, WOpGlobalSet)
+		wPushUleb(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, 0)
 	}
-	wPushBytes(fullBuf[:], &fullLen, cCtx.Cg.Wasm.wasmCurBody[:cCtx.Cg.Wasm.wasmCurBodyLen])
+	// Prologue + state machine done
+	wPushBytes(cCtx.Cg.Wasm.wasmFullBuf[:], &fullLen, cCtx.Cg.Wasm.wasmCurBody[:cCtx.Cg.Wasm.wasmCurBodyLen])
 	off := cCtx.Cg.Wasm.wasmBodyPoolLen
-	wPushBytes(cCtx.Cg.Wasm.wasmBodyPool[:], &cCtx.Cg.Wasm.wasmBodyPoolLen, fullBuf[:fullLen])
+	wPushBytes(cCtx.Cg.Wasm.wasmBodyPool[:], &cCtx.Cg.Wasm.wasmBodyPoolLen, cCtx.Cg.Wasm.wasmFullBuf[:fullLen])
 	cCtx.Cg.Wasm.wasmFuncs[feIdx].bodyOff = off
 	cCtx.Cg.Wasm.wasmFuncs[feIdx].bodyLen = fullLen
+}
+
+// ---------------------------------------------------------------------------
+// WASM32 Structural Effect Narrowing & Default OS Effect Evidence Tables
+
+// wasmEmitNarrowEvidence adapts a linear-memory evidence pointer on top of the
+// WASM stack from `srcEffTy` to `dstEffTy`. Zero-cost no-op when prefix.
+func (cCtx *Ctx) wasmEmitNarrowEvidence(srcEffTy u32, dstEffTy u32) {
+	su := cCtx.T.Under(srcEffTy)
+	du := cCtx.T.Under(dstEffTy)
+	if su == 0 || du == 0 || cCtx.T.Types[su].Kind != types.TKindEffect || cCtx.T.Types[du].Kind != types.TKindEffect {
+		return
+	}
+	sat, isPrefix := cCtx.T.EffectSatisfies(su, du)
+	if !sat || isPrefix {
+		return
+	}
+	subSym := cCtx.T.Types[du].A
+	subCnt := cCtx.T.SymEffOpCount[subSym]
+	srcLoc := cCtx.wasmNewTemp(WasmValI32)
+	cCtx.wEmitB(WOpLocalSet)
+	cCtx.wEmitUleb(u64(srcLoc))
+	evOff := cCtx.wasmAllocFrame(16+u64(subCnt)*4, 4)
+	// Copy 16-byte header (parentFP, contPtr, hID, resPtr)
+	for h := u32(0); h < 4; h++ {
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(srcLoc))
+		cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, h*4)
+		cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, evOff+h*4)
+	}
+	// Copy remapped op table slots
+	for i := u32(0); i < subCnt; i++ {
+		subName, _, ok := cCtx.T.EffectOpAt(du, i)
+		if !ok {
+			continue
+		}
+		supIdx, _, ok2 := cCtx.T.FindEffectOp(su, subName)
+		if !ok2 {
+			continue
+		}
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(srcLoc))
+		cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 16+supIdx*4)
+		cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, evOff+16+i*4)
+	}
+	cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+	if evOff > 0 {
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(evOff))
+		cCtx.wEmitB(WOpI32Add)
+	}
+}
+
+// wasmBuildOsOpAdapter compiles a static default OS effect op adapter function
+// matching Tier-1 arm ABI `(0:parentFP, 1:evPtr, 2:argBufPtr, 3:retPtr) -> ()`,
+// registers it in the funcref table, and returns its 1-based table slot.
+func (cCtx *Ctx) wasmBuildOsOpAdapter(bm u16, opSigTy u32) u32 {
+	if usize(bm) < len(cCtx.Cg.Wasm.wasmOsOpSlot) && cCtx.Cg.Wasm.wasmOsOpSlot[bm] != 0 {
+		return cCtx.Cg.Wasm.wasmOsOpSlot[bm]
+	}
+	armSig := cCtx.wasmSigForEffArm()
+	base := 1 + cCtx.Cg.Wasm.wasmImportCount
+	feIdx := cCtx.Cg.Wasm.wasmFuncCount
+	if feIdx >= len(cCtx.Cg.Wasm.wasmFuncs) {
+		return 0
+	}
+	fidx := u32(base + feIdx)
+	cCtx.Cg.Wasm.wasmFuncs[feIdx] = WasmFuncEntry{
+		symID:    0,
+		sigIdx:   armSig,
+		isHelper: true,
+	}
+	cCtx.Cg.Wasm.wasmFuncCompiled[feIdx] = true
+	cCtx.Cg.Wasm.wasmFuncCount++
+	slot := cCtx.wasmAddTableFunc(fidx)
+	cCtx.Cg.Wasm.wasmNeedTable = true
+	if usize(bm) < len(cCtx.Cg.Wasm.wasmOsOpSlot) {
+		cCtx.Cg.Wasm.wasmOsOpSlot[bm] = slot
+	}
+
+	// Reset per-function codegen state for compiling this adapter body
+	cCtx.Cg.Wasm.wasmCurBodyLen = 0
+	cCtx.Cg.Wasm.wasmLocalCount = 0
+	cCtx.Cg.Wasm.wasmFrameSize = 0
+	cCtx.Cg.Wasm.wasmCurCtxID = 0
+	cCtx.Cg.Wasm.wasmCurIsHandleArm = false
+	cCtx.Cg.Wasm.wasmCurIsHandleBody = false
+	cCtx.Cg.Wasm.wasmCurIsHandleDisp = false
+	cCtx.Cg.Wasm.wasmCurSuspendable = false
+	cCtx.Cg.Wasm.wasmCurNTP = 0
+	var parCount u32 = 4
+	cCtx.Cg.Wasm.wasmFpLocal = parCount
+	cCtx.Cg.Wasm.wasmTmpI32A = parCount + 1
+	cCtx.Cg.Wasm.wasmTmpI32B = parCount + 2
+	cCtx.Cg.Wasm.wasmTmpI32C = parCount + 3
+	cCtx.Cg.Wasm.wasmSavedSpLocal = parCount + 4
+	cCtx.Cg.Wasm.wasmNextLocal = parCount + 5
+
+	rtot, roffs := cCtx.wasmRetTupleLayout(opSigTy)
+	handled := false
+
+	if bm == types.BMStdioWriteStdout || bm == types.BMStdioWriteStderr {
+		var fd i64 = 1
+		if bm == types.BMStdioWriteStderr {
+			fd = 2
+		}
+		// iov[0].base @ 0x10 = [argBuf+0], iov[0].len @ 0x14 = [argBuf+4]
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0x10)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0x14)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(fd)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0x10)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(1)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0x18)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(0) // wasi fd_write
+		cCtx.wEmitB(WOpDrop)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0)
+		cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, 0)
+		handled = true
+	} else if bm == types.BMStdioReadStdin && cCtx.Cg.Wasm.wasmImpStdinRead != 0 {
+		resLoc := cCtx.wasmNewTemp(WasmValI32)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpStdinRead))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32GeS)
+		cCtx.wEmitB(WOpIf); cCtx.wEmitB(0x40)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc)); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpElse)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(1); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpEnd)
+		handled = true
+	} else if bm == types.BMFSReadFileInto && cCtx.Cg.Wasm.wasmImpFsRead != 0 {
+		resLoc := cCtx.wasmNewTemp(WasmValI32)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 16)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 20)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpFsRead))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32GeS)
+		cCtx.wEmitB(WOpIf); cCtx.wEmitB(0x40)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc)); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpElse)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(1); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpEnd)
+		handled = true
+	} else if bm == types.BMFSWriteFile && cCtx.Cg.Wasm.wasmImpFsWrite != 0 {
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 16)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 20)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpFsWrite))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32LtS); cCtx.wEmitB(WOpI64ExtI32U)
+		cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, 0)
+		handled = true
+	} else if bm == types.BMFSMkdirAll && cCtx.Cg.Wasm.wasmImpFsMkdir != 0 {
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpFsMkdir))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32LtS); cCtx.wEmitB(WOpI64ExtI32U)
+		cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, 0)
+		handled = true
+	} else if (bm == types.BMFSIsDir && cCtx.Cg.Wasm.wasmImpFsIsDir != 0) || (bm == types.BMFSExists && cCtx.Cg.Wasm.wasmImpFsExists != 0) {
+		impIdx := cCtx.Cg.Wasm.wasmImpFsIsDir
+		if bm == types.BMFSExists {
+			impIdx = cCtx.Cg.Wasm.wasmImpFsExists
+		}
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(impIdx))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32Ne)
+		cCtx.wEmitB(WOpI32Store8); cCtx.wEmitMemArg(0, 0)
+		handled = true
+	} else if bm == types.BMFSListDir && cCtx.Cg.Wasm.wasmImpFsListDir != 0 {
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 16)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 20)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpFsListDir))
+		cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, 0)
+		handled = true
+	} else if bm == types.BMFSFileSize && cCtx.Cg.Wasm.wasmImpFsSize != 0 {
+		resLoc := cCtx.wasmNewTemp(WasmValI64)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpFsSize))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI64GeS)
+		cCtx.wEmitB(WOpIf); cCtx.wEmitB(0x40)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc)); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpElse)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(1); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpEnd)
+		handled = true
+	} else if bm == types.BMFSListSourceFiles && cCtx.Cg.Wasm.wasmImpFsListSources != 0 {
+		resLoc := cCtx.wasmNewTemp(WasmValI32)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 16)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 20)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 32)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 36)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpFsListSources))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32GeS)
+		cCtx.wEmitB(WOpIf); cCtx.wEmitB(0x40)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc)); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpElse)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(1); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, roffs[1])
+		cCtx.wEmitB(WOpEnd)
+		handled = true
+	} else if bm == types.BMEnvGetenv && cCtx.Cg.Wasm.wasmImpEnvGet != 0 {
+		if cCtx.Cg.Wasm.wasmEnvScratchAddr == 0 {
+			cCtx.Cg.Wasm.wasmBssEnd = (cCtx.Cg.Wasm.wasmBssEnd + 7) & ^u32(7)
+			cCtx.Cg.Wasm.wasmEnvScratchAddr = cCtx.Cg.Wasm.wasmBssEnd
+			cCtx.Cg.Wasm.wasmBssEnd += 1024
+		}
+		resLoc := cCtx.wasmNewTemp(WasmValI32)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 0)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, 4)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(cCtx.Cg.Wasm.wasmEnvScratchAddr))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(1024)
+		cCtx.wEmitB(WOpCall); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmImpEnvGet))
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32GeS)
+		cCtx.wEmitB(WOpIf); cCtx.wEmitB(0x40)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(cCtx.Cg.Wasm.wasmEnvScratchAddr)); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(resLoc)); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0]+4)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(1); cCtx.wEmitB(WOpI32Store8); cCtx.wEmitMemArg(0, roffs[1])
+		cCtx.wEmitB(WOpElse)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0])
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32Store); cCtx.wEmitMemArg(2, roffs[0]+4)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3); cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI32Store8); cCtx.wEmitMemArg(0, roffs[1])
+		cCtx.wEmitB(WOpEnd)
+		handled = true
+	} else if bm == types.BMClockNow || bm == types.BMClockUnixNs {
+		cCtx.wEmitB(WOpGlobalGet); cCtx.wEmitUleb(u64(WasmGlobTick))
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(1); cCtx.wEmitB(WOpI32Add)
+		cCtx.wEmitB(WOpGlobalSet); cCtx.wEmitUleb(u64(WasmGlobTick))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpGlobalGet); cCtx.wEmitUleb(u64(WasmGlobTick))
+		cCtx.wEmitB(WOpI64ExtI32U)
+		cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(1000); cCtx.wEmitB(WOpI64Mul)
+		cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, 0)
+		handled = true
+	} else if bm == types.BMClockSleep {
+		durUsLoc := cCtx.wasmNewTemp(WasmValI32)
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(2); cCtx.wEmitB(WOpI64Load); cCtx.wEmitMemArg(3, 0)
+		cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(1000); cCtx.wEmitB(WOpI64DivU); cCtx.wEmitB(WOpI32WrapI64)
+		cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(durUsLoc))
+		cCtx.wEmitB(WOpGlobalGet); cCtx.wEmitUleb(u64(WasmGlobTick))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(durUsLoc)); cCtx.wEmitB(WOpI32Add)
+		cCtx.wEmitB(WOpGlobalSet); cCtx.wEmitUleb(u64(WasmGlobTick))
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(0); cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, 0)
+		handled = true
+	} else if bm == types.BMSyscallRaw6 {
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpI64Const); cCtx.wEmitSleb(-38) // -ENOSYS
+		cCtx.wEmitB(WOpI64Store); cCtx.wEmitMemArg(3, 0)
+		handled = true
+	}
+	if !handled && rtot > 0 {
+		cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(3)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(0)
+		cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(rtot))
+		cCtx.wEmitB(WOpMiscPrefix); cCtx.wEmitUleb(11); cCtx.wEmitB(0)
+	}
+	cCtx.wasmEmitEpilogue()
+	cCtx.wEmitB(WOpEnd)
+	cCtx.wasmFinalizeNormalFunc(feIdx, parCount)
+	return slot
+}
+
+func (cCtx *Ctx) wasmEnsureDefaultOsEv(effTy u32) u32 {
+	u := cCtx.T.Under(effTy)
+	bit := osDefEvBit(u)
+	if bit >= 11 {
+		return 0
+	}
+	if cCtx.Cg.Wasm.wasmOsDefEvAddr[bit] != 0 {
+		return cCtx.Cg.Wasm.wasmOsDefEvAddr[bit]
+	}
+	esym := cCtx.T.Types[u].A
+	numOps := cCtx.T.SymEffOpCount[esym]
+	var slots [32]u32
+	for opIdx := u32(0); opIdx < numOps && opIdx < 32; opIdx++ {
+		bm := cCtx.T.OSEffectOpBuiltinID(u, opIdx)
+		if bm != types.BMNone && usize(bm) < len(cCtx.Cg.Wasm.wasmOsOpUsed) && cCtx.Cg.Wasm.wasmOsOpUsed[bm] {
+			_, opSigTy, ok := cCtx.T.EffectOpAt(u, opIdx)
+			if ok {
+				slots[opIdx] = cCtx.wasmBuildOsOpAdapter(bm, opSigTy)
+			}
+		}
+	}
+	for pad := u32(0); pad < 4 && (cCtx.Cg.Wasm.wasmDataLen&3) != 0; pad++ {
+		wPushB(cCtx.Cg.Wasm.wasmDataBuf[:], &cCtx.Cg.Wasm.wasmDataLen, 0)
+	}
+	addr := WasmDataBase + u32(cCtx.Cg.Wasm.wasmDataLen)
+	// Header: parentFP=0, contPtr=0, hID=0, resPtr=0
+	for h := u32(0); h < 4; h++ {
+		wPushU32LE(cCtx.Cg.Wasm.wasmDataBuf[:], &cCtx.Cg.Wasm.wasmDataLen, 0)
+	}
+	for opIdx := u32(0); opIdx < numOps && opIdx < 32; opIdx++ {
+		wPushU32LE(cCtx.Cg.Wasm.wasmDataBuf[:], &cCtx.Cg.Wasm.wasmDataLen, slots[opIdx])
+	}
+	cCtx.Cg.Wasm.wasmOsDefEvAddr[bit] = addr
+	return addr
+}
+
+func (cCtx *Ctx) wasmInitMainCapStructData(ty u32, baseOff usize) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	if ty == 0 || cCtx.Cg.Asm.codegenRecDepth >= MaxCodegenDepth-1 {
+		return
+	}
+	cCtx.Cg.Asm.codegenRecDepth++
+	u := cCtx.T.Under(ty)
+	if types.IsCapabilityType(u) {
+		evAddr := cCtx.wasmEnsureDefaultOsEv(u)
+		if baseOff+4 <= len(cCtx.Cg.Wasm.wasmDataBuf) {
+			cCtx.Cg.Wasm.wasmDataBuf[baseOff+0] = byte(evAddr)
+			cCtx.Cg.Wasm.wasmDataBuf[baseOff+1] = byte(evAddr >> 8)
+			cCtx.Cg.Wasm.wasmDataBuf[baseOff+2] = byte(evAddr >> 16)
+			cCtx.Cg.Wasm.wasmDataBuf[baseOff+3] = byte(evAddr >> 24)
+		}
+		cCtx.Cg.Asm.codegenRecDepth--
+		return
+	}
+	if cCtx.T.Types[u].Kind == types.TKindStruct {
+		fstart := cCtx.T.Types[u].A
+		nf := cCtx.T.Types[u].B
+		for fi := u32(0); fi < nf; fi++ {
+			fld := cCtx.T.Fields[fstart+fi]
+			foff := usize(cCtx.T.StructFieldOffset(u, fi))
+			cCtx.wasmInitMainCapStructData(fld.TypeID, baseOff+foff)
+		}
+	}
+	cCtx.Cg.Asm.codegenRecDepth--
+}
+
+func (cCtx *Ctx) wasmAllocMainCapParam(ty u32) u32 {
+	u := cCtx.T.Under(ty)
+	if types.IsCapabilityType(u) {
+		return cCtx.wasmEnsureDefaultOsEv(u)
+	}
+	if cCtx.T.Types[u].Kind == types.TKindStruct {
+		// Pre-ensure any nested OS effect tables BEFORE allocating this struct in wasmDataBuf
+		fstart := cCtx.T.Types[u].A
+		nf := cCtx.T.Types[u].B
+		for fi := u32(0); fi < nf; fi++ {
+			fu := cCtx.T.Under(cCtx.T.Fields[fstart+fi].TypeID)
+			if types.IsCapabilityType(fu) {
+				_ = cCtx.wasmEnsureDefaultOsEv(fu)
+			}
+		}
+		for pad := u32(0); pad < 8 && (cCtx.Cg.Wasm.wasmDataLen&7) != 0; pad++ {
+			wPushB(cCtx.Cg.Wasm.wasmDataBuf[:], &cCtx.Cg.Wasm.wasmDataLen, 0)
+		}
+		baseOff := cCtx.Cg.Wasm.wasmDataLen
+		addr := WasmDataBase + u32(baseOff)
+		sz, _ := cCtx.T.LayoutOf(u)
+		for b := u64(0); b < sz; b++ {
+			wPushB(cCtx.Cg.Wasm.wasmDataBuf[:], &cCtx.Cg.Wasm.wasmDataLen, 0)
+		}
+		cCtx.wasmInitMainCapStructData(u, baseOff)
+		return addr
+	}
+	return 0
 }

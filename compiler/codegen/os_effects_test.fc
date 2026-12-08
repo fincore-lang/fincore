@@ -1,0 +1,189 @@
+package codegen
+
+import (
+	"std/testing"
+	"finc/types"
+)
+
+func osEffReadAmbient(p string, dst []byte) (usize, error) with FS {
+	return FS.ReadFileInto(p, dst)
+}
+
+func osEffCheckReadOnly(r ReadFS, p string) bool {
+	return r.Exists(p)
+}
+
+func osEffTryWriteOnly(w WriteFS, p string) error {
+	return w.WriteFile(p, const []byte("nope"))
+}
+
+func osEffUseNamedAsAmbient(fs FS, p string, dst []byte) (usize, error) {
+	return osEffReadAmbient(p, dst)
+}
+
+func osEffCopyTwo(src FS, dst FS, p string, dstBuf []byte) (usize, error) {
+	n, err := src.ReadFileInto(p, dstBuf)
+	if err != nil {
+		return 0, err
+	}
+	var werr error = nil
+	with dst {
+		werr = FS.WriteFile("/copied", dstBuf[:n])
+	}
+	return n, werr
+}
+
+func TestUnifiedOSEffectsNativeAndMocking(t *testing.T) with FS, Clock, Env {
+	// 1. Default OS effects work via ambient `with FS, Clock, Env`
+	t.Assert(Clock.Now() > 0, "ambient Clock.Now() returns positive monotonic timestamp")
+	t.Assert(Env.ArgsCount() > 0, "ambient Env.ArgsCount() returns argc > 0")
+
+	// 2. Full FS mock via `handle ... with FS` (zero syscalls!)
+	var buf [64]byte
+	var mockN usize = 0
+	handle {
+		n, err := osEffReadAmbient("/virtual/mock.txt", buf[:])
+		t.Assert(err == nil, "mocked FS.ReadFileInto succeeds")
+		mockN = n
+	} with FS {
+		ReadFileInto(p, dst) -> {
+			if p == "/virtual/mock.txt" && len(dst) >= 4 {
+				dst[0] = 'M'
+				dst[1] = 'O'
+				dst[2] = 'C'
+				dst[3] = 'K'
+				resume(4, nil)
+			} else {
+				resume(0, ErrNotFound)
+			}
+		}
+		...
+	}
+	t.AssertEqUint(u64(mockN), 4, "mocked FS read 4 bytes")
+	t.AssertEqStr(buf[:4], "MOCK", "mocked FS payload matches")
+
+	// 3. Partial handler sandboxing + direct structural narrowing (`FS -> ReadFS`, `FS -> WriteFS`)
+	var tmpBuf [256]byte
+	dir, derr := FS.MkdirTemp("finc-oseff-", tmpBuf[:])
+	t.Assert(derr == nil, "ambient FS.MkdirTemp succeeds")
+	defer FS.RemoveAll(dir)
+
+	var pathBuf [320]byte
+	pn := formatTo(pathBuf[:], "%s/data.txt", dir)
+	path := string(pathBuf[:pn])
+	t.Assert(FS.WriteFile(path, const []byte("real-disk")) == nil, "ambient FS.WriteFile succeeds")
+
+	var realExists bool = false
+	var writeBlocked bool = false
+	handle {
+		realExists = osEffCheckReadOnly(FS, path)
+		werr := osEffTryWriteOnly(FS, path)
+		writeBlocked = (werr == ErrIO)
+	} with FS {
+		WriteFile(p, data) -> resume(ErrIO)
+		...
+	}
+	t.Assert(realExists, "wildcard '...' delegated ReadFS.Exists to real OS FS")
+	t.Assert(writeBlocked, "partial handler intercepted WriteFS.WriteFile with ErrIO")
+
+	// 4. 1% multi-instance: reify ambient `FS` as value, pass alongside mocked `dst FS`, use `with dst { ... }`
+	realFS := FS
+	var dstLen usize = 0
+	var copyBuf [64]byte
+	var copied usize = 0
+	handle {
+		cn, cerr := osEffCopyTwo(realFS, FS, path, copyBuf[:])
+		t.Assert(cerr == nil, "osEffCopyTwo succeeded")
+		copied = cn
+	} with FS {
+		WriteFile(p, data) -> {
+			if p == "/copied" {
+				dstLen = len(data)
+			}
+			resume(nil)
+		}
+		...
+	}
+	t.AssertEqUint(u64(copied), 9, "copied 9 bytes from real OS FS")
+	t.AssertEqUint(u64(dstLen), 9, "mock dst FS received 9 bytes via `with dst`")
+
+	// 5. Unique named effect param auto-activates for ambient `with FS` helpers
+	n2, err2 := osEffUseNamedAsAmbient(realFS, path, copyBuf[:])
+	t.Assert(err2 == nil && n2 == 9, "single named FS param auto-activates for with FS helper")
+	t.AssertEqStr(copyBuf[:9], "real-disk", "auto-activated FS read real-disk")
+
+	// 6. Deterministic Clock mock
+	var fakeNow u64 = 0
+	handle {
+		fakeNow = Clock.Now()
+	} with Clock {
+		Now() -> resume(123456789)
+		...
+	}
+	t.AssertEqUint(fakeNow, 123456789, "mocked Clock.Now returns deterministic value")
+}
+
+func TestUnifiedOSEffectsWasm32Codegen(t *testing.T, env Env) with Unsafe {
+	cCtx := testCtx()
+	testP.PoolInit()
+	testS.LexerInit(&testP)
+	testS.AstInit()
+	testT.TypesInit(&testP, &testS)
+	sCtx := testSemaCtx()
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	testT.PkgCount = 0
+	testT.PkgFileCount = 0
+	testT.PkgOrderCount = 0
+	testT.MainFuncSym = 0
+	testSem.TestMode = false
+	testT.SetTargetArch(types.TargetWasm32)
+
+	src := "package main\n" +
+		"func tryW(w WriteFS, p string) error { return w.WriteFile(p, const []byte(\"x\")) }\n" +
+		"func main(io Stdio) error with FS, Clock {\n" +
+		"    _ = Clock.Now()\n" +
+		"    var err error = nil\n" +
+		"    handle {\n" +
+		"        err = tryW(FS, \"/a\")\n" +
+		"    } with FS {\n" +
+		"        WriteFile(p, d) -> resume(ErrIO)\n" +
+		"        ...\n" +
+		"    }\n" +
+		"    if err == ErrIO { _ = io.WriteStdout(const []byte(\"ok\")) }\n" +
+		"    return nil\n" +
+		"}\n"
+	sb := const []byte(src)
+	off := testP.SrcUsed
+	for i := usize(0); i < len(sb); i++ {
+		testP.SrcBuf[usize(off)+i] = sb[i]
+	}
+	testP.SrcUsed += u32(len(sb))
+	fid := testP.AddSourceFile(const []byte("wasm_oseff.fc"), off, u32(len(sb)))
+	testS.LexFile(&testP, fid)
+	_ = testS.ParseFile(&testP, fid)
+
+	pid := testT.PkgCount
+	testT.PkgCount++
+	testT.Pkgs[pid] = types.Pkg{
+		ImportPathStr: testP.InternStr("main"),
+		NameStr:       testP.InternStr("main"),
+		FileStart:     0,
+		FileCount:     1,
+		State:         2,
+	}
+	testT.PkgFiles[0] = fid
+	testT.PkgFileCount = 1
+	testT.PkgOrder[0] = pid
+	testT.PkgOrderCount = 1
+	testT.RootPkgID = pid
+	sCtx.RegisterPkgDecls(pid)
+	sCtx.ResolvePkgSignatures(pid)
+	sCtx.CheckProgram()
+	t.AssertEqUint(u64(testP.DiagCount), 0, "wasm32 unified OS effects snippet typechecks with 0 diagnostics")
+	if testP.DiagCount == 0 {
+		ok := cCtx.GenerateWasm32()
+		t.Assert(ok && testCg.Wasm.WasmOutLen >= 64, "wasm32 unified OS effects emitted valid module")
+	}
+	testT.SetTargetArch(types.TargetX86_64)
+}

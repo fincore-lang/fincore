@@ -1396,6 +1396,13 @@ func (f *AvrFnGen) emitScalarToA(en u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.
 					return
 				}
 			}
+			if ci.Kind == types.CKEffectOp {
+				bm := f.x.T.OSEffectOpBuiltinID(ci.RecvType, ci.VarIdx)
+				if bm == types.BMClockNow || bm == types.BMClockUnixNs || bm == types.BMSyscallRaw6 {
+					f.emitCall(en, 0, false, false)
+					return
+				}
+			}
 		}
 		sz, _ := f.x.T.LayoutOf(ty)
 		if sz == 0 {
@@ -2131,22 +2138,39 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		return
 	}
 
+	var osBM u16 = types.BMNone
+	var osEffDoneLbl u32 = 0
 	if ci.Kind == types.CKEffectOp {
+		osBM = f.x.T.OSEffectOpBuiltinID(ci.RecvType, ci.VarIdx)
+		if osBM == types.BMNone {
+			f.avrEmitEffectOp(en, dstOff, dstIsArg, hasDst)
+			return
+		}
+		// Default OS evidence on AVR is 0 (ultra-compact inline hardware path);
+		// non-zero evidence dispatches through algebraic effect handler!
+		hwLbl := f.x.avrNewLabel()
+		osEffDoneLbl = f.x.avrNewLabel()
+		f.avrLoadSymVal16(ci.CalleeSym)
+		f.x.avrMov(AR18, AR22)
+		f.x.avrOr(AR18, AR23)
+		f.x.avrJeq(hwLbl)
 		f.avrEmitEffectOp(en, dstOff, dstIsArg, hasDst)
-		return
+		f.x.avrJmp(osEffDoneLbl)
+		f.x.avrBindLabel(hwLbl)
 	}
 	if ci.Kind == types.CKResume {
 		f.avrEmitResume(en, dstOff, dstIsArg, hasDst)
 		return
 	}
 
-	if ci.Kind == types.CKBuiltinMeth {
+	if ci.Kind == types.CKBuiltinMeth || osBM != types.BMNone {
 		bm := ci.BuiltinID
+		if osBM != types.BMNone {
+			bm = osBM
+		}
 		if bm == types.BMScopeGo || bm == types.BMScopeSpawn || bm == types.BMScopeWait {
 			f.x.codegenUnsupported("avr", en)
-			return
-		}
-		if bm == types.BMClockNow || bm == types.BMClockUnixNs {
+		} else if bm == types.BMClockNow || bm == types.BMClockUnixNs {
 			f.x.AvrCli()
 			f.x.avrLds(AR22, f.x.Cg.Avr.avrTicksAddr)
 			f.x.avrLds(AR23, f.x.Cg.Avr.avrTicksAddr+1)
@@ -2156,9 +2180,7 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 			if hasDst {
 				f.x.avrStoreAToSlot(dstOff, dstIsArg, types.TYU32)
 			}
-			return
-		}
-		if bm == types.BMClockSleep {
+		} else if bm == types.BMClockSleep {
 			f.x.Cg.Avr.avrNeedSleepMs = true
 			durNode := f.x.S.ListPool[n.B]
 			// Constant-folded nanosecond duration -> exact ms immediately without runtime division!
@@ -2167,15 +2189,13 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 				ms := u32(f.x.Sem.Vals[dvid].U64Val / 1000000)
 				f.x.avrLdi32(AR22, ms)
 				f.x.avrCall(f.x.Cg.Avr.avrLblSleepMs)
-				return
+			} else {
+				f.emitScalarToA(durNode)
+				f.x.avrLdi32(AR18, 1000000)
+				f.x.avrCall(f.x.Cg.Avr.avrLblUdiv32)
+				f.x.avrCall(f.x.Cg.Avr.avrLblSleepMs)
 			}
-			f.emitScalarToA(durNode)
-			f.x.avrLdi32(AR18, 1000000)
-			f.x.avrCall(f.x.Cg.Avr.avrLblUdiv32)
-			f.x.avrCall(f.x.Cg.Avr.avrLblSleepMs)
-			return
-		}
-		if bm == types.BMSyscallRaw6 {
+		} else if bm == types.BMSyscallRaw6 {
 			// AVR root Syscall micro-ops:
 			//   op 0: atomic 32-bit avrTicks read (ms)
 			//   op 1: hardware Idle SLEEP (SEI; SLEEP -> wakes on Timer0/USB ISR)
@@ -2248,7 +2268,9 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 			if hasDst {
 				f.x.avrStoreAToSlot(dstOff, dstIsArg, types.TYI64)
 			}
-			return
+		}
+		if osEffDoneLbl != 0 {
+			f.x.avrBindLabel(osEffDoneLbl)
 		}
 		return
 	}
@@ -4003,6 +4025,8 @@ func (cCtx *Ctx) GenerateAVR() bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.code
 			if ci.Kind == types.CKBuiltin && ci.BuiltinID >= types.BFContStartOn && ci.BuiltinID <= types.BFContAbort {
 				cCtx.Cg.Avr.AvrContEnabled = true
 			} else if ci.Kind == types.CKBuiltinMeth && ci.BuiltinID == types.BMClockSleep {
+				cCtx.Cg.Avr.avrNeedSleepMs = true
+			} else if ci.Kind == types.CKEffectOp && cCtx.T.OSEffectOpBuiltinID(ci.RecvType, ci.VarIdx) == types.BMClockSleep {
 				cCtx.Cg.Avr.avrNeedSleepMs = true
 			}
 		}

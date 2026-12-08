@@ -66,7 +66,7 @@ func TestZeroToolchainWasm32(t *testing.T, env Env) with Unsafe {
 	}
 	ok := cCtx.GenerateWasm32()
 	t.Assert(ok && testCg.Wasm.WasmOutLen >= 32, "generateWasm32 emitted valid module")
-	t.AssertEqUint(u64(testCg.Wasm.wasmFuncCount), 3, "emitted Add + main + _start")
+	t.AssertEqUint(u64(testCg.Wasm.wasmFuncCount), 4, "emitted Add + main + WriteStdout OS adapter + _start")
 	// Verify WebAssembly 1.0 binary magic `\0asm` and version 1
 	if testCg.Wasm.WasmOutBuf[0] != 0x00 || testCg.Wasm.WasmOutBuf[1] != 0x61 || testCg.Wasm.WasmOutBuf[2] != 0x73 || testCg.Wasm.WasmOutBuf[3] != 0x6D ||
 		testCg.Wasm.WasmOutBuf[4] != 0x01 || testCg.Wasm.WasmOutBuf[5] != 0x00 || testCg.Wasm.WasmOutBuf[6] != 0x00 || testCg.Wasm.WasmOutBuf[7] != 0x00 {
@@ -292,4 +292,93 @@ func TestWasm32GenericMonomorphization(t *testing.T, env Env) {
 	t.Assert(ok, "WASM 3.0 generic struct/method/const-param/Drop monomorphization compiles cleanly")
 	t.Assert(testP.DiagCount == 0, "zero diagnostics for WASM 3.0 generics")
 	t.Assert(testCg.Wasm.WasmOutLen > 64, "non-empty WASM binary emitted for generic program")
+}
+
+func wasmContainsBytes(hay []byte, needle const []byte) bool {
+	if len(needle) == 0 || len(needle) > len(hay) {
+		return false
+	}
+	for i := usize(0); i+len(needle) <= len(hay); i++ {
+		ok := true
+		for j := usize(0); j < len(needle); j++ {
+			if hay[i+j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWasm32JSPIHostAtomicsAndSharedMemory(t *testing.T, env Env) {
+	// 1. JSPI host bridge import routing (`finc_host`) + real 0xFE atomic opcodes + shared SMP mode
+	src := "package main\n" +
+		"extern \"fc_host_sleep_ms\" func hostSleep(ms u32)\n" +
+		"extern \"fc_host_spawn_worker\" func hostSpawn(fnIdx u32, envPtr u32, arg u32) i32\n" +
+		"extern \"fc_host_join_worker\" func hostJoin(id i32) i32\n" +
+		"var counter Atomic[u64]\n" +
+		"func worker(arg u32) {\n" +
+		"	_ = counter.Add(u64(arg))\n" +
+		"}\n" +
+		"func spawn(fn func(u32), arg u32) i32 with Unsafe {\n" +
+		"	var id i32 = 0\n" +
+		"	unsafe {\n" +
+		"		tp := u32(ptrAddr(&fn))\n" +
+		"		id = hostSpawn(mmioRead32(tp), mmioRead32(tp + 4), arg)\n" +
+		"	}\n" +
+		"	return id\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"	counter.Store(1)\n" +
+		"	_ = counter.CompareAndSwap(1, 2)\n" +
+		"	_ = counter.Swap(3)\n" +
+		"	wid := spawn(worker, 7)\n" +
+		"	unsafe {\n" +
+		"		hostSleep(1)\n" +
+		"		_ = hostJoin(wid)\n" +
+		"	}\n" +
+		"}\n"
+	ok := wasmCompileTestSrc(env, src)
+	t.Assert(ok, "WASM 3.0 JSPI host + 0xFE atomics + shared memory SMP compiles cleanly")
+	t.Assert(testP.DiagCount == 0, "zero diagnostics for WASM 3.0 JSPI + SMP")
+	mod := testCg.Wasm.WasmOutBuf[:testCg.Wasm.WasmOutLen]
+	t.Assert(wasmContainsBytes(mod, const []byte("finc_host")), "fc_host_* routed to finc_host import module")
+	t.Assert(wasmContainsBytes(mod, const []byte("_fc_init_memory")), "shared-memory module exports _fc_init_memory")
+	t.Assert(wasmContainsBytes(mod, const []byte("_fc_worker_entry")), "shared-memory module exports _fc_worker_entry")
+	t.Assert(!wasmHasSection(mod, WasmSecMemory), "shared-memory module imports env.memory instead of defining Section 5")
+	t.Assert(wasmHasSection(mod, WasmSecTable), "named function value populates funcref Table section")
+	// Verify real 0xFE WebAssembly Threads atomic opcodes (i64.atomic.rmw.add = FE 1F 03 00)
+	addOp := [4]byte{0xFE, 0x1F, 0x03, 0x00}
+	t.Assert(wasmContainsBytes(mod, addOp[:]), "Atomic[u64].Add emits real 0xFE 0x1F i64.atomic.rmw.add opcode")
+	casOp := [4]byte{0xFE, 0x49, 0x03, 0x00}
+	t.Assert(wasmContainsBytes(mod, casOp[:]), "Atomic[u64].CompareAndSwap emits real 0xFE 0x49 i64.atomic.rmw.cmpxchg opcode")
+}
+
+func TestWasm32ParScopeAndBlankMultiRet(t *testing.T, env Env) {
+	src := "package main\n" +
+		"type Box struct { V u32 }\n" +
+		"func pair(x u32) (bool, bool) { return x > 0, x > 1 }\n" +
+		"func (b *Box) check(x u32) u32 {\n" +
+		"	_, _ = pair(x)\n" +
+		"	return b.V + x\n" +
+		"}\n" +
+		"func main() {\n" +
+		"	var items [4]u32\n" +
+		"	scale := u32(10)\n" +
+		"	scope ps := NewParScope(4, 8) {\n" +
+		"		ps.ForEachMut(items[:], |idx, el| {\n" +
+		"			*el = u32(idx) * scale\n" +
+		"		})\n" +
+		"	}\n" +
+		"	b := Box{V: items[3]}\n" +
+		"	_ = b.check(5)\n" +
+		"}\n"
+	ok := wasmCompileTestSrc(env, src)
+	t.Assert(ok, "WASM32 ParScope.ForEachMut + blank multi-return compiles cleanly")
+	t.Assert(testP.DiagCount == 0, "zero diagnostics for ParScope + blank multi-return on wasm32")
+	mod := testCg.Wasm.WasmOutBuf[:testCg.Wasm.WasmOutLen]
+	t.Assert(wasmHasSection(mod, WasmSecTable), "ParScope.ForEachMut closure populates funcref Table section")
 }

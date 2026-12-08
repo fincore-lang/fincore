@@ -236,8 +236,9 @@ func (c *Checker) findActiveEffectMatch(effTy u32, errFile u32, errOff u32) (u32
 		i--
 		if c.x.T.TypeEqual(c.activeEffType[i], effTy) {
 			evSym := c.activeEffSym[i]
-			if c.inLit {
-				if idx, ok := c.lookupLocalBySym(evSym); ok && idx < c.outerBase {
+			if idx, ok := c.lookupLocalBySym(evSym); ok {
+				c.locals[idx].used = true
+				if c.inLit && idx < c.outerBase {
 					c.recordCapture(evSym)
 				}
 			}
@@ -267,8 +268,9 @@ func (c *Checker) findActiveEffectMatch(effTy u32, errFile u32, errOff u32) (u32
 		}
 	}
 	if distinctMatches == 1 {
-		if c.inLit {
-			if idx, ok := c.lookupLocalBySym(matchSym); ok && idx < c.outerBase {
+		if idx, ok := c.lookupLocalBySym(matchSym); ok {
+			c.locals[idx].used = true
+			if c.inLit && idx < c.outerBase {
 				c.recordCapture(matchSym)
 			}
 		}
@@ -294,8 +296,9 @@ func (c *Checker) findActiveEffectOp(opNameStr u32) (u32, u32, u32, u32, bool) d
 		et := c.activeEffType[i]
 		if opIdx, opSig, ok := c.x.T.FindEffectOp(et, opNameStr); ok {
 			evSym := c.activeEffSym[i]
-			if c.inLit {
-				if idx, ok2 := c.lookupLocalBySym(evSym); ok2 && idx < c.outerBase {
+			if idx, ok2 := c.lookupLocalBySym(evSym); ok2 {
+				c.locals[idx].used = true
+				if c.inLit && idx < c.outerBase {
 					c.recordCapture(evSym)
 				}
 			}
@@ -1005,6 +1008,14 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 				sCtx.P.AddDiagStr(pool.E5002, d.FileID, d.Off, "main parameters must be OS capabilities")
 			}
 		}
+		mec := sCtx.T.SigTypeEffCount[sigTy]
+		mes := sCtx.T.SigTypeEffStart[sigTy]
+		for i := u32(0); i < mec; i++ {
+			et := sCtx.T.TypeList[mes+i]
+			if !types.IsCapabilityType(et) {
+				sCtx.P.AddDiagStr(pool.E5002, d.FileID, d.Off, "main cannot leave user-defined effect unhandled")
+			}
+		}
 	}
 
 	// Enforce language-level package capability ceiling (E5004)
@@ -1085,6 +1096,37 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 			if d.Op != syntax.EffGuarded && (pu == types.TYConn || pu == types.TYListener) {
 				c.locals[idx].isLinear = false
 			}
+		}
+	}
+
+	// Auto-activate unique named effect parameters (e.g. `func foo(fs FS)`) as ambient effects
+	// so `foo` can call `with FS` helpers directly, while multi-instance functions like
+	// `func copy(src FS, dst FS)` stay unambiguous (requiring explicit `src.Op` or `with src { ... }`).
+	for i := u32(0); i < sn.D; i++ {
+		pn := sCtx.S.ListPool[sn.C+i]
+		psym := sCtx.T.NodeSym[pn]
+		if psym == 0 {
+			continue
+		}
+		pu := sCtx.T.Under(sCtx.T.Syms[psym].TypeID)
+		if sCtx.T.Types[pu].Kind != types.TKindEffect {
+			continue
+		}
+		dup := false
+		for j := u32(0); j < sn.D; j++ {
+			if j == i {
+				continue
+			}
+			pj := sCtx.T.NodeSym[sCtx.S.ListPool[sn.C+j]]
+			if pj != 0 && sCtx.T.TypeEqual(sCtx.T.Under(sCtx.T.Syms[pj].TypeID), pu) {
+				dup = true
+				break
+			}
+		}
+		if !dup && c.activeEffCount < 32 {
+			c.activeEffType[c.activeEffCount] = pu
+			c.activeEffSym[c.activeEffCount] = psym
+			c.activeEffCount++
 		}
 	}
 
@@ -2049,6 +2091,37 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 		_ = c.checkHandle(sn, false, 0)
 		return
 	}
+	if s.Kind == syntax.NKWithInst {
+		ity := c.checkExpr(s.A, 0)
+		iu := c.x.T.Under(ity)
+		if ity != types.TYInvalid && c.x.T.Types[iu].Kind != types.TKindEffect {
+			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[s.A].FileID, c.x.S.Nodes[s.A].Off, "'with <inst> { ... }' requires an effect instance")
+			c.checkStmt(s.B)
+			return
+		}
+		savedLocals := c.nLocals
+		savedEffs := c.activeEffCount
+		c.blockDepth++
+		evSym := c.x.addSym(types.Sym{Kind: types.SymLocal, NameStr: 0, PkgID: c.PkgID, FileID: s.FileID, Off: s.Off, DeclNode: sn, TypeID: iu})
+		c.x.T.NodeSym[sn] = evSym
+		c.x.T.NodeType[sn] = iu
+		c.pushLocal(0, evSym, iu, c.blockDepth)
+		if c.activeEffCount < 32 {
+			c.activeEffType[c.activeEffCount] = iu
+			c.activeEffSym[c.activeEffCount] = evSym
+			c.activeEffCount++
+		}
+		if c.x.S.Nodes[s.B].Kind == syntax.NKBlock {
+			c.checkBlock(s.B)
+		} else {
+			c.checkStmt(s.B)
+		}
+		c.activeEffCount = savedEffs
+		c.recordDropsAndCheckLeaks(sn, savedLocals)
+		c.nLocals = savedLocals
+		c.blockDepth--
+		return
+	}
 	if s.Kind == syntax.NKDatalogStmt {
 		_ = c.checkDatalog(sn, false)
 		return
@@ -2661,6 +2734,13 @@ func (c *Checker) checkIdent(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x
 		}
 		if wantCode {
 			return c.x.T.NewType(types.Type{Kind: types.TKindCode, A: 0})
+		}
+		if s.TypeID != 0 && c.x.T.Types[c.x.T.Under(s.TypeID)].Kind == types.TKindEffect {
+			effTy := c.x.T.Under(s.TypeID)
+			if evSym, actualEffTy, st := c.findActiveEffectMatch(effTy, n.FileID, n.Off); st == 1 {
+				c.x.T.NodeSym[en] = evSym
+				return actualEffTy
+			}
 		}
 		return s.TypeID
 	}
@@ -4461,6 +4541,10 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 		// 3b2. Qualified effect operation call `Effect.Op(args...)` / `pkg.Effect.Op(args...)` / `Emit[T].Yield(x)`
 		if et := c.x.resolveExprAsType(c.PkgID, fn.A); et != 0 && c.x.T.Types[c.x.T.Under(et)].Kind == types.TKindEffect {
 			effTy := c.x.T.Under(et)
+			c.x.T.NodeType[fn.A] = effTy
+			if c.x.T.Types[effTy].A != 0 {
+				c.x.T.NodeSym[fn.A] = c.x.T.Types[effTy].A
+			}
 			if opIdx, opSig, ok := c.x.T.FindEffectOp(effTy, fn.B); ok {
 				evSym, actualEffTy, st := c.findActiveEffectMatch(effTy, n.FileID, n.Off)
 				if st == 1 {
@@ -4475,6 +4559,7 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 						}
 					}
 					c.checkCallArgs(en, c.x.T.Types[useSig])
+					c.checkOSEffectOpRules(en, useEff, useIdx)
 					c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
 						Kind:      types.CKEffectOp,
 						CalleeSym: evSym,
@@ -4505,6 +4590,7 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 					evSym = c.x.T.NodeSym[fn.A]
 				}
 				c.checkCallArgs(en, c.x.T.Types[opSig])
+				c.checkOSEffectOpRules(en, effTy, opIdx)
 				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
 					Kind:      types.CKEffectOp,
 					CalleeSym: evSym,
@@ -4605,6 +4691,20 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 					if n.C != 0 {
 						c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume takes no arguments for void effect operation")
 					}
+				} else if c.x.T.Types[c.x.T.Under(opRetTy)].Kind == types.TKindTuple {
+					tup := c.x.T.Types[c.x.T.Under(opRetTy)]
+					if n.C != tup.B {
+						c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume argument count mismatch for multi-return effect operation")
+					} else {
+						for ri := u32(0); ri < tup.B; ri++ {
+							arg := c.x.S.ListPool[n.B+ri]
+							et := c.x.T.TypeList[tup.A+ri]
+							got := c.checkExpr(arg, et)
+							if !c.checkAssignable(arg, got, et) {
+								c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "resume argument type mismatch")
+							}
+						}
+					}
 				} else {
 					if n.C != 1 {
 						c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume expects 1 argument")
@@ -4636,6 +4736,7 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
 			if evSym, effTy, opIdx, opSig, ok := c.findActiveEffectOp(fn.A); ok {
 				c.checkCallArgs(en, c.x.T.Types[opSig])
+				c.checkOSEffectOpRules(en, effTy, opIdx)
 				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
 						Kind:      types.CKEffectOp,
 						CalleeSym: evSym,
@@ -6528,6 +6629,46 @@ func (c *Checker) checkFormatToCall(en u32) u32 decreases(MaxCheckDepth - c.x.Se
 	return types.TYUsize
 }
 
+func (c *Checker) checkOSEffectOpRules(en u32, effTy u32, opIdx u32) {
+	bm := c.x.T.OSEffectOpBuiltinID(effTy, opIdx)
+	if bm == types.BMNone {
+		return
+	}
+	n := c.x.S.Nodes[en]
+	if bm == types.BMNetListenTCP || bm == types.BMNetDialTCP || bm == types.BMNetDialUDP {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Net.ListenTCP/DialTCP/DialUDP requires 'with Guarded'")
+		}
+		return
+	}
+	if bm == types.BMExecRun {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Exec.Run requires 'with Guarded'")
+		}
+		return
+	}
+	if bm == types.BMClockSleep {
+		c.usedDiv = true
+		return
+	}
+	if bm == types.BMSyscallRaw6 {
+		if !c.inUnsafe {
+			c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "Syscall.Raw6 requires 'with Unsafe' or an unsafe { ... } block")
+		}
+		return
+	}
+	if bm == types.BMMemReserve && n.C >= 1 {
+		a0 := c.x.S.ListPool[n.B]
+		if b0, ok := c.proveStaticUpperBound(a0); ok {
+			c.x.S.NodeBoundCap[a0] = b0
+		} else {
+			c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded Mem.Reserve capacity (use a constant or guard with 'if cap <= MaxCap')")
+		}
+	}
+}
+
 func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u16) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
 	n := c.x.S.Nodes[en]
 	var retTy u32 = types.TYInvalid
@@ -8271,6 +8412,22 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCh
 	}
 	esym := c.x.T.Types[effTy].A
 
+	// Detect optional `...` wildcard fallback arm and capture outer matching evidence BEFORE pushing inner handle
+	hasWildcard := false
+	for i := u32(0); i < n.C; i++ {
+		an := c.x.S.ListPool[n.B+i]
+		if (c.x.S.Nodes[an].Flags & 1) != 0 {
+			hasWildcard = true
+			break
+		}
+	}
+	var outerEvSym u32 = 0
+	if hasWildcard {
+		if oSym, _, oSt := c.findActiveEffectMatch(effTy, n.FileID, n.Off); oSt == 1 {
+			outerEvSym = oSym
+		}
+	}
+
 	// Push evidence local symbol and activate effect (or bind named scoped instance `n.E`) for handled body
 	savedLocals := c.nLocals
 	savedEffs := c.activeEffCount
@@ -8356,6 +8513,9 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCh
 	for i := u32(0); i < n.C; i++ {
 		an := c.x.S.ListPool[n.B+i]
 		arm := c.x.S.Nodes[an]
+		if (arm.Flags & 1) != 0 {
+			continue // wildcard `...` delegation/fallback arm
+		}
 		opIdx, opSig, ok := c.x.T.FindEffectOp(effTy, arm.A)
 		if !ok {
 			c.x.P.AddDiagStr(pool.E2001, arm.FileID, arm.Off, "unknown operation for handled effect")
@@ -8371,7 +8531,7 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCh
 		}
 		var opRetTy u32 = 0
 		if sig.D >= 1 {
-			opRetTy = c.x.T.TypeList[sig.C]
+			opRetTy = c.x.sigResultType(sig)
 		}
 
 		// Enter arm scope: bind op params + linear scoped `resume`
@@ -8440,15 +8600,17 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCh
 	c.curHandleArm = savedArm
 	c.curResumeSym = savedResume
 
-	// Verify exhaustiveness: all operations of effTy must be handled
-	oc := c.x.T.SymEffOpCount[esym]
-	_lim_i := oc
-	if 64 < _lim_i {
-		_lim_i = 64
-	}
-	for i := u32(0); i < _lim_i; i++ {
-		if (handledMask & (u64(1) << i)) == 0 {
-			c.x.P.AddDiagStr(pool.E2012, n.FileID, n.Off, "non-exhaustive handle: missing effect operation arm")
+	// Verify exhaustiveness: all operations of effTy must be handled (unless `...` fallback is present)
+	if !hasWildcard {
+		oc := c.x.T.SymEffOpCount[esym]
+		_lim_i := oc
+		if 64 < _lim_i {
+			_lim_i = 64
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			if (handledMask & (u64(1) << i)) == 0 {
+				c.x.P.AddDiagStr(pool.E2012, n.FileID, n.Off, "non-exhaustive handle: missing effect operation arm")
+			}
 		}
 	}
 
@@ -8459,8 +8621,10 @@ func (c *Checker) checkHandle(hn u32, isExpr bool, hint u32) u32 decreases(MaxCh
 			EffType:      effTy,
 			EvLocalSym:   evSym,
 			ResType:      resTy,
+			OuterEvSym:   outerEvSym,
 			IsTailResump: allTailResump,
 			IsExpr:       isExpr,
+			HasWildcard:  hasWildcard,
 		}
 		c.x.T.NodeHandle[hn] = hid
 	}

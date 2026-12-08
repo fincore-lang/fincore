@@ -575,14 +575,23 @@ func (l *Lowerer) emitDefersLIFOFrom(base u32) {
 		} else if de.CallSubOp == CallIndirect || de.CallSubOp == CallMono {
 			callImm = u64(de.CallNode)
 		}
-		l.fn.Emit(Inst{
-			Op:    Opcode.Call,
-			SubOp: de.CallSubOp,
-			A:     as,
-			B:     ac,
-			Aux:   de.CalleeSym,
-			Imm:   callImm,
-		})
+		if de.CallSubOp == 250 {
+			l.fn.Emit(Inst{
+				Op:  Opcode.Perform,
+				A:   as,
+				B:   ac,
+				Aux: de.CallNode,
+			})
+		} else {
+			l.fn.Emit(Inst{
+				Op:    Opcode.Call,
+				SubOp: de.CallSubOp,
+				A:     as,
+				B:     ac,
+				Aux:   de.CalleeSym,
+				Imm:   callImm,
+			})
+		}
 		l.fn.Emit(Inst{Op: Opcode.EndIf})
 	}
 }
@@ -633,7 +642,7 @@ func (l *Lowerer) lowerHandle(hn u32, isExpr bool) u16 decreases(MaxLowerDepth -
 	// handler, generic callee inside handle, etc.), rewind cleanly and emit `Opcode.HandleBegin`
 	// so the x86_64 MIR backend runs the runtime handler while still keeping the enclosing
 	// function 100% on MIR!
-	canTryTier1 := hi.IsTailResump && l.nEvMap < 32
+	canTryTier1 := hi.IsTailResump && !hi.HasWildcard && !l.allowParentSym && l.nEvMap < 32
 	if canTryTier1 {
 		savedInsts := l.fn.NumInsts
 		savedLocals := l.fn.NumLocals
@@ -798,6 +807,25 @@ func (l *Lowerer) lowerEffectOpInlineArgs(en u32, ci types.CallInfo, argLocs []u
 		l.fn.HasHandle = true
 		l.fail(en)
 		return 0
+	}
+	// If the op has multi-return (`sig.D >= 2`) or handle has wildcard, invoke via Opcode.Perform
+	// so Tier-1 multi-return arm thunks and wildcard delegation work uniformly!
+	opSigTy := l.subst(ci.SigType)
+	if opSigTy != 0 && l.ts.Types[opSigTy].D >= 2 {
+		if evLoc, hasEv := l.lookupLocal(ci.CalleeSym); hasEv {
+			var allArgs [17]u16
+			allArgs[0] = evLoc
+			nA := usize(1)
+			for k := usize(0); k < len(argLocs) && nA < 17; k++ {
+				allArgs[nA] = argLocs[k]
+				nA++
+			}
+			as, ac := l.fn.PushArgs(allArgs[:nA])
+			r0 := l.subst(l.ts.TypeList[l.ts.Types[opSigTy].C])
+			dst := l.allocTemp(r0)
+			l.fn.Emit(Inst{Op: Opcode.Perform, Dst: dst, A: as, B: ac, TypeID: ety, Aux: en})
+			return dst
+		}
 	}
 	hnode := l.st.Nodes[hn]
 	var armNode u32 = 0
@@ -3468,9 +3496,21 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		if ci.Kind == types.CKResume {
 			if l.nResume == 0 {
 				if l.handleMode == 1 {
-					// Tier-1 arm thunk (`_fc_harm_*`): `resume(v)` returns `v` from the arm thunk!
+					// Tier-1 arm thunk (`_fc_harm_*`): `resume(v...)` returns `v...` from the arm thunk!
 					opRetTy := l.subst(ci.SigType)
-					if opRetTy != 0 && n.C >= 1 {
+					if opRetTy != 0 && l.ts.Types[l.ts.Under(opRetTy)].Kind == types.TKindTuple {
+						tup := l.ts.Types[l.ts.Under(opRetTy)]
+						var rLocs [16]u16
+						nr := usize(0)
+						for ri := u32(0); ri < tup.B && ri < n.C && nr < 16; ri++ {
+							rt := l.subst(l.ts.TypeList[tup.A+ri])
+							rLocs[nr] = l.lowerExprForType(l.st.ListPool[n.B+ri], rt)
+							nr++
+						}
+						l.emitDefersLIFO()
+						as, ac := l.fn.PushArgs(rLocs[:nr])
+						l.fn.Emit(Inst{Op: Opcode.Return, A: as, B: ac})
+					} else if opRetTy != 0 && n.C >= 1 {
 						vLoc := l.lowerExprForType(l.st.ListPool[n.B], opRetTy)
 						l.emitDefersLIFO()
 						l.fn.Emit(Inst{Op: Opcode.Return, A: vLoc, B: 1, TypeID: opRetTy})
@@ -4230,7 +4270,14 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 				l.lastInlineMultiCount = 0
 			} else {
 				for i := u32(1); i < s.B && i < 16; i++ {
-					lty := l.typeOf(l.st.ListPool[s.A+i])
+					ln := l.st.ListPool[s.A+i]
+					if l.st.Nodes[ln].Kind == syntax.NKIdent && l.st.Nodes[ln].A == l.st.KwBlank {
+						continue
+					}
+					lty := l.typeOf(ln)
+					if lty == 0 {
+						continue
+					}
 					rl := l.allocTemp(lty)
 					l.fn.Emit(Inst{Op: Opcode.MultiRetGet, Dst: rl, TypeID: lty, Imm: u64(i)})
 					rhsLocs[i] = rl
@@ -4687,6 +4734,23 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 				l.fn.Emit(Inst{Op: Opcode.Copy, Dst: rl, A: rv, TypeID: rty})
 				de.RecvLoc = rl
 			}
+		} else if ci.Kind == types.CKEffectOp {
+			de.CallSubOp = 250
+			de.CalleeSym = cn
+			var evLoc u16 = 0
+			if el, okL := l.lookupLocal(ci.CalleeSym); okL {
+				evLoc = el
+			} else if ci.RecvExpr != 0 {
+				evLoc = l.lowerExpr(ci.RecvExpr)
+			}
+			if evLoc == 0 {
+				l.fail(sn)
+				l.depth--
+				return
+			}
+			elCopy := l.allocTemp(l.fn.Locals[evLoc].TypeID)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: elCopy, A: evLoc, TypeID: l.fn.Locals[evLoc].TypeID})
+			de.RecvLoc = elCopy
 		} else if ci.Kind == types.CKValue {
 			de.CallSubOp = CallIndirect
 			de.CalleeSym = 0
@@ -4700,7 +4764,7 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		csigTy := u32(0)
 		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
 			csigTy = l.ts.Syms[ci.CalleeSym].TypeID
-		} else if ci.Kind == types.CKValue {
+		} else if ci.Kind == types.CKValue || ci.Kind == types.CKEffectOp {
 			csigTy = l.subst(ci.SigType)
 		}
 		if ci.Kind == types.CKMethod && ci.RecvExpr != 0 {
@@ -4857,6 +4921,19 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 	}
 	if s.Kind == syntax.NKHandleStmt {
 		_ = l.lowerHandle(sn, false)
+		l.depth--
+		return
+	}
+	if s.Kind == syntax.NKWithInst {
+		evSym := l.ts.NodeSym[sn]
+		evTy := l.subst(l.ts.NodeType[sn])
+		valLoc := l.lowerExprForType(s.A, evTy)
+		if evSym != 0 {
+			evLoc := l.allocTemp(evTy)
+			l.bindLocal(evSym, evLoc)
+			l.fn.Emit(Inst{Op: Opcode.Copy, Dst: evLoc, A: valLoc, TypeID: evTy})
+		}
+		l.lowerStmt(s.B)
 		l.depth--
 		return
 	}
