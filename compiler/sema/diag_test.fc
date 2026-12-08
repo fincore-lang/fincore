@@ -3,6 +3,7 @@ package sema
 import (
 	"std/testing"
 	"finc/pool"
+	"finc/syntax"
 	"finc/types"
 )
 
@@ -235,13 +236,13 @@ func TestUserCapabilityTypeEnforcement(t *testing.T, fs FS, env Env) {
 }
 
 func TestPackageSignaturesOpaqueSealingBorrowInvalidationAndSendFunc(t *testing.T, fs FS, env Env) {
-	// 1. SML `.fci` opaque sealing (`:>`) forbids constructing opaque `net.Conn` outside `std/net` (E2005)
-	checkSnippetWithStd(fs, env, "package main\nimport \"std/net\"\nfunc main() { _ = net.Conn{} }\n", "/tmp/fci_opaque_ctor.fc")
-	t.Assert(diagHasCode(pool.E2005), "constructing opaque .fci type outside its package emits E2005")
+	// 1. `opaque` sealing forbids constructing opaque `net.Conn` outside `std/net` (E2005)
+	checkSnippetWithStd(fs, env, "package main\nimport \"std/net\"\nfunc main() { _ = net.Conn{} }\n", "/tmp/opaque_ctor.fc")
+	t.Assert(diagHasCode(pool.E2005), "constructing opaque type outside its package emits E2005")
 
-	// 2. SML `.fci` opaque sealing forbids accessing internal fields of `net.Conn` outside `std/net` (E2005)
-	checkSnippetWithStd(fs, env, "package main\nimport \"std/net\"\nfunc peek(c const *net.Conn) i32 { return c.fd }\nfunc main() {}\n", "/tmp/fci_opaque_field.fc")
-	t.Assert(diagHasCode(pool.E2005), "accessing field of opaque .fci type outside its package emits E2005")
+	// 2. `opaque` sealing forbids accessing internal fields of `net.Conn` outside `std/net` (E2005)
+	checkSnippetWithStd(fs, env, "package main\nimport \"std/net\"\nfunc peek(c const *net.Conn) i32 { return c.fd }\nfunc main() {}\n", "/tmp/opaque_field.fc")
+	t.Assert(diagHasCode(pool.E2005), "accessing field of opaque type outside its package emits E2005")
 
 	// 3. Linear borrow invalidation: calling `conn.Read()` twice and using the first slice -> E3003!
 	checkSnippetWithStd(fs, env, "package main\nimport \"std/net\"\nfunc bad(conn net.Conn) error with Guarded {\n\ta := conn.Read()?\n\tb := conn.Read()?\n\t_ = b\n\tconn.WriteAll(a)?\n\treturn nil\n}\nfunc main() {}\n", "/tmp/borrow_inval_fail.fc")
@@ -328,4 +329,35 @@ func TestZeroUnsafeLanguageEliminationAndTypedABI(t *testing.T) {
 	// 5. MMIO algebraic effect & stackSizeOf/envSizeOf compile cleanly without any unsafe
 	checkSingleFileForDiagTest("package main with MMIO\nfunc helper() {}\nfunc main(mmio MMIO) {\n\tv := mmio.Read8(0x28)\n\tmmio.Write8(0x28, v ^ 1)\n\t_ = stackSizeOf(helper) + envSizeOf(helper)\n}\n", "mmio_ok.fc")
 	t.AssertEqUint(u64(testP.DiagCount), 0, "MMIO effect and stackSizeOf/envSizeOf compile cleanly with 0 errors")
+
+	// 6. Static extern "syscall:NR" ABI & capability validation
+	checkSingleFileForDiagTest("package main with FFI\nextern \"syscall:1\" func badSys(fd i32, buf const []byte) i64 with FFI\nfunc main() {}\n", "sys_nocap.fc")
+	t.Assert(diagHasCode(pool.E5001), "extern syscall without Syscall capability is rejected with E5001 even with FFI")
+
+	checkSingleFileForDiagTest("package main with Syscall\nextern \"syscall:abc\" func badNr(sys Syscall) i64\nfunc main() {}\n", "sys_badnr.fc")
+	t.Assert(diagHasCode(pool.E2002), "extern syscall with non-numeric number is rejected with E2002")
+
+	checkSingleFileForDiagTest("package main with Syscall\nextern \"syscall:1\" func badAbi(sys Syscall, a []byte, b []byte, c []byte, d []byte) i64\nfunc main() {}\n", "sys_abi7.fc")
+	t.Assert(diagHasCode(pool.E2002), "extern syscall exceeding 6 flattened ABI registers is rejected with E2002")
+
+	// 7. Bidirectional `where` postconditions on := and = + slice BCE (`NFBoundsProven`)
+	checkSingleFileForDiagTest("package main with Syscall\nextern \"syscall:0\" func sysRead(sys Syscall, fd const *FD, buf []byte) (n i64 where n <= i64(len(buf)))\nfunc OkShort(sys Syscall, fd const *FD, buf []byte) usize {\n\tn := sysRead(sys, fd, buf)\n\tif n >= 0 {\n\t\ts := buf[:usize(n)]\n\t\treturn len(s)\n\t}\n\treturn 0\n}\nfunc OkAssign(sys Syscall, fd const *FD, buf []byte) usize {\n\tvar n i64 = 0\n\tn = sysRead(sys, fd, buf)\n\tif n >= 0 {\n\t\ts := buf[:usize(n)]\n\t\treturn len(s)\n\t}\n\treturn 0\n}\nfunc main() {}\n", "slice_bce_ok.fc")
+	t.AssertEqUint(u64(testP.DiagCount), 0, "bidirectional where postconditions on := and = compile cleanly")
+	var sliceProvenCnt u32 = 0
+	for ni := u32(1); ni < testS.NodeCount; ni++ {
+		if testS.Nodes[ni].Kind == syntax.NKSlice && (testT.NodeFlags[ni]&types.NFBoundsProven) != 0 {
+			sliceProvenCnt++
+		}
+	}
+	t.AssertEqUint(u64(sliceProvenCnt), 2, "both := and = buf[:usize(n)] inside if n >= 0 get NFBoundsProven")
+
+	checkSingleFileForDiagTest("package main with Syscall\nextern \"syscall:0\" func sysRead(sys Syscall, fd const *FD, buf []byte) (n i64 where n <= i64(len(buf)))\nfunc Unchecked(sys Syscall, fd const *FD, buf []byte) usize {\n\tn := sysRead(sys, fd, buf)\n\ts := buf[:usize(n)]\n\treturn len(s)\n}\nfunc main() {}\n", "slice_bce_neg.fc")
+	t.AssertEqUint(u64(testP.DiagCount), 0, "unchecked slice compiles with runtime bounds check")
+	var unguardedProvenCnt u32 = 0
+	for ni := u32(1); ni < testS.NodeCount; ni++ {
+		if testS.Nodes[ni].Kind == syntax.NKSlice && (testT.NodeFlags[ni]&types.NFBoundsProven) != 0 {
+			unguardedProvenCnt++
+		}
+	}
+	t.AssertEqUint(u64(unguardedProvenCnt), 0, "buf[:usize(n)] WITHOUT if n >= 0 must NOT get NFBoundsProven")
 }

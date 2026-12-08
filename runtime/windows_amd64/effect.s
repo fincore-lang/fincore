@@ -181,76 +181,6 @@ _fc_rt_cont_abort:
 .L_ca_done:
     ret
 
-# _fc_rt_cont_start_on(%rdi = cont, %rsi = stack_top, %rdx = body_fn, %rcx = body_env) -> %rax = op_idx (0=done, >=1=op)
-.global _fc_rt_cont_start_on
-_fc_rt_cont_start_on:
-    pushq   %rbx
-    pushq   %rbp
-    pushq   %r12
-    pushq   %r13
-    pushq   %r14
-    pushq   %r15
-
-    movq    %rdi, %rbx          # cont
-    movq    %rdx, 64(%rbx)      # body_fn
-    movq    %rcx, 72(%rbx)      # body_env
-    movq    $CONT_RUNNING, 16(%rbx)
-    movq    $0, 24(%rbx)
-    movq    $0, 32(%rbx)
-    movq    $0, 40(%rbx)
-    movq    %rsi, 48(%rbx)      # stack_top
-    movq    $-1, 56(%rbx)       # caller-owned stack (no pool slot)
-
-    movq    %rsp, 0(%rbx)
-
-    movq    %rsi, %rsp
-    andq    $-16, %rsp
-    subq    $16, %rsp
-    movq    %rbx, 0(%rsp)
-
-    xorq    %rbp, %rbp
-    movq    72(%rbx), %r12
-    movq    64(%rbx), %rax
-    call    *%rax
-
-    movq    0(%rsp), %rbx
-    movq    $CONT_DONE, 16(%rbx)
-    movq    $0, 24(%rbx)
-
-    movq    0(%rbx), %rsp
-    xorq    %rax, %rax
-    popq    %r15
-    popq    %r14
-    popq    %r13
-    popq    %r12
-    popq    %rbp
-    popq    %rbx
-    ret
-
-# _fc_rt_os_thread_spawn(%rdi = stack_top, %rsi = entry_fn, %rdx = arg) -> %rax = Win32 HANDLE or 0
-# Returns the live Win32 thread HANDLE (consumed by _fc_rt_os_thread_join).
-.global _fc_rt_os_thread_spawn
-_fc_rt_os_thread_spawn:
-    pushq   %rbx
-    subq    $64, %rsp               # 32B shadow + 16B stack args + 8B tid + alignment
-    movq    %rdi, %r10
-    andq    $-16, %r10
-    subq    $16, %r10
-    movq    %rsi, 0(%r10)           # entry_fn (MS x64 exportc)
-    movq    %rdx, 8(%r10)           # arg
-    xorq    %rcx, %rcx              # lpThreadAttributes = NULL
-    xorq    %rdx, %rdx              # dwStackSize = default
-    leaq    .L_win_ots_tramp(%rip), %r8
-    movq    %r10, %r9               # lpParameter = &{entry_fn, arg}
-    movq    $0, 32(%rsp)            # dwCreationFlags = 0
-    leaq    48(%rsp), %rax
-    movq    %rax, 40(%rsp)          # lpThreadId = &tid
-    movl    $0, 48(%rsp)
-    call    *__imp_CreateThread(%rip)
-    addq    $64, %rsp
-    popq    %rbx
-    ret
-
 # _fc_rt_os_thread_join(%rdi = Win32 HANDLE)
 .global _fc_rt_os_thread_join
 _fc_rt_os_thread_join:
@@ -622,32 +552,6 @@ _fc_rt_os_thread_spawn_typed:
     call    *%rax
     xorl    %eax, %eax
     addq    $56, %rsp
-    popq    %r15
-    popq    %r14
-    popq    %r13
-    popq    %r12
-    popq    %rdi
-    popq    %rsi
-    popq    %rbx
-    popq    %rbp
-    ret
-
-.L_win_ots_tramp:
-    pushq   %rbp
-    movq    %rsp, %rbp
-    pushq   %rbx
-    pushq   %rsi
-    pushq   %rdi
-    pushq   %r12
-    pushq   %r13
-    pushq   %r14
-    pushq   %r15
-    subq    $40, %rsp               # 32B shadow + 16-byte alignment (8 pushes + ret = 72 -> +40 = 112)
-    movq    0(%rcx), %rax           # entry_fn
-    movq    8(%rcx), %rcx           # arg in %rcx (MS x64 ABI for exportc func)
-    call    *%rax
-    xorl    %eax, %eax
-    addq    $40, %rsp
     popq    %r15
     popq    %r14
     popq    %r13

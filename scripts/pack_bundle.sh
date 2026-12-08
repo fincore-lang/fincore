@@ -54,7 +54,7 @@ pack_archive() {
 }
 
 mapfile -t rt_files < <(cd "$ROOT_DIR/runtime" && find . -type f -name '*.s' | sed 's|^\./||' | LC_ALL=C sort)
-mapfile -t std_files < <(cd "$ROOT_DIR/std" && find . -type f \( -name '*.fc' -o -name '*.fci' \) ! -name '*_test.fc' | sed 's|^\./||' | LC_ALL=C sort)
+mapfile -t std_files < <(cd "$ROOT_DIR/std" && find . -type f -name '*.fc' ! -name '*_test.fc' | sed 's|^\./||' | LC_ALL=C sort)
 
 pack_archive "$OUT_DIR/runtime.bin" "$ROOT_DIR/runtime" "" "${rt_files[@]}"
 pack_archive "$OUT_DIR/std.bin" "$ROOT_DIR/std" "std/" "${std_files[@]}"

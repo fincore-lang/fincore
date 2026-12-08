@@ -2839,6 +2839,49 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				types.IndexableKind.None -> {}
 			}
 		}
+		var baseCap u16 = 0
+		match baseKind {
+			types.IndexableKind.Array | types.IndexableKind.PtrArray -> {
+				baseCap = l.emitConstInt(types.TYUsize, arrLen)
+			}
+			types.IndexableKind.Slice -> {
+				baseCap = l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 2, Dst: baseCap, A: bLoc, TypeID: types.TYUsize})
+			}
+			types.IndexableKind.String -> {
+				if n.C != 0 && (l.ts.NodeFlags[en]&types.NFBoundsProven) == 0 {
+					baseCap = l.allocTemp(types.TYUsize)
+					l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: baseCap, A: bLoc, TypeID: types.TYUsize})
+				}
+			}
+			types.IndexableKind.None -> {}
+		}
+		// Runtime slice bounds check (`0 <= lo <= hi <= cap`), elided when NFBoundsProven is statically proven!
+		if (l.ts.NodeFlags[en]&types.NFBoundsProven) == 0 && (n.B != 0 || n.C != 0) {
+			var badLoc u16 = 0
+			if n.B != 0 {
+				badLoc = l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Gt), Dst: badLoc, A: loLoc, B: hiLoc, TypeID: types.TYBool})
+			}
+			if n.C != 0 && baseCap != 0 {
+				badHi := l.allocTemp(types.TYBool)
+				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Gt), Dst: badHi, A: hiLoc, B: baseCap, TypeID: types.TYBool})
+				if badLoc != 0 {
+					comb := l.allocTemp(types.TYBool)
+					l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Or), Dst: comb, A: badLoc, B: badHi, TypeID: types.TYBool})
+					badLoc = comb
+				} else {
+					badLoc = badHi
+				}
+			}
+			if badLoc != 0 {
+				l.fn.Emit(Inst{Op: Opcode.If, A: badLoc})
+				oneLoc := l.emitConstInt(types.TYUsize, 1)
+				trapDst := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.IndexAddr, SubOp: IdxArray, Dst: trapDst, A: oneLoc, B: oneLoc, TypeID: types.TYUsize, Aux: 1, Imm: 1})
+				l.fn.Emit(Inst{Op: Opcode.EndIf})
+			}
+		}
 		var elemSz u64 = 1
 		if baseKind != types.IndexableKind.String {
 			es, ea := l.ts.LayoutOf(elemTy)
@@ -2861,22 +2904,9 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		newLen := l.allocTemp(types.TYUsize)
 		l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: newLen, A: hiLoc, B: loLoc, TypeID: types.TYUsize})
 		var capLoc u16 = 0
-		if baseKind != types.IndexableKind.String && l.ts.Types[eu].Kind == types.TKindSlice {
-			var baseCap u16 = 0
-			match baseKind {
-				types.IndexableKind.Array | types.IndexableKind.PtrArray -> {
-					baseCap = l.emitConstInt(types.TYUsize, arrLen)
-				}
-				types.IndexableKind.Slice -> {
-					baseCap = l.allocTemp(types.TYUsize)
-					l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 2, Dst: baseCap, A: bLoc, TypeID: types.TYUsize})
-				}
-				types.IndexableKind.String | types.IndexableKind.None -> {}
-			}
-			if baseCap != 0 {
-				capLoc = l.allocTemp(types.TYUsize)
-				l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: capLoc, A: baseCap, B: loLoc, TypeID: types.TYUsize})
-			}
+		if baseKind != types.IndexableKind.String && l.ts.Types[eu].Kind == types.TKindSlice && baseCap != 0 {
+			capLoc = l.allocTemp(types.TYUsize)
+			l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Sub), Dst: capLoc, A: baseCap, B: loLoc, TypeID: types.TYUsize})
 		}
 		dst := l.allocTemp(ety)
 		l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: dst, A: basePtr, B: newLen, Aux: u32(capLoc), TypeID: ety})
@@ -2953,11 +2983,6 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 	}
 	if n.Kind == syntax.NKTry {
 		res := l.lowerTry(en)
-		l.depth--
-		return res
-	}
-	if n.Kind == syntax.NKUnsafeExpr {
-		res := l.lowerExpr(n.A)
 		l.depth--
 		return res
 	}
@@ -3844,46 +3869,6 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				return res
 			}
 		}
-		// Raw memory builtins (`memReadU8`, `memWriteU8`, `memReadU64`, `memWriteU64`, `memViewBytes`)
-		if ci.Kind == types.CKBuiltin && ci.BuiltinID >= types.BFMemReadU8 && ci.BuiltinID <= types.BFMemViewBytes {
-			bid := ci.BuiltinID
-			if bid == types.BFMemReadU8 && n.C == 1 {
-				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
-				dst := l.allocTemp(types.TYU8)
-				l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: types.TYU8, Imm: 0})
-				l.depth--
-				return dst
-			}
-			if bid == types.BFMemReadU64 && n.C == 1 {
-				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
-				dst := l.allocTemp(types.TYU64)
-				l.fn.Emit(Inst{Op: Opcode.Load, Dst: dst, A: addr, TypeID: types.TYU64, Imm: 0})
-				l.depth--
-				return dst
-			}
-			if bid == types.BFMemWriteU8 && n.C == 2 {
-				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
-				val := l.lowerExprForType(l.st.ListPool[n.B+1], types.TYU8)
-				l.fn.Emit(Inst{Op: Opcode.Store, A: addr, B: val, TypeID: types.TYU8, Imm: 0})
-				l.depth--
-				return 0
-			}
-			if bid == types.BFMemWriteU64 && n.C == 2 {
-				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
-				val := l.lowerExprForType(l.st.ListPool[n.B+1], types.TYU64)
-				l.fn.Emit(Inst{Op: Opcode.Store, A: addr, B: val, TypeID: types.TYU64, Imm: 0})
-				l.depth--
-				return 0
-			}
-			if bid == types.BFMemViewBytes && n.C == 2 {
-				addr := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B]), types.TYUsize)
-				ln := l.coerceLoc(l.lowerExpr(l.st.ListPool[n.B+1]), types.TYUsize)
-				dst := l.allocTemp(ety)
-				l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: dst, A: addr, B: ln, TypeID: ety})
-				l.depth--
-				return dst
-			}
-		}
 		// Reflection field get/set builtins (`FieldGetBool..FieldSetElemF64`)
 		if ci.Kind == types.CKBuiltin && ci.BuiltinID >= types.BFFieldGetBool && ci.BuiltinID <= types.BFFieldSetElemF64 && ci.BuiltinID != types.BFFieldElemLen && n.C >= 2 {
 			bid := ci.BuiltinID
@@ -4009,12 +3994,6 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				an := l.st.ListPool[n.B+i]
 				if bid == types.BFNewScope || bid == types.BFNewFiberScope || bid == types.BFNewParScope {
 					args[nA] = l.coerceLoc(l.lowerExpr(an), types.TYUsize)
-				} else if bid == types.BFMMIORead32 || bid == types.BFMMIORead8 || ((bid == types.BFMMIOWrite32 || bid == types.BFMMIOWrite8) && i == 0) {
-					args[nA] = l.lowerExprForType(an, types.TYU32)
-				} else if bid == types.BFMMIOWrite32 && i == 1 {
-					args[nA] = l.lowerExprForType(an, types.TYU32)
-				} else if bid == types.BFMMIOWrite8 && i == 1 {
-					args[nA] = l.lowerExprForType(an, types.TYU8)
 				} else if bid == types.BFFiberParkTimeout && i == 1 {
 					args[nA] = l.coerceLoc(l.lowerExpr(an), types.TYU64)
 				} else if bid == types.BFContStartOn && i == 3 {
@@ -4022,8 +4001,6 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				} else if bid == types.BFContYield {
 					args[nA] = l.coerceLoc(l.lowerExpr(an), types.TYU64)
 				} else if bid == types.BFContResume && i == 1 {
-					args[nA] = l.coerceLoc(l.lowerExpr(an), types.TYU64)
-				} else if bid == types.BFContAbort {
 					args[nA] = l.coerceLoc(l.lowerExpr(an), types.TYU64)
 				} else if bid == types.BFMemMapAlloc {
 					args[nA] = l.lowerExprForType(an, types.TYUsize)
@@ -4143,12 +4120,6 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 		}
 		l.lowerNodeDrops(sn)
 		l.curScope = oldScope
-		l.depth--
-		return
-	}
-	if s.Kind == syntax.NKUnsafeBlock {
-		l.lowerStmt(s.A)
-		l.lowerNodeDrops(sn)
 		l.depth--
 		return
 	}

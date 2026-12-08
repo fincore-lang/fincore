@@ -121,7 +121,7 @@ func (c *Checker) invalidateBorrowsFrom(ownerSym u32) {
 
 func (c *Checker) borrowedMethodRecvSym(expr u32) u32 {
 	e := expr
-	if e != 0 && (c.x.S.Nodes[e].Kind == syntax.NKTry || c.x.S.Nodes[e].Kind == syntax.NKUnsafeExpr) {
+	if e != 0 && c.x.S.Nodes[e].Kind == syntax.NKTry {
 		e = c.x.S.Nodes[e].A
 	}
 	if e == 0 || c.x.S.Nodes[e].Kind != syntax.NKCall {
@@ -418,14 +418,6 @@ func (sCtx *Ctx) CheckProgram() decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth
 			}
 		}
 	}
-	// Validate package signatures (`.fci` files): apply SML opaque sealing (`:>`)
-	// and derive implicit capability/effect ceilings before checking function bodies.
-	for i := u32(0); i < poc; i++ {
-		pid := sCtx.T.PkgOrder[i]
-		if sCtx.T.Pkgs[pid].SigFileID != 0 {
-			sCtx.checkPkgSignature(pid)
-		}
-	}
 	// Check all function & method bodies in topological package order
 	for i := u32(0); i < poc; i++ {
 		pid := sCtx.T.PkgOrder[i]
@@ -442,6 +434,7 @@ func (sCtx *Ctx) CheckProgram() decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth
 						sym := sCtx.T.NodeSym[dn]
 						sigTy := sCtx.T.Syms[sym].TypeID
 						if sigTy != 0 && sCtx.T.Types[sigTy].Kind == types.TKindSig {
+							sCtx.checkExternDecl(dn, sym, sigTy)
 							sCtx.checkPkgCeiling(pid, dn, sym, sigTy)
 						}
 					} else {
@@ -585,12 +578,6 @@ func (sCtx *Ctx) findPkgCeiling(pkgID u32, fileID u32) (u32, u8) {
 	}
 	if mode == 0 && pkgID < sCtx.T.PkgCount {
 		p := sCtx.T.Pkgs[pkgID]
-		if p.SigFileID != 0 && p.SigFileID < pool.MaxFiles {
-			sm := sCtx.S.FilePkgCeilMode[p.SigFileID]
-			if sm == 1 || sm == 2 {
-				return p.SigFileID, sm
-			}
-		}
 		for fi := u32(0); fi < p.FileCount; fi++ {
 			other := sCtx.T.PkgFiles[p.FileStart+fi]
 			if other < pool.MaxFiles && (sCtx.S.FilePkgCeilMode[other] == 1 || sCtx.S.FilePkgCeilMode[other] == 2) {
@@ -601,169 +588,6 @@ func (sCtx *Ctx) findPkgCeiling(pkgID u32, fileID u32) (u32, u8) {
 		}
 	}
 	return ceilFid, mode
-}
-
-// checkPkgSignature validates a package's optional `.fci` signature file (SML `signature` / OCaml `.mli`):
-//   - Checks that every declared type/function/method exists with matching modifiers/signature.
-//   - Applies SML opaque sealing (`:>`, Sym.Flags |= 64) to body-less types (`linear type Conn`).
-//   - Derives the package's implicit capability/effect ceiling from the `.fci` declarations
-//     (unless `.fci` header is `package <name> unsafe` for TCB syscall wrappers).
-func (sCtx *Ctx) checkPkgSignature(pkgID u32) {
-	p := sCtx.T.Pkgs[pkgID]
-	sigFid := p.SigFileID
-	if sigFid == 0 || sigFid >= sCtx.P.FileCount {
-		return
-	}
-	fnode := sCtx.P.Files[sigFid].AstNode
-	if fnode == 0 || sCtx.S.Nodes[fnode].Kind != syntax.NKFile {
-		return
-	}
-	fn := sCtx.S.Nodes[fnode]
-	if p.FileCount == 0 {
-		var eb [256]byte
-		en := formatTo(eb[:], "package '%s' has no implementation files for the selected target", sCtx.P.StrSlice(p.NameStr))
-		sCtx.P.AddDiagStr(pool.E2002, sigFid, fn.Off, string(eb[:en]))
-		return
-	}
-	if p.NameStr != 0 && fn.A != p.NameStr {
-		sCtx.P.AddDiagStr(pool.E2002, sigFid, fn.Off, "package name in '.fci' signature does not match implementation package")
-	}
-
-	var allow [32]u32
-	nAllow := usize(0)
-	addAllow := func(sid u32) {
-		if sid == 0 || nAllow >= len(allow) {
-			return
-		}
-		for k := usize(0); k < nAllow; k++ {
-			if allow[k] == sid {
-				return
-			}
-		}
-		allow[nAllow] = sid
-		nAllow++
-	}
-
-	for di := u32(0); di < fn.E; di++ {
-		dn := sCtx.S.ListPool[fn.D+di]
-		d := sCtx.S.Nodes[dn]
-		if d.Kind == syntax.NKTypeDecl {
-			sym := sCtx.LookupPkgSym(pkgID, d.A)
-			if sym == 0 || sCtx.T.Syms[sym].Kind != types.SymType {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "type declared in '.fci' signature is missing from package implementation")
-				continue
-			}
-			// Check linear/scoped qualifiers match
-			if (d.Flags&2) != 0 && (sCtx.T.Syms[sym].Flags&8) == 0 {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "type declared 'linear' in '.fci' must be 'linear' in implementation")
-			}
-			if (d.Flags&4) != 0 && (sCtx.T.Syms[sym].Flags&16) == 0 {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "type declared 'scoped' in '.fci' must be 'scoped' in implementation")
-			}
-			// Abstract / body-less type in `.fci` => SML opaque sealing (`:>`)!
-			if d.D == 0 {
-				sCtx.T.Syms[sym].Flags |= 64
-			}
-		} else if d.Kind == syntax.NKEffectDecl {
-			sym := sCtx.LookupPkgSym(pkgID, d.A)
-			if sym == 0 || (sCtx.T.Syms[sym].Kind != types.SymEffect && sCtx.T.Syms[sym].Kind != types.SymType) {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "effect declared in '.fci' signature is missing from package implementation")
-			} else {
-				addAllow(d.A)
-			}
-		} else if d.Kind == syntax.NKFuncDecl {
-			var implSym u32 = 0
-			if d.B != 0 {
-				rn := sCtx.S.Nodes[d.B]
-				tsym := sCtx.LookupPkgSym(pkgID, rn.B)
-				if tsym != 0 && sCtx.T.Syms[tsym].Kind == types.SymType {
-					if ms, ok := sCtx.T.FindUserMethod(tsym, d.A); ok {
-						implSym = ms
-					}
-				}
-			} else {
-				implSym = sCtx.LookupPkgSym(pkgID, d.A)
-			}
-			if implSym == 0 || (sCtx.T.Syms[implSym].Kind != types.SymFunc && sCtx.T.Syms[implSym].Kind != types.SymMethod) {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "function or method declared in '.fci' signature is missing from package implementation")
-				continue
-			}
-			implSigTy := sCtx.T.Syms[implSym].TypeID
-			if implSigTy == 0 || sCtx.T.Types[implSigTy].Kind != types.TKindSig {
-				continue
-			}
-			implSig := sCtx.T.Types[implSigTy]
-			// Check receiver pointer/const match for methods
-			if d.B != 0 {
-				rn := sCtx.S.Nodes[d.B]
-				sigPtr := (rn.Flags & 1) != 0
-				sigConst := (rn.Flags & 2) != 0
-				implPtr := (sCtx.T.Syms[implSym].Flags & 8) != 0
-				implConst := (sCtx.T.Syms[implSym].Flags & 16) != 0
-				if sigPtr != implPtr || sigConst != implConst {
-					sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "method receiver kind does not match '.fci' signature")
-				}
-			}
-			// Check parameter/return counts and effects from `.fci` signature node `d.C`
-			fsn := sCtx.S.Nodes[d.C]
-			if fsn.D != implSig.B {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "parameter count does not match '.fci' signature")
-			}
-			sigRetCnt := u32(0)
-			if fsn.E != 0 {
-				sigRetCnt = sCtx.S.Nodes[fsn.E].B
-			}
-			if sigRetCnt != implSig.D {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "return value count does not match '.fci' signature")
-			}
-			// Collect allowed effects from `.fci` declaration's `with ...` clause
-			fEff := d.Op
-			if fEff == syntax.EffGuarded {
-				addAllow(sCtx.P.InternStr("Guarded"))
-			}
-			if d.C != 0 && sCtx.S.SigEffCount[d.C] > 0 {
-				es := sCtx.S.SigEffStart[d.C]
-				ec := sCtx.S.SigEffCount[d.C]
-				for ei := u32(0); ei < ec; ei++ {
-					en := sCtx.S.Nodes[sCtx.S.ListPool[es+ei]]
-					if en.Kind == syntax.NKTypeName {
-						eslice := sCtx.P.StrSlice(en.B)
-						if pool.SliceEq(eslice, const []byte("Guarded")) {
-							fEff = syntax.EffGuarded
-							addAllow(en.B)
-						} else if pool.SliceEq(eslice, const []byte("FFI")) || pool.SliceEq(eslice, const []byte("Globals")) {
-							addAllow(en.B)
-						} else {
-							addAllow(en.B)
-						}
-					}
-				}
-			}
-			if fEff != implSig.Op {
-				sCtx.P.AddDiagStr(pool.E2002, sigFid, d.Off, "function totality/Guarded effect does not match '.fci' signature")
-			}
-			// Collect capabilities appearing in `.fci` parameters
-			for pi := u32(0); pi < implSig.B; pi++ {
-				pty := sCtx.T.TypeList[implSig.A+pi]
-				cn := sCtx.T.CapParamName(sCtx.P, pty)
-				if len(cn) > 0 {
-					addAllow(sCtx.P.InternBytes(cn))
-				}
-			}
-		}
-	}
-
-	// Derive implicit package capability ceiling from `.fci` (unless header is `package <name> unsafe`)
-	if sigFid < pool.MaxFiles && sCtx.S.FilePkgCeilMode[sigFid] == 0 {
-		if nAllow == 0 {
-			sCtx.S.FilePkgCeilMode[sigFid] = 1 // implicit `pure`!
-		} else {
-			as, ac := sCtx.S.PushList(allow[:nAllow])
-			sCtx.S.FilePkgCeilMode[sigFid] = 2
-			sCtx.S.FilePkgAllowStart[sigFid] = as
-			sCtx.S.FilePkgAllowCount[sigFid] = ac
-		}
-	}
 }
 
 func (sCtx *Ctx) checkPkgVarCeiling(pkgID u32, dn u32, enforce bool) {
@@ -869,6 +693,79 @@ func (sCtx *Ctx) SymUsesGlobals(sym u32) bool {
 		return false
 	}
 	return sCtx.Sem.symUsesGlobals[sym]
+}
+
+func (sCtx *Ctx) checkExternDecl(dn u32, sym u32, sigTy u32) {
+	_ = sym
+	d := sCtx.S.Nodes[dn]
+	if d.E == 0 {
+		return
+	}
+	cSym := sCtx.P.StrSlice(d.E)
+	if !pool.BytesStartsWith(cSym, "syscall:") {
+		return
+	}
+	// 1. Validate decimal syscall number 0..1023
+	if len(cSym) <= 8 {
+		sCtx.P.AddDiagStr(pool.E2002, d.FileID, d.Off, "invalid extern syscall number (expected syscall:0..1023)")
+	} else {
+		var nr u64 = 0
+		valid := true
+		for i := usize(8); i < len(cSym); i++ {
+			ch := cSym[i]
+			if ch < '0' || ch > '9' {
+				valid = false
+				break
+			}
+			nr = nr*10 + u64(ch-'0')
+			if nr > 1023 {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			sCtx.P.AddDiagStr(pool.E2002, d.FileID, d.Off, "invalid extern syscall number (expected syscall:0..1023)")
+		}
+	}
+	// 2. Require explicit Syscall capability (parameter or `with Syscall`) — `with FFI` cannot bypass Syscall
+	sig := sCtx.T.Types[sigTy]
+	hasSyscallCap := false
+	for i := u32(0); i < sig.B; i++ {
+		if sCtx.T.Under(sCtx.T.TypeList[sig.A+i]) == types.TYSyscall {
+			hasSyscallCap = true
+			break
+		}
+	}
+	if !hasSyscallCap {
+		ec := sCtx.T.SigTypeEffCount[sigTy]
+		es := sCtx.T.SigTypeEffStart[sigTy]
+		for ei := u32(0); ei < ec; ei++ {
+			if sCtx.T.Under(sCtx.T.TypeList[es+ei]) == types.TYSyscall {
+				hasSyscallCap = true
+				break
+			}
+		}
+	}
+	if !hasSyscallCap {
+		sCtx.P.AddDiagStr(pool.E5001, d.FileID, d.Off, "extern syscall requires Syscall capability parameter or 'with Syscall'")
+	}
+	// 3. Enforce 6-register Linux kernel syscall ABI limit (skipping zero-sized effects, expanding slices/strings to 2 regs)
+	var nFlat u32 = 0
+	for i := u32(0); i < sig.B; i++ {
+		pu := sCtx.T.Under(sCtx.T.TypeList[sig.A+i])
+		pk := sCtx.T.Types[pu].Kind
+		if pk == types.TKindEffect {
+			continue
+		}
+		if pk == types.TKindSlice || pu == types.TYString {
+			nFlat += 2
+		} else {
+			nFlat += 1
+		}
+	}
+	if nFlat > 6 {
+		sCtx.P.AddDiagStr(pool.E2002, d.FileID, d.Off, "extern syscall exceeds 6-register kernel ABI limit")
+	}
 }
 
 // checkPkgCeiling enforces language-level package capability ceilings:
@@ -1566,7 +1463,11 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 							c.propagateValDepth(ln, rd)
 						}
 					}
+					if c.x.S.Nodes[ln].Kind == syntax.NKIdent && c.x.T.NodeSym[ln] != 0 {
+						c.invalidateFactsForSym(c.x.T.NodeSym[ln])
+					}
 				}
+				c.pushCallReturnWhereFacts(rhs, s.A, lim)
 			} else {
 				c.x.P.AddDiagStr(pool.E2003, s.FileID, s.Off, "assignment mismatch")
 			}
@@ -1638,6 +1539,15 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 					c.propagateValDepth(ln, rd)
 				}
 			}
+			if c.x.S.Nodes[ln].Kind == syntax.NKIdent && c.x.T.NodeSym[ln] != 0 {
+				lsym := c.x.T.NodeSym[ln]
+				c.invalidateFactsForSym(lsym)
+				rhsA := c.atomFromExpr(rn)
+				if rhsA.Kind != AtomNone && !factMentionsSym(rhsA, lsym) {
+					c.pushFact(FactAtom{Kind: AtomVar, sym: lsym}, syntax.TKEql, rhsA)
+				}
+				c.pushCallReturnWhereFacts(rn, s.A+i, 1)
+			}
 		}
 		return
 	}
@@ -1648,6 +1558,9 @@ func (c *Checker) checkStmtInner(sn u32) decreases(MaxCheckDepth - c.x.Sem.check
 		}
 		if !c.x.T.IsIntType(t) {
 			c.x.P.AddDiagStr(pool.E2002, s.FileID, s.Off, "++/-- requires integer operand")
+		}
+		if c.x.S.Nodes[s.A].Kind == syntax.NKIdent && c.x.T.NodeSym[s.A] != 0 {
+			c.invalidateFactsForSym(c.x.T.NodeSym[s.A])
 		}
 		return
 	}
@@ -2325,7 +2238,7 @@ func (c *Checker) exprDepth(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkR
 	if n.Kind == syntax.NKIndex {
 		return c.exprDepth(n.A)
 	}
-	if n.Kind == syntax.NKTry || n.Kind == syntax.NKUnsafeExpr {
+	if n.Kind == syntax.NKTry {
 		return c.exprDepth(n.A)
 	}
 	if n.Kind == syntax.NKStructLit {
@@ -3392,6 +3305,9 @@ func (c *Checker) checkSlice(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.check
 		_ = c.checkExpr(n.D, types.TYUsize)
 	}
 	u := c.x.T.Under(xt)
+	if n.D == 0 && c.checkSliceBoundsProven(n.A, xt, n.B, n.C) {
+		c.x.T.NodeFlags[en] |= types.NFBoundsProven
+	}
 	if c.x.T.Types[u].Kind == types.TKindSlice {
 		return xt
 	}
@@ -3808,9 +3724,6 @@ func (sCtx *Ctx) checkSpawnGlobalRaces(n u32) decreases(MaxCheckDepth - sCtx.Sem
 		}
 		return
 	}
-	if nd.Kind == syntax.NKUnsafeBlock || nd.Kind == syntax.NKUnsafeExpr {
-		return // explicit unsafe boundary opts out of automatic race check
-	}
 	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKUnary || nd.Kind == syntax.NKDefer || nd.Kind == syntax.NKIncDec || nd.Kind == syntax.NKTry {
 		sCtx.checkSpawnGlobalRaces(nd.A)
 		return
@@ -3977,7 +3890,7 @@ func (sCtx *Ctx) checkForEachMutCapturedWrites(n u32, fnNode u32) decreases(MaxC
 		sCtx.checkForEachMutCapturedWrites(nd.A, fnNode)
 		return
 	}
-	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKDefer || nd.Kind == syntax.NKTry || nd.Kind == syntax.NKUnsafeExpr {
+	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKDefer || nd.Kind == syntax.NKTry {
 		sCtx.checkForEachMutCapturedWrites(nd.A, fnNode)
 		return
 	}
@@ -7706,7 +7619,7 @@ func (sCtx *Ctx) monoSymMutatedOrAddr(n u32, sym u32, allowDir i8) bool decrease
 		d := sCtx.S.Nodes[nd.A]
 		return sCtx.monoSymMutatedOrAddr(d.C, sym, allowDir)
 	}
-	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKDefer || nd.Kind == syntax.NKUnsafeBlock {
+	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKDefer {
 		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir)
 	}
 	if nd.Kind == syntax.NKReturn {
@@ -7805,7 +7718,7 @@ func (sCtx *Ctx) monoSymMutatedOrAddr(n u32, sym u32, allowDir i8) bool decrease
 			sCtx.monoSymMutatedOrAddr(nd.C, sym, allowDir) ||
 			sCtx.monoSymMutatedOrAddr(nd.D, sym, allowDir)
 	}
-	if nd.Kind == syntax.NKSelector || nd.Kind == syntax.NKTry || nd.Kind == syntax.NKUnsafeExpr {
+	if nd.Kind == syntax.NKSelector || nd.Kind == syntax.NKTry {
 		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir)
 	}
 	if nd.Kind == syntax.NKStructLit {
