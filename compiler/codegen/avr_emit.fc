@@ -83,6 +83,7 @@ const (
 	AVRFixLdiWordHi u8 = 7 // LDI Rd, hi8(word_addr(lbl))
 	AVRFixLdiByteLo u8 = 8 // LDI Rd, lo8(byte_addr(lbl))
 	AVRFixLdiByteHi u8 = 9 // LDI Rd, hi8(byte_addr(lbl))
+	AVRFixRcall12   u8 = 10 // 16-bit RCALL k12 (word delta)
 )
 
 
@@ -189,6 +190,7 @@ func (cCtx *Ctx) AvrLdi(d u8, k u8) { cCtx.avrOpDK(0xE000, d, k) }
 func (cCtx *Ctx) avrCpi(d u8, k u8) { cCtx.avrOpDK(0x3000, d, k) }
 func (cCtx *Ctx) avrSubi(d u8, k u8) { cCtx.avrOpDK(0x5000, d, k) }
 func (cCtx *Ctx) avrSbci(d u8, k u8) { cCtx.avrOpDK(0x4000, d, k) }
+func (cCtx *Ctx) avrOri(d u8, k u8) { cCtx.avrOpDK(0x6000, d, k) }
 func (cCtx *Ctx) avrAndi(d u8, k u8) { cCtx.avrOpDK(0x7000, d, k) }
 
 func (cCtx *Ctx) avrClr(d u8) { cCtx.avrEor(d, d) }
@@ -316,6 +318,18 @@ func (cCtx *Ctx) avrJeq(lbl u32) {
 func (cCtx *Ctx) avrJne(lbl u32) {
 	skip := cCtx.avrNewLabel()
 	cCtx.avrBreq(skip)
+	cCtx.avrJmp(lbl)
+	cCtx.avrBindLabel(skip)
+}
+
+// Generic long conditional jump (automatically collapsed to 2B BRBS/BRBC by avrRelaxAndCompact when in ±62w!)
+func (cCtx *Ctx) avrJcc(bit u8, onSet bool, lbl u32) {
+	skip := cCtx.avrNewLabel()
+	if onSet {
+		cCtx.avrBrbc(bit, skip)
+	} else {
+		cCtx.avrBrbs(bit, skip)
+	}
 	cCtx.avrJmp(lbl)
 	cCtx.avrBindLabel(skip)
 }
@@ -765,13 +779,135 @@ func (cCtx *Ctx) avrEmitVectorTableAndRuntime(mainLbl u32) {
 }
 
 // ---------------------------------------------------------------------------
+// AVR Linker-Level Branch/Call Relaxation & Dead-Code Compaction
+
+func (cCtx *Ctx) avrDeleteRange(cutPos u32, cutBytes u32) {
+	if cutBytes == 0 || cutPos+cutBytes > cCtx.Cg.Avr.AvrPos {
+		return
+	}
+	end := cCtx.Cg.Avr.AvrPos - cutBytes
+	for p := cutPos; p < end; p++ {
+		cCtx.Cg.Avr.AvrFlashBuf[usize(p)] = cCtx.Cg.Avr.AvrFlashBuf[usize(p+cutBytes)]
+	}
+	cCtx.Cg.Avr.AvrPos = end
+	for l := u32(1); l <= cCtx.Cg.Avr.avrLabelCount; l++ {
+		if cCtx.Cg.Avr.avrLabelBound[l] && cCtx.Cg.Avr.avrLabelOff[l] > cutPos {
+			cCtx.Cg.Avr.avrLabelOff[l] -= cutBytes
+		}
+	}
+	for fi := u32(0); fi < cCtx.Cg.Avr.avrFixCount; fi++ {
+		if cCtx.Cg.Avr.avrFixKind[fi] != 0 && cCtx.Cg.Avr.avrFixPos[fi] > cutPos {
+			cCtx.Cg.Avr.avrFixPos[fi] -= cutBytes
+		}
+	}
+}
+
+func (cCtx *Ctx) avrHasLabelAt(off u32) bool {
+	for l := u32(1); l <= cCtx.Cg.Avr.avrLabelCount; l++ {
+		if cCtx.Cg.Avr.avrLabelBound[l] && cCtx.Cg.Avr.avrLabelOff[l] == off {
+			return true
+		}
+	}
+	return false
+}
+
+func (cCtx *Ctx) avrCountLabelRefs(lbl u32) u32 {
+	var n u32 = 0
+	for fi := u32(0); fi < cCtx.Cg.Avr.avrFixCount; fi++ {
+		if cCtx.Cg.Avr.avrFixKind[fi] != 0 && cCtx.Cg.Avr.avrFixLbl[fi] == lbl {
+			n++
+		}
+	}
+	return n
+}
+
+func (cCtx *Ctx) avrRelaxAndCompact() {
+	vecEnd := AVRVecCount * 4
+	for pass := u32(0); pass < 6; pass++ {
+		changed := false
+		for i := u32(0); i < cCtx.Cg.Avr.avrFixCount; i++ {
+			kind := cCtx.Cg.Avr.avrFixKind[i]
+			if kind == 0 {
+				continue
+			}
+			pos := cCtx.Cg.Avr.avrFixPos[i]
+			if pos < vecEnd {
+				continue
+			}
+			lbl := cCtx.Cg.Avr.avrFixLbl[i]
+			if lbl == 0 || usize(lbl) >= MaxAVRLabels || !cCtx.Cg.Avr.avrLabelBound[lbl] {
+				continue
+			}
+			targetWord := cCtx.Cg.Avr.avrLabelOff[lbl] >> 1
+
+			if kind == AVRFixCall22 {
+				delta := i32(targetWord) - i32((pos>>1)+1)
+				if delta >= -2040 && delta <= 2040 {
+					cCtx.Cg.Avr.avrFixKind[i] = AVRFixRcall12
+					cCtx.avrDeleteRange(pos+2, 2)
+					changed = true
+				}
+				continue
+			}
+			if kind == AVRFixJmp22 || kind == AVRFixRjmp12 {
+				var insnBytes u32 = 4
+				if kind == AVRFixRjmp12 {
+					insnBytes = 2
+				}
+				// Collapse `BRcc skip; JMP/RJMP lbl; skip:` -> `BR!cc lbl` (-4B or -2B) when in ±62 word range!
+				if i > 0 {
+					pk := cCtx.Cg.Avr.avrFixKind[i-1]
+					if (pk == AVRFixBrbs7 || pk == AVRFixBrbc7) && cCtx.Cg.Avr.avrFixPos[i-1]+2 == pos {
+						skipLbl := cCtx.Cg.Avr.avrFixLbl[i-1]
+						if skipLbl != 0 && usize(skipLbl) < MaxAVRLabels && cCtx.Cg.Avr.avrLabelBound[skipLbl] &&
+							cCtx.Cg.Avr.avrLabelOff[skipLbl] == pos+insnBytes &&
+							!cCtx.avrHasLabelAt(pos) &&
+							(insnBytes == 2 || !cCtx.avrHasLabelAt(pos+2)) &&
+							cCtx.avrCountLabelRefs(skipLbl) == 1 {
+							brDelta := i32(targetWord) - i32(((pos-2)>>1)+1)
+							if brDelta >= -62 && brDelta <= 62 {
+								if pk == AVRFixBrbs7 {
+									cCtx.Cg.Avr.avrFixKind[i-1] = AVRFixBrbc7
+								} else {
+									cCtx.Cg.Avr.avrFixKind[i-1] = AVRFixBrbs7
+								}
+								cCtx.Cg.Avr.avrFixLbl[i-1] = lbl
+								cCtx.Cg.Avr.avrFixKind[i] = 0
+								cCtx.avrDeleteRange(pos, insnBytes)
+								changed = true
+								continue
+							}
+						}
+					}
+				}
+				// Relax 4B `JMP lbl` -> 2B `RJMP lbl` when within ±2040 words
+				if kind == AVRFixJmp22 {
+					delta := i32(targetWord) - i32((pos>>1)+1)
+					if delta >= -2040 && delta <= 2040 {
+						cCtx.Cg.Avr.avrFixKind[i] = AVRFixRjmp12
+						cCtx.avrDeleteRange(pos+2, 2)
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Fixup Patcher & Intel HEX Formatter
 
 func (cCtx *Ctx) avrPatchFixups() bool {
 	for i := u32(0); i < cCtx.Cg.Avr.avrFixCount; i++ {
+		kind := cCtx.Cg.Avr.avrFixKind[i]
+		if kind == 0 {
+			continue
+		}
 		pos := cCtx.Cg.Avr.avrFixPos[i]
 		lbl := cCtx.Cg.Avr.avrFixLbl[i]
-		kind := cCtx.Cg.Avr.avrFixKind[i]
 		extra := cCtx.Cg.Avr.avrFixExtra[i]
 		if lbl == 0 || usize(lbl) >= MaxAVRLabels || !cCtx.Cg.Avr.avrLabelBound[lbl] {
 			return false
@@ -793,12 +929,16 @@ func (cCtx *Ctx) avrPatchFixups() bool {
 			cCtx.Cg.Avr.AvrFlashBuf[usize(pos)+1] = byte((w0 >> 8) & 0xFF)
 			cCtx.Cg.Avr.AvrFlashBuf[usize(pos)+2] = byte(w1 & 0xFF)
 			cCtx.Cg.Avr.AvrFlashBuf[usize(pos)+3] = byte((w1 >> 8) & 0xFF)
-		} else if kind == AVRFixRjmp12 {
+		} else if kind == AVRFixRjmp12 || kind == AVRFixRcall12 {
 			delta := i32(targetWord) - i32((pos>>1)+1)
 			if delta < -2048 || delta > 2047 {
 				return false
 			}
-			w := u16(0xC000) | u16(delta&0x0FFF)
+			var base u16 = 0xC000
+			if kind == AVRFixRcall12 {
+				base = 0xD000
+			}
+			w := base | u16(delta&0x0FFF)
 			cCtx.Cg.Avr.AvrFlashBuf[usize(pos)] = byte(w & 0xFF)
 			cCtx.Cg.Avr.AvrFlashBuf[usize(pos)+1] = byte((w >> 8) & 0xFF)
 		} else if kind == AVRFixBrbs7 || kind == AVRFixBrbc7 {

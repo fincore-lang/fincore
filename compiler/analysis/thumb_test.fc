@@ -102,7 +102,7 @@ func (e *RP2040Emu) read32(addr u32) u32 {
 		return 0 // UARTFR: TX FIFO never full
 	}
 	if addr == 0x40054028 {
-		return e.steps // TIMERAWL: 1 MHz monotonic microsecond counter
+		return e.steps >> 4 // TIMERAWL: 1 MHz monotonic microsecond counter (~16 MIPS emulated)
 	}
 	if addr == 0xD0000000 {
 		return 0 // Core 0
@@ -900,7 +900,7 @@ func TestRP2040UnifiedLanguageAndGuard(t *testing.T, env Env) with Unsafe {
 	store.T.MainFuncSym = 0
 	store.Sem.TestMode = false
 	store.T.SetTargetArch(types.TargetRP2040)
-	badSrc := "package main\ntype Fail effect { fail() }\nfunc f() with Fail { fail() }\nfunc main() { handle f() { fail() -> {} } }\n"
+	badSrc := "package main\nfunc main() { scope s := NewFiberScope(1, 2) { _ = s } }\n"
 	bsb := const []byte(badSrc)
 	copy(store.P.SrcBuf[:len(bsb)], bsb)
 	store.P.SrcUsed = u32(len(bsb))
@@ -925,7 +925,7 @@ func TestRP2040UnifiedLanguageAndGuard(t *testing.T, env Env) with Unsafe {
 	sCtx.ResolvePkgSignatures(bpid)
 	sCtx.CheckProgram()
 	badOk := cCtx.GenerateRP2040Image()
-	t.Assert(!badOk, "unsupported handle on RP2040 fails cleanly")
+	t.Assert(!badOk, "unsupported timeout cancel-scope on RP2040 fails cleanly")
 	t.Assert(store.P.DiagCount > 0, "RP2040 emitted E6001 diagnostic")
 	if store.P.DiagCount > 0 {
 		t.AssertEqUint(u64(store.P.Diags[0].Code), u64(pool.E6001), "RP2040 diagnostic code is E6001")
@@ -1346,7 +1346,7 @@ func PropDifferentialMIRVsRP2040(t *testing.T, g *testing.Gen, env Env) {
 	store.T.SetTargetArch(types.TargetX86_64)
 }
 
-func TestRP2040CooperativeFibersAndClockSleep(t *testing.T, env Env) with Unsafe {
+func thCompileTestSrcWithStd(fs FS, env Env, src string, name string) bool {
 	cCtx := store.CodegenCtx()
 	store.P.PoolInit()
 	store.S.LexerInit(&store.P)
@@ -1356,108 +1356,96 @@ func TestRP2040CooperativeFibersAndClockSleep(t *testing.T, env Env) with Unsafe
 	sCtx.ValsInit()
 	sCtx.ResolveInit(env)
 	store.T.SetTargetArch(types.TargetRP2040)
+	store.P.StoreOverlay(const []byte(name), const []byte(src))
+	_ = sCtx.LoadProgram(fs, const []byte(name))
+	if store.P.DiagCount != 0 {
+		store.T.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	sCtx.CheckProgram()
+	if store.P.DiagCount != 0 {
+		store.T.SetTargetArch(types.TargetX86_64)
+		return false
+	}
+	ok := cCtx.GenerateRP2040Image()
+	store.T.SetTargetArch(types.TargetX86_64)
+	return ok
+}
 
+func thRunUF2InEmu(maxSteps u32) RP2040Emu {
+	var emu RP2040Emu
+	numBlocks := store.Cg.Th.ThUF2Len / 512
+	for b := usize(0); b < numBlocks; b++ {
+		boff := b * 512
+		for k := usize(0); k < 256; k++ {
+			if b*256+k < len(emu.flash) {
+				emu.flash[b*256+k] = store.Cg.Th.ThUF2Buf[boff+32+k]
+			}
+		}
+	}
+	emu.regs[13] = 0x20041F00
+	emu.regs[14] = 0
+	emu.regs[15] = codegen.RP2040FlashBase
+	maxCode := codegen.RP2040FlashBase + u32(numBlocks*256)
+	for step := u32(0); step < maxSteps; step++ {
+		if emu.halted {
+			break
+		}
+		prevPC := emu.regs[15]
+		emu.step()
+		if emu.regs[15] >= maxCode || emu.regs[15] < codegen.RP2040FlashBase {
+			emu.regs[14] = prevPC
+			break
+		}
+	}
+	return emu
+}
+
+func TestRP2040CooperativeFibersAndClockSleep(t *testing.T, fs FS, env Env) with Unsafe {
 	src := "package main\n" +
+		"import \"std/fiber\"\n" +
 		"func emitByte(b u8) with Unsafe {\n" +
-		"    unsafe { mmioWrite32(0x40034000, u32(b)) }\n" +
+		"    mmioWrite32(0x40034000, u32(b))\n" +
 		"}\n" +
-		"func main(clock Clock) with Guarded, Unsafe {\n" +
-		"    scope s := NewFiberScope(1, 4) {\n" +
-		"        _ = s.Go(func() with Guarded, Unsafe {\n" +
+		"func main(rt fiber.Runtime, clock Clock) error with Guarded, Unsafe {\n" +
+		"    {\n" +
+		"        s := rt.NewScope(1, 4)\n" +
+		"        s.Go(func() with Guarded, Unsafe {\n" +
 		"            emitByte('A')\n" +
-		"            FiberYield()\n" +
+		"            fiber.Yield()\n" +
 		"            emitByte('1')\n" +
 		"            _ = clock.Sleep(2000 * Microsecond)\n" +
 		"            emitByte('a')\n" +
 		"        })\n" +
-		"        _ = s.Go(func() with Guarded, Unsafe {\n" +
+		"        s.Go(func() with Guarded, Unsafe {\n" +
 		"            emitByte('B')\n" +
-		"            FiberYield()\n" +
+		"            fiber.Yield()\n" +
 		"            emitByte('2')\n" +
 		"            _ = clock.Sleep(100 * Microsecond)\n" +
 		"            emitByte('b')\n" +
 		"        })\n" +
 		"    }\n" +
 		"    emitByte('!')\n" +
+		"    return nil\n" +
 		"}\n"
 
-	sb := const []byte(src)
-	for i := usize(0); i < len(sb); i++ {
-		store.P.SrcBuf[i] = sb[i]
-	}
-	store.P.SrcUsed = u32(len(sb))
-	fid := store.P.AddSourceFile(const []byte("rp2040_fibers.fc"), 0, u32(len(sb)))
-	store.S.LexFile(&store.P, fid)
-	_ = store.S.ParseFile(&store.P, fid)
-
-	store.T.PkgCount = 1
-	store.T.PkgFileCount = 1
-	store.T.PkgFiles[0] = fid
-	store.T.Pkgs[0] = types.Pkg{
-		ImportPathStr: store.P.InternStr("main"),
-		NameStr:       store.P.InternStr("main"),
-		FileStart:     0,
-		FileCount:     1,
-	}
-	store.T.PkgOrder[0] = 0
-	store.T.PkgOrderCount = 1
-	store.T.RootPkgID = 0
-
-	sCtx.RegisterPkgDecls(0)
-	sCtx.ResolvePkgSignatures(0)
-	sCtx.CheckProgram()
-	t.AssertEqUint(u64(store.P.DiagCount), 0, "RP2040 fiber program has 0 sema errors")
-
-	ok := cCtx.GenerateRP2040Image()
-	t.Assert(ok, "RP2040 cooperative fiber UF2 builds cleanly")
-	t.Assert(store.Cg.Th.ThFiberEnabled, "RP2040 fiber scheduler enabled")
+	ok := thCompileTestSrcWithStd(fs, env, src, "/tmp/rp2040_fibers.fc")
+	t.Assert(ok, "RP2040 std/fiber UF2 builds cleanly")
+	t.Assert(store.Cg.Th.ThContEnabled, "RP2040 continuation runtime enabled via thumb/effect.s")
 
 	if ok {
-		var emu RP2040Emu
-		numBlocks := store.Cg.Th.ThUF2Len / 512
-		for b := usize(0); b < numBlocks; b++ {
-			boff := b * 512
-			for k := usize(0); k < 256; k++ {
-				if b*256+k < len(emu.flash) {
-					emu.flash[b*256+k] = store.Cg.Th.ThUF2Buf[boff+32+k]
-				}
-			}
-		}
-		emu.regs[13] = 0x20041F00
-		emu.regs[14] = 0
-		emu.regs[15] = codegen.RP2040FlashBase
-		for step := u32(0); step < 200000; step++ {
-			if emu.halted {
-				break
-			}
-			emu.step()
-		}
-		t.Assert(emu.halted, "RP2040 fiber firmware joined all fibers and halted cleanly")
-		// Expected interleaved execution:
-		//   Fiber 1 emits 'A' then yields -> Fiber 2 emits 'B' then yields ->
-		//   Fiber 1 emits '1' then sleeps 200us -> Fiber 2 emits '2' then sleeps 100us ->
-		//   Fiber 2 wakes first & emits 'b' -> Fiber 1 wakes second & emits 'a' ->
-		//   scope join finishes -> main emits '!'!
-		t.AssertEqBytes(emu.uartBuf[:emu.uartLen], const []byte("AB12ba!"), "RP2040 fibers interleave via FiberYield & clock.Sleep")
+		emu := thRunUF2InEmu(200000)
+		t.Assert(emu.halted, "RP2040 fiber firmware joined all fibers via AutoDrop and halted cleanly")
+		t.AssertEqBytes(emu.uartBuf[:emu.uartLen], const []byte("AB12ba!"), "RP2040 std/fiber interleaves via fiber.Yield & clock.Sleep")
 	}
-	store.T.SetTargetArch(types.TargetX86_64)
 }
 
-func TestRP2040FiberParkAndWake(t *testing.T, env Env) with Unsafe {
-	cCtx := store.CodegenCtx()
-	store.P.PoolInit()
-	store.S.LexerInit(&store.P)
-	store.S.AstInit()
-	store.T.TypesInit(&store.P, &store.S)
-	sCtx := store.SemaCtx()
-	sCtx.ValsInit()
-	sCtx.ResolveInit(env)
-	store.T.SetTargetArch(types.TargetRP2040)
-
+func TestRP2040FiberParkAndWake(t *testing.T, fs FS, env Env) with Unsafe {
 	src := "package main with Clock, Guarded, Unsafe, Globals\n" +
+		"import \"std/fiber\"\n" +
 		"var sigFlag u8\n" +
 		"func putc(c u8) with Unsafe {\n" +
-		"    unsafe { mmioWrite32(0x40034000, u32(c)) }\n" +
+		"    mmioWrite32(0x40034000, u32(c))\n" +
 		"}\n" +
 		"func waitSig() with Guarded {\n" +
 		"    for sigFlag == 0 { FiberPark(&sigFlag) }\n" +
@@ -1467,14 +1455,15 @@ func TestRP2040FiberParkAndWake(t *testing.T, env Env) with Unsafe {
 		"    sigFlag = 1\n" +
 		"    FiberWake(&sigFlag)\n" +
 		"}\n" +
-		"func main(clock Clock) with Guarded, Unsafe {\n" +
-		"    scope s := NewFiberScope(1, 2) {\n" +
-		"        _ = s.Go(func() with Guarded, Unsafe {\n" +
+		"func main(rt fiber.Runtime, clock Clock) error with Guarded, Unsafe {\n" +
+		"    {\n" +
+		"        s := rt.NewScope(1, 2)\n" +
+		"        s.Go(func() with Guarded, Unsafe {\n" +
 		"            putc('P')\n" +
 		"            waitSig()\n" +
 		"            putc('W')\n" +
 		"        })\n" +
-		"        _ = s.Go(func() with Guarded, Unsafe {\n" +
+		"        s.Go(func() with Guarded, Unsafe {\n" +
 		"            putc('S')\n" +
 		"            _ = clock.Sleep(500 * Microsecond)\n" +
 		"            putc('N')\n" +
@@ -1482,58 +1471,103 @@ func TestRP2040FiberParkAndWake(t *testing.T, env Env) with Unsafe {
 		"        })\n" +
 		"    }\n" +
 		"    putc('!')\n" +
+		"    return nil\n" +
 		"}\n"
 
-	sb := const []byte(src)
-	for i := usize(0); i < len(sb); i++ {
-		store.P.SrcBuf[i] = sb[i]
-	}
-	store.P.SrcUsed = u32(len(sb))
-	fid := store.P.AddSourceFile(const []byte("rp2040_park_test.fc"), 0, u32(len(sb)))
-	store.S.LexFile(&store.P, fid)
-	_ = store.S.ParseFile(&store.P, fid)
-	store.T.PkgCount = 1
-	store.T.PkgFileCount = 1
-	store.T.PkgFiles[0] = fid
-	store.T.Pkgs[0] = types.Pkg{
-		ImportPathStr: store.P.InternStr("main"),
-		NameStr:       store.P.InternStr("main"),
-		FileStart:     0,
-		FileCount:     1,
-	}
-	store.T.PkgOrder[0] = 0
-	store.T.PkgOrderCount = 1
-	store.T.RootPkgID = 0
-
-	sCtx.RegisterPkgDecls(0)
-	sCtx.ResolvePkgSignatures(0)
-	sCtx.CheckProgram()
-	t.AssertEqUint(u64(store.P.DiagCount), 0, "RP2040 FiberPark program has 0 sema errors")
-
-	ok := cCtx.GenerateRP2040Image()
-	t.Assert(ok, "RP2040 FiberPark + FiberWake firmware compiles cleanly")
+	ok := thCompileTestSrcWithStd(fs, env, src, "/tmp/rp2040_park_test.fc")
+	t.Assert(ok, "RP2040 std/fiber FiberPark + FiberWake firmware compiles cleanly")
 	if ok {
-		var emu RP2040Emu
-		numBlocks := store.Cg.Th.ThUF2Len / 512
-		for b := usize(0); b < numBlocks; b++ {
-			boff := b * 512
-			for k := usize(0); k < 256; k++ {
-				if b*256+k < len(emu.flash) {
-					emu.flash[b*256+k] = store.Cg.Th.ThUF2Buf[boff+32+k]
-				}
-			}
-		}
-		emu.regs[13] = 0x20041F00
-		emu.regs[14] = 0
-		emu.regs[15] = codegen.RP2040FlashBase
-		for step := u32(0); step < 200000; step++ {
-			if emu.halted {
-				break
-			}
-			emu.step()
-		}
+		emu := thRunUF2InEmu(200000)
 		t.Assert(emu.halted, "RP2040 FiberPark firmware halted cleanly")
 		t.AssertEqBytes(emu.uartBuf[:emu.uartLen], const []byte("PSNW!"), "RP2040 Fiber 1 parked until Fiber 2 slept and signalled")
 	}
-	store.T.SetTargetArch(types.TargetX86_64)
+}
+
+func TestRP2040AlgebraicEffectsTier1Tier2Tier3(t *testing.T, fs FS, env Env) with Unsafe {
+	// 1. Tier 1 (tail-resumptive DI State[u32] + Yield[u32]): 0 B cont stack, ThContEnabled == false!
+	srcT1 := "package main\n" +
+		"type State[T any] effect { get() T; put(v T) }\n" +
+		"type Yield[T any] effect { yield(v T) }\n" +
+		"func bump(d u32) with State[u32] { put(get() + d) }\n" +
+		"func runWork(n u32) u32 with State[u32], Yield[u32] {\n" +
+		"    for i := u32(1); i <= n; i++ {\n" +
+		"        bump(i)\n" +
+		"        yield(get())\n" +
+		"    }\n" +
+		"    return get()\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"    var st u32 = 10\n" +
+		"    var ySum u32 = 0\n" +
+		"    var fin u32 = 0\n" +
+		"    handle {\n" +
+		"        fin = handle runWork(4) {\n" +
+		"            get() -> { resume(st) }\n" +
+		"            put(v) -> { st = v; resume() }\n" +
+		"        }\n" +
+		"    } with Yield[u32] {\n" +
+		"        yield(v) -> { ySum += v; resume() }\n" +
+		"    }\n" +
+		"    mmioWrite32(0x50000000, fin*1000 + ySum)\n" +
+		"}\n"
+	ok1 := thCompileTestSrcWithStd(fs, env, srcT1, "/tmp/rp2040_eff_t1.fc")
+	t.Assert(ok1, "RP2040 Tier-1 algebraic effects compile cleanly")
+	if ok1 {
+		t.Assert(!store.Cg.Th.ThContEnabled, "Tier-1-only effects on RP2040 emit 0 B of continuation runtime")
+		emu1 := thRunUF2InEmu(100000)
+		t.Assert(emu1.halted, "RP2040 Tier-1 effects firmware halted cleanly")
+		t.AssertEqUint(u64(emu1.resultReg), 20060, "Tier-1 State(20)*1000 + Yield(60) = 20060")
+	}
+
+	// 2. Tier 2 (abortive Fail.raise) + Tier 3 (non-tail Ask.ask with code BEFORE & AFTER resume!)
+	//    powered by `runtime/thumb/effect.s` assembled by `thumb_asm.fc`!
+	srcT23 := "package main\n" +
+		"type Fail effect { raise(code u32) }\n" +
+		"type Ask effect { ask(x u32) u32 }\n" +
+		"func runFail(boom bool) u32 with Fail {\n" +
+		"    if boom {\n" +
+		"        raise(7)\n" +
+		"        return 250\n" +
+		"    }\n" +
+		"    return 42\n" +
+		"}\n" +
+		"func runAsk(x u32) u32 with Ask {\n" +
+		"    a := ask(x)\n" +
+		"    b := ask(a + 1)\n" +
+		"    return b + 10\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"    rAbort := handle runFail(true) {\n" +
+		"        raise(c) -> c + 100\n" +
+		"    }\n" +
+		"    rNormal := handle runFail(false) {\n" +
+		"        raise(c) -> c + 100\n" +
+		"    }\n" +
+		"    var logSum u32 = 0\n" +
+		"    rDeep := handle runAsk(3) {\n" +
+		"        ask(v) -> {\n" +
+		"            logSum += v\n" +
+		"            rest := resume(v * 2)\n" +
+		"            rest + v\n" +
+		"        }\n" +
+		"    }\n" +
+		"    // rAbort=107, rNormal=42, rDeep=34, logSum=10 -> pack into UART + resultReg\n" +
+		"    unsafe mmioWrite32(0x40034000, rAbort)\n" +
+		"    unsafe mmioWrite32(0x40034000, rNormal)\n" +
+		"    unsafe mmioWrite32(0x40034000, rDeep)\n" +
+		"    unsafe mmioWrite32(0x40034000, logSum)\n" +
+		"    unsafe mmioWrite32(0x50000000, rAbort*10000 + rNormal*100 + rDeep)\n" +
+		"}\n"
+	ok23 := thCompileTestSrcWithStd(fs, env, srcT23, "/tmp/rp2040_eff_t23.fc")
+	t.Assert(ok23, "RP2040 Tier-2 abortive + Tier-3 non-tail resume algebraic effects compile cleanly")
+	if ok23 {
+		t.Assert(store.Cg.Th.ThContEnabled, "Tier-2/3 effects assemble runtime/thumb/effect.s via thumb_asm.fc")
+		emu23 := thRunUF2InEmu(100000)
+		t.Assert(emu23.halted, "RP2040 Tier-2/3 effects firmware halted cleanly")
+		t.AssertEqUint(u64(emu23.uartBuf[0]), 107, "Tier-2 abortive Fail.raise(7) -> 107")
+		t.AssertEqUint(u64(emu23.uartBuf[1]), 42, "Tier-2 normal return -> 42")
+		t.AssertEqUint(u64(emu23.uartBuf[2]), 34, "Tier-3 non-tail resume: ((3*2+1)*2 + 10) + 7 + 3 = 34")
+		t.AssertEqUint(u64(emu23.uartBuf[3]), 10, "Tier-3 pre-resume logSum = 3 + 7 = 10")
+		t.AssertEqUint(u64(emu23.resultReg), 1074234, "Packed resultReg matches 107*10000 + 42*100 + 34")
+	}
 }

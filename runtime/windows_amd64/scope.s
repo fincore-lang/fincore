@@ -55,14 +55,6 @@ _fc_rt_scope_new:
     movl    $0, 20(%rax)
     movq    %r12, 24(%rax)
     movq    $0, 32(%rax)
-    xorq    %rcx, %rcx
-.L_sn_fill:
-    cmpq    %rbx, %rcx
-    jae     .L_sn_ret
-    movl    %ecx, 48(%rax, %rcx, 4)
-    incq    %rcx
-    jmp     .L_sn_fill
-.L_sn_ret:
     addq    $48, %rsp
     popq    %r12
     popq    %rbx
@@ -73,97 +65,11 @@ _fc_rt_scope_new:
     movq    $29, %rsi
     call    _fc_rt_panic
 
-.L_scope_lock:
-.L_sl_spin:
-    movl    $1, %eax
-    xchgl   %eax, 12(%rdi)
-    testl   %eax, %eax
-    jz      .L_sl_got
-    pause
-    jmp     .L_sl_spin
-.L_sl_got:
-    ret
-
-# _fc_rt_scope_acquire(%rdi=scope, %rsi=ctx_state, %rdx=deadline, %rcx=pool_base, %r8=elem_sz, %r9=pool_cap)
-# -> (%rax = slot_ptr, %rdx = slot_idx, %rcx = err)
-.global _fc_rt_scope_acquire
-_fc_rt_scope_acquire:
-    pushq   %rbp
-    movq    %rsp, %rbp
-    pushq   %rbx
-    pushq   %r12
-    pushq   %r13
-    pushq   %r14
-    pushq   %r15
-    subq    $56, %rsp
-    movq    %rdi, %rbx
-    movq    %rsi, %r12
-    movq    %rdx, %r13
-    movq    %rcx, %r14
-    movq    %r8, %r15
-.L_sa_loop:
-    movq    %r12, %rdi
-    movq    %r13, %rsi
-    call    _fc_rt_ctx_err
-    testq   %rax, %rax
-    jnz     .L_sa_err
-    movq    %rbx, %rdi
-    call    .L_scope_lock
-    movl    16(%rbx), %eax
-    testl   %eax, %eax
-    jg      .L_sa_pop
-    movl    $0, 12(%rbx)
-    movq    $1, %rcx
-    call    *__imp_Sleep(%rip)
-    jmp     .L_sa_loop
-.L_sa_pop:
-    decl    %eax
-    movl    %eax, 16(%rbx)
-    movl    48(%rbx, %rax, 4), %edx # slot_idx
-    movl    $0, 12(%rbx)
-    movq    %rdx, %rax
-    imulq   %r15, %rax
-    addq    %r14, %rax
-    xorq    %rcx, %rcx
-    jmp     .L_sa_ret
-.L_sa_err:
-    movq    %rax, %rcx
-    xorq    %rax, %rax
-    xorq    %rdx, %rdx
-.L_sa_ret:
-    addq    $56, %rsp
-    popq    %r15
-    popq    %r14
-    popq    %r13
-    popq    %r12
-    popq    %rbx
-    popq    %rbp
-    ret
-
-.global _fc_rt_scope_release
-_fc_rt_scope_release:
-    pushq   %rbx
-    pushq   %r12
-    movq    %rdi, %rbx
-    movq    %rsi, %r12
-    call    .L_scope_lock
-    movl    16(%rbx), %eax
-    movl    %r12d, 48(%rbx, %rax, 4)
-    incl    %eax
-    movl    %eax, 16(%rbx)
-    movl    $0, 12(%rbx)
-    popq    %r12
-    popq    %rbx
-    ret
-
 # Thread trampoline for Win32 CreateThread (Win64 ABI: %rcx = task_block*)
-# task_block (48 bytes, VirtualAlloc'd):
+# task_block (32 bytes header, VirtualAlloc'd; env copy starts at +64):
 #   +0:  scope
 #   +8:  fn_ptr
 #   +16: env_ptr
-#   +24: arg0 (slot_ptr or 0)
-#   +32: has_arg (0/1)
-#   +40: slot_idx (or -1)
 .L_win_thread_tramp:
     pushq   %rbp
     movq    %rsp, %rbp
@@ -175,24 +81,7 @@ _fc_rt_scope_release:
     movq    0(%rbx), %r13           # scope
     movq    8(%rbx), %rax           # fn_ptr
     movq    16(%rbx), %r12          # env_ptr
-    cmpq    $0, 32(%rbx)
-    je      .L_wtt_noarg
-    subq    $16, %rsp
-    movq    24(%rbx), %rdx
-    movq    %rdx, 0(%rsp)
     call    *%rax
-    addq    $16, %rsp
-    jmp     .L_wtt_done
-.L_wtt_noarg:
-    call    *%rax
-.L_wtt_done:
-    # Release slot if slot_idx >= 0
-    movq    40(%rbx), %rsi
-    cmpq    $0, %rsi
-    jl      .L_wtt_dec
-    movq    %r13, %rdi
-    call    _fc_rt_scope_release
-.L_wtt_dec:
     lock decl 8(%r13)
     # Free task_block
     movq    %rbx, %rcx
@@ -201,75 +90,6 @@ _fc_rt_scope_release:
     call    *__imp_VirtualFree(%rip)
     xorl    %eax, %eax
     addq    $40, %rsp
-    popq    %r13
-    popq    %r12
-    popq    %rbx
-    popq    %rbp
-    ret
-
-# _fc_rt_scope_go(%rdi=scope, %rsi=slot_ptr, %rdx=slot_idx, %rcx=fn_ptr, %r8=env_ptr, %r9=env_size)
-.global _fc_rt_scope_go
-_fc_rt_scope_go:
-    pushq   %rbp
-    movq    %rsp, %rbp
-    pushq   %rbx
-    pushq   %r12
-    pushq   %r13
-    pushq   %r14
-    pushq   %r15
-    subq    $72, %rsp
-    movq    %rdi, %rbx              # scope
-    movq    %rsi, %r12              # slot_ptr
-    movq    %rdx, %r13              # slot_idx
-    movq    %rcx, %r14              # fn_ptr
-    movq    %r8, %r15               # env_ptr
-    movq    %r9, 56(%rsp)           # env_size
-
-    lock incl 8(%rbx)
-    xorq    %rcx, %rcx
-    movq    $4096, %rdx
-    movq    $MEM_COMMIT_RESERVE, %r8
-    movq    $PAGE_READWRITE, %r9
-    call    *__imp_VirtualAlloc(%rip)
-    testq   %rax, %rax
-    jz      .L_sg_fail
-    movq    %rbx, 0(%rax)
-    movq    %r14, 8(%rax)
-    movq    %r12, 24(%rax)
-    movq    $1, 32(%rax)
-    movq    %r13, 40(%rax)
-    # Copy closure env bytes into task_block + 64
-    movq    56(%rsp), %rcx
-    testq   %rcx, %rcx
-    jz      .L_sg_noenv
-    leaq    64(%rax), %rdi
-    movq    %rdi, 16(%rax)
-    movq    %r15, %rsi
-    cld
-    rep movsb
-    jmp     .L_sg_spawn
-.L_sg_noenv:
-    movq    %r15, 16(%rax)
-.L_sg_spawn:
-    movq    %rax, %r12              # task_block
-    xorq    %rcx, %rcx              # lpThreadAttributes
-    xorq    %rdx, %rdx              # dwStackSize (default)
-    leaq    .L_win_thread_tramp(%rip), %r8
-    movq    %r12, %r9               # lpParameter
-    movq    $0, 32(%rsp)            # dwCreationFlags
-    movq    $0, 40(%rsp)            # lpThreadId
-    call    *__imp_CreateThread(%rip)
-    testq   %rax, %rax
-    jz      .L_sg_fail
-    movq    %rax, %rcx
-    call    *__imp_CloseHandle(%rip)
-    jmp     .L_sg_ret
-.L_sg_fail:
-    lock decl 8(%rbx)
-.L_sg_ret:
-    addq    $72, %rsp
-    popq    %r15
-    popq    %r14
     popq    %r13
     popq    %r12
     popq    %rbx
@@ -432,23 +252,6 @@ _fc_rt_fscope_new:
     movq    %rsi, %rdi
     jmp     _fc_rt_scope_new
 
-.global _fc_rt_fscope_spawn
-_fc_rt_fscope_spawn:
-    jmp     _fc_rt_scope_spawn
-
-.global _fc_rt_fscope_ready
-_fc_rt_fscope_ready:
-    movq    $1, %rax
-    ret
-
-.global _fc_rt_fscope_cancel
-_fc_rt_fscope_cancel:
-    jmp     _fc_rt_scope_cancel
-
-.global _fc_rt_fscope_destroy
-_fc_rt_fscope_destroy:
-    jmp     _fc_rt_scope_destroy
-
 # _fc_rt_fscope_foreach_mut(%rdi=fscope, %rsi=&desc)
 # desc layout (48B): {0: base_ptr, 8: len, 16: elem_size, 24: fn_ptr, 32: fn_env_ptr, 40: remaining}
 .global _fc_rt_fscope_foreach_mut
@@ -490,20 +293,6 @@ _fc_rt_fscope_foreach_mut:
     popq    %r12
     popq    %rbx
     popq    %rbp
-    ret
-
-.global _fc_rt_fiber_wake_all
-_fc_rt_fiber_wake_all:
-    ret
-
-.global _fc_rt_fiber_poll_wait
-_fc_rt_fiber_poll_wait:
-    xorq    %rax, %rax
-    ret
-
-.global _fc_rt_fiber_sleep
-_fc_rt_fiber_sleep:
-    xorq    %rax, %rax
     ret
 
 .global _fc_rt_fiber_yield

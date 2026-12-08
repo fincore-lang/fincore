@@ -1,5 +1,7 @@
 package codegen pure
 
+import "finc/bundle"
+
 // Native zero-dependency ARMv6-M (Cortex-M0+ / RP2040) Thumb-16 machine code
 // emitter, PC-relative literal pool manager, branch patcher, RP2040 boot2
 // (generic 03h XIP + MPEG-2 CRC32), Vector Table, Reset_Handler, SIO hardware
@@ -18,10 +20,6 @@ const (
 	MaxThumbFixups  usize = 16384
 	MaxThumbLits    usize = 256
 	MaxThumbUF2     usize = 524288 // up to 1024 UF2 blocks (256 KiB flash)
-
-	// RP2040 cooperative fiber scheduler constants (264 KiB SRAM)
-	ThMaxFibers    u32 = 8    // slot 0 = main, slots 1..7 = worker fibers
-	ThFiberStackSz u32 = 1024 // 1 KiB static stack per worker fiber (7 KiB total .bss)
 
 	// ARMv6-M condition codes for Bcc
 	ThCondEQ u8 = 0
@@ -66,7 +64,10 @@ func (cCtx *Ctx) thInit() {
 	cCtx.Cg.Th.thSramDataLen = 0
 	cCtx.Cg.Th.thSramBssLen = 0
 	cCtx.Cg.Th.ThUF2Len = 0
-	cCtx.Cg.Th.ThFiberEnabled = false
+	cCtx.Cg.Th.ThContEnabled = false
+	cCtx.Cg.Th.thCurContAddr = 0
+	cCtx.Cg.Th.thHandleHelperCount = 0
+	cCtx.Cg.Th.thFnCtxCount = 0
 	for i := usize(0); i < 512; i++ {
 		cCtx.Cg.Th.thFlashBuf[i] = 0
 	}
@@ -303,6 +304,14 @@ func (cCtx *Ctx) thBcc(cond u8, lbl u32) {
 	cCtx.thB(lbl)
 }
 
+// Far conditional call/trap: `B!cond +4; BL lbl` (supports ±16 MiB targets, e.g. panic!)
+func (cCtx *Ctx) thBccCall(cond u8, lbl u32) {
+	inv := cond ^ 1
+	// PC = pos+4; imm8=1 jumps to pos+6 (immediately after the 4-byte BL lbl)
+	cCtx.thEmit16(0xD000 | (u16(inv&15) << 8) | 1)
+	cCtx.thBL(lbl)
+}
+
 // Short conditional branch (used inside small runtime helpers, ±254 B)
 func (cCtx *Ctx) thBccShort(cond u8, lbl u32) {
 	cCtx.thAddFixup(cCtx.Cg.Th.thPos, lbl, ThFixBcc8, cond)
@@ -528,13 +537,11 @@ func (cCtx *Ctx) thEmitRuntimeHelpers(mainLbl u32) {
 	cCtx.Cg.Th.thLblMemset = cCtx.thNewLabel()
 	cCtx.Cg.Th.thLblPanic = cCtx.thNewLabel()
 	cCtx.Cg.Th.thLblClockSleep = cCtx.thNewLabel()
-	cCtx.Cg.Th.thLblFiberSpawn = cCtx.thNewLabel()
-	cCtx.Cg.Th.thLblFiberTrampoline = cCtx.thNewLabel()
-	cCtx.Cg.Th.thLblFiberYield = cCtx.thNewLabel()
-	cCtx.Cg.Th.thLblFiberSched = cCtx.thNewLabel()
-	cCtx.Cg.Th.thLblFiberJoin = cCtx.thNewLabel()
-	cCtx.Cg.Th.thLblFiberPark = cCtx.thNewLabel()
-	cCtx.Cg.Th.thLblFiberParkTimeout = cCtx.thNewLabel()
+	cCtx.Cg.Th.thLblContStartOn = cCtx.thNewLabel()
+	cCtx.Cg.Th.thLblContYield = cCtx.thNewLabel()
+	cCtx.Cg.Th.thLblContResume = cCtx.thNewLabel()
+	cCtx.Cg.Th.thLblContResumeVal = cCtx.thNewLabel()
+	cCtx.Cg.Th.thLblContAbort = cCtx.thNewLabel()
 
 	// DefaultIRQ / Panic: infinite WFI halt loop
 	cCtx.thBindLabel(cCtx.Cg.Th.thLblDefaultIRQ)
@@ -576,13 +583,6 @@ func (cCtx *Ctx) thEmitRuntimeHelpers(mainLbl u32) {
 		cCtx.thAddImm3(0, 0, 1)
 		cCtx.thB(bLoop)
 		cCtx.thBindLabel(bDone)
-	}
-
-	// Initialize main fiber slot 0 = RUNNABLE when cooperative fibers are active
-	if cCtx.Cg.Th.ThFiberEnabled {
-		cCtx.thLoadU32(0, cCtx.Cg.Th.thFiberStateAddr)
-		cCtx.thMovImm(1, 1)
-		cCtx.thStr(1, 0, 0)
 	}
 
 	// Call FinCore main()
@@ -657,240 +657,53 @@ func (cCtx *Ctx) thEmitRuntimeHelpers(mainLbl u32) {
 	cCtx.thBX(14)
 	cCtx.thFlushLitPool(false)
 
-	// _fc_th_clock_sleep(r0=durUs): cooperative sleep on RP2040 1 MHz TIMERAWL (0x40054028)
+	// _fc_th_clock_sleep(r0=durUs): cooperative sleep on RP2040 1 MHz TIMERAWL (0x40054028).
+	// Inside a continuation (`*_fc_th_cur_cont != 0`): yields op=3 (sleepUs) so pure-FinCore
+	// `std/fiber` schedules cooperatively. On host stack: polls TIMERAWL until deadline.
 	cCtx.thAlign4()
 	cCtx.thBindLabel(cCtx.Cg.Th.thLblClockSleep)
 	cCtx.thPush(0xF0, true)
-	if cCtx.Cg.Th.ThFiberEnabled {
-		cCtx.thLoadU32(2, 0x40054028) // TIMERAWL (1 MHz us)
-		cCtx.thLdr(1, 2, 0)           // r1 = nowUs
-		cCtx.thAddReg(1, 1, 0)        // r1 = wakeUs = nowUs + durUs
-		cCtx.thLoadU32(2, cCtx.Cg.Th.thFiberCurAddr)
-		cCtx.thLdr(2, 2, 0)           // r2 = cur
-		cCtx.thLslImm(2, 2, 2)        // r2 = cur * 4
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberWakeAddr)
-		cCtx.thStrReg(1, 3, 2)        // wake[cur] = wakeUs
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberStateAddr)
-		cCtx.thMovImm(1, 2)           // state = 2 (SLEEPING)
-		cCtx.thStrReg(1, 3, 2)        // state[cur] = 2
-		cCtx.thBL(cCtx.Cg.Th.thLblFiberYield)
-	} else {
-		cCtx.thLoadU32(2, 0x40054028) // TIMERAWL
-		cCtx.thLdr(1, 2, 0)           // r1 = startUs
-		wLoop := cCtx.thNewLabel()
-		cCtx.thBindLabel(wLoop)
-		cCtx.thLdr(3, 2, 0)           // r3 = nowUs
-		cCtx.thSubReg(3, 3, 1)        // r3 = nowUs - startUs
-		cCtx.thCmpReg(3, 0)
-		cCtx.thBccShort(ThCondCC, wLoop)
+	if cCtx.Cg.Th.ThContEnabled {
+		cCtx.thLoadU32(2, cCtx.Cg.Th.thCurContAddr)
+		cCtx.thLdr(1, 2, 0)
+		hostSleepLbl := cCtx.thNewLabel()
+		cCtx.thCmpImm(1, 0)
+		cCtx.thBccShort(ThCondEQ, hostSleepLbl)
+		cCtx.thMovReg(3, 0) // arg1 = durUs
+		cCtx.thMovImm(0, 0) // use active cur_cont
+		cCtx.thMovImm(1, 3) // opSleepUs
+		cCtx.thMovImm(2, 0) // arg0 = 0
+		cCtx.thBL(cCtx.Cg.Th.thLblContYield)
+		cCtx.thPop(0xF0, true)
+		cCtx.thBindLabel(hostSleepLbl)
 	}
+	cCtx.thLoadU32(2, 0x40054028) // TIMERAWL
+	cCtx.thLdr(1, 2, 0)           // r1 = startUs
+	wLoop := cCtx.thNewLabel()
+	cCtx.thBindLabel(wLoop)
+	cCtx.thLdr(3, 2, 0)           // r3 = nowUs
+	cCtx.thSubReg(3, 3, 1)        // r3 = nowUs - startUs
+	cCtx.thCmpReg(3, 0)
+	cCtx.thBccShort(ThCondCC, wLoop)
 	cCtx.thPop(0xF0, true)
 	cCtx.thFlushLitPool(false)
 
-	if cCtx.Cg.Th.ThFiberEnabled {
-		// _fc_th_fiber_spawn(r0=fnPtr|1, r1=envPtr) -> r0 (0=ok, 1=full)
-		cCtx.thAlign4()
-		cCtx.thBindLabel(cCtx.Cg.Th.thLblFiberSpawn)
-		cCtx.thPush(0xF0, true)
-		cCtx.thMovReg(4, 0) // r4 = fnPtr|1
-		cCtx.thMovReg(5, 1) // r5 = envPtr
-		cCtx.thLoadU32(6, cCtx.Cg.Th.thFiberStateAddr)
-		cCtx.thMovImm(2, 1) // slot i = 1..7
-		spFind := cCtx.thNewLabel()
-		spFound := cCtx.thNewLabel()
-		spFull := cCtx.thNewLabel()
-		cCtx.thBindLabel(spFind)
-		cCtx.thCmpImm(2, u8(ThMaxFibers))
-		cCtx.thBccShort(ThCondCS, spFull)
-		cCtx.thLslImm(3, 2, 2) // r3 = i * 4
-		cCtx.thLdrReg(0, 6, 3) // state[i]
-		cCtx.thCmpImm(0, 0)
-		cCtx.thBccShort(ThCondEQ, spFound)
-		cCtx.thAddImm3(2, 2, 1)
-		cCtx.thB(spFind)
-
-		cCtx.thBindLabel(spFound)
-		// sp_i = thFiberStacksAddr + i*1024 - 20 (slot i=1 -> offset 1024..0)
-		cCtx.thLslImm(0, 2, 10) // r0 = i * 1024
-		cCtx.thLoadU32(1, cCtx.Cg.Th.thFiberStacksAddr)
-		cCtx.thAddReg(0, 0, 1)
-		cCtx.thLoadU32(1, 20)
-		cCtx.thSubReg(0, 0, 1) // r0 = sp_i
-		// Initial pop {r4, r5, r6, r7, pc} frame:
-		cCtx.thStr(4, 0, 0)  // r4 = fnPtr|1
-		cCtx.thMovImm(1, 0)
-		cCtx.thStr(1, 0, 4)  // r5 = 0
-		cCtx.thStr(5, 0, 8)  // r6 = envPtr (FinCore Thumb closure env register!)
-		cCtx.thStr(1, 0, 12) // r7 = 0
-		cCtx.thLoadLabelAddr(1, cCtx.Cg.Th.thLblFiberTrampoline, true)
-		cCtx.thStr(1, 0, 16) // pc = trampoline | 1
-		// sp[i] = sp_i; state[i] = 1 (RUNNABLE)
-		cCtx.thLoadU32(1, cCtx.Cg.Th.thFiberSpAddr)
-		cCtx.thStrReg(0, 1, 3)
-		cCtx.thMovImm(1, 1)
-		cCtx.thStrReg(1, 6, 3)
-		cCtx.thMovImm(0, 0)
-		cCtx.thPop(0xF0, true)
-
-		cCtx.thBindLabel(spFull)
-		cCtx.thMovImm(0, 1)
-		cCtx.thPop(0xF0, true)
-		cCtx.thFlushLitPool(false)
-
-		// _fc_th_fiber_trampoline: entered via pop {r4..r7, pc} with r4=fnPtr|1, r6=envPtr
-		cCtx.thAlign4()
-		cCtx.thBindLabel(cCtx.Cg.Th.thLblFiberTrampoline)
-		cCtx.thBLX(4)
-		// Mark current fiber slot DEAD (0) and switch to next runnable fiber
-		cCtx.thLoadU32(0, cCtx.Cg.Th.thFiberCurAddr)
-		cCtx.thLdr(1, 0, 0)
-		cCtx.thLslImm(2, 1, 2)
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberStateAddr)
-		cCtx.thMovImm(0, 0)
-		cCtx.thStrReg(0, 3, 2)
-		cCtx.thB(cCtx.Cg.Th.thLblFiberSched)
-		cCtx.thFlushLitPool(false)
-
-		// _fc_th_fiber_yield: save {r4..r7, lr} + SP, then round-robin schedule next runnable/woken fiber
-		cCtx.thAlign4()
-		cCtx.thBindLabel(cCtx.Cg.Th.thLblFiberYield)
-		cCtx.thPush(0xF0, true)
-		cCtx.thLoadU32(0, cCtx.Cg.Th.thFiberCurAddr)
-		cCtx.thLdr(1, 0, 0)
-		cCtx.thLslImm(2, 1, 2)
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberSpAddr)
-		cCtx.thMovReg(0, 13)
-		cCtx.thStrReg(0, 3, 2)
-
-		// _fc_th_fiber_sched: pick next RUNNABLE, timer-woken (state 2/4), or signal-woken (state 3/4) fiber
-		cCtx.thBindLabel(cCtx.Cg.Th.thLblFiberSched)
-		cCtx.thLoadU32(4, cCtx.Cg.Th.thFiberCurAddr)
-		cCtx.thLdr(5, 4, 0) // r5 = cur
-		cCtx.thLoadU32(6, cCtx.Cg.Th.thFiberStateAddr)
-		cCtx.thLoadU32(7, cCtx.Cg.Th.thFiberWakeAddr)
-		schedLoop := cCtx.thNewLabel()
-		schedChkSleep := cCtx.thNewLabel()
-		schedChkBlocked := cCtx.thNewLabel()
-		schedWake := cCtx.thNewLabel()
-		schedPick := cCtx.thNewLabel()
-		cCtx.thBindLabel(schedLoop)
-		cCtx.thAddImm3(5, 5, 1)
-		cCtx.thMovImm(0, u8(ThMaxFibers-1))
-		cCtx.thAnd(5, 0) // r5 = (r5 + 1) & 7
-		cCtx.thLslImm(2, 5, 2)
-		cCtx.thLdrReg(0, 6, 2) // st = state[r5]
-		cCtx.thCmpImm(0, 1)
-		cCtx.thBccShort(ThCondEQ, schedPick)
-		cCtx.thCmpImm(0, 2)
-		cCtx.thBccShort(ThCondEQ, schedChkSleep)
-		cCtx.thCmpImm(0, 3)
-		cCtx.thBccShort(ThCondEQ, schedChkBlocked)
-		cCtx.thCmpImm(0, 4)
-		cCtx.thBccShort(ThCondNE, schedLoop)
-
-		// State 3 or 4: check *(u8*)wait[r5] != 0
-		cCtx.thBindLabel(schedChkBlocked)
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberWaitAddr)
-		cCtx.thLdrReg(3, 3, 2) // r3 = waitPtr
-		cCtx.thLdrb(1, 3, 0)   // r1 = *waitPtr
-		cCtx.thCmpImm(1, 0)
-		cCtx.thBccShort(ThCondNE, schedWake)
-		cCtx.thCmpImm(0, 3)
-		cCtx.thBccShort(ThCondEQ, schedLoop) // State 3 (no timeout) -> keep scanning
-
-		// State 2 or 4: wake when i32(TIMERAWL - wake[r5]) >= 0
-		cCtx.thBindLabel(schedChkSleep)
-		cCtx.thLoadU32(1, 0x40054028)
-		cCtx.thLdr(1, 1, 0)    // nowUs
-		cCtx.thLdrReg(3, 7, 2) // wakeUs
-		cCtx.thSubReg(1, 1, 3) // diff = nowUs - wakeUs (sets N flag)
-		cCtx.thBccShort(ThCondMI, schedLoop)
-
-		cCtx.thBindLabel(schedWake)
-		cCtx.thMovImm(0, 1)
-		cCtx.thStrReg(0, 6, 2) // state[r5] = 1 (RUNNABLE)
-
-		cCtx.thBindLabel(schedPick)
-		cCtx.thStr(5, 4, 0) // cur = r5
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberSpAddr)
-		cCtx.thLdrReg(0, 3, 2)
-		cCtx.thMovReg(13, 0) // SP = sp[r5]
-		cCtx.thPop(0xF0, true)
-		cCtx.thFlushLitPool(false)
-
-		// _fc_th_fiber_park(r0 = *u8 waitPtr): parks in state 3 (BLOCKED) until *waitPtr != 0
-		cCtx.thAlign4()
-		cCtx.thBindLabel(cCtx.Cg.Th.thLblFiberPark)
-		cCtx.thPush(0x10, true) // push {r4, lr}
-		cCtx.thLdrb(1, 0, 0)
-		cCtx.thCmpImm(1, 0)
-		thFpDone := cCtx.thNewLabel()
-		cCtx.thBccShort(ThCondNE, thFpDone)
-		cCtx.thLoadU32(2, cCtx.Cg.Th.thFiberCurAddr)
-		cCtx.thLdr(2, 2, 0)
-		cCtx.thLslImm(2, 2, 2)
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberWaitAddr)
-		cCtx.thStrReg(0, 3, 2)
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberStateAddr)
-		cCtx.thMovImm(1, 3) // BLOCKED
-		cCtx.thStrReg(1, 3, 2)
-		cCtx.thBL(cCtx.Cg.Th.thLblFiberYield)
-		cCtx.thBindLabel(thFpDone)
-		cCtx.thPop(0x10, true)
-		cCtx.thFlushLitPool(false)
-
-		// _fc_th_fiber_park_timeout(r0 = *u8 waitPtr, r1 = durUs): parks in state 4 (BLOCKED_TIMEOUT)
-		cCtx.thAlign4()
-		cCtx.thBindLabel(cCtx.Cg.Th.thLblFiberParkTimeout)
-		cCtx.thPush(0x10, true) // push {r4, lr}
-		cCtx.thLdrb(2, 0, 0)
-		cCtx.thCmpImm(2, 0)
-		thFptDone := cCtx.thNewLabel()
-		cCtx.thBccShort(ThCondNE, thFptDone)
-		cCtx.thLoadU32(2, cCtx.Cg.Th.thFiberCurAddr)
-		cCtx.thLdr(2, 2, 0)
-		cCtx.thLslImm(2, 2, 2)
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberWaitAddr)
-		cCtx.thStrReg(0, 3, 2)
-		cCtx.thLoadU32(3, 0x40054028)
-		cCtx.thLdr(3, 3, 0)    // nowUs
-		cCtx.thAddReg(1, 1, 3) // wakeUs = nowUs + durUs
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberWakeAddr)
-		cCtx.thStrReg(1, 3, 2)
-		cCtx.thLoadU32(3, cCtx.Cg.Th.thFiberStateAddr)
-		cCtx.thMovImm(1, 4) // BLOCKED_TIMEOUT
-		cCtx.thStrReg(1, 3, 2)
-		cCtx.thBL(cCtx.Cg.Th.thLblFiberYield)
-		cCtx.thBindLabel(thFptDone)
-		cCtx.thPop(0x10, true)
-		cCtx.thFlushLitPool(false)
-
-		// _fc_th_fiber_join: yield until all worker fiber slots (1..7) have exited (state == 0)
-		cCtx.thAlign4()
-		cCtx.thBindLabel(cCtx.Cg.Th.thLblFiberJoin)
-		cCtx.thPush(0xF0, true)
-		cCtx.thLoadU32(6, cCtx.Cg.Th.thFiberStateAddr)
-		jLoop := cCtx.thNewLabel()
-		jScan := cCtx.thNewLabel()
-		jYield := cCtx.thNewLabel()
-		jDone := cCtx.thNewLabel()
-		cCtx.thBindLabel(jLoop)
-		cCtx.thMovImm(2, 1)
-		cCtx.thBindLabel(jScan)
-		cCtx.thCmpImm(2, u8(ThMaxFibers))
-		cCtx.thBccShort(ThCondCS, jDone)
-		cCtx.thLslImm(3, 2, 2)
-		cCtx.thLdrReg(0, 6, 3)
-		cCtx.thCmpImm(0, 0)
-		cCtx.thBccShort(ThCondNE, jYield)
-		cCtx.thAddImm3(2, 2, 1)
-		cCtx.thB(jScan)
-		cCtx.thBindLabel(jYield)
-		cCtx.thBL(cCtx.Cg.Th.thLblFiberYield)
-		cCtx.thB(jLoop)
-		cCtx.thBindLabel(jDone)
-		cCtx.thPop(0xF0, true)
-		cCtx.thFlushLitPool(false)
+	// One-shot delimited continuation runtime (`runtime/thumb/effect.s`),
+	// assembled in-memory by `thumb_asm.fc` (symmetric with x86-64 and AVR!).
+	if cCtx.Cg.Th.ThContEnabled {
+		if effSrc, okEff := bundle.LookupRuntime("thumb/effect.s"); okEff {
+			syms := [1]ThAsmSym{
+				ThAsmSym{Name: "_fc_th_cur_cont", Val: cCtx.Cg.Th.thCurContAddr},
+			}
+			exps := [5]ThAsmExport{
+				ThAsmExport{Name: "_fc_rt_cont_start_on", Lbl: cCtx.Cg.Th.thLblContStartOn},
+				ThAsmExport{Name: "_fc_rt_cont_yield", Lbl: cCtx.Cg.Th.thLblContYield},
+				ThAsmExport{Name: "_fc_rt_cont_resume", Lbl: cCtx.Cg.Th.thLblContResume},
+				ThAsmExport{Name: "_fc_rt_cont_resume_val", Lbl: cCtx.Cg.Th.thLblContResumeVal},
+				ThAsmExport{Name: "_fc_rt_cont_abort", Lbl: cCtx.Cg.Th.thLblContAbort},
+			}
+			_ = cCtx.ThAssembleUnit(effSrc, syms[:], exps[:])
+		}
 	}
 }
 
@@ -908,10 +721,16 @@ func (cCtx *Ctx) thResolveFixups() bool {
 		kind := cCtx.Cg.Th.thFixKind[i]
 		if kind == ThFixB11 {
 			delta := i32(tgt) - i32(pos+4)
+			if delta < -2048 || delta > 2046 {
+				return false
+			}
 			imm11 := u16((delta >> 1) & 0x7FF)
 			cCtx.thPutU16At(pos, 0xE000|imm11)
 		} else if kind == ThFixBcc8 {
 			delta := i32(tgt) - i32(pos+4)
+			if delta < -256 || delta > 254 {
+				return false
+			}
 			imm8 := u16((delta >> 1) & 0xFF)
 			cCtx.thPutU16At(pos, 0xD000|(u16(cCtx.Cg.Th.thFixCond[i]&15)<<8)|imm8)
 		} else if kind == ThFixBL22 {

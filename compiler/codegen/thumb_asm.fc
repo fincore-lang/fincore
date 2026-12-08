@@ -1,0 +1,510 @@
+package codegen pure
+
+// Native zero-dependency ARMv6-M Thumb-16 text assembler (`runtime/thumb/*.s`).
+// Symmetric with `x64_asm.fc` and `avr_asm.fc`: parses standard GNU/ARM Thumb-16
+// assembly directly onto `thumb_emit.fc` encoders (zero arm-none-eabi-as/gcc!).
+
+type ThAsmSym struct {
+	Name string
+	Val  u32
+}
+
+type ThAsmExport struct {
+	Name string
+	Lbl  u32
+}
+
+type thAsmState struct {
+	symNames [64][48]byte
+	symLens  [64]usize
+	symVals  [64]u32
+	symCount usize
+	lblNames [64][48]byte
+	lblLens  [64]usize
+	lblIDs   [64]u32
+	lblCount usize
+}
+
+func thAsmCopyName(dst []byte, src const []byte) usize {
+	n := len(src)
+	if n > len(dst) {
+		n = len(dst)
+	}
+	for i := usize(0); i < n; i++ {
+		dst[i] = src[i]
+	}
+	return n
+}
+
+func thAsmBytesEq(a const []byte, b const []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func thAsmLowerEq(a const []byte, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		ca := a[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 32
+		}
+		if ca != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func thAsmTrim(s const []byte) const []byte {
+	lo := usize(0)
+	hi := len(s)
+	for lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r') {
+		lo++
+	}
+	for hi > lo && (s[hi-1] == ' ' || s[hi-1] == '\t' || s[hi-1] == '\r') {
+		hi--
+	}
+	return s[lo:hi]
+}
+
+func thAsmStripComment(s const []byte) const []byte {
+	for i := usize(0); i < len(s); i++ {
+		if s[i] == ';' || s[i] == '@' {
+			return s[:i]
+		}
+		// `#` starts a comment ONLY when not preceded by a comma, space+imm context, or `[` —
+		// in GNU ARM asm, `#` at start of trimmed line is a comment; inside operands `#imm` is immediate!
+		if s[i] == '#' {
+			prevNonSpace := false
+			for j := usize(0); j < i; j++ {
+				if s[j] != ' ' && s[j] != '\t' {
+					prevNonSpace = true
+					break
+				}
+			}
+			if !prevNonSpace {
+				return s[:i]
+			}
+		}
+	}
+	return s
+}
+
+func thAsmParseReg(tok const []byte) (u8, bool) {
+	t := thAsmTrim(tok)
+	if len(t) == 2 {
+		if thAsmLowerEq(t, "sp") {
+			return 13, true
+		}
+		if thAsmLowerEq(t, "lr") {
+			return 14, true
+		}
+		if thAsmLowerEq(t, "pc") {
+			return 15, true
+		}
+	}
+	if len(t) < 2 || (t[0] != 'r' && t[0] != 'R') {
+		return 0, false
+	}
+	var v u32 = 0
+	for i := usize(1); i < len(t); i++ {
+		if t[i] < '0' || t[i] > '9' {
+			return 0, false
+		}
+		v = v*10 + u32(t[i]-'0')
+	}
+	if v > 15 {
+		return 0, false
+	}
+	return u8(v), true
+}
+
+func thAsmParseUint(tok const []byte) (u32, bool) {
+	t := thAsmTrim(tok)
+	if len(t) > 0 && t[0] == '#' {
+		t = thAsmTrim(t[1:])
+	}
+	if len(t) == 0 {
+		return 0, false
+	}
+	if len(t) >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X') {
+		var v u32 = 0
+		for i := usize(2); i < len(t); i++ {
+			c := t[i]
+			var d u32 = 0
+			if c >= '0' && c <= '9' {
+				d = u32(c - '0')
+			} else if c >= 'a' && c <= 'f' {
+				d = u32(c-'a') + 10
+			} else if c >= 'A' && c <= 'F' {
+				d = u32(c-'A') + 10
+			} else {
+				return 0, false
+			}
+			v = (v << 4) | d
+		}
+		return v, true
+	}
+	var v u32 = 0
+	for i := usize(0); i < len(t); i++ {
+		if t[i] < '0' || t[i] > '9' {
+			return 0, false
+		}
+		v = v*10 + u32(t[i]-'0')
+	}
+	return v, true
+}
+
+func (st *thAsmState) lookupSym(name const []byte) (u32, bool) {
+	t := thAsmTrim(name)
+	for i := usize(0); i < st.symCount; i++ {
+		if thAsmBytesEq(t, st.symNames[i][:st.symLens[i]]) {
+			return st.symVals[i], true
+		}
+	}
+	return 0, false
+}
+
+func (st *thAsmState) getOrCreateLbl(cCtx *Ctx, name const []byte) u32 {
+	t := thAsmTrim(name)
+	for i := usize(0); i < st.lblCount; i++ {
+		if thAsmBytesEq(t, st.lblNames[i][:st.lblLens[i]]) {
+			return st.lblIDs[i]
+		}
+	}
+	lbl := cCtx.thNewLabel()
+	if st.lblCount < 64 {
+		st.lblLens[st.lblCount] = thAsmCopyName(st.lblNames[st.lblCount][:], t)
+		st.lblIDs[st.lblCount] = lbl
+		st.lblCount++
+	}
+	return lbl
+}
+
+// Parse `{r4, r5, r6, r7, lr}` or `{r4-r7, pc}` -> (lowMask u8, hasLRorPC bool)
+func thAsmParseRegList(s const []byte) (u8, bool, bool) {
+	t := thAsmTrim(s)
+	if len(t) < 2 || t[0] != '{' || t[len(t)-1] != '}' {
+		return 0, false, false
+	}
+	inner := t[1 : len(t)-1]
+	var mask u8 = 0
+	extra := false
+	pos := usize(0)
+	for step := usize(0); step < 16 && pos < len(inner); step++ {
+		end := pos
+		for end < len(inner) && inner[end] != ',' {
+			end++
+		}
+		part := thAsmTrim(inner[pos:end])
+		pos = end + 1
+		if len(part) == 0 {
+			continue
+		}
+		dash := usize(len(part))
+		for k := usize(0); k < len(part); k++ {
+			if part[k] == '-' {
+				dash = k
+				break
+			}
+		}
+		if dash < len(part) {
+			r0, ok0 := thAsmParseReg(part[:dash])
+			r1, ok1 := thAsmParseReg(part[dash+1:])
+			if !ok0 || !ok1 || r0 > r1 || r1 > 7 {
+				return 0, false, false
+			}
+			for r := r0; r <= r1; r++ {
+				mask |= u8(1) << r
+			}
+		} else {
+			r, ok := thAsmParseReg(part)
+			if !ok {
+				return 0, false, false
+			}
+			if r <= 7 {
+				mask |= u8(1) << r
+			} else if r == 14 || r == 15 {
+				extra = true
+			} else {
+				return 0, false, false
+			}
+		}
+	}
+	return mask, extra, true
+}
+
+// Parse `[rn, #imm]` or `[rn]` -> (rn, imm, ok)
+func thAsmParseMem(s const []byte) (u8, u32, bool) {
+	t := thAsmTrim(s)
+	if len(t) < 4 || t[0] != '[' || t[len(t)-1] != ']' {
+		return 0, 0, false
+	}
+	inner := thAsmTrim(t[1 : len(t)-1])
+	comma := usize(len(inner))
+	for i := usize(0); i < len(inner); i++ {
+		if inner[i] == ',' {
+			comma = i
+			break
+		}
+	}
+	if comma == len(inner) {
+		rn, ok := thAsmParseReg(inner)
+		return rn, 0, ok
+	}
+	rn, ok0 := thAsmParseReg(inner[:comma])
+	imm, ok1 := thAsmParseUint(inner[comma+1:])
+	return rn, imm, ok0 && ok1
+}
+
+// Split operands on top-level commas (respecting `[...]` and `{...}`).
+func thAsmSplitOps(s const []byte, out []const []byte) usize {
+	var n usize = 0
+	depth := 0
+	start := usize(0)
+	for i := usize(0); i < len(s); i++ {
+		c := s[i]
+		if c == '[' || c == '{' {
+			depth++
+		} else if c == ']' || c == '}' {
+			if depth > 0 {
+				depth--
+			}
+		} else if c == ',' && depth == 0 {
+			if n < len(out) {
+				out[n] = thAsmTrim(s[start:i])
+				n++
+			}
+			start = i + 1
+		}
+	}
+	tail := thAsmTrim(s[start:])
+	if len(tail) > 0 && n < len(out) {
+		out[n] = tail
+		n++
+	}
+	return n
+}
+
+func (cCtx *Ctx) ThAssembleUnit(src const []byte, syms []ThAsmSym, exports []ThAsmExport) bool {
+	var st thAsmState
+	for i := usize(0); i < len(syms) && st.symCount < 64; i++ {
+		st.symLens[st.symCount] = thAsmCopyName(st.symNames[st.symCount][:], const []byte(syms[i].Name))
+		st.symVals[st.symCount] = syms[i].Val
+		st.symCount++
+	}
+	for i := usize(0); i < len(exports) && st.lblCount < 64; i++ {
+		st.lblLens[st.lblCount] = thAsmCopyName(st.lblNames[st.lblCount][:], const []byte(exports[i].Name))
+		st.lblIDs[st.lblCount] = exports[i].Lbl
+		st.lblCount++
+	}
+
+	cCtx.thAlign4()
+	pos := usize(0)
+	for lineIdx := usize(0); lineIdx < 4096 && pos < len(src); lineIdx++ {
+		end := pos
+		for end < len(src) && src[end] != '\n' {
+			end++
+		}
+		rawLine := thAsmTrim(thAsmStripComment(src[pos:end]))
+		pos = end + 1
+		if len(rawLine) == 0 {
+			continue
+		}
+
+		// Handle leading label `foo:`
+		colon := usize(len(rawLine))
+		for i := usize(0); i < len(rawLine); i++ {
+			if rawLine[i] == ':' {
+				colon = i
+				break
+			}
+			if rawLine[i] == ' ' || rawLine[i] == '\t' {
+				break
+			}
+		}
+		if colon < len(rawLine) {
+			lbl := st.getOrCreateLbl(cCtx, rawLine[:colon])
+			cCtx.thBindLabel(lbl)
+			rawLine = thAsmTrim(rawLine[colon+1:])
+			if len(rawLine) == 0 {
+				continue
+			}
+		}
+
+		// Split mnemonic and operands
+		sp := usize(0)
+		for sp < len(rawLine) && rawLine[sp] != ' ' && rawLine[sp] != '\t' {
+			sp++
+		}
+		mnem := rawLine[:sp]
+		rest := thAsmTrim(rawLine[sp:])
+
+		// Directives
+		if mnem[0] == '.' {
+			if thAsmLowerEq(mnem, ".text") || thAsmLowerEq(mnem, ".global") || thAsmLowerEq(mnem, ".globl") || thAsmLowerEq(mnem, ".thumb") || thAsmLowerEq(mnem, ".thumb_func") {
+				continue
+			}
+			if thAsmLowerEq(mnem, ".equ") {
+				var ops [4]const []byte
+				if thAsmSplitOps(rest, ops[:]) == 2 {
+					if v, ok := thAsmParseUint(ops[1]); ok && st.symCount < 64 {
+						st.symLens[st.symCount] = thAsmCopyName(st.symNames[st.symCount][:], ops[0])
+						st.symVals[st.symCount] = v
+						st.symCount++
+					}
+				}
+				continue
+			}
+			return false
+		}
+
+		// 0-operand instructions
+		if thAsmLowerEq(mnem, "nop") {
+			cCtx.thEmit16(0x46C0)
+			continue
+		}
+		if thAsmLowerEq(mnem, "wfi") {
+			cCtx.thWFI()
+			continue
+		}
+
+		var ops [4]const []byte
+		nOps := thAsmSplitOps(rest, ops[:])
+
+		// 1-operand instructions
+		if thAsmLowerEq(mnem, "push") && nOps == 1 {
+			mask, hasLR, ok := thAsmParseRegList(ops[0])
+			if !ok {
+				return false
+			}
+			cCtx.thPush(mask, hasLR)
+			continue
+		}
+		if thAsmLowerEq(mnem, "pop") && nOps == 1 {
+			mask, hasPC, ok := thAsmParseRegList(ops[0])
+			if !ok {
+				return false
+			}
+			cCtx.thPop(mask, hasPC)
+			continue
+		}
+		if thAsmLowerEq(mnem, "bx") && nOps == 1 {
+			rm, ok := thAsmParseReg(ops[0])
+			if !ok {
+				return false
+			}
+			cCtx.thBX(rm)
+			continue
+		}
+		if thAsmLowerEq(mnem, "blx") && nOps == 1 {
+			rm, ok := thAsmParseReg(ops[0])
+			if !ok {
+				return false
+			}
+			cCtx.thBLX(rm)
+			continue
+		}
+		if thAsmLowerEq(mnem, "b") && nOps == 1 {
+			cCtx.thB(st.getOrCreateLbl(cCtx, ops[0]))
+			continue
+		}
+		if thAsmLowerEq(mnem, "beq") && nOps == 1 {
+			cCtx.thBccShort(ThCondEQ, st.getOrCreateLbl(cCtx, ops[0]))
+			continue
+		}
+		if thAsmLowerEq(mnem, "bne") && nOps == 1 {
+			cCtx.thBccShort(ThCondNE, st.getOrCreateLbl(cCtx, ops[0]))
+			continue
+		}
+		if thAsmLowerEq(mnem, "bl") && nOps == 1 {
+			cCtx.thBL(st.getOrCreateLbl(cCtx, ops[0]))
+			continue
+		}
+
+		// 2-operand instructions
+		if nOps == 2 {
+			if thAsmLowerEq(mnem, "mov") {
+				rd, ok0 := thAsmParseReg(ops[0])
+				rs, ok1 := thAsmParseReg(ops[1])
+				if !ok0 || !ok1 {
+					return false
+				}
+				cCtx.thMovReg(rd, rs)
+				continue
+			}
+			if thAsmLowerEq(mnem, "movs") {
+				rd, ok0 := thAsmParseReg(ops[0])
+				imm, ok1 := thAsmParseUint(ops[1])
+				if !ok0 || !ok1 || rd > 7 || imm > 255 {
+					return false
+				}
+				cCtx.thMovImm(rd, u8(imm))
+				continue
+			}
+			if thAsmLowerEq(mnem, "cmp") {
+				rn, ok0 := thAsmParseReg(ops[0])
+				if !ok0 || rn > 7 {
+					return false
+				}
+				if rm, ok1 := thAsmParseReg(ops[1]); ok1 && rm <= 7 {
+					cCtx.thCmpReg(rn, rm)
+					continue
+				}
+				if imm, ok1 := thAsmParseUint(ops[1]); ok1 && imm <= 255 {
+					cCtx.thCmpImm(rn, u8(imm))
+					continue
+				}
+				return false
+			}
+			if thAsmLowerEq(mnem, "ldr") {
+				rt, ok0 := thAsmParseReg(ops[0])
+				if !ok0 || rt > 7 {
+					return false
+				}
+				if len(ops[1]) > 1 && ops[1][0] == '=' {
+					sym := ops[1][1:]
+					if v, okS := st.lookupSym(sym); okS {
+						cCtx.thLoadU32(rt, v)
+						continue
+					}
+					if v, okU := thAsmParseUint(sym); okU {
+						cCtx.thLoadU32(rt, v)
+						continue
+					}
+					cCtx.thLoadLabelAddr(rt, st.getOrCreateLbl(cCtx, sym), true)
+					continue
+				}
+				rn, imm, okM := thAsmParseMem(ops[1])
+				if !okM || rn > 7 || (imm&3) != 0 || imm > 124 {
+					return false
+				}
+				cCtx.thLdr(rt, rn, imm)
+				continue
+			}
+			if thAsmLowerEq(mnem, "str") {
+				rt, ok0 := thAsmParseReg(ops[0])
+				rn, imm, okM := thAsmParseMem(ops[1])
+				if !ok0 || !okM || rt > 7 || rn > 7 || (imm&3) != 0 || imm > 124 {
+					return false
+				}
+				cCtx.thStr(rt, rn, imm)
+				continue
+			}
+		}
+
+		return false
+	}
+
+	cCtx.thFlushLitPool(false)
+	return true
+}

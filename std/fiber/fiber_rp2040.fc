@@ -1,0 +1,240 @@
+// Package fiber implements a 100% pure-FinCore cooperative fiber scheduler
+// for RP2040 (ARM Cortex-M0+ / Raspberry Pi Pico) over FinCore's one-shot
+// delimited continuations (`contStartOn` / `contYield` / `contResume`) and
+// RP2040's 1 MHz hardware `TIMERAWL` (`0x40054028`) — ZERO assembly scheduler,
+// ZERO `extern`, fitting comfortably inside RP2040's 264 KiB SRAM!
+//
+// `Scope` is an opaque `linear scoped type` with `Drop()` (AutoDrop), giving
+// structured concurrency without any `scope` language keyword.
+package fiber on rp2040
+
+const (
+	EpollIn      u32 = 1
+	EpollOut     u32 = 4
+	EpollErr     u32 = 8
+	EpollHup     u32 = 16
+	EpollOneshot u32 = 0x40000000
+
+	rp2040TimerRawL u32 = 0x40054028 // 1 MHz monotonic microsecond counter
+
+	// 8 fiber slots * 1024 B stack each = 8 KiB out of 264 KiB RP2040 SRAM
+	thMaxSlots   usize = 8
+	thFiberStkSz u32   = 1024
+	thContBytes  usize = 36
+
+	stFree           u8 = 0
+	stReadyFresh     u8 = 1
+	stReadySusp      u8 = 2
+	stSleeping       u8 = 3
+	stBlocked        u8 = 4
+	stBlockedTimeout u8 = 5
+
+	opYield       u32 = 1
+	opSleepUs     u32 = 3
+	opPark        u32 = 4
+	opParkTimeout u32 = 5
+)
+
+type Sched effect {
+	WaitFD(fd i32, events u32) error
+	Yield()
+}
+
+scoped type Runtime struct {
+	sys Syscall
+}
+
+linear scoped type Scope struct {
+	sys    Syscall
+	active u8
+}
+
+var (
+	thStackPool [thMaxSlots * usize(thFiberStkSz)]byte
+	thContPool  [thMaxSlots * thContBytes]byte
+	thStackTop  [thMaxSlots]u32
+	thFnPtr     [thMaxSlots]u32
+	thEnvPtr    [thMaxSlots]u32
+	thState     [thMaxSlots]u8
+	thWakeAt    [thMaxSlots]u32
+	thWaitPtr   [thMaxSlots]u32
+	thMaxF      u8
+	thActive    u8
+	thCancelled u8
+	thCurSlot   u8
+	thCursor    u8
+)
+
+func FromSyscall(sys Syscall) Runtime {
+	return Runtime{sys: sys}
+}
+
+func (rt Runtime) NewScope(workers usize where workers >= 1 && workers <= 64, maxFibers usize where maxFibers >= 1 && maxFibers <= 100000) Scope {
+	_ = workers
+	mf := u8(maxFibers)
+	if mf > u8(thMaxSlots) {
+		mf = u8(thMaxSlots)
+	}
+	if mf < 1 {
+		mf = 1
+	}
+	base := u32(unsafe ptrAddr(&thStackPool[0]))
+	// Keep 8-byte aligned stack top per ARM AAPCS
+	top := (base + thFiberStkSz) & ^u32(7)
+	for i := u8(0); i < u8(thMaxSlots); i++ {
+		thState[usize(i)] = stFree
+		thStackTop[usize(i)] = top
+		top += thFiberStkSz
+	}
+	thMaxF = mf
+	thActive = 0
+	thCancelled = 0
+	thCurSlot = 0xFF
+	thCursor = 0
+	return Scope{sys: rt.sys, active: 1}
+}
+
+func (s const *Scope) Go(task send func() with Guarded) with Guarded {
+	if s.active == 0 {
+		return
+	}
+	tp := u32(unsafe ptrAddr(&task))
+	fnPtr := unsafe mmioRead32(tp)
+	envPtr := unsafe mmioRead32(tp + 4)
+	for i := u8(0); i < thMaxF; i++ {
+		idx := usize(i)
+		if thState[idx] == stFree {
+			thFnPtr[idx] = fnPtr
+			thEnvPtr[idx] = envPtr
+			thState[idx] = stReadyFresh
+			thActive++
+			return
+		}
+	}
+}
+
+func thPickNext(now u32) u8 {
+	for step := u8(0); step < thMaxF; step++ {
+		idx := thCursor
+		thCursor++
+		if thCursor >= thMaxF {
+			thCursor = 0
+		}
+		i := usize(idx)
+		st := thState[i]
+		if st == stReadyFresh || st == stReadySusp {
+			return idx
+		}
+		if st != stFree {
+			var sig u8 = 0
+			if st == stBlocked || st == stBlockedTimeout {
+				sig = unsafe mmioRead8(thWaitPtr[i])
+			}
+			if sig != 0 || ((st == stSleeping || st == stBlockedTimeout) && i32(now-thWakeAt[i]) >= 0) {
+				thState[i] = stReadySusp
+				return idx
+			}
+		}
+	}
+	return 0xFF
+}
+
+func thHandleYield(pi usize, contAddr u32, op u32) {
+	if op == 0 {
+		thState[pi] = stFree
+		if thActive > 0 {
+			thActive--
+		}
+		return
+	}
+	if op == opYield {
+		thState[pi] = stReadySusp
+		return
+	}
+	if op == opPark || op == opParkTimeout {
+		thWaitPtr[pi] = unsafe mmioRead32(contAddr + 16)
+	}
+	if op == opSleepUs || op == opParkTimeout {
+		durUs := unsafe mmioRead32(contAddr + 20)
+		now2 := unsafe mmioRead32(rp2040TimerRawL)
+		thWakeAt[pi] = now2 + durUs
+	}
+	if op == opSleepUs {
+		thState[pi] = stSleeping
+	} else if op == opPark {
+		thState[pi] = stBlocked
+	} else if op == opParkTimeout {
+		thState[pi] = stBlockedTimeout
+	} else {
+		thState[pi] = stReadySusp
+	}
+}
+
+func thRunScheduler(sys Syscall) with Guarded {
+	contBase := u32(unsafe ptrAddr(&thContPool[0]))
+	for thActive > 0 {
+		now := unsafe mmioRead32(rp2040TimerRawL)
+		picked := thPickNext(now)
+		if picked == 0xFF {
+			_ = unsafe sys.Raw6(0, 0, 0, 0, 0, 0, 0)
+			continue
+		}
+
+		pi := usize(picked)
+		contAddr := contBase + u32(picked)*u32(thContBytes)
+		var op u32 = 0
+		thCurSlot = picked
+		if thState[pi] == stReadyFresh {
+			op = u32(unsafe contStartOn(u64(contAddr), u64(thStackTop[pi]), u64(thFnPtr[pi]), u64(thEnvPtr[pi])))
+		} else {
+			op = u32(unsafe contResume(u64(contAddr)))
+		}
+		thCurSlot = 0xFF
+		thHandleYield(pi, contAddr, op)
+	}
+}
+
+func (s const *Scope) Cancel() {
+	thCancelled = 1
+}
+
+func (s const *Scope) Wait() with Guarded {
+	if s.active == 0 {
+		return
+	}
+	thRunScheduler(s.sys)
+}
+
+func (s *Scope) Drop() with Guarded {
+	if s.active == 0 {
+		return
+	}
+	thRunScheduler(s.sys)
+	s.active = 0
+}
+
+func (s const *Scope) RegisterSignalFD(sigfd i32) {
+	_ = sigfd
+}
+
+func CancelActive() {
+	thCancelled = 1
+}
+
+func WaitFD(sys Syscall, fd i32, events u32) error with Guarded {
+	_ = sys
+	_ = fd
+	_ = events
+	Yield()
+	return nil
+}
+
+func Yield() with Guarded {
+	if thCurSlot != 0xFF {
+		_ = unsafe contYield(0, u64(opYield), 0, 0)
+	}
+}
+
+func IsCancelled() bool {
+	return thCancelled != 0
+}

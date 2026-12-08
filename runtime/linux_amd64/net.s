@@ -58,7 +58,6 @@
 # Signals & Cancellation
 
 # _fc_rt_ctx_cancel_state(%rdi = state_ptr) — idempotent, async-signal-safe
-.weak _fc_rt_fiber_wake_all
 .global _fc_rt_ctx_cancel_state
 _fc_rt_ctx_cancel_state:
     testq   %rdi, %rdi
@@ -68,15 +67,10 @@ _fc_rt_ctx_cancel_state:
     movl    $-1, %eax
     xchgl   %eax, 8(%rdi)     # atomically take wfd
     cmpl    $0, %eax
-    jl      .L_ccs_wake_fibers
+    jl      .L_ccs_done
     movslq  %eax, %rdi
     movq    $SYS_close, %rax
     syscall
-.L_ccs_wake_fibers:
-    leaq    _fc_rt_fiber_wake_all(%rip), %rax
-    testq   %rax, %rax
-    jz      .L_ccs_done
-    call    *%rax
 .L_ccs_done:
     ret
 
@@ -132,18 +126,7 @@ _fc_rt_sig_cancel_scope:
 # ---------------------------------------------------------------------------
 # Internal: poll one fd + optional ctx cancel pipe with optional deadline
 # _fc_rt_poll_wait(%rdi = fd, %rsi = events(POLLIN/POLLOUT), %rdx = ctx_state, %rcx = ctx_deadline) -> %rax = err
-.weak _fc_rt_fiber_poll_wait
 .L_poll_wait:
-    cmpq    $0, _fc_fiber_runtime_active(%rip)
-    je      .L_pw_os_thread
-    movq    %fs:0, %rax
-    testq   %rax, %rax
-    jz      .L_pw_os_thread
-    leaq    _fc_rt_fiber_poll_wait(%rip), %rax
-    testq   %rax, %rax
-    jz      .L_pw_os_thread
-    jmp     *%rax
-.L_pw_os_thread:
     pushq   %rbx
     pushq   %r12
     pushq   %r13

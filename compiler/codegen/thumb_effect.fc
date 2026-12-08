@@ -1,0 +1,832 @@
+package codegen pure
+
+import (
+	"finc/syntax"
+	"finc/types"
+)
+
+// Full Algebraic Effects (`effect` / `with` / `handle` / `resume`) for RP2040 (ARMv6-M Thumb-16)!
+//
+// Symmetric with `codegen_effect.fc` (x86-64) and `avr_effect.fc` (AVR):
+//   - Tier 1 (tail-resumptive): zero-cost MIR inlining (0 B SRAM), plus stack-allocated
+//     evidence-table fallback (`contPtr == 0`, direct `blx` to arm helper, 0 B cont stack).
+//   - Tier 2 (abortive) & Tier 3 (general one-shot delimited `resume`, including code
+//     running after `resume(v)` and nested `handle` blocks): runs the handled body on a
+//     bounded 512-byte stack frame via `runtime/thumb/effect.s` (assembled by `thumb_asm.fc`).
+
+const (
+	ThHHKArm  u8 = 1 // Tier-1 arm helper
+	ThHHKBody u8 = 2 // Tier-2/3 handled body helper
+	ThHHKDisp u8 = 3 // Tier-2/3 recursive dispatcher helper
+
+	ThHandleContStkBytes u64 = 512
+)
+
+type ThHandleHelper struct {
+	Kind       u8
+	Lbl        u32
+	DispLbl    u32
+	HandleNode u32
+	ArmIdx     u32
+	CtxID      u32
+}
+
+type ThFnCtx struct {
+	varSyms     [64]u32
+	varOffs     [64]u32
+	varIsArg    [64]bool
+	nVars       u32
+	results     [8]u32
+	retOffs     [8]u32
+	nResults    u32
+	argSaveOff  u32
+	hasArgSave  bool
+	envSaveOff  u32
+	parentCtxID u32
+	isRealFunc  bool
+	tpSyms      [8]u32
+	targs       [8]u32
+	nTP         u32
+	contOff     u32
+	resOff      u32
+	earlyRetOff u32
+}
+
+func (cCtx *Ctx) thSnapshotFnCtx(f const *ThFnGen, contOff u32, resOff u32, earlyRetOff u32) u32 {
+	if cCtx.Cg.Th.thFnCtxCount >= 63 {
+		return 0
+	}
+	cCtx.Cg.Th.thFnCtxCount++
+	id := cCtx.Cg.Th.thFnCtxCount
+	var c ThFnCtx
+	nv := f.nVars
+	if nv > 64 {
+		nv = 64
+	}
+	for i := u32(0); i < nv; i++ {
+		c.varSyms[i] = f.varSyms[i]
+		c.varOffs[i] = f.varOffs[i]
+		c.varIsArg[i] = f.varIsArg[i]
+	}
+	c.nVars = nv
+	nr := f.nResults
+	if nr > 8 {
+		nr = 8
+	}
+	for i := u32(0); i < nr; i++ {
+		c.results[i] = f.results[i]
+		c.retOffs[i] = 20 + u32(f.abi.retOffs[i])
+	}
+	c.nResults = nr
+	c.argSaveOff = f.argSaveOff
+	c.hasArgSave = f.hasArgSave
+	c.envSaveOff = f.envSaveOff
+	c.parentCtxID = f.parentCtxID
+	c.isRealFunc = !f.isHandleArm && !f.isHandleBody && !f.isHandleDisp
+	ntp := f.nTP
+	if ntp > 8 {
+		ntp = 8
+	}
+	for i := u32(0); i < ntp; i++ {
+		c.tpSyms[i] = f.tpSyms[i]
+		c.targs[i] = f.targs[i]
+	}
+	c.nTP = ntp
+	c.contOff = contOff
+	c.resOff = resOff
+	c.earlyRetOff = earlyRetOff
+	cCtx.Cg.Th.thFnCtxs[id] = c
+	return id
+}
+
+func (cCtx *Ctx) thQueueHandleHelper(h ThHandleHelper) {
+	if cCtx.Cg.Th.thHandleHelperCount < 64 {
+		cCtx.Cg.Th.thHandleHelpers[cCtx.Cg.Th.thHandleHelperCount] = h
+		cCtx.Cg.Th.thHandleHelperCount++
+	}
+}
+
+// thEmitParentSymAddr resolves `sym` in an enclosing handler/function frame chain
+// and leaves its SRAM address in r0. Returns true if found.
+func (f *ThFnGen) thEmitParentSymAddr(sym u32) bool {
+	if f.parentCtxID == 0 || !f.hasEnvSave {
+		return false
+	}
+	cur := f.parentCtxID
+	hops := u32(0)
+	for step := u32(0); step < 8 && cur != 0; step++ {
+		hops++
+		ctx := &f.x.Cg.Th.thFnCtxs[cur]
+		for i := u32(0); i < ctx.nVars; i++ {
+			if ctx.varSyms[i] == sym {
+				off := ctx.varOffs[i]
+				isArg := ctx.varIsArg[i]
+				// Walk `hops` parent r7 pointers starting from *(r7 + f.envSaveOff)
+				f.x.thLoadFrame32(0, f.envSaveOff) // r0 = parent1.r7
+				walkCid := f.parentCtxID
+				for h := u32(1); h < hops; h++ {
+					eOff := f.x.Cg.Th.thFnCtxs[walkCid].envSaveOff
+					f.x.thBaseAddr(0, 0, eOff)
+					f.x.thLdr(0, 0, 0)
+					walkCid = f.x.Cg.Th.thFnCtxs[walkCid].parentCtxID
+				}
+				if isArg {
+					f.x.thBaseAddr(0, 0, ctx.argSaveOff)
+					f.x.thLdr(0, 0, 0) // r0 = enclosing r5
+				}
+				f.x.thBaseAddr(0, 0, off)
+				return true
+			}
+		}
+		cur = ctx.parentCtxID
+	}
+	return false
+}
+
+// thLoadSymVal32 loads the 32-bit value of `sym` (local, arg, or parent frame) into r0.
+func (f *ThFnGen) thLoadSymVal32(sym u32) {
+	f.emitSymAddr(sym)
+	f.x.thLdr(0, 0, 0)
+}
+
+// thEmitBlockExpr emits a block whose final statement yields a value into local slot `dstOff`.
+func (f *ThFnGen) thEmitBlockExpr(bn u32, dstOff u32, dstTy u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	b := f.x.S.Nodes[bn]
+	if b.Kind != syntax.NKBlock {
+		if dstTy != 0 {
+			f.emitExprTo(bn, dstOff, dstTy)
+		} else {
+			f.emitCallOrDiscard(bn)
+		}
+		return
+	}
+	if b.B == 0 {
+		f.emitNodeDrops(bn)
+		return
+	}
+	for i := u32(0); i+1 < b.B; i++ {
+		f.emitStmt(f.x.S.ListPool[b.A+i])
+	}
+	last := f.x.S.ListPool[b.A+b.B-1]
+	ls := f.x.S.Nodes[last]
+	if dstTy != 0 && ls.Kind == syntax.NKExprStmt {
+		f.emitExprTo(ls.A, dstOff, dstTy)
+	} else {
+		f.emitStmt(last)
+	}
+	f.emitNodeDrops(bn)
+}
+
+func (f *ThFnGen) emitCallOrDiscard(en u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	if en == 0 {
+		return
+	}
+	n := f.x.S.Nodes[en]
+	if n.Kind == syntax.NKUnsafeExpr {
+		f.emitCallOrDiscard(n.A)
+		return
+	}
+	if n.Kind == syntax.NKTry {
+		f.emitTryTo(en, 0, 0, true)
+		return
+	}
+	if n.Kind == syntax.NKCall {
+		var emptyOff [0]u32
+		var emptyTy [0]u32
+		f.emitMultiCallTo(en, emptyOff[:], emptyTy[:], false)
+		return
+	}
+	ty := f.typeOf(en)
+	sz, al := f.x.T.LayoutOf(ty)
+	mark := f.frameUsed
+	tmp := f.allocLocal(sz, al)
+	f.emitExprTo(en, tmp, ty)
+	f.rewindFrame(mark)
+}
+
+// thEmitHandle emits `handle` statement or expression (Tier 1, Tier 2, or Tier 3) on RP2040!
+func (f *ThFnGen) thEmitHandle(hn u32, isExpr bool, dstOff u32, dstTy u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	hid := f.x.T.NodeHandle[hn]
+	if hid == 0 {
+		return
+	}
+	hi := f.x.T.Handles[hid]
+	n := f.x.S.Nodes[hn]
+	effTy := f.subst(hi.EffType)
+	esym := f.x.T.Types[effTy].A
+	numOps := f.x.T.SymEffOpCount[esym]
+	evOff := f.ensureLocal(hi.EvLocalSym)
+
+	resTy := f.subst(hi.ResType)
+	if isExpr && resTy == 0 {
+		resTy = dstTy
+	}
+	if isExpr && resTy == 0 {
+		resTy = f.subst(f.x.T.NodeType[hn])
+	}
+
+	if hi.IsTailResump {
+		// TIER 1: Stack-allocated Evidence table (8 + 4*numOps bytes), inline body, 0 B cont stack!
+		evBufOff := f.allocLocal(8+u64(numOps)*4, 4)
+		f.x.thMovImm(0, 0)
+		f.x.thStoreFrame32(0, evBufOff, 2)   // contPtr = 0
+		f.x.thStoreFrame32(7, evBufOff+4, 2) // envR7 = r7
+
+		ctxID := f.x.thSnapshotFnCtx(f, 0, 0, 0)
+		for i := u32(0); i < n.C; i++ {
+			an := f.x.S.ListPool[n.B+i]
+			opIdx := f.x.T.HandleArmOpIdx[an]
+			armLbl := f.x.thNewLabel()
+			f.x.thQueueHandleHelper(ThHandleHelper{
+				Kind:       ThHHKArm,
+				Lbl:        armLbl,
+				HandleNode: hn,
+				ArmIdx:     i,
+				CtxID:      ctxID,
+			})
+			f.x.thLoadLabelAddr(0, armLbl, true)
+			f.x.thStoreFrame32(0, evBufOff+8+opIdx*4, 2)
+		}
+		// evLocalSym = &evBuf
+		f.x.thAddrFrame(0, evBufOff)
+		f.x.thStoreFrame32(0, evOff, 2)
+		f.pinCurrentFrame()
+
+		// Emit handled body INLINE!
+		if (n.Flags&1) != 0 && f.x.S.Nodes[n.A].Kind == syntax.NKBlock {
+			if isExpr && resTy != 0 {
+				f.thEmitBlockExpr(n.A, dstOff, resTy)
+			} else {
+				f.emitBlock(n.A)
+			}
+		} else {
+			if isExpr && resTy != 0 {
+				f.emitExprTo(n.A, dstOff, resTy)
+			} else {
+				f.emitCallOrDiscard(n.A)
+			}
+		}
+		f.emitNodeDrops(hn)
+		return
+	}
+
+	// TIER 2 / 3 GENERAL PATH: One-shot delimited stack via `runtime/thumb/effect.s`!
+	contOff := f.allocLocal(36, 4)
+	contStkOff := f.allocLocal(ThHandleContStkBytes, 8)
+	evBufOff := f.allocLocal(8+u64(numOps)*4, 4)
+	earlyRetOff := f.allocLocal(4, 4)
+	var resOff u32 = 0
+	if isExpr && resTy != 0 {
+		rsz, ral := f.x.T.LayoutOf(resTy)
+		resOff = f.allocLocal(rsz, ral)
+		f.x.thEmitZeroLocal(resOff, rsz)
+	}
+	f.x.thMovImm(0, 0)
+	f.x.thStoreFrame32(0, earlyRetOff, 2)
+
+	// Fill evBuf: [0]=&cont, [4]=r7, [8+i*4]=i+1
+	f.x.thAddrFrame(0, contOff)
+	f.x.thStoreFrame32(0, evBufOff, 2)
+	f.x.thStoreFrame32(7, evBufOff+4, 2)
+	for i := u32(0); i < numOps; i++ {
+		f.x.thLoadU32(0, i+1)
+		f.x.thStoreFrame32(0, evBufOff+8+i*4, 2)
+	}
+	f.x.thAddrFrame(0, evBufOff)
+	f.x.thStoreFrame32(0, evOff, 2)
+	f.pinCurrentFrame()
+
+	ctxID := f.x.thSnapshotFnCtx(f, contOff, resOff, earlyRetOff)
+	bodyLbl := f.x.thNewLabel()
+	dispLbl := f.x.thNewLabel()
+	f.x.thQueueHandleHelper(ThHandleHelper{
+		Kind:       ThHHKBody,
+		Lbl:        bodyLbl,
+		DispLbl:    dispLbl,
+		HandleNode: hn,
+		CtxID:      ctxID,
+	})
+	f.x.thQueueHandleHelper(ThHandleHelper{
+		Kind:       ThHHKDisp,
+		Lbl:        dispLbl,
+		DispLbl:    dispLbl,
+		HandleNode: hn,
+		CtxID:      ctxID,
+	})
+
+	// 1. op0 := _fc_rt_cont_start_on(&cont, stackTop, &bodyLbl|1, r7)
+	f.x.thAddrFrame(0, contOff)
+	f.x.thAddrFrame(1, contStkOff+u32(ThHandleContStkBytes))
+	f.x.thLoadLabelAddr(2, bodyLbl, true)
+	f.x.thMovReg(3, 7)
+	f.x.thBL(f.x.Cg.Th.thLblContStartOn)
+	// r0 = op0
+
+	// 2. Call _fc_th_hdisp(op0) with r6 = r7
+	var dPs [1]u32
+	dPs[0] = types.TYU32
+	var dRs [1]u32
+	var nDR usize = 0
+	if isExpr && resTy != 0 {
+		dRs[0] = resTy
+		nDR = 1
+	}
+	dAbi := f.x.computeCallABI(0, dPs[:], dRs[:nDR])
+	tot := u32(dAbi.totalSize)
+	if tot > 0 {
+		f.x.thSubSP(tot)
+	}
+	f.x.thMovReg(1, 13)
+	f.x.thStr(0, 1, 0) // arg0 = op0 at [SP + 0]
+	f.x.thMovReg(6, 7)
+	f.x.thBL(dispLbl)
+	if isExpr && resTy != 0 {
+		rsz, _ := f.x.T.LayoutOf(resTy)
+		f.x.thMovReg(1, 13)
+		if dAbi.retOffs[0] > 0 {
+			f.x.thLoadU32(2, u32(dAbi.retOffs[0]))
+			f.x.thAddReg(1, 1, 2)
+		}
+		f.x.thEmitCopyRegToLocal(dstOff, 1, rsz)
+	}
+	if tot > 0 {
+		f.x.thAddSP(tot)
+	}
+
+	// 3. Safety-net abort (idempotent if already done)
+	f.x.thAddrFrame(0, contOff)
+	f.x.thBL(f.x.Cg.Th.thLblContAbort)
+
+	// 4. Check earlyRetFlag
+	noEarlyLbl := f.x.thNewLabel()
+	f.x.thLoadFrame32(0, earlyRetOff)
+	f.x.thCmpImm(0, 0)
+	f.x.thBcc(ThCondEQ, noEarlyLbl)
+	f.x.thB(f.epilogueLbl)
+	f.x.thBindLabel(noEarlyLbl)
+	f.emitNodeDrops(hn)
+}
+
+// thEmitEffectOp emits an effect operation call (`CKEffectOp`) for both Tier 1 and Tier 2/3.
+func (f *ThFnGen) thEmitEffectOp(en u32, dstOff u32, hasDst bool) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	n := f.x.S.Nodes[en]
+	ci := f.x.T.Calls[f.x.T.NodeCall[en]]
+	opIdx := ci.VarIdx
+	sigTy := f.subst(ci.SigType)
+	sig := f.x.T.Types[sigTy]
+
+	var ptypes [16]u32
+	nP := sig.B
+	if nP > 16 {
+		nP = 16
+	}
+	for i := u32(0); i < nP; i++ {
+		ptypes[i] = f.subst(f.x.T.TypeList[sig.A+i])
+	}
+	var rtypes [4]u32
+	nR := sig.D
+	if nR > 4 {
+		nR = 4
+	}
+	for i := u32(0); i < nR; i++ {
+		rtypes[i] = f.subst(f.x.T.TypeList[sig.C+i])
+	}
+	abi := f.x.computeCallABI(0, ptypes[:usize(nP)], rtypes[:usize(nR)])
+
+	markFrame := f.frameUsed
+	var packOff u32 = 0
+	if abi.totalSize > 0 {
+		packOff = f.allocLocal(abi.totalSize, 4)
+	}
+	for i := u32(0); i < nP; i++ {
+		if i < n.C {
+			f.emitExprTo(f.x.S.ListPool[n.B+i], packOff+u32(abi.argOffs[i]), ptypes[i])
+		}
+	}
+
+	evPtrSlot := f.allocLocal(4, 4)
+	f.thLoadSymVal32(ci.CalleeSym)
+	f.x.thStoreFrame32(0, evPtrSlot, 2)
+
+	var tier2Lbl u32 = 0
+	var doneLbl u32 = 0
+	if f.x.Cg.Th.ThContEnabled {
+		// r1 = *(evPtr + 0) = contPtr
+		f.x.thLdr(1, 0, 0)
+		tier2Lbl = f.x.thNewLabel()
+		doneLbl = f.x.thNewLabel()
+		f.x.thCmpImm(1, 0)
+		f.x.thBcc(ThCondNE, tier2Lbl)
+	}
+
+	// TIER 1: Direct `blx` to arm helper (`*(evPtr + 8 + opIdx*4)`) with r6 = *(evPtr + 4)
+	tot := u32(abi.totalSize)
+	if tot > 0 {
+		f.x.thSubSP(tot)
+		if nP > 0 {
+			f.x.thMovReg(0, 13)
+			f.x.thEmitCopyLocalToReg(0, packOff, abi.totalSize)
+		}
+	}
+	f.x.thLoadFrame32(2, evPtrSlot)
+	f.x.thLdr(6, 2, 4) // r6 = envR7
+	f.x.thBaseAddr(2, 2, 8+opIdx*4)
+	f.x.thLdr(0, 2, 0) // r0 = armLbl | 1
+	f.x.thBLX(0)
+	if nR > 0 && hasDst {
+		rsz, _ := f.x.T.LayoutOf(rtypes[0])
+		f.x.thMovReg(1, 13)
+		if abi.retOffs[0] > 0 {
+			f.x.thLoadU32(2, u32(abi.retOffs[0]))
+			f.x.thAddReg(1, 1, 2)
+		}
+		f.x.thEmitCopyRegToLocal(dstOff, 1, rsz)
+	}
+	if tot > 0 {
+		f.x.thAddSP(tot)
+	}
+
+	if f.x.Cg.Th.ThContEnabled {
+		f.x.thB(doneLbl)
+
+		// TIER 2 / 3: Yield via `runtime/thumb/effect.s` (`_fc_rt_cont_yield`)!
+		f.x.thBindLabel(tier2Lbl)
+		if nR > 0 {
+			// Store retSlotAddr = r7 + packOff + retOffs[0] into *(cont + 32)
+			f.x.thAddrFrame(2, packOff+u32(abi.retOffs[0]))
+			f.x.thLoadFrame32(0, evPtrSlot)
+			f.x.thLdr(0, 0, 0) // r0 = contPtr
+			f.x.thStr(2, 0, 32)
+		}
+		// r0 = contPtr, r1 = 1-based op tag, r2 = &packOff, r3 = 0
+		f.x.thLoadFrame32(3, evPtrSlot)
+		f.x.thLdr(0, 3, 0)
+		f.x.thBaseAddr(1, 3, 8+opIdx*4)
+		f.x.thLdr(1, 1, 0)
+		f.x.thAddrFrame(2, packOff)
+		f.x.thMovImm(3, 0)
+		f.x.thBL(f.x.Cg.Th.thLblContYield)
+
+		if nR > 0 && hasDst {
+			rsz, _ := f.x.T.LayoutOf(rtypes[0])
+			f.x.thAddrFrame(1, packOff+u32(abi.retOffs[0]))
+			f.x.thEmitCopyRegToLocal(dstOff, 1, rsz)
+		}
+
+		f.x.thBindLabel(doneLbl)
+	}
+	f.rewindFrame(markFrame)
+}
+
+// thEmitResume emits `resume(val)` (`CKResume`) inside a Tier 1 arm or Tier 2/3 dispatcher.
+func (f *ThFnGen) thEmitResume(en u32, dstOff u32, hasDst bool) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	n := f.x.S.Nodes[en]
+	ci := f.x.T.Calls[f.x.T.NodeCall[en]]
+	opRetTy := f.subst(ci.SigType)
+	hResTy := f.subst(ci.ConvType)
+
+	if f.isHandleArm {
+		if opRetTy != 0 && n.C > 0 {
+			rsz, ral := f.x.T.LayoutOf(opRetTy)
+			tmp := f.allocLocal(rsz, ral)
+			f.emitExprTo(f.x.S.ListPool[n.B], tmp, opRetTy)
+			f.x.thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0]))
+			f.x.thEmitCopyLocalToReg(0, tmp, rsz)
+		}
+		f.x.thB(f.epilogueLbl)
+		return
+	}
+
+	if !f.isHandleDisp {
+		return
+	}
+
+	// Tier 2 / 3: write resume value into *(cont.retPtr), resume child, and recursively dispatch!
+	markFrame := f.frameUsed
+	if opRetTy != 0 && n.C > 0 {
+		sz, al := f.x.T.LayoutOf(opRetTy)
+		valSlot := f.allocLocal(sz, al)
+		f.emitExprTo(f.x.S.ListPool[n.B], valSlot, opRetTy)
+		f.x.thLoadFrame32(0, f.envSaveOff)
+		f.x.thBaseAddr(0, 0, f.dispContOff)
+		f.x.thLdr(0, 0, 32) // r0 = cont.retPtr
+		f.x.thEmitCopyLocalToReg(0, valSlot, sz)
+	}
+
+	// nextOp := _fc_rt_cont_resume(&cont)
+	f.x.thLoadFrame32(0, f.envSaveOff)
+	f.x.thBaseAddr(0, 0, f.dispContOff)
+	f.x.thBL(f.x.Cg.Th.thLblContResume)
+	// r0 = nextOp
+
+	// Recursively call dispatcher _fc_th_hdisp(nextOp) with r6 = handlerR7
+	var dPs [1]u32
+	dPs[0] = types.TYU32
+	var dRs [1]u32
+	var nDR usize = 0
+	if hResTy != 0 {
+		dRs[0] = hResTy
+		nDR = 1
+	}
+	dAbi := f.x.computeCallABI(0, dPs[:], dRs[:nDR])
+	tot := u32(dAbi.totalSize)
+	if tot > 0 {
+		f.x.thSubSP(tot)
+	}
+	f.x.thMovReg(1, 13)
+	f.x.thStr(0, 1, 0)
+	f.x.thLoadFrame32(6, f.envSaveOff)
+	f.x.thBL(f.dispLbl)
+	if hResTy != 0 && hasDst {
+		rsz, _ := f.x.T.LayoutOf(hResTy)
+		f.x.thMovReg(1, 13)
+		if dAbi.retOffs[0] > 0 {
+			f.x.thLoadU32(2, u32(dAbi.retOffs[0]))
+			f.x.thAddReg(1, 1, 2)
+		}
+		f.x.thEmitCopyRegToLocal(dstOff, 1, rsz)
+	}
+	if tot > 0 {
+		f.x.thAddSP(tot)
+	}
+	f.rewindFrame(markFrame)
+}
+
+// thEmitHandleDispReturn handles `return expr` inside a Tier 2/3 handler arm.
+func (f *ThFnGen) thEmitHandleDispReturn(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	s := f.x.S.Nodes[sn]
+	realCid := f.parentCtxID
+	hops := u32(1)
+	for step := u32(0); step < 8; step++ {
+		if realCid == 0 || f.x.Cg.Th.thFnCtxs[realCid].isRealFunc {
+			break
+		}
+		realCid = f.x.Cg.Th.thFnCtxs[realCid].parentCtxID
+		hops++
+	}
+	if realCid != 0 {
+		rctx := &f.x.Cg.Th.thFnCtxs[realCid]
+		lim := s.B
+		if rctx.nResults < lim {
+			lim = rctx.nResults
+		}
+		for i := u32(0); i < lim; i++ {
+			rty := rctx.results[i]
+			rsz, ral := f.x.T.LayoutOf(rty)
+			tmp := f.allocLocal(rsz, ral)
+			f.emitExprTo(f.x.S.ListPool[s.A+i], tmp, rty)
+			f.x.thLoadFrame32(0, f.envSaveOff)
+			walkCid := f.parentCtxID
+			for h := u32(1); h < hops; h++ {
+				eOff := f.x.Cg.Th.thFnCtxs[walkCid].envSaveOff
+				f.x.thBaseAddr(0, 0, eOff)
+				f.x.thLdr(0, 0, 0)
+				walkCid = f.x.Cg.Th.thFnCtxs[walkCid].parentCtxID
+			}
+			f.x.thBaseAddr(0, 0, rctx.argSaveOff)
+			f.x.thLdr(0, 0, 0) // r0 = enclosing r5
+			f.x.thBaseAddr(0, 0, rctx.retOffs[i])
+			f.x.thEmitCopyLocalToReg(0, tmp, rsz)
+		}
+	}
+	// Set *(handlerR7 + dispEarlyOff) = 1
+	f.x.thLoadFrame32(0, f.envSaveOff)
+	f.x.thBaseAddr(0, 0, f.dispEarlyOff)
+	f.x.thMovImm(1, 1)
+	f.x.thStr(1, 0, 0)
+	f.emitNodeDrops(sn)
+	f.x.thB(f.epilogueLbl)
+}
+
+func (cCtx *Ctx) thEmitHelperPrologue(lbl u32, envSaveOff u32, argSaveOff u32) u32 {
+	cCtx.thAlign4()
+	cCtx.thBindLabel(lbl)
+	cCtx.thPush(0xF0, true) // push {r4, r5, r6, r7, lr} (20 bytes)
+	cCtx.thMovReg(5, 13)    // r5 = SP anchor
+
+	frameLitIdx := cCtx.Cg.Th.thLitCount
+	cCtx.thLoadU32(3, 0x12345678)
+	cCtx.thMovReg(4, 13)
+	cCtx.thSubReg(4, 4, 3)
+	cCtx.thMovReg(13, 4)
+	cCtx.thMovReg(7, 13)
+	cCtx.thMovReg(0, 7)
+	cCtx.thMovImm(1, 0)
+	cCtx.thMovReg(2, 3)
+	cCtx.thBL(cCtx.Cg.Th.thLblMemset)
+	cCtx.thStoreFrame32(6, envSaveOff, 2)
+	cCtx.thStoreFrame32(5, argSaveOff, 2)
+
+	skipFrameLit := cCtx.thNewLabel()
+	cCtx.thB(skipFrameLit)
+	cCtx.thAlign4()
+	frameWordFlashOff := cCtx.Cg.Th.thPos
+	cCtx.thEmit32(0)
+	ppos := cCtx.Cg.Th.thLitPatchPos[frameLitIdx]
+	pcAligned := (ppos + 4) & ^u32(3)
+	dispW := (frameWordFlashOff - pcAligned) >> 2
+	orig := u16(cCtx.Cg.Th.thFlashBuf[ppos]) | (u16(cCtx.Cg.Th.thFlashBuf[ppos+1]) << 8)
+	cCtx.thPutU16At(ppos, (orig&0xFF00)|u16(dispW&0xFF))
+	cCtx.Cg.Th.thLitCount = frameLitIdx
+	cCtx.thBindLabel(skipFrameLit)
+	return frameWordFlashOff
+}
+
+func (cCtx *Ctx) thEmitHelperEpilogue(epilogueLbl u32, frameWordFlashOff u32, maxFrame u32) {
+	cCtx.thBindLabel(epilogueLbl)
+	cCtx.thMovReg(13, 5)
+	cCtx.thPop(0xF0, true)
+	cCtx.thFlushLitPool(false)
+	frameBytes := u32(types.AlignUp64Safe(u64(maxFrame), 4))
+	cCtx.thPutU32At(frameWordFlashOff, frameBytes)
+}
+
+// thEmitHandleHelper emits a queued Tier-1 arm, Tier-2/3 body, or Tier-2/3 dispatcher.
+func (cCtx *Ctx) thEmitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	h := cCtx.Cg.Th.thHandleHelpers[idx]
+	hn := h.HandleNode
+	hid := cCtx.T.NodeHandle[hn]
+	hi := cCtx.T.Handles[hid]
+	n := cCtx.S.Nodes[hn]
+	pctx := &cCtx.Cg.Th.thFnCtxs[h.CtxID]
+
+	f := ThFnGen{x: cCtx}
+	f.epilogueLbl = cCtx.thNewLabel()
+	f.parentCtxID = h.CtxID
+	f.nTP = pctx.nTP
+	for i := u32(0); i < pctx.nTP; i++ {
+		f.tpSyms[i] = pctx.tpSyms[i]
+		f.targs[i] = pctx.targs[i]
+	}
+	f.envSaveOff = f.allocLocal(4, 4)
+	f.hasEnvSave = true
+	f.argSaveOff = f.allocLocal(4, 4)
+	f.hasArgSave = true
+
+	effTy := f.subst(hi.EffType)
+	resTy := f.subst(hi.ResType)
+	if hi.IsExpr && resTy == 0 {
+		resTy = f.subst(cCtx.T.NodeType[hn])
+	}
+
+	if h.Kind == ThHHKArm {
+		f.isHandleArm = true
+		an := cCtx.S.ListPool[n.B+h.ArmIdx]
+		arm := cCtx.S.Nodes[an]
+		_, rawOpSig, _ := cCtx.T.FindEffectOp(effTy, arm.A)
+		opSigTy := f.subst(rawOpSig)
+		opSig := cCtx.T.Types[opSigTy]
+		f.nParams = opSig.B
+		if f.nParams > 32 {
+			f.nParams = 32
+		}
+		for i := u32(0); i < f.nParams; i++ {
+			f.params[i] = f.subst(cCtx.T.TypeList[opSig.A+i])
+		}
+		f.nResults = opSig.D
+		if f.nResults > 16 {
+			f.nResults = 16
+		}
+		for i := u32(0); i < f.nResults; i++ {
+			f.results[i] = f.subst(cCtx.T.TypeList[opSig.C+i])
+		}
+		f.abi = cCtx.computeCallABI(0, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+		for i := u32(0); i < arm.C && i < f.nParams; i++ {
+			psym := cCtx.T.NodeSym[cCtx.S.ListPool[arm.B+i]]
+			if psym != 0 {
+				f.setVar(psym, 20+u32(f.abi.argOffs[i]), true)
+			}
+		}
+
+		fwOff := cCtx.thEmitHelperPrologue(h.Lbl, f.envSaveOff, f.argSaveOff)
+		if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.emitBlock(arm.D)
+		} else {
+			f.emitCallOrDiscard(arm.D)
+		}
+		cCtx.thEmitHelperEpilogue(f.epilogueLbl, fwOff, f.maxFrame)
+		return
+	}
+
+	if h.Kind == ThHHKBody {
+		f.isHandleBody = true
+		f.dispResOff = pctx.resOff
+		fwOff := cCtx.thEmitHelperPrologue(h.Lbl, f.envSaveOff, f.argSaveOff)
+		if hi.IsExpr && resTy != 0 {
+			rsz, ral := cCtx.T.LayoutOf(resTy)
+			tmp := f.allocLocal(rsz, ral)
+			if (n.Flags&1) != 0 && cCtx.S.Nodes[n.A].Kind == syntax.NKBlock {
+				f.thEmitBlockExpr(n.A, tmp, resTy)
+			} else {
+				f.emitExprTo(n.A, tmp, resTy)
+			}
+			// Copy result to *(handlerR7 + pctx.resOff)
+			cCtx.thLoadFrame32(0, f.envSaveOff)
+			cCtx.thBaseAddr(0, 0, pctx.resOff)
+			cCtx.thEmitCopyLocalToReg(0, tmp, rsz)
+		} else if (n.Flags&1) != 0 && cCtx.S.Nodes[n.A].Kind == syntax.NKBlock {
+			f.emitBlock(n.A)
+		} else {
+			f.emitCallOrDiscard(n.A)
+		}
+		cCtx.thEmitHelperEpilogue(f.epilogueLbl, fwOff, f.maxFrame)
+		return
+	}
+
+	// ThHHKDisp: recursive dispatcher `_fc_th_hdisp(op u32) [-> resTy]` with r6 = handlerR7
+	f.isHandleDisp = true
+	f.dispContOff = pctx.contOff
+	f.dispResOff = pctx.resOff
+	f.dispEarlyOff = pctx.earlyRetOff
+	f.dispLbl = h.DispLbl
+	f.nParams = 1
+	f.params[0] = types.TYU32
+	if hi.IsExpr && resTy != 0 {
+		f.nResults = 1
+		f.results[0] = resTy
+	}
+	f.abi = cCtx.computeCallABI(0, f.params[:1], f.results[:usize(f.nResults)])
+
+	fwOff := cCtx.thEmitHelperPrologue(h.Lbl, f.envSaveOff, f.argSaveOff)
+
+	// If op == 0: child finished normally! Copy *(handlerR7 + dispResOff) -> retSlot and return.
+	notZeroLbl := cCtx.thNewLabel()
+	cCtx.thLdr(0, 5, 20+u32(f.abi.argOffs[0]))
+	cCtx.thCmpImm(0, 0)
+	cCtx.thBcc(ThCondNE, notZeroLbl)
+	if hi.IsExpr && resTy != 0 {
+		rsz, ral := cCtx.T.LayoutOf(resTy)
+		tmp := f.allocLocal(rsz, ral)
+		cCtx.thLoadFrame32(1, f.envSaveOff)
+		cCtx.thBaseAddr(1, 1, pctx.resOff)
+		cCtx.thEmitCopyRegToLocal(tmp, 1, rsz)
+		cCtx.thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0]))
+		cCtx.thEmitCopyLocalToReg(0, tmp, rsz)
+	}
+	cCtx.thB(f.epilogueLbl)
+	cCtx.thBindLabel(notZeroLbl)
+
+	// Dispatch each arm `op == opIdx + 1`
+	for i := u32(0); i < n.C; i++ {
+		an := cCtx.S.ListPool[n.B+i]
+		arm := cCtx.S.Nodes[an]
+		opIdx := cCtx.T.HandleArmOpIdx[an]
+		nextArmLbl := cCtx.thNewLabel()
+
+		cCtx.thLdr(0, 5, 20+u32(f.abi.argOffs[0]))
+		cCtx.thCmpImm(0, u8(opIdx+1))
+		cCtx.thBcc(ThCondNE, nextArmLbl)
+
+		// Unpack op arguments from *(cont.arg0) into arm parameter locals
+		if arm.C > 0 {
+			_, rawOpSig, _ := cCtx.T.FindEffectOp(effTy, arm.A)
+			opSigTy := f.subst(rawOpSig)
+			opSig := cCtx.T.Types[opSigTy]
+			var opPs [16]u32
+			nOP := opSig.B
+			if nOP > 16 {
+				nOP = 16
+			}
+			for pi := u32(0); pi < nOP; pi++ {
+				opPs[pi] = f.subst(cCtx.T.TypeList[opSig.A+pi])
+			}
+			opAbi := cCtx.computeCallABI(0, opPs[:usize(nOP)], nil)
+			argPtrSlot := f.allocLocal(4, 4)
+			cCtx.thLoadFrame32(0, f.envSaveOff)
+			cCtx.thBaseAddr(0, 0, pctx.contOff)
+			cCtx.thLdr(0, 0, 16) // cont.arg0
+			cCtx.thStoreFrame32(0, argPtrSlot, 2)
+			for pi := u32(0); pi < arm.C && pi < nOP; pi++ {
+				psym := cCtx.T.NodeSym[cCtx.S.ListPool[arm.B+pi]]
+				if psym != 0 {
+					poff := f.ensureLocal(psym)
+					psz, _ := cCtx.T.LayoutOf(opPs[pi])
+					cCtx.thLoadFrame32(1, argPtrSlot)
+					cCtx.thBaseAddr(1, 1, u32(opAbi.argOffs[pi]))
+					cCtx.thEmitCopyRegToLocal(poff, 1, psz)
+				}
+			}
+		}
+
+		// Emit arm body
+		if hi.IsExpr && resTy != 0 {
+			rsz, ral := cCtx.T.LayoutOf(resTy)
+			tmp := f.allocLocal(rsz, ral)
+			if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+				f.thEmitBlockExpr(arm.D, tmp, resTy)
+			} else {
+				f.emitExprTo(arm.D, tmp, resTy)
+			}
+			cCtx.thBaseAddr(0, 5, 20+u32(f.abi.retOffs[0]))
+			cCtx.thEmitCopyLocalToReg(0, tmp, rsz)
+		} else if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.emitBlock(arm.D)
+		} else {
+			f.emitCallOrDiscard(arm.D)
+		}
+		cCtx.thB(f.epilogueLbl)
+		cCtx.thBindLabel(nextArmLbl)
+	}
+
+	cCtx.thEmitHelperEpilogue(f.epilogueLbl, fwOff, f.maxFrame)
+}

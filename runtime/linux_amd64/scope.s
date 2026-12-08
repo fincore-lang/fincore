@@ -7,17 +7,26 @@
 #   +16:  lock            (u32 spinlock: 0 = unlocked, 1 = locked)
 #   +20:  active          (u32 count of running kernel threads; futex word)
 #   +24:  free_count      (u32 count of available slots; futex word)
-#   +28:  pad             (u32)
+#   +28:  num_workers     (u32 parallel worker hint for ForEachMut)
 #   +32:  stacks_base     (u64 pointer to slot 0 stack bottom)
-#   +40:  free_slots[]    (u32[max_tasks] stack of free slot indices)
+#   +128: cancel_state    (16B: +0 cancelled u32, +4 rfd i32, +8 wfd i32, +12 used u32)
+#   +160: free_slots[]    (u32[max_tasks] stack of free slot indices)
 
 .text
 
-.equ SYS_mmap,    9
-.equ SYS_munmap,  11
-.equ SYS_clone,   56
-.equ SYS_exit,    60
-.equ SYS_futex,   202
+.equ SYS_close,      3
+.equ SYS_mmap,       9
+.equ SYS_munmap,     11
+.equ SYS_sched_yield, 24
+.equ SYS_nanosleep,  35
+.equ SYS_clone,      56
+.equ SYS_exit,       60
+.equ SYS_arch_prctl, 158
+.equ SYS_futex,      202
+.equ SYS_pipe2,      293
+
+.equ ARCH_SET_FS,    0x1002
+.equ O_PIPE_FLAGS,   0x80800 # O_NONBLOCK | O_CLOEXEC
 
 .equ PROT_RW,     3
 .equ MAP_ANON,    0x22
@@ -54,8 +63,8 @@ _fc_rt_scope_new:
     jnz     .L_snew_nz
     movq    $1, %rbx
 .L_snew_nz:
-    # header_size = alignUp(40 + max_tasks * 4, 4096)
-    leaq    40(,%rbx,4), %r12
+    # header_size = alignUp(160 + max_tasks * 4, 4096)
+    leaq    160(,%rbx,4), %r12
     addq    $4095, %r12
     andq    $-4096, %r12
     # total_size = header_size + max_tasks * SLOT_STACK_SIZE
@@ -79,12 +88,24 @@ _fc_rt_scope_new:
     movl    $0, 16(%rax)      # lock
     movl    $0, 20(%rax)      # active
     movl    %ebx, 24(%rax)    # free_count = max_tasks
+    movl    %ebx, 28(%rax)    # num_workers default = max_tasks
     leaq    (%rax, %r12), %rdx
     movq    %rdx, 32(%rax)    # stacks_base
+    # Initialize cancel_state at +128 with non-blocking cancel pipe
+    movl    $0, 128(%rax)     # cancelled = 0
+    movl    $-1, 132(%rax)    # rfd = -1
+    movl    $-1, 136(%rax)    # wfd = -1
+    movl    $1, 140(%rax)     # used = 1
+    pushq   %rax
+    leaq    132(%rax), %rdi
+    movq    $O_PIPE_FLAGS, %rsi
+    movq    $SYS_pipe2, %rax
+    syscall
+    popq    %rax
     # Fill free_slots[i] = i
     xorq    %rcx, %rcx
 .L_snew_fill:
-    movl    %ecx, 40(%rax, %rcx, 4)
+    movl    %ecx, 160(%rax, %rcx, 4)
     incq    %rcx
     cmpq    %rbx, %rcx
     jb      .L_snew_fill
@@ -141,7 +162,7 @@ _fc_rt_scope_acquire:
 .L_sa_pop:
     decl    %eax
     movl    %eax, 24(%rbx)
-    movl    40(%rbx, %rax, 4), %edx  # slot_idx
+    movl    160(%rbx, %rax, 4), %edx  # slot_idx
     pushq   %rdx
     movq    %rbx, %rdi
     call    .L_scope_unlock
@@ -180,7 +201,7 @@ _fc_rt_scope_release:
     movq    %rsi, %r12
     call    .L_scope_lock
     movl    24(%rbx), %eax
-    movl    %r12d, 40(%rbx, %rax, 4)
+    movl    %r12d, 160(%rbx, %rax, 4)
     incl    %eax
     movl    %eax, 24(%rbx)
     movq    %rbx, %rdi
@@ -193,122 +214,6 @@ _fc_rt_scope_release:
     popq    %r12
     popq    %rbx
     ret
-
-# _fc_rt_scope_go(%rdi = scope, %rsi = slot_idx, %rdx = buf_ptr, %rcx = fn_ptr, %r8 = env_ptr, %r9 = env_size)
-# Copies env_size bytes of captured values onto slot_idx's dedicated stack before
-# clone(2), so captures are 100% race-free with zero heap allocation!
-.global _fc_rt_scope_go
-_fc_rt_scope_go:
-    pushq   %rbx
-    pushq   %r12
-    pushq   %r13
-    movq    %rdi, %rbx        # scope
-    movq    %rsi, %r12        # slot_idx
-    # Increment active atomically before clone
-    lock incl 20(%rbx)
-    # Compute child stack top = stacks_base + (slot_idx + 1) * SLOT_STACK_SIZE
-    leaq    1(%r12), %rax
-    imulq   $SLOT_STACK_SIZE, %rax, %rax
-    addq    32(%rbx), %rax    # child_top
-    # Reserve aligned env copy on child stack if env_size (%r9) > 0
-    movq    %r8, %r13         # env_ptr (default if env_size == 0)
-    testq   %r9, %r9
-    jz      .L_sg_no_env
-    movq    %r9, %r10
-    addq    $15, %r10
-    andq    $-16, %r10
-    subq    %r10, %rax
-    movq    %rax, %r13        # child's own env_ptr on child stack
-    pushq   %rax
-    pushq   %rcx
-    pushq   %rdx
-    movq    %r13, %rdi
-    movq    %r8,  %rsi
-    movq    %r9,  %rdx
-    call    _fc_rt_memcpy
-    popq    %rdx
-    popq    %rcx
-    popq    %rax
-.L_sg_no_env:
-    # Place trampoline frame on child stack (48 bytes, 16-byte aligned):
-    #   +0:  fn_ptr
-    #   +8:  env_ptr (pointing at child's stack copy)
-    #   +16: buf_ptr
-    #   +24: scope
-    #   +32: slot_idx
-    subq    $48, %rax
-    movq    %rcx, 0(%rax)
-    movq    %r13, 8(%rax)
-    movq    %rdx, 16(%rax)
-    movq    %rbx, 24(%rax)
-    movq    %r12, 32(%rax)
-    # clone(CLONE_THREAD_FLAGS, child_rsp, 0, 0, 0)
-    movq    %rax, %rsi        # child stack
-    movq    $CLONE_THREAD_FLAGS, %rdi
-    xorq    %rdx, %rdx
-    xorq    %r10, %r10
-    xorq    %r8, %r8
-    movq    $SYS_clone, %rax
-    syscall
-    testq   %rax, %rax
-    jz      .L_child_entry
-    # Parent (or error if < 0)
-    jg      .L_sg_parent_ok
-    lock decl 20(%rbx)
-.L_sg_parent_ok:
-    popq    %r13
-    popq    %r12
-    popq    %rbx
-    ret
-
-.L_child_entry:
-    # We are on the new kernel thread's stack! (%rsp points at trampoline frame)
-    xorq    %rbp, %rbp
-    movq    0(%rsp),  %rax    # fn_ptr
-    movq    8(%rsp),  %r12    # env_ptr (FinCore closure register)
-    movq    16(%rsp), %rdx    # buf_ptr
-    movq    24(%rsp), %rbx    # scope (callee-saved)
-    movq    32(%rsp), %r13    # slot_idx (callee-saved)
-    addq    $48, %rsp
-    # Call fn(buf_ptr) using FinCore uniform stack ABI (16-byte aligned arg slot)
-    subq    $16, %rsp
-    movq    %rdx, 0(%rsp)
-    call    *%rax
-    addq    $16, %rsp
-    # IMPORTANT: From here on, NEVER touch (%rsp) — releasing slot_idx makes this
-    # thread's stack immediately reusable by a newly cloned worker!
-    # Inline spinlock acquire on 16(%rbx)
-.L_ce_lock:
-    movl    $1, %eax
-    xchgl   %eax, 16(%rbx)
-    testl   %eax, %eax
-    jz      .L_ce_locked
-    pause
-    jmp     .L_ce_lock
-.L_ce_locked:
-    movl    24(%rbx), %eax
-    movl    %r13d, 40(%rbx, %rax, 4)
-    incl    %eax
-    movl    %eax, 24(%rbx)
-    movl    $0, 16(%rbx)      # unlock (stack of slot_idx may now be reused immediately!)
-    # Wake one waiter on free_count (register-only syscall)
-    movq    $SYS_futex, %rax
-    leaq    24(%rbx), %rdi
-    movq    $FUTEX_WAKE_PRIVATE, %rsi
-    movq    $1, %rdx
-    syscall
-    # Decrement active; if 0, wake Wait/WaitTimeout waiters (register-only)
-    lock decl 20(%rbx)
-    jnz     .L_child_exit
-    movq    $SYS_futex, %rax
-    leaq    20(%rbx), %rdi
-    movq    $FUTEX_WAKE_PRIVATE, %rsi
-    movq    $0x7fffffff, %rdx
-    syscall
-.L_child_exit:
-    xorq    %rdi, %rdi
-    movq    $SYS_exit, %rax   # exit ONLY this thread!
-    syscall
 
 # _fc_rt_scope_wait(%rdi = scope)
 .global _fc_rt_scope_wait
@@ -389,38 +294,39 @@ _fc_rt_scope_wait_timeout:
     ret
 
 # _fc_rt_scope_cancel(%rdi = scope)
-.weak _fc_rt_fscope_cancel
 .global _fc_rt_scope_cancel
 _fc_rt_scope_cancel:
     testq   %rdi, %rdi
     jz      .L_sc_done
-    cmpl    $1, 28(%rdi)
-    jne     .L_sc_done
-    leaq    _fc_rt_fscope_cancel(%rip), %rax
-    testq   %rax, %rax
-    jz      .L_sc_done
-    jmp     *%rax
+    leaq    128(%rdi), %rdi   # &scope->cancel_state
+    jmp     _fc_rt_ctx_cancel_state
 .L_sc_done:
     ret
 
-# _fc_rt_scope_destroy(%rdi = scope) — waits then munmaps the bounded scope region!
-.weak _fc_rt_fscope_destroy
-.weak _fc_rt_fscope_ready
-.weak _fc_rt_fscope_spawn
+# _fc_rt_scope_destroy(%rdi = scope) — waits, closes cancel pipe, then munmaps!
 .global _fc_rt_scope_destroy
 _fc_rt_scope_destroy:
     testq   %rdi, %rdi
     jz      .L_sd_done
-    cmpl    $1, 28(%rdi)      # FiberScope?
-    jne     .L_sd_thread
-    leaq    _fc_rt_fscope_destroy(%rip), %rax
-    testq   %rax, %rax
-    jz      .L_sd_done
-    jmp     *%rax
-.L_sd_thread:
     pushq   %rbx
     movq    %rdi, %rbx
     call    _fc_rt_scope_wait
+    # Close cancel pipe fds if still open
+    movl    132(%rbx), %edi
+    cmpl    $0, %edi
+    jl      .L_sd_no_rfd
+    movslq  %edi, %rdi
+    movq    $SYS_close, %rax
+    syscall
+.L_sd_no_rfd:
+    movl    $-1, %eax
+    xchgl   %eax, 136(%rbx)
+    cmpl    $0, %eax
+    jl      .L_sd_no_wfd
+    movslq  %eax, %rdi
+    movq    $SYS_close, %rax
+    syscall
+.L_sd_no_wfd:
     movq    8(%rbx), %rsi     # total_mmap_size
     movq    %rbx, %rdi
     movq    $SYS_munmap, %rax
@@ -434,13 +340,6 @@ _fc_rt_scope_destroy:
 _fc_rt_scope_ready:
     testq   %rdi, %rdi
     jz      .L_sr_ok
-    cmpl    $1, 28(%rdi)
-    jne     .L_sr_thread
-    leaq    _fc_rt_fscope_ready(%rip), %rax
-    testq   %rax, %rax
-    jz      .L_sr_ok
-    jmp     *%rax
-.L_sr_thread:
     pushq   %rbx
     pushq   %r12
     pushq   %r13
@@ -449,6 +348,11 @@ _fc_rt_scope_ready:
     movq    %rsi, %r12
     movq    %rdx, %r13
 .L_sr_loop:
+    leaq    128(%rbx), %rdi
+    xorq    %rsi, %rsi
+    call    _fc_rt_ctx_err
+    testq   %rax, %rax
+    jnz     .L_sr_ret
     movq    %r12, %rdi
     movq    %r13, %rsi
     call    _fc_rt_ctx_err
@@ -486,22 +390,17 @@ _fc_rt_scope_ready:
 _fc_rt_scope_spawn:
     testq   %rdi, %rdi
     jz      .L_ssp_ok
-    cmpl    $1, 28(%rdi)
-    jne     .L_ssp_thread
-    leaq    _fc_rt_fscope_spawn(%rip), %rax
-    testq   %rax, %rax
-    jz      .L_ssp_ok
-    jmp     *%rax
-.L_ssp_thread:
     pushq   %rbx
     pushq   %r12
     pushq   %r13
     pushq   %r14
-    subq    $32, %rsp
+    subq    $48, %rsp
     movq    %rdi, %rbx          # scope
     movq    %rcx, 0(%rsp)       # fn_ptr
     movq    %r8,  8(%rsp)       # env_ptr
     movq    %r9,  16(%rsp)      # env_sz
+    movq    %rsi, 24(%rsp)      # ctx_state
+    movq    %rdx, 32(%rsp)      # ctx_deadline
     # Acquire a free thread slot (passing pool=0, pool_len=max_tasks, stride=0)
     xorq    %rcx, %rcx
     movq    0(%rbx), %r8
@@ -512,10 +411,21 @@ _fc_rt_scope_spawn:
     jnz     .L_ssp_err
     movq    %rax, %r12          # slot_idx
     lock incl 20(%rbx)          # active++
-    movq    %r12, %rax
-    incq    %rax
-    imulq   $SLOT_STACK_SIZE, %rax, %rax
-    addq    32(%rbx), %rax      # child stack top
+    # Compute slot_bottom = stacks_base + slot_idx * SLOT_STACK_SIZE (holds 104B per-thread TLS)
+    movq    %r12, %r14
+    imulq   $SLOT_STACK_SIZE, %r14, %r14
+    addq    32(%rbx), %r14      # r14 = slot_bottom (TLS base)
+    movq    %r14, 0(%r14)       # tls->self = slot_bottom
+    movq    24(%rsp), %rax      # inherited ctx_state
+    testq   %rax, %rax
+    jnz     .L_ssp_has_cs
+    leaq    128(%rbx), %rax     # default to &scope->cancel_state
+.L_ssp_has_cs:
+    movq    %rax, 88(%r14)      # tls->ambient_state
+    movq    32(%rsp), %rax
+    movq    %rax, 96(%r14)      # tls->ambient_deadline
+    movq    $1, _fc_fiber_runtime_active(%rip)
+    leaq    SLOT_STACK_SIZE(%r14), %rax # child stack top
     movq    8(%rsp), %r8        # env_ptr
     movq    16(%rsp), %r9       # env_sz
     xorq    %r13, %r13
@@ -535,12 +445,13 @@ _fc_rt_scope_spawn:
     call    _fc_rt_memcpy
     popq    %rax
 .L_ssp_no_env:
-    subq    $32, %rax
+    subq    $48, %rax
     movq    0(%rsp), %rcx
     movq    %rcx, 0(%rax)       # fn_ptr
     movq    %r13, 8(%rax)       # env_ptr
     movq    %rbx, 16(%rax)      # scope
     movq    %r12, 24(%rax)      # slot_idx
+    movq    %r14, 32(%rax)      # tls_base
     movq    %rax, %rsi
     movq    $CLONE_THREAD_FLAGS, %rdi
     xorq    %rdx, %rdx
@@ -561,7 +472,7 @@ _fc_rt_scope_spawn:
 .L_ssp_err:
     movq    %rcx, %rax
 .L_ssp_ret:
-    addq    $32, %rsp
+    addq    $48, %rsp
     popq    %r14
     popq    %r13
     popq    %r12
@@ -572,15 +483,293 @@ _fc_rt_scope_spawn:
     ret
 .L_ssp_child:
     xorq    %rbp, %rbp
+    movq    32(%rsp), %rsi      # tls_base
+    movq    $ARCH_SET_FS, %rdi
+    movq    $SYS_arch_prctl, %rax
+    syscall
     movq    0(%rsp),  %rax      # fn_ptr
     movq    8(%rsp),  %r12      # env_ptr
     movq    16(%rsp), %rbx      # scope
     movq    24(%rsp), %r13      # slot_idx
-    addq    $32, %rsp
+    addq    $48, %rsp
     call    *%rax
     # IMPORTANT: Never touch (%rsp) after releasing slot_idx — the parent may
     # immediately reuse this slot's stack for a newly cloned thread!
+.L_ce_lock:
+    movl    $1, %eax
+    xchgl   %eax, 16(%rbx)
+    testl   %eax, %eax
+    jz      .L_ce_locked
+    pause
     jmp     .L_ce_lock
+.L_ce_locked:
+    movl    24(%rbx), %eax
+    movl    %r13d, 160(%rbx, %rax, 4)
+    incl    %eax
+    movl    %eax, 24(%rbx)
+    movl    $0, 16(%rbx)      # unlock (stack of slot_idx may now be reused immediately!)
+    movq    $SYS_futex, %rax
+    leaq    24(%rbx), %rdi
+    movq    $FUTEX_WAKE_PRIVATE, %rsi
+    movq    $1, %rdx
+    syscall
+    lock decl 20(%rbx)
+    jnz     .L_child_exit
+    movq    $SYS_futex, %rax
+    leaq    20(%rbx), %rdi
+    movq    $FUTEX_WAKE_PRIVATE, %rsi
+    movq    $0x7fffffff, %rdx
+    syscall
+.L_child_exit:
+    xorq    %rdi, %rdi
+    movq    $SYS_exit, %rax   # exit ONLY this thread!
+    syscall
+
+# ---------------------------------------------------------------------------
+# ParScope & Compat FiberScope Entry Points (backed by bounded OS Thread Scope)
+# For 100K+ cooperative fibers on Linux/Windows/AVR, use pure-FinCore `std/fiber`!
+
+.global _fc_rt_fscope_new
+_fc_rt_fscope_new:
+    # (%rdi = workers, %rsi = max_tasks) -> scope_ptr
+    pushq   %rbx
+    movq    %rdi, %rbx          # workers
+    movq    %rsi, %rdi          # max_tasks
+    call    _fc_rt_scope_new
+    testq   %rbx, %rbx
+    jnz     .L_fsn_w_ok
+    movq    $1, %rbx
+.L_fsn_w_ok:
+    movl    %ebx, 28(%rax)      # num_workers hint for ForEachMut
+    popq    %rbx
+    ret
+
+# _fc_rt_fscope_foreach_mut(%rdi = scope, %rsi = desc_ptr)
+# Multi-core parallel ForEachMut over bounded OS worker threads!
+# desc layout (48B): {+0 base, +8 len, +16 elem_sz, +24 fn_ptr, +32 fn_env, +40 remaining u32}
+.global _fc_rt_fscope_foreach_mut
+_fc_rt_fscope_foreach_mut:
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $32, %rsp           # 0(%rsp)=desc, 8(%rsp)=lo, 16(%rsp)=hi
+    movq    %rdi, %rbx          # scope
+    movq    %rsi, %r12          # desc
+    movq    8(%r12), %r13       # len
+    testq   %r13, %r13
+    jz      .L_fem_done
+
+    # chunks = min(len, max(1, num_workers), max(1, max_tasks))
+    movl    28(%rbx), %eax
+    testq   %rax, %rax
+    jnz     .L_fem_w_ok
+    movq    $1, %rax
+.L_fem_w_ok:
+    movq    0(%rbx), %rcx
+    testq   %rcx, %rcx
+    jnz     .L_fem_m_ok
+    movq    $1, %rcx
+.L_fem_m_ok:
+    cmpq    %rcx, %rax
+    jbe     .L_fem_c1
+    movq    %rcx, %rax
+.L_fem_c1:
+    cmpq    %r13, %rax
+    jbe     .L_fem_c2
+    movq    %r13, %rax
+.L_fem_c2:
+    movq    %rax, %r14          # chunks (>= 1)
+
+    leal    -1(%r14d), %ecx
+    movl    %ecx, 40(%r12)      # remaining = chunks - 1
+    testl   %ecx, %ecx
+    jz      .L_fem_run_chunk0
+
+    movq    $1, %r15
+.L_fem_spawn_loop:
+    cmpq    %r14, %r15
+    jae     .L_fem_run_chunk0
+    movq    %r15, %rax
+    mulq    %r13
+    divq    %r14
+    movq    %rax, 8(%rsp)       # lo
+    leaq    1(%r15), %rax
+    mulq    %r13
+    divq    %r14
+    movq    %rax, 16(%rsp)      # hi
+    movq    %r12, 0(%rsp)       # desc
+    movq    %rbx, %rdi
+    xorq    %rsi, %rsi
+    xorq    %rdx, %rdx
+    leaq    .L_fem_worker(%rip), %rcx
+    movq    %rsp, %r8
+    movq    $24, %r9
+    call    _fc_rt_scope_spawn
+    incq    %r15
+    jmp     .L_fem_spawn_loop
+
+.L_fem_run_chunk0:
+    movq    %r13, %rax
+    xorq    %rdx, %rdx
+    divq    %r14
+    movq    %r12, %rdi
+    xorq    %rsi, %rsi
+    movq    %rax, %rdx
+    call    .L_fem_exec_range
+
+.L_fem_wait:
+    movl    40(%r12), %edx
+    testl   %edx, %edx
+    jz      .L_fem_done
+    movq    $SYS_futex, %rax
+    leaq    40(%r12), %rdi
+    movq    $FUTEX_WAIT_PRIVATE, %rsi
+    xorq    %r10, %r10
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    syscall
+    jmp     .L_fem_wait
+
+.L_fem_done:
+    addq    $32, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+
+.L_fem_worker:
+    pushq   %rbx
+    movq    0(%r12), %rbx       # desc
+    movq    8(%r12), %rsi       # lo
+    movq    16(%r12), %rdx      # hi
+    movq    %rbx, %rdi
+    call    .L_fem_exec_range
+    lock decl 40(%rbx)
+    jnz     .L_fem_w_done
+    movq    $SYS_futex, %rax
+    leaq    40(%rbx), %rdi
+    movq    $FUTEX_WAKE_PRIVATE, %rsi
+    movq    $0x7fffffff, %rdx
+    syscall
+.L_fem_w_done:
+    popq    %rbx
+    ret
+
+.L_fem_exec_range:
+    pushq   %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $24, %rsp
+    movq    %rdi, %rbx
+    movq    %rsi, %r13          # i = lo
+    movq    %rdx, %r14          # hi
+    movq    16(%rbx), %r15      # elem_size
+    movq    %r13, %rax
+    imulq   %r15, %rax
+    addq    0(%rbx), %rax
+    movq    %rax, %rbp          # &dst[lo]
+.L_fem_er_loop:
+    cmpq    %r14, %r13
+    jae     .L_fem_er_done
+    movq    %r13, 0(%rsp)
+    movq    %rbp, 8(%rsp)
+    movq    32(%rbx), %r12
+    movq    24(%rbx), %rax
+    call    *%rax
+    incq    %r13
+    addq    %r15, %rbp
+    jmp     .L_fem_er_loop
+.L_fem_er_done:
+    addq    $24, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+# Cooperative thread yield / park / wake / select helpers
+.global _fc_rt_fiber_yield
+_fc_rt_fiber_yield:
+    movq    $SYS_sched_yield, %rax
+    syscall
+    ret
+
+# _fc_rt_fiber_park(%rdi = flag_ptr *u8, %rsi = dur_ns u64)
+.global _fc_rt_fiber_park
+_fc_rt_fiber_park:
+    testq   %rdi, %rdi
+    jz      .L_fp_ret
+    movzbl  0(%rdi), %eax
+    testl   %eax, %eax
+    jnz     .L_fp_ret
+    pushq   %rbx
+    pushq   %r12
+    subq    $24, %rsp
+    movq    %rdi, %rbx          # flag_ptr
+    movq    %rsi, %r12          # dur_ns (0 = wait until flag != 0)
+    testq   %r12, %r12
+    jz      .L_fp_loop
+    call    _fc_rt_clock_now
+    addq    %rax, %r12          # deadline_ns
+.L_fp_loop:
+    movzbl  0(%rbx), %eax
+    testl   %eax, %eax
+    jnz     .L_fp_done
+    movq    $0, 0(%rsp)
+    movq    $50000, 8(%rsp)     # 50us sleep
+    movq    $SYS_nanosleep, %rax
+    movq    %rsp, %rdi
+    xorq    %rsi, %rsi
+    syscall
+    testq   %r12, %r12
+    jz      .L_fp_loop
+    call    _fc_rt_clock_now
+    cmpq    %r12, %rax
+    jb      .L_fp_loop
+.L_fp_done:
+    addq    $24, %rsp
+    popq    %r12
+    popq    %rbx
+.L_fp_ret:
+    ret
+
+.global _fc_rt_fiber_wake
+_fc_rt_fiber_wake:
+    ret
+
+.global _fc_rt_select_park
+_fc_rt_select_park:
+    movq    $SYS_sched_yield, %rax
+    syscall
+    ret
+
+.global _fc_rt_select_rr
+_fc_rt_select_rr:
+    testq   %rdi, %rdi
+    jz      .L_srr_zero
+    movq    $1, %rax
+    lock xaddq %rax, _fc_select_rr(%rip)
+    xorl    %edx, %edx
+    divq    %rdi
+    movq    %rdx, %rax
+    ret
+.L_srr_zero:
+    xorl    %eax, %eax
+    ret
+
+.section .bss
+.balign 8
+_fc_select_rr: .skip 8
+.text
 
 # ---------------------------------------------------------------------------
 # Boot-Time Capability `Mem` Scoped Slab (`mem.Reserve(cap)` -> `munmap`)

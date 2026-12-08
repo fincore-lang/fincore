@@ -1030,7 +1030,6 @@ _fc_rt_ambient_pop:
     jmp     _fc_rt_ambient_set
 
 # _fc_rt_clock_sleep(%rdi = ctx_state, %rsi = ctx_deadline, %rdx = dur_ns) -> %rax = err
-.weak _fc_rt_fiber_sleep
 .global _fc_rt_clock_sleep
 _fc_rt_clock_sleep:
     cmpq    $0, _fc_sim_active(%rip)
@@ -1068,16 +1067,6 @@ _fc_rt_clock_sleep:
     popq    %rbx
     ret
 .L_cs_real:
-    cmpq    $0, _fc_fiber_runtime_active(%rip)
-    je      .L_cs_os_thread
-    movq    %fs:0, %rax
-    testq   %rax, %rax
-    jz      .L_cs_os_thread
-    leaq    _fc_rt_fiber_sleep(%rip), %rax
-    testq   %rax, %rax
-    jz      .L_cs_os_thread
-    jmp     *%rax
-.L_cs_os_thread:
     pushq   %rbx
     pushq   %r12
     pushq   %r13

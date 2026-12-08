@@ -33,11 +33,11 @@ finc-seed: ## assemble rolling self-hosting seed compiler from bootstrap/seed/fi
 	@set -eo pipefail; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	gzip -dc $(SEED_GZ) > "$$d/seed.s"; \
 	as --64 -o "$$d/seed.o" "$$d/seed.s"; \
-	for f in sys net scope effect fiber; do \
+	for f in sys net scope effect; do \
 	  as --64 -o "$$d/rt_$$f.o" "runtime/linux_amd64/$$f.s"; \
 	done; \
 	ld -static -z noexecstack --build-id=none -o $(FINCSEED) \
-	  "$$d/rt_sys.o" "$$d/rt_net.o" "$$d/rt_scope.o" "$$d/rt_effect.o" "$$d/rt_fiber.o" "$$d/seed.o"
+	  "$$d/rt_sys.o" "$$d/rt_net.o" "$$d/rt_scope.o" "$$d/rt_effect.o" "$$d/seed.o"
 
 bundle: ## pack embedded runtime/*.s and std/*.fc archives into compiler/bundle/*.bin
 	@./scripts/pack_bundle.sh
