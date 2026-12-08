@@ -55,6 +55,17 @@ scoped type AvrFnGen struct {
 	nCaps       u32
 	envSaveOff  u32
 	hasEnvSave  bool
+	argSaveOff  u32
+	hasArgSave  bool
+
+	isHandleArm  bool
+	isHandleBody bool
+	isHandleDisp bool
+	parentCtxID  u32
+	dispContOff  u32
+	dispResOff   u32
+	dispEarlyOff u32
+	dispLbl      u32
 
 	defers      [16]AvrDeferEntry
 	nDefers     u32
@@ -496,6 +507,8 @@ func (f *AvrFnGen) prescanExpr(en u32, smallOnly bool) decreases(MaxCodegenDepth
 			}
 			f.prescanExpr(arm.B, smallOnly)
 		}
+	} else if n.Kind == syntax.NKHandleExpr {
+		f.avrPrescanHandle(en, smallOnly)
 	}
 }
 
@@ -509,6 +522,8 @@ func (f *AvrFnGen) prescanStmt(sn u32, smallOnly bool) decreases(MaxCodegenDepth
 		f.prescanBlock(sn, smallOnly)
 	} else if k == syntax.NKUnsafeBlock {
 		f.prescanBlock(s.A, smallOnly)
+	} else if k == syntax.NKHandleStmt {
+		f.avrPrescanHandle(sn, smallOnly)
 	} else if k == syntax.NKDeclStmt {
 		d := f.x.S.Nodes[s.A]
 		if d.Kind == syntax.NKVarDecl && f.x.T.NodeSym[s.A] != 0 {
@@ -692,6 +707,9 @@ func (f *AvrFnGen) emitAddrToZ(en u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.co
 			f.x.avrLdZInc(AR16)
 			f.x.avrLdZ(AR17)
 			f.x.avrMovw(AR30, AR16)
+			return
+		}
+		if f.avrEmitParentSymAddr(sym) {
 			return
 		}
 		addr := f.x.avrGetGlobalAddr(sym)
@@ -1277,6 +1295,19 @@ func (f *AvrFnGen) emitScalarToA(en u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.
 		f.rewindFrame(mark)
 		return
 	}
+	if k == syntax.NKHandleExpr {
+		sz, _ := f.x.T.LayoutOf(ty)
+		mark := f.frameUsed
+		tmp := f.allocLocal(sz)
+		f.avrEmitHandle(en, true, tmp, false, ty)
+		f.x.avrLoadSlotToA(tmp, false, ty)
+		f.rewindFrame(mark)
+		return
+	}
+	if k == syntax.NKUnsafeExpr {
+		f.emitScalarToA(n.A)
+		return
+	}
 	f.x.codegenUnsupported("avr", en)
 	f.x.avrLdi32(AR22, 0)
 }
@@ -1522,6 +1553,14 @@ func (f *AvrFnGen) emitExprToSlot(en u32, dstOff u32, dstIsArg bool, dstTy u32) 
 	}
 	if n.Kind == syntax.NKTry {
 		f.emitTry(en, dstOff, dstIsArg, dstTy, false)
+		return
+	}
+	if n.Kind == syntax.NKHandleExpr {
+		f.avrEmitHandle(en, true, dstOff, dstIsArg, dstTy)
+		return
+	}
+	if n.Kind == syntax.NKUnsafeExpr {
+		f.emitExprToSlot(n.A, dstOff, dstIsArg, dstTy)
 		return
 	}
 
@@ -1951,6 +1990,15 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		return
 	}
 
+	if ci.Kind == types.CKEffectOp {
+		f.avrEmitEffectOp(en, dstOff, dstIsArg, hasDst)
+		return
+	}
+	if ci.Kind == types.CKResume {
+		f.avrEmitResume(en, dstOff, dstIsArg, hasDst)
+		return
+	}
+
 	if ci.Kind == types.CKBuiltinMeth {
 		bm := ci.BuiltinID
 		if bm == types.BMScopeGo || bm == types.BMScopeSpawn {
@@ -2112,13 +2160,23 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 				rty = f.subst(f.x.T.NodeType[rn])
 			}
 		}
+		cid := f.x.T.NodeCall[en]
+		evCnt := f.x.T.CallEvCount[cid]
+		evSt := f.x.T.CallEvStart[cid]
 		var ptypes [32]u32
+		totalParams := sig.B + evCnt
 		_lim_i := sig.B
 		if 32 < _lim_i {
 			_lim_i = 32
 		}
 		for i := u32(0); i < _lim_i; i++ {
 			ptypes[i] = f.subst(f.x.T.TypeList[sig.A+i])
+		}
+		for k := u32(0); k < evCnt && sig.B+k < 32; k++ {
+			ptypes[sig.B+k] = types.TYU16
+		}
+		if totalParams > 32 {
+			totalParams = 32
 		}
 		var rtypes [16]u32
 		_lim_i := sig.D
@@ -2128,11 +2186,11 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		for i := u32(0); i < _lim_i; i++ {
 			rtypes[i] = f.subst(f.x.T.TypeList[sig.C+i])
 		}
-		cabi := f.x.avrComputeCallABI(rty, ptypes[:usize(sig.B)], rtypes[:usize(sig.D)])
+		cabi := f.x.avrComputeCallABI(rty, ptypes[:usize(totalParams)], rtypes[:usize(sig.D)])
 		f.x.avrRecordMonoCall(f.monoIdx, mi, u32(cabi.totalSize))
 
 		// Fast path 1: 0-arg void or 1-scalar-return direct function calls
-		if ci.Kind == types.CKFunc && sig.B == 0 && n.C == 0 {
+		if ci.Kind == types.CKFunc && totalParams == 0 && n.C == 0 {
 			tot0 := u32(cabi.totalSize)
 			if sig.D == 0 && tot0 == 0 {
 				f.x.avrCall(calleeLbl)
@@ -2162,7 +2220,7 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		}
 
 		// Fast path 2: 0-arg void pointer-receiver method calls (e.g. `led.On()`, `led.Off()`, `s.Drop()`)
-		if ci.Kind == types.CKMethod && rty != 0 && sig.B == 0 && n.C == 0 && sig.D == 0 {
+		if ci.Kind == types.CKMethod && rty != 0 && totalParams == 0 && n.C == 0 && sig.D == 0 {
 			ru := f.x.T.Under(rty)
 			if f.x.T.Types[ru].Kind == types.TKindPtr && cabi.totalSize == 2 && cabi.recvOff == 0 {
 				recvExpr := f.x.S.Nodes[n.A].A
@@ -2184,7 +2242,7 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		}
 
 		// Fast path 3: 1-arg void direct function calls with scalar arg (PUSH arg directly!)
-		if ci.Kind == types.CKFunc && sig.B == 1 && n.C == 1 && sig.D == 0 {
+		if ci.Kind == types.CKFunc && totalParams == 1 && n.C == 1 && sig.D == 0 {
 			pt0 := f.x.T.Under(ptypes[0])
 			tk0 := f.x.T.Types[pt0].Kind
 			if tk0 != types.TKindStruct && tk0 != types.TKindArray && tk0 != types.TKindSlice && !f.x.T.IsStringType(pt0) && tk0 != types.TKindSig {
@@ -2220,7 +2278,7 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 		}
 
 		// Fast path 4: 2-arg void direct function calls with 1B/2B scalar args (PUSH arg1 then arg0!)
-		if ci.Kind == types.CKFunc && sig.B == 2 && n.C == 2 && sig.D == 0 {
+		if ci.Kind == types.CKFunc && totalParams == 2 && n.C == 2 && sig.D == 0 {
 			pt0 := f.x.T.Under(ptypes[0])
 			pt1 := f.x.T.Under(ptypes[1])
 			tk0 := f.x.T.Types[pt0].Kind
@@ -2288,22 +2346,28 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 			}
 		}
 		var argSlots [16]u32
-		_lim_i := sig.B
+		_lim_i := totalParams
 		if 16 < _lim_i {
 			_lim_i = 16
 		}
 		for i := u32(0); i < _lim_i; i++ {
 			asz, _ := f.x.T.LayoutOf(ptypes[i])
 			argSlots[i] = f.allocLocal(asz)
-			if i < n.C {
-				f.emitExprToSlot(f.x.S.ListPool[n.B+i], argSlots[i], false, ptypes[i])
+			if i < sig.B {
+				if i < n.C {
+					f.emitExprToSlot(f.x.S.ListPool[n.B+i], argSlots[i], false, ptypes[i])
+				}
+			} else {
+				evSym := f.x.T.CallEvSyms[evSt+(i-sig.B)]
+				f.avrLoadSymVal16(evSym)
+				f.x.avrStoreAToSlot(argSlots[i], false, types.TYU16)
 			}
 		}
 
 		tot := u32(cabi.totalSize)
 		if tot > 0 {
 			f.x.avrSubSP(tot)
-			if (ci.Kind == types.CKMethod && rty != 0) || sig.B > 0 {
+			if (ci.Kind == types.CKMethod && rty != 0) || totalParams > 0 {
 				f.x.AvrIn(AR26, AVRIoSPL)
 				f.x.AvrIn(AR27, AVRIoSPH)
 				f.x.avrAdiw(26, 1)
@@ -2312,7 +2376,7 @@ func (f *AvrFnGen) emitMultiCall(en u32, dstOffs []u32, dstIsArgs []bool, dstHas
 					f.x.avrLeaSlotToZ(recvSlot, false)
 					f.x.avrCopyZToX(u32(rsz))
 				}
-				_lim_i := sig.B
+				_lim_i := totalParams
 				if 16 < _lim_i {
 					_lim_i = 16
 				}
@@ -2862,6 +2926,10 @@ func (f *AvrFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codeg
 		f.emitBlock(s.A)
 		return
 	}
+	if k == syntax.NKHandleStmt {
+		f.avrEmitHandle(sn, false, 0, false, 0)
+		return
+	}
 	if k == syntax.NKExprStmt {
 		f.emitCallOrDiscard(s.A)
 		return
@@ -2954,7 +3022,7 @@ func (f *AvrFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codeg
 					f.emitScalarToA(rhs)
 					simpleIdent := false
 					if f.x.S.Nodes[lhs].Kind == syntax.NKIdent {
-						if _, isCap := f.findCap(f.x.T.NodeSym[lhs]); !isCap {
+						if _, _, isLocal := f.findVar(f.x.T.NodeSym[lhs]); isLocal {
 							simpleIdent = true
 						}
 					}
@@ -3298,6 +3366,10 @@ func (f *AvrFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codeg
 		return
 	}
 	if k == syntax.NKReturn {
+		if f.isHandleDisp {
+			f.avrEmitHandleDispReturn(sn)
+			return
+		}
 		if s.B == 1 && f.nResults > 1 {
 			var dsts [16]u32
 			var dstArgs [16]bool
@@ -3375,6 +3447,10 @@ func (f *AvrFnGen) emitStmt(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codeg
 
 func (f *AvrFnGen) emitCallOrDiscard(en u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
 	if en == 0 {
+		return
+	}
+	if f.x.S.Nodes[en].Kind == syntax.NKUnsafeExpr {
+		f.emitCallOrDiscard(f.x.S.Nodes[en].A)
 		return
 	}
 	if f.x.S.Nodes[en].Kind == syntax.NKTry {
@@ -3520,6 +3596,15 @@ func (cCtx *Ctx) avrEmitMonoFunc(mi u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm
 	if recvNode != 0 {
 		f.RecvType = f.subst(cCtx.T.NodeType[recvNode])
 	}
+	var evCount u32 = 0
+	var evStart u32 = 0
+	if it.LitNode == 0 && it.FuncSym != 0 {
+		dnEv := cCtx.T.Syms[it.FuncSym].DeclNode
+		if dnEv != 0 {
+			evCount = cCtx.T.FnEvCount[dnEv]
+			evStart = cCtx.T.FnEvStart[dnEv]
+		}
+	}
 	f.nParams = sig.B
 	_lim_i := sig.B
 	if 32 < _lim_i {
@@ -3527,6 +3612,10 @@ func (cCtx *Ctx) avrEmitMonoFunc(mi u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm
 	}
 	for i := u32(0); i < _lim_i; i++ {
 		f.params[i] = f.subst(cCtx.T.TypeList[sig.A+i])
+	}
+	for k := u32(0); k < evCount && f.nParams < 32; k++ {
+		f.params[f.nParams] = types.TYU16
+		f.nParams++
 	}
 	f.nResults = sig.D
 	_lim_i := sig.D
@@ -3552,6 +3641,18 @@ func (cCtx *Ctx) avrEmitMonoFunc(mi u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm
 			f.setVar(psym, u32(f.abi.argOffs[i]), true)
 		}
 	}
+	for k := u32(0); k < evCount && sig.B+k < 32; k++ {
+		esym := cCtx.T.CallEvSyms[evStart+k]
+		if esym != 0 {
+			f.setVar(esym, u32(f.abi.argOffs[sig.B+k]), true)
+		}
+	}
+
+	needArgPtr := f.abi.totalSize > 0
+	if needArgPtr {
+		f.argSaveOff = f.allocLocal(2)
+		f.hasArgSave = true
+	}
 
 	if it.LitNode != 0 && cCtx.T.LitCapCount[it.LitNode] > 0 {
 		f.envSaveOff = f.allocLocal(2)
@@ -3572,7 +3673,6 @@ func (cCtx *Ctx) avrEmitMonoFunc(mi u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm
 	f.prescanBlock(bodyNode, true)
 	f.prescanBlock(bodyNode, false)
 
-	needArgPtr := f.abi.totalSize > 0
 	cCtx.avrBindLabel(cCtx.avrGetMonoLbl(mi))
 	if needArgPtr {
 		cCtx.AvrPush(AR14)
@@ -3603,6 +3703,10 @@ func (cCtx *Ctx) avrEmitMonoFunc(mi u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm
 	if f.hasEnvSave {
 		cCtx.avrMovw(AR22, AR12)
 		cCtx.avrStoreAToSlot(f.envSaveOff, false, types.TYU16)
+	}
+	if f.hasArgSave {
+		cCtx.avrMovw(AR22, AR14)
+		cCtx.avrStoreAToSlot(f.argSaveOff, false, types.TYU16)
 	}
 	for di := u32(0); di < f.nDefers; di++ {
 		cCtx.avrZeroSlot(f.defers[di].activeOff, false, 1)
@@ -3678,6 +3782,11 @@ func (cCtx *Ctx) GenerateAVR() bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.code
 		nd := cCtx.S.Nodes[nid]
 		if nd.Kind == syntax.NKScope {
 			cCtx.Cg.Avr.AvrFiberEnabled = true
+		} else if nd.Kind == syntax.NKHandleStmt || nd.Kind == syntax.NKHandleExpr {
+			hid := cCtx.T.NodeHandle[nid]
+			if hid != 0 && !cCtx.T.Handles[hid].IsTailResump {
+				cCtx.Cg.Avr.AvrContEnabled = true
+			}
 		} else if nd.Kind == syntax.NKCall && cCtx.T.NodeCall[nid] != 0 {
 			ci := cCtx.T.Calls[cCtx.T.NodeCall[nid]]
 			if ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFNewFiberScope {
@@ -3721,15 +3830,24 @@ func (cCtx *Ctx) GenerateAVR() bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.code
 	cCtx.avrEmitVectorTableAndRuntime(mainLbl)
 
 	var idx u32 = 0
-	for step := u32(0); step < MaxMonoItems; step++ {
-		if idx >= cCtx.Cg.Asm.MonoCount {
+	var hidx u32 = 0
+	for step := u32(0); step < MaxMonoItems+64; step++ {
+		progressed := false
+		if idx < cCtx.Cg.Asm.MonoCount {
+			if !cCtx.Cg.Avr.avrMonoEmitted[idx] {
+				cCtx.Cg.Avr.avrMonoEmitted[idx] = true
+				cCtx.avrEmitMonoFunc(idx)
+			}
+			idx++
+			progressed = true
+		} else if hidx < cCtx.Cg.Avr.avrHandleHelperCount {
+			cCtx.avrEmitHandleHelper(hidx)
+			hidx++
+			progressed = true
+		}
+		if !progressed {
 			break
 		}
-		if !cCtx.Cg.Avr.avrMonoEmitted[idx] {
-			cCtx.Cg.Avr.avrMonoEmitted[idx] = true
-			cCtx.avrEmitMonoFunc(idx)
-		}
-		idx++
 	}
 
 	if cCtx.Cg.Avr.AvrFiberEnabled {

@@ -659,11 +659,9 @@ func TestAVRCodeSizeInvariants(t *testing.T, env Env) {
 
 func TestAVRE6001NoSilentDrop(t *testing.T, env Env) {
 	src := "package main\n" +
-		"type Fail effect { fail() }\n" +
-		"func f() with Fail { fail() }\n" +
-		"func main() { handle f() { fail() -> {} } }\n"
+		"func main() with Guarded { timeout(1 * Second) {} }\n"
 	ok := avrCompileTestSrc(env, src)
-	t.Assert(!ok, "unsupported handle on AVR must fail instead of silently skipping")
+	t.Assert(!ok, "unsupported timeout block on AVR must fail instead of silently skipping")
 	t.Assert(testP.DiagCount > 0, "E6001 diagnostic emitted")
 	if testP.DiagCount > 0 {
 		t.AssertEqUint(u64(testP.Diags[0].Code), u64(pool.E6001), "diagnostic code is E6001")
@@ -875,4 +873,99 @@ func TestAVREffectFibersYieldSleepParkAndAutoDrop(t *testing.T, fs FS, env Env) 
 	t.AssertEqUint(u64(vm.mem[0x85]), 0x11, "step 5: sigFlag=1 woke parked fiber 1")
 	t.AssertEqUint(u64(vm.mem[0x86]), 0x22, "step 6: fiber 2 resumed after yield and exited")
 	t.AssertEqUint(u64(vm.mem[0x87]), 0xFF, "step 7: AutoDrop s.Drop() returned cleanly to main")
+}
+
+func TestAVRAlgebraicEffectsTier1Tier2Tier3AndUnsafeExpr(t *testing.T, fs FS, env Env) {
+	// 1. Tier 1 (zero-cost DI / tail-resumptive): 0 bytes continuation stack, AvrContEnabled == false!
+	srcT1 := "package main\n" +
+		"type State[T any] effect { get() T; put(v T) }\n" +
+		"type Yield[T any] effect { yield(v T) }\n" +
+		"func bump(d u16) with State[u16] { put(get() + d) }\n" +
+		"func runWork(n u16) u16 with State[u16], Yield[u16] {\n" +
+		"  for i := u16(1); i <= n; i++ {\n" +
+		"    bump(i)\n" +
+		"    yield(get())\n" +
+		"  }\n" +
+		"  return get()\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"  var st u16 = 10\n" +
+		"  var ySum u16 = 0\n" +
+		"  var fin u16 = 0\n" +
+		"  handle {\n" +
+		"    fin = handle runWork(4) {\n" +
+		"      get() -> { resume(st) }\n" +
+		"      put(v) -> { st = v; resume() }\n" +
+		"    }\n" +
+		"  } with Yield[u16] {\n" +
+		"    yield(v) -> { ySum += v; resume() }\n" +
+		"  }\n" +
+		"  mmioWrite8(0x80, u8(fin))\n" +
+		"  mmioWrite8(0x81, u8(ySum))\n" +
+		"}\n"
+	ok1 := avrCompileTestSrcWithStd(fs, env, srcT1, "/tmp/avr_eff_tier1.fc")
+	t.Assert(ok1, "AVR Tier-1 algebraic effects (DI State + Yield) compile cleanly")
+	if ok1 {
+		t.Assert(!testCg.Avr.AvrContEnabled, "Tier-1-only effects emit 0 bytes of continuation runtime")
+		var vm1 AvrVM
+		halted1, bad1 := vm1.run(100000)
+		t.AssertEqUint(u64(bad1), 0, "Tier-1 AVR VM decoded cleanly")
+		t.Assert(halted1, "Tier-1 AVR VM halted cleanly")
+		t.AssertEqUint(u64(vm1.mem[0x80]), 20, "Tier-1 State final value = 10+1+2+3+4 = 20")
+		t.AssertEqUint(u64(vm1.mem[0x81]), 60, "Tier-1 Yield sum = 11+13+16+20 = 60")
+	}
+
+	// 2. Tier 2 (abortive Fail.raise) + Tier 3 (non-tail Ask.ask with code BEFORE & AFTER resume!)
+	//    powered by `runtime/avr/effect.s` assembled by `avr_asm.fc`!
+	srcT23 := "package main\n" +
+		"type Fail effect { raise(code u16) }\n" +
+		"type Ask effect { ask(x u16) u16 }\n" +
+		"func runFail(boom bool) u16 with Fail {\n" +
+		"  if boom {\n" +
+		"    raise(7)\n" +
+		"    return 250\n" +
+		"  }\n" +
+		"  return 42\n" +
+		"}\n" +
+		"func runAsk(x u16) u16 with Ask {\n" +
+		"  a := ask(x)\n" +
+		"  b := ask(a + 1)\n" +
+		"  return b + 10\n" +
+		"}\n" +
+		"func main() with Unsafe {\n" +
+		"  rAbort := handle runFail(true) {\n" +
+		"    raise(c) -> c + 100\n" +
+		"  }\n" +
+		"  rNormal := handle runFail(false) {\n" +
+		"    raise(c) -> c + 100\n" +
+		"  }\n" +
+		"  var logSum u16 = 0\n" +
+		"  rDeep := handle runAsk(3) {\n" +
+		"    ask(v) -> {\n" +
+		"      logSum += v\n" +
+		"      rest := resume(v * 2)\n" +
+		"      rest + v\n" +
+		"    }\n" +
+		"  }\n" +
+		"  unsafe mmioWrite8(0x80, u8(rAbort))\n" +
+		"  unsafe mmioWrite8(0x81, u8(rNormal))\n" +
+		"  unsafe mmioWrite8(0x82, u8(rDeep))\n" +
+		"  unsafe mmioWrite8(0x83, u8(logSum))\n" +
+		"  echo := unsafe mmioRead8(0x82)\n" +
+		"  unsafe mmioWrite8(0x84, echo)\n" +
+		"}\n"
+	ok23 := avrCompileTestSrcWithStd(fs, env, srcT23, "/tmp/avr_eff_tier23.fc")
+	t.Assert(ok23, "AVR Tier-2 abortive + Tier-3 non-tail resume algebraic effects compile cleanly")
+	if ok23 {
+		t.Assert(testCg.Avr.AvrContEnabled, "Tier-2/3 effects link runtime/avr/effect.s via avr_asm.fc")
+		var vm23 AvrVM
+		halted23, bad23 := vm23.run(200000)
+		t.AssertEqUint(u64(bad23), 0, "Tier-2/3 AVR VM decoded all instructions from runtime/avr/effect.s cleanly")
+		t.Assert(halted23, "Tier-2/3 AVR VM halted cleanly")
+		t.AssertEqUint(u64(vm23.mem[0x80]), 107, "Tier-2 abortive raise(7) -> 107 (skipped return 250)")
+		t.AssertEqUint(u64(vm23.mem[0x81]), 42, "Tier-2 normal return -> 42")
+		t.AssertEqUint(u64(vm23.mem[0x82]), 34, "Tier-3 non-tail resume: ((((3*2)+1)*2 + 10) + 7) + 3 = 34")
+		t.AssertEqUint(u64(vm23.mem[0x83]), 10, "Tier-3 handler pre-resume side effect: 3 + 7 = 10")
+		t.AssertEqUint(u64(vm23.mem[0x84]), 34, "unsafe <expr> mmioRead8 round-trip = 34")
+	}
 }

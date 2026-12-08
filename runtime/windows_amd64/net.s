@@ -26,7 +26,6 @@
 .equ ERR_CLOSED,       5
 .equ ERR_IO,           6
 
-.equ CTX_POOL_CAP,     64
 
 # ---------------------------------------------------------------------------
 # Lazy WSAStartup(0x0202)
@@ -46,34 +45,7 @@
     ret
 
 # ---------------------------------------------------------------------------
-# Context & Cancellation (same 16-byte fc_ctx_state layout as Linux)
-
-.global _fc_rt_new_ctx
-_fc_rt_new_ctx:
-    pushq   %rbx
-    leaq    _fc_ctx_pool(%rip), %rbx
-    xorq    %rcx, %rcx
-.L_nc_find:
-    cmpq    $CTX_POOL_CAP, %rcx
-    jae     .L_nc_none
-    xorl    %eax, %eax
-    movl    $1, %edx
-    lock cmpxchgl %edx, 12(%rbx)
-    je      .L_nc_got
-    addq    $16, %rbx
-    incq    %rcx
-    jmp     .L_nc_find
-.L_nc_got:
-    movl    $0, 0(%rbx)             # cancelled = 0
-    movl    $-1, 4(%rbx)
-    movl    $-1, 8(%rbx)
-    movq    %rbx, %rax
-    popq    %rbx
-    ret
-.L_nc_none:
-    xorq    %rax, %rax
-    popq    %rbx
-    ret
+# Signals & Cancellation
 
 .global _fc_rt_ctx_cancel_state
 _fc_rt_ctx_cancel_state:
@@ -82,43 +54,6 @@ _fc_rt_ctx_cancel_state:
     movl    $1, %eax
     xchgl   %eax, 0(%rdi)
 .L_ccs_done:
-    ret
-
-.global _fc_rt_cancel_fn
-_fc_rt_cancel_fn:
-    pushq   %rbp
-    movq    %rsp, %rbp
-    movq    %r12, %rdi
-    call    _fc_rt_ctx_cancel_state
-    popq    %rbp
-    ret
-
-.global _fc_rt_ctx_done
-_fc_rt_ctx_done:
-    call    _fc_rt_ctx_err
-    testq   %rax, %rax
-    setne   %al
-    movzbq  %al, %rax
-    ret
-
-.global _fc_rt_ctx_with_timeout
-_fc_rt_ctx_with_timeout:
-    pushq   %rdi
-    pushq   %rsi
-    call    _fc_rt_clock_now
-    popq    %rsi
-    popq    %rdi
-    addq    %rsi, %rax
-    testq   %rax, %rax
-    jnz     .L_cwt_nz
-    movq    $1, %rax
-.L_cwt_nz:
-    testq   %rdi, %rdi
-    jz      .L_cwt_ret
-    cmpq    %rdi, %rax
-    jbe     .L_cwt_ret
-    movq    %rdi, %rax
-.L_cwt_ret:
     ret
 
 # Win64 Console Ctrl+C Handler (Win64 ABI: %rcx = dwCtrlType -> %eax = TRUE)
@@ -131,36 +66,29 @@ _fc_rt_ctx_with_timeout:
     popq    %rbp
     ret
 
-# _fc_rt_sig_notify(%rdi = sig_mask) -> (%rax = state_ptr, %rdx = cancel_fn, %rcx = cancel_env)
-.global _fc_rt_sig_notify
-_fc_rt_sig_notify:
+# _fc_rt_sig_cancel_scope(%rdi = sig_mask) -> %rax = state_ptr
+.global _fc_rt_sig_cancel_scope
+_fc_rt_sig_cancel_scope:
     pushq   %rbp
     movq    %rsp, %rbp
     pushq   %rbx
     subq    $40, %rsp
-    call    _fc_rt_new_ctx
-    movq    %rax, %rbx
+    leaq    _fc_sig_state(%rip), %rbx
+    movl    $0, 0(%rbx)
+    movl    $-1, 4(%rbx)
+    movl    $-1, 8(%rbx)
+    movl    $1, 12(%rbx)
     movq    %rbx, _fc_sig_ctx(%rip)
     leaq    .L_win_ctrl_handler(%rip), %rcx
     movq    $1, %rdx                # Add = TRUE
     call    *__imp_SetConsoleCtrlHandler(%rip)
+    movq    %rbx, %rdi
+    xorq    %rsi, %rsi
+    call    _fc_rt_ambient_set
     movq    %rbx, %rax
-    leaq    _fc_rt_cancel_fn(%rip), %rdx
-    movq    %rbx, %rcx
     addq    $40, %rsp
     popq    %rbx
     popq    %rbp
-    ret
-
-# _fc_rt_sig_cancel_scope(%rdi = sig_mask) -> %rax = state_ptr
-.global _fc_rt_sig_cancel_scope
-_fc_rt_sig_cancel_scope:
-    call    _fc_rt_sig_notify
-    pushq   %rax
-    movq    %rax, %rdi
-    xorq    %rsi, %rsi
-    call    _fc_rt_ambient_set
-    popq    %rax
     ret
 
 # ---------------------------------------------------------------------------
@@ -566,9 +494,14 @@ _fc_rt_net_dial_tcp:
     movq    %rsi, %r13              # deadline
     cmpq    $0, _fc_sim_active(%rip)
     je      .L_dt_no_sim
+    movq    _fc_sim_fault_fn(%rip), %rax
+    testq   %rax, %rax
+    jz      .L_dt_no_sim
     pushq   %rdx
     pushq   %rcx
-    call    _fc_rt_sim_fault_check
+    subq    $32, %rsp
+    call    *%rax
+    addq    $32, %rsp
     popq    %rcx
     popq    %rdx
     testq   %rax, %rax
@@ -746,7 +679,12 @@ _fc_rt_conn_read:
     movq    %r8, %r15
     cmpq    $0, _fc_sim_active(%rip)
     je      .L_cr_loop
-    call    _fc_rt_sim_fault_check
+    movq    _fc_sim_fault_fn(%rip), %rax
+    testq   %rax, %rax
+    jz      .L_cr_loop
+    subq    $32, %rsp
+    call    *%rax
+    addq    $32, %rsp
     testq   %rax, %rax
     jz      .L_cr_loop
     movq    $ERR_IO, %rax
@@ -820,7 +758,12 @@ _fc_rt_conn_write:
     movq    %r8, %r15
     cmpq    $0, _fc_sim_active(%rip)
     je      .L_cw_loop
-    call    _fc_rt_sim_fault_check
+    movq    _fc_sim_fault_fn(%rip), %rax
+    testq   %rax, %rax
+    jz      .L_cw_loop
+    subq    $32, %rsp
+    call    *%rax
+    addq    $32, %rsp
     testq   %rax, %rax
     jz      .L_cw_loop
     movq    $ERR_IO, %rax
@@ -913,4 +856,4 @@ _fc_rt_close_fd:
 _fc_wsa_inited: .skip 8
 _fc_sig_ctx:    .skip 8
 .balign 16
-_fc_ctx_pool:   .skip (CTX_POOL_CAP * 16)
+_fc_sig_state:  .skip 16

@@ -1,0 +1,985 @@
+package codegen pure
+
+import (
+	"finc/syntax"
+	"finc/types"
+)
+
+// Full Algebraic Effects (`effect` / `with` / `handle` / `resume`) for 8-bit AVR!
+//
+// Symmetric with `codegen_effect.fc` on x86-64:
+//   - Tier 1 (tail-resumptive): zero-cost MIR inlining (0 B SRAM), plus stack-allocated
+//     evidence-table fallback (`contPtr == 0`, direct `icall` to arm helper, 0 B cont stack).
+//   - Tier 2 (abortive) & Tier 3 (general one-shot delimited `resume`, including code
+//     running after `resume(v)` and nested `handle` blocks): runs the handled body on a
+//     bounded 192-byte stack frame via `runtime/avr/effect.s` (assembled by `avr_asm.fc`).
+
+const (
+	AvrHHKArm  u8 = 1 // Tier-1 arm helper
+	AvrHHKBody u8 = 2 // Tier-2/3 handled body helper
+	AvrHHKDisp u8 = 3 // Tier-2/3 recursive dispatcher helper
+
+	AvrHandleContStkBytes u64 = 192
+)
+
+type AvrHandleHelper struct {
+	Kind       u8
+	Lbl        u32
+	DispLbl    u32
+	HandleNode u32
+	ArmIdx     u32
+	CtxID      u32
+}
+
+type AvrFnCtx struct {
+	varSyms     [64]u32
+	varOffs     [64]u32
+	varIsArg    [64]bool
+	nVars       u32
+	results     [8]u32
+	retOffs     [8]u32
+	nResults    u32
+	argSaveOff  u32
+	hasArgSave  bool
+	envSaveOff  u32
+	parentCtxID u32
+	isRealFunc  bool
+	tpSyms      [8]u32
+	targs       [8]u32
+	nTP         u32
+	contOff     u32
+	resOff      u32
+	earlyRetOff u32
+}
+
+func (cCtx *Ctx) avrSnapshotFnCtx(f const *AvrFnGen, contOff u32, resOff u32, earlyRetOff u32) u32 {
+	if cCtx.Cg.Avr.avrFnCtxCount >= 63 {
+		return 0
+	}
+	cCtx.Cg.Avr.avrFnCtxCount++
+	id := cCtx.Cg.Avr.avrFnCtxCount
+	var c AvrFnCtx
+	nv := f.nVars
+	if nv > 64 {
+		nv = 64
+	}
+	for i := u32(0); i < nv; i++ {
+		c.varSyms[i] = f.varSyms[i]
+		c.varOffs[i] = f.varOffs[i]
+		c.varIsArg[i] = f.varIsArg[i]
+	}
+	c.nVars = nv
+	nr := f.nResults
+	if nr > 8 {
+		nr = 8
+	}
+	for i := u32(0); i < nr; i++ {
+		c.results[i] = f.results[i]
+		c.retOffs[i] = u32(f.abi.retOffs[i])
+	}
+	c.nResults = nr
+	c.argSaveOff = f.argSaveOff
+	c.hasArgSave = f.hasArgSave
+	c.envSaveOff = f.envSaveOff
+	c.parentCtxID = f.parentCtxID
+	c.isRealFunc = !f.isHandleArm && !f.isHandleBody && !f.isHandleDisp
+	ntp := f.nTP
+	if ntp > 8 {
+		ntp = 8
+	}
+	for i := u32(0); i < ntp; i++ {
+		c.tpSyms[i] = f.tpSyms[i]
+		c.targs[i] = f.targs[i]
+	}
+	c.nTP = ntp
+	c.contOff = contOff
+	c.resOff = resOff
+	c.earlyRetOff = earlyRetOff
+	cCtx.Cg.Avr.avrFnCtxs[id] = c
+	return id
+}
+
+func (cCtx *Ctx) avrQueueHandleHelper(h AvrHandleHelper) {
+	if cCtx.Cg.Avr.avrHandleHelperCount < 64 {
+		cCtx.Cg.Avr.avrHandleHelpers[cCtx.Cg.Avr.avrHandleHelperCount] = h
+		cCtx.Cg.Avr.avrHandleHelperCount++
+	}
+}
+
+// avrEmitParentSymAddr resolves `sym` in an enclosing handler/function frame chain
+// and leaves its SRAM address in Z (r30:r31). Returns true if found.
+func (f *AvrFnGen) avrEmitParentSymAddr(sym u32) bool {
+	if f.parentCtxID == 0 || !f.hasEnvSave {
+		return false
+	}
+	cur := f.parentCtxID
+	hops := u32(0)
+	for step := u32(0); step < 8 && cur != 0; step++ {
+		hops++
+		ctx := &f.x.Cg.Avr.avrFnCtxs[cur]
+		for i := u32(0); i < ctx.nVars; i++ {
+			if ctx.varSyms[i] == sym {
+				off := ctx.varOffs[i]
+				isArg := ctx.varIsArg[i]
+				// Walk `hops` parent Y pointers starting from *(Y + f.envSaveOff) (preserves r22:r25!)
+				f.x.avrLeaSlotToZ(f.envSaveOff, false)
+				f.x.avrLdZInc(AR16)
+				f.x.avrLdZ(AR17)
+				f.x.avrMovw(AR30, AR16) // Z = parent1.Y
+				walkCid := f.parentCtxID
+				for h := u32(1); h < hops; h++ {
+					eOff := f.x.Cg.Avr.avrFnCtxs[walkCid].envSaveOff
+					f.x.avrAddConstToZ(eOff)
+					f.x.avrLdZInc(AR16)
+					f.x.avrLdZ(AR17)
+					f.x.avrMovw(AR30, AR16)
+					walkCid = f.x.Cg.Avr.avrFnCtxs[walkCid].parentCtxID
+				}
+				if isArg {
+					f.x.avrAddConstToZ(ctx.argSaveOff)
+					f.x.avrLdZInc(AR16)
+					f.x.avrLdZ(AR17)
+					f.x.avrMovw(AR30, AR16)
+				}
+				f.x.avrAddConstToZ(off)
+				return true
+			}
+		}
+		cur = ctx.parentCtxID
+	}
+	return false
+}
+
+func (cCtx *Ctx) avrAddConstToZ(off u32) {
+	if off == 0 {
+		return
+	}
+	if off <= 63 {
+		cCtx.avrAdiw(AR30, u8(off))
+		return
+	}
+	cCtx.AvrLdi(AR16, u8(off&0xFF))
+	cCtx.AvrLdi(AR17, u8((off>>8)&0xFF))
+	cCtx.avrAdd(AR30, AR16)
+	cCtx.avrAdc(AR31, AR17)
+}
+
+// avrLoadSymVal16 loads the 16-bit value of variable `sym` (local, param, or enclosing frame) into r22:r23.
+func (f *AvrFnGen) avrLoadSymVal16(sym u32) {
+	if off, isArg, ok := f.findVar(sym); ok {
+		f.x.avrLoadSlotToA(off, isArg, types.TYU16)
+		return
+	}
+	if f.avrEmitParentSymAddr(sym) {
+		f.x.avrLdZInc(AR22)
+		f.x.avrLdZ(AR23)
+		return
+	}
+	f.x.avrClr(AR22)
+	f.x.avrClr(AR23)
+}
+
+// avrEmitBlockExpr emits a block whose final statement yields a value into (dstOff, dstIsArg, dstTy).
+func (f *AvrFnGen) avrEmitBlockExpr(bn u32, dstOff u32, dstIsArg bool, dstTy u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	b := f.x.S.Nodes[bn]
+	if b.Kind != syntax.NKBlock {
+		if dstTy != 0 {
+			f.emitExprToSlot(bn, dstOff, dstIsArg, dstTy)
+		} else {
+			f.emitCallOrDiscard(bn)
+		}
+		return
+	}
+	if b.B == 0 {
+		f.emitNodeDrops(bn)
+		return
+	}
+	for i := u32(0); i+1 < b.B; i++ {
+		f.emitStmt(f.x.S.ListPool[b.A+i])
+	}
+	last := f.x.S.ListPool[b.A+b.B-1]
+	ls := f.x.S.Nodes[last]
+	if dstTy != 0 && ls.Kind == syntax.NKExprStmt {
+		f.emitExprToSlot(ls.A, dstOff, dstIsArg, dstTy)
+	} else {
+		f.emitStmt(last)
+	}
+	f.emitNodeDrops(bn)
+}
+
+// avrPrescanHandle allocates the evidence local slot and prescans Tier-1 inline bodies.
+func (f *AvrFnGen) avrPrescanHandle(hn u32, smallOnly bool) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	hid := f.x.T.NodeHandle[hn]
+	if hid == 0 {
+		return
+	}
+	hi := f.x.T.Handles[hid]
+	if hi.EvLocalSym != 0 && smallOnly {
+		if _, _, exists := f.findVar(hi.EvLocalSym); !exists {
+			off := f.allocLocal(2)
+			f.setVar(hi.EvLocalSym, off, false)
+		}
+	}
+	if hi.IsTailResump {
+		n := f.x.S.Nodes[hn]
+		if (n.Flags&1) != 0 && f.x.S.Nodes[n.A].Kind == syntax.NKBlock {
+			f.prescanBlock(n.A, smallOnly)
+		} else {
+			f.prescanExpr(n.A, smallOnly)
+		}
+	}
+}
+
+// avrEmitHandle emits `handle` statement or expression (Tier 1, Tier 2, or Tier 3) on AVR.
+func (f *AvrFnGen) avrEmitHandle(hn u32, isExpr bool, dstOff u32, dstIsArg bool, dstTy u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	hid := f.x.T.NodeHandle[hn]
+	if hid == 0 {
+		return
+	}
+	hi := f.x.T.Handles[hid]
+	n := f.x.S.Nodes[hn]
+	effTy := f.subst(hi.EffType)
+	esym := f.x.T.Types[effTy].A
+	numOps := f.x.T.SymEffOpCount[esym]
+	evOff, evIsArg, evOk := f.findVar(hi.EvLocalSym)
+	if !evOk {
+		evOff = f.allocLocal(2)
+		evIsArg = false
+		if hi.EvLocalSym != 0 {
+			f.setVar(hi.EvLocalSym, evOff, false)
+		}
+	}
+
+	resTy := f.subst(hi.ResType)
+	if isExpr && resTy == 0 {
+		resTy = dstTy
+	}
+	if isExpr && resTy == 0 {
+		resTy = f.subst(f.x.T.NodeType[hn])
+	}
+
+	if hi.IsTailResump {
+		// TIER 1: Stack-allocated Evidence table (4 + 2*numOps bytes), inline body, 0 B cont stack!
+		evBufOff := f.allocLocal(4 + u64(numOps)*2)
+		f.x.avrZeroSlot(evBufOff, false, 2) // contPtr = 0
+		f.x.avrMovw(AR22, AR28)             // envY = Y
+		f.x.avrStoreAToSlot(evBufOff+2, false, types.TYU16)
+
+		ctxID := f.x.avrSnapshotFnCtx(f, 0, 0, 0)
+		for i := u32(0); i < n.C; i++ {
+			an := f.x.S.ListPool[n.B+i]
+			opIdx := f.x.T.HandleArmOpIdx[an]
+			armLbl := f.x.avrNewLabel()
+			f.x.avrQueueHandleHelper(AvrHandleHelper{
+				Kind:       AvrHHKArm,
+				Lbl:        armLbl,
+				HandleNode: hn,
+				ArmIdx:     i,
+				CtxID:      ctxID,
+			})
+			f.x.avrLdiWordAddr(AR22, AR23, armLbl)
+			f.x.avrStoreAToSlot(evBufOff+4+opIdx*2, false, types.TYU16)
+		}
+		// evLocalSym = &evBuf
+		f.x.avrLeaSlotToZ(evBufOff, false)
+		f.x.avrMovw(AR22, AR30)
+		f.x.avrStoreAToSlot(evOff, evIsArg, types.TYU16)
+
+		// Emit handled body INLINE!
+		if (n.Flags&1) != 0 && f.x.S.Nodes[n.A].Kind == syntax.NKBlock {
+			if isExpr && resTy != 0 {
+				f.avrEmitBlockExpr(n.A, dstOff, dstIsArg, resTy)
+			} else {
+				f.emitBlock(n.A)
+			}
+		} else {
+			if isExpr && resTy != 0 {
+				f.emitExprToSlot(n.A, dstOff, dstIsArg, resTy)
+			} else {
+				f.emitCallOrDiscard(n.A)
+			}
+		}
+		f.emitNodeDrops(hn)
+		return
+	}
+
+	// TIER 2 / 3 GENERAL PATH: One-shot delimited stack via `runtime/avr/effect.s`!
+	contOff := f.allocLocal(20)
+	contStkOff := f.allocLocal(AvrHandleContStkBytes)
+	evBufOff := f.allocLocal(4 + u64(numOps)*2)
+	earlyRetOff := f.allocLocal(1)
+	var resOff u32 = 0
+	if isExpr && resTy != 0 {
+		rsz, _ := f.x.T.LayoutOf(resTy)
+		resOff = f.allocLocal(rsz)
+		f.x.avrZeroSlot(resOff, false, rsz)
+	}
+	f.x.avrZeroSlot(earlyRetOff, false, 1)
+
+	// Fill evBuf: [0..1]=&cont, [2..3]=Y, [4+i*2]=i+1
+	f.x.avrLeaSlotToZ(contOff, false)
+	f.x.avrMovw(AR22, AR30)
+	f.x.avrStoreAToSlot(evBufOff, false, types.TYU16)
+	f.x.avrMovw(AR22, AR28)
+	f.x.avrStoreAToSlot(evBufOff+2, false, types.TYU16)
+	for i := u32(0); i < numOps; i++ {
+		f.x.avrLdi16(AR22, AR23, u16(i+1))
+		f.x.avrStoreAToSlot(evBufOff+4+i*2, false, types.TYU16)
+	}
+	f.x.avrLeaSlotToZ(evBufOff, false)
+	f.x.avrMovw(AR22, AR30)
+	f.x.avrStoreAToSlot(evOff, evIsArg, types.TYU16)
+
+	ctxID := f.x.avrSnapshotFnCtx(f, contOff, resOff, earlyRetOff)
+	bodyLbl := f.x.avrNewLabel()
+	dispLbl := f.x.avrNewLabel()
+	f.x.avrQueueHandleHelper(AvrHandleHelper{
+		Kind:       AvrHHKBody,
+		Lbl:        bodyLbl,
+		DispLbl:    dispLbl,
+		HandleNode: hn,
+		CtxID:      ctxID,
+	})
+	f.x.avrQueueHandleHelper(AvrHandleHelper{
+		Kind:       AvrHHKDisp,
+		Lbl:        dispLbl,
+		DispLbl:    dispLbl,
+		HandleNode: hn,
+		CtxID:      ctxID,
+	})
+
+	// 1. op0 := _fc_rt_cont_start_on(&cont, stackTop, &bodyLbl, Y)
+	// Compute stackTop (r18:r19) BEFORE &cont (r16:r17), since large offsets clobber r16:r17!
+	f.x.avrLeaSlotToZ(contStkOff+u32(AvrHandleContStkBytes)-1, false)
+	f.x.avrMovw(AR18, AR30)
+	f.x.avrLeaSlotToZ(contOff, false)
+	f.x.avrMovw(AR16, AR30)
+	f.x.avrLdiWordAddr(AR22, AR23, bodyLbl)
+	f.x.avrMovw(AR24, AR28)
+	f.x.avrCall(f.x.Cg.Avr.avrLblContStartOn)
+	// r22 = op0 (u8)
+
+	// 2. Call _fc_avr_hdisp(op0) with r12:r13 = Y
+	var dPs [1]u32
+	dPs[0] = types.TYU8
+	var dRs [1]u32
+	var nDR usize = 0
+	if isExpr && resTy != 0 {
+		dRs[0] = resTy
+		nDR = 1
+	}
+	dAbi := f.x.avrComputeCallABI(0, dPs[:], dRs[:nDR])
+	tot := u32(dAbi.totalSize)
+	f.x.avrSubSP(tot)
+	f.x.AvrIn(AR30, AVRIoSPL)
+	f.x.AvrIn(AR31, AVRIoSPH)
+	f.x.avrStdZ(1, AR22) // arg0 = op0 at SP+1
+	f.x.avrMovw(AR12, AR28)
+	f.x.avrCall(dispLbl)
+	if isExpr && resTy != 0 {
+		rsz, _ := f.x.T.LayoutOf(resTy)
+		f.x.AvrIn(AR30, AVRIoSPL)
+		f.x.AvrIn(AR31, AVRIoSPH)
+		f.x.avrAddConstToZ(u32(dAbi.retOffs[0]) + 1)
+		f.x.AvrPush(AR30)
+		f.x.AvrPush(AR31)
+		f.x.avrLeaSlotToZ(dstOff, dstIsArg)
+		f.x.avrMovw(AR26, AR30)
+		f.x.AvrPop(AR31)
+		f.x.AvrPop(AR30)
+		f.x.avrCopyZToX(u32(rsz))
+	}
+	f.x.avrAddSP(tot)
+
+	// 3. Safety-net abort (idempotent if already done)
+	f.x.avrLeaSlotToZ(contOff, false)
+	f.x.avrMovw(AR16, AR30)
+	f.x.avrCall(f.x.Cg.Avr.avrLblContAbort)
+
+	// 4. Check earlyRetFlag (if an arm executed `return` from enclosing function)
+	noEarlyLbl := f.x.avrNewLabel()
+	f.x.avrLoadSlotToA(earlyRetOff, false, types.TYU8)
+	f.x.avrTst(AR22)
+	f.x.avrBreq(noEarlyLbl)
+	f.x.avrJmp(f.epilogueLbl)
+	f.x.avrBindLabel(noEarlyLbl)
+	f.emitNodeDrops(hn)
+}
+
+// avrEmitEffectOp emits an effect operation call (`CKEffectOp`) for both Tier 1 and Tier 2/3.
+func (f *AvrFnGen) avrEmitEffectOp(en u32, dstOff u32, dstIsArg bool, hasDst bool) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	n := f.x.S.Nodes[en]
+	ci := f.x.T.Calls[f.x.T.NodeCall[en]]
+	opIdx := ci.VarIdx
+	sigTy := f.subst(ci.SigType)
+	sig := f.x.T.Types[sigTy]
+
+	var ptypes [16]u32
+	nP := sig.B
+	if nP > 16 {
+		nP = 16
+	}
+	for i := u32(0); i < nP; i++ {
+		ptypes[i] = f.subst(f.x.T.TypeList[sig.A+i])
+	}
+	var rtypes [4]u32
+	nR := sig.D
+	if nR > 4 {
+		nR = 4
+	}
+	for i := u32(0); i < nR; i++ {
+		rtypes[i] = f.subst(f.x.T.TypeList[sig.C+i])
+	}
+	abi := f.x.avrComputeCallABI(0, ptypes[:usize(nP)], rtypes[:usize(nR)])
+
+	markFrame := f.frameUsed
+	var packOff u32 = 0
+	if abi.totalSize > 0 {
+		packOff = f.allocLocal(abi.totalSize)
+	}
+	for i := u32(0); i < nP; i++ {
+		if i < n.C {
+			f.emitExprToSlot(f.x.S.ListPool[n.B+i], packOff+u32(abi.argOffs[i]), false, ptypes[i])
+		}
+	}
+
+	evPtrSlot := f.allocLocal(2)
+	f.avrLoadSymVal16(ci.CalleeSym)
+	f.x.avrStoreAToSlot(evPtrSlot, false, types.TYU16)
+
+	var tier2Lbl u32 = 0
+	var doneLbl u32 = 0
+	if f.x.Cg.Avr.AvrContEnabled {
+		// Load contPtr = *(evPtr + 0..1) into r16:r17
+		f.x.avrMovw(AR30, AR22)
+		f.x.avrLddZ(AR16, 0)
+		f.x.avrLddZ(AR17, 1)
+		f.x.avrMov(AR18, AR16)
+		f.x.avrOr(AR18, AR17)
+
+		tier2Lbl = f.x.avrNewLabel()
+		doneLbl = f.x.avrNewLabel()
+		f.x.avrJne(tier2Lbl)
+	}
+
+	// TIER 1: Direct `icall` to arm helper (`*(evPtr + 4 + opIdx*2)`) with r12:r13 = *(evPtr + 2..3)
+	tot := u32(abi.totalSize)
+	if tot > 0 {
+		f.x.avrSubSP(tot)
+		if nP > 0 {
+			f.x.AvrIn(AR26, AVRIoSPL)
+			f.x.AvrIn(AR27, AVRIoSPH)
+			f.x.avrAdiw(26, 1)
+			f.x.avrLeaSlotToZ(packOff, false)
+			f.x.avrCopyZToX(tot)
+		}
+	}
+	f.x.avrLoadSlotToA(evPtrSlot, false, types.TYU16)
+	f.x.avrMovw(AR30, AR22)
+	f.x.avrLddZ(AR12, 2)
+	f.x.avrLddZ(AR13, 3)
+	f.x.avrAddConstToZ(4 + opIdx*2)
+	f.x.avrLdZInc(AR16)
+	f.x.avrLdZ(AR17)
+	f.x.avrMovw(AR30, AR16)
+	f.x.avrIcall()
+	if nR > 0 && hasDst {
+		rsz, _ := f.x.T.LayoutOf(rtypes[0])
+		f.x.AvrIn(AR30, AVRIoSPL)
+		f.x.AvrIn(AR31, AVRIoSPH)
+		f.x.avrAddConstToZ(u32(abi.retOffs[0]) + 1)
+		f.x.AvrPush(AR30)
+		f.x.AvrPush(AR31)
+		f.x.avrLeaSlotToZ(dstOff, dstIsArg)
+		f.x.avrMovw(AR26, AR30)
+		f.x.AvrPop(AR31)
+		f.x.AvrPop(AR30)
+		f.x.avrCopyZToX(u32(rsz))
+	}
+	if tot > 0 {
+		f.x.avrAddSP(tot)
+	}
+
+	if f.x.Cg.Avr.AvrContEnabled {
+		f.x.avrJmp(doneLbl)
+
+		// TIER 2 / 3: Yield via `runtime/avr/effect.s` (`_fc_rt_cont_yield`)!
+		f.x.avrBindLabel(tier2Lbl)
+		if nR > 0 {
+			// Store retSlotAddr = Y + packOff + retOffs[0] into *(cont + 18..19)
+			f.x.avrLeaSlotToZ(packOff+u32(abi.retOffs[0]), false)
+			f.x.avrMovw(AR22, AR30)
+			f.x.avrLeaSlotToZ(evPtrSlot, false)
+			f.x.avrLdZInc(AR16)
+			f.x.avrLdZ(AR17)
+			f.x.avrMovw(AR30, AR16) // Z = evPtr
+			f.x.avrLddZ(AR16, 0)
+			f.x.avrLddZ(AR17, 1)
+			f.x.avrMovw(AR30, AR16) // Z = contPtr
+			f.x.avrStdZ(18, AR22)
+			f.x.avrStdZ(19, AR23)
+		}
+		// r20:r21 = &packOff (arg0) first (large packOff may clobber r16:r17)
+		f.x.avrLeaSlotToZ(packOff, false)
+		f.x.avrMovw(AR20, AR30)
+		// r18 = 1-based op tag from *(evPtr + 4 + opIdx*2), r16:r17 = contPtr from *(evPtr + 0..1)
+		f.x.avrLoadSlotToA(evPtrSlot, false, types.TYU16)
+		f.x.avrMovw(AR30, AR22)
+		f.x.avrAddConstToZ(4 + opIdx*2)
+		f.x.avrLdZ(AR18)
+		f.x.avrMovw(AR30, AR22)
+		f.x.avrLddZ(AR16, 0)
+		f.x.avrLddZ(AR17, 1)
+		f.x.avrClr(AR22)
+		f.x.avrClr(AR23)
+		f.x.avrClr(AR24)
+		f.x.avrClr(AR25)
+		f.x.avrCall(f.x.Cg.Avr.avrLblContYield)
+
+		if nR > 0 && hasDst {
+			rsz, _ := f.x.T.LayoutOf(rtypes[0])
+			f.x.avrLeaSlotToZ(dstOff, dstIsArg)
+			f.x.avrMovw(AR26, AR30)
+			f.x.avrLeaSlotToZ(packOff+u32(abi.retOffs[0]), false)
+			f.x.avrCopyZToX(u32(rsz))
+		}
+
+		f.x.avrBindLabel(doneLbl)
+	}
+	f.rewindFrame(markFrame)
+}
+
+// avrEmitResume emits `resume(val)` (`CKResume`) inside a Tier 1 arm or Tier 2/3 dispatcher.
+func (f *AvrFnGen) avrEmitResume(en u32, dstOff u32, dstIsArg bool, hasDst bool) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	n := f.x.S.Nodes[en]
+	ci := f.x.T.Calls[f.x.T.NodeCall[en]]
+	opRetTy := f.subst(ci.SigType)
+	hResTy := f.subst(ci.ConvType)
+
+	if f.isHandleArm {
+		// Tier 1: write return value into arm's return slot and return to perform site
+		if opRetTy != 0 && n.C > 0 {
+			f.emitExprToSlot(f.x.S.ListPool[n.B], u32(f.abi.retOffs[0]), true, opRetTy)
+		}
+		f.x.avrJmp(f.epilogueLbl)
+		return
+	}
+
+	if !f.isHandleDisp {
+		return
+	}
+
+	// Tier 2 / 3: write resume value into *(cont.retPtr), resume child, and recursively dispatch!
+	markFrame := f.frameUsed
+	if opRetTy != 0 && n.C > 0 {
+		sz, _ := f.x.T.LayoutOf(opRetTy)
+		valSlot := f.allocLocal(sz)
+		f.emitExprToSlot(f.x.S.ListPool[n.B], valSlot, false, opRetTy)
+		f.x.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+		f.x.avrMovw(AR30, AR22)
+		f.x.avrAddConstToZ(f.dispContOff)
+		f.x.avrLddZ(AR26, 18) // X = cont.retPtr
+		f.x.avrLddZ(AR27, 19)
+		f.x.avrLeaSlotToZ(valSlot, false)
+		f.x.avrCopyZToX(u32(sz))
+	}
+
+	// nextOp := _fc_rt_cont_resume(&cont)
+	f.x.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+	f.x.avrMovw(AR30, AR22)
+	f.x.avrAddConstToZ(f.dispContOff)
+	f.x.avrMovw(AR16, AR30)
+	f.x.avrCall(f.x.Cg.Avr.avrLblContResume)
+	// r22 = nextOp
+
+	// Recursively call dispatcher _fc_avr_hdisp(nextOp) with r12:r13 = handlerY
+	var dPs [1]u32
+	dPs[0] = types.TYU8
+	var dRs [1]u32
+	var nDR usize = 0
+	if hResTy != 0 {
+		dRs[0] = hResTy
+		nDR = 1
+	}
+	dAbi := f.x.avrComputeCallABI(0, dPs[:], dRs[:nDR])
+	tot := u32(dAbi.totalSize)
+	f.x.avrSubSP(tot)
+	f.x.AvrIn(AR30, AVRIoSPL)
+	f.x.AvrIn(AR31, AVRIoSPH)
+	f.x.avrStdZ(1, AR22)
+	f.x.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+	f.x.avrMovw(AR12, AR22)
+	f.x.avrCall(f.dispLbl)
+	if hResTy != 0 && hasDst {
+		rsz, _ := f.x.T.LayoutOf(hResTy)
+		f.x.AvrIn(AR30, AVRIoSPL)
+		f.x.AvrIn(AR31, AVRIoSPH)
+		f.x.avrAddConstToZ(u32(dAbi.retOffs[0]) + 1)
+		f.x.AvrPush(AR30)
+		f.x.AvrPush(AR31)
+		f.x.avrLeaSlotToZ(dstOff, dstIsArg)
+		f.x.avrMovw(AR26, AR30)
+		f.x.AvrPop(AR31)
+		f.x.AvrPop(AR30)
+		f.x.avrCopyZToX(u32(rsz))
+	}
+	f.x.avrAddSP(tot)
+	f.rewindFrame(markFrame)
+}
+
+// avrEmitHandleDispReturn handles `return expr` inside a Tier 2/3 handler arm by
+// writing return values to the enclosing real function's return slots and setting earlyRetFlag = 1.
+func (f *AvrFnGen) avrEmitHandleDispReturn(sn u32) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
+	s := f.x.S.Nodes[sn]
+	realCid := f.parentCtxID
+	hops := u32(1)
+	for step := u32(0); step < 8; step++ {
+		if realCid == 0 || f.x.Cg.Avr.avrFnCtxs[realCid].isRealFunc {
+			break
+		}
+		realCid = f.x.Cg.Avr.avrFnCtxs[realCid].parentCtxID
+		hops++
+	}
+	if realCid != 0 {
+		rctx := &f.x.Cg.Avr.avrFnCtxs[realCid]
+		lim := s.B
+		if rctx.nResults < lim {
+			lim = rctx.nResults
+		}
+		for i := u32(0); i < lim; i++ {
+			rty := rctx.results[i]
+			rsz, _ := f.x.T.LayoutOf(rty)
+			tmp := f.allocLocal(rsz)
+			f.emitExprToSlot(f.x.S.ListPool[s.A+i], tmp, false, rty)
+			// Walk to realCid's Y, then its saved argFrame ptr + retOffs[i]
+			f.x.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+			f.x.avrMovw(AR30, AR22)
+			walkCid := f.parentCtxID
+			for h := u32(1); h < hops; h++ {
+				eOff := f.x.Cg.Avr.avrFnCtxs[walkCid].envSaveOff
+				f.x.avrAddConstToZ(eOff)
+				f.x.avrLdZInc(AR16)
+				f.x.avrLdZ(AR17)
+				f.x.avrMovw(AR30, AR16)
+				walkCid = f.x.Cg.Avr.avrFnCtxs[walkCid].parentCtxID
+			}
+			f.x.avrAddConstToZ(rctx.argSaveOff)
+			f.x.avrLdZInc(AR16)
+			f.x.avrLdZ(AR17)
+			f.x.avrMovw(AR30, AR16)
+			f.x.avrAddConstToZ(rctx.retOffs[i])
+			f.x.avrMovw(AR26, AR30) // X = enclosing ret slot
+			f.x.avrLeaSlotToZ(tmp, false)
+			f.x.avrCopyZToX(u32(rsz))
+		}
+	}
+	// Set *(handlerY + dispEarlyOff) = 1
+	f.x.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+	f.x.avrMovw(AR30, AR22)
+	f.x.avrAddConstToZ(f.dispEarlyOff)
+	f.x.AvrLdi(AR16, 1)
+	f.x.avrStZ(AR16)
+	f.emitNodeDrops(sn)
+	f.x.avrJmp(f.epilogueLbl)
+}
+
+// avrEmitHandleHelper emits a queued Tier-1 arm, Tier-2/3 body, or Tier-2/3 dispatcher.
+func (cCtx *Ctx) avrEmitHandleHelper(idx u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	h := cCtx.Cg.Avr.avrHandleHelpers[idx]
+	hn := h.HandleNode
+	hid := cCtx.T.NodeHandle[hn]
+	hi := cCtx.T.Handles[hid]
+	n := cCtx.S.Nodes[hn]
+	pctx := &cCtx.Cg.Avr.avrFnCtxs[h.CtxID]
+
+	f := AvrFnGen{x: cCtx}
+	f.epilogueLbl = cCtx.avrNewLabel()
+	f.parentCtxID = h.CtxID
+	f.nTP = pctx.nTP
+	for i := u32(0); i < pctx.nTP; i++ {
+		f.tpSyms[i] = pctx.tpSyms[i]
+		f.targs[i] = pctx.targs[i]
+	}
+	f.envSaveOff = f.allocLocal(2)
+	f.hasEnvSave = true
+
+	effTy := f.subst(hi.EffType)
+	esym := cCtx.T.Types[effTy].A
+	resTy := f.subst(hi.ResType)
+	if hi.IsExpr && resTy == 0 {
+		resTy = f.subst(cCtx.T.NodeType[hn])
+	}
+
+	var needArgPtr bool = false
+
+	if h.Kind == AvrHHKArm {
+		f.isHandleArm = true
+		an := cCtx.S.ListPool[n.B+h.ArmIdx]
+		arm := cCtx.S.Nodes[an]
+		_, rawOpSig, _ := cCtx.T.FindEffectOp(effTy, arm.A)
+		opSigTy := f.subst(rawOpSig)
+		opSig := cCtx.T.Types[opSigTy]
+		f.nParams = opSig.B
+		if f.nParams > 32 {
+			f.nParams = 32
+		}
+		for i := u32(0); i < f.nParams; i++ {
+			f.params[i] = f.subst(cCtx.T.TypeList[opSig.A+i])
+		}
+		f.nResults = opSig.D
+		if f.nResults > 16 {
+			f.nResults = 16
+		}
+		for i := u32(0); i < f.nResults; i++ {
+			f.results[i] = f.subst(cCtx.T.TypeList[opSig.C+i])
+		}
+		f.abi = cCtx.avrComputeCallABI(0, f.params[:usize(f.nParams)], f.results[:usize(f.nResults)])
+		needArgPtr = f.abi.totalSize > 0
+		if needArgPtr {
+			f.argSaveOff = f.allocLocal(2)
+			f.hasArgSave = true
+		}
+		for i := u32(0); i < arm.C && i < f.nParams; i++ {
+			psym := cCtx.T.NodeSym[cCtx.S.ListPool[arm.B+i]]
+			if psym != 0 {
+				f.setVar(psym, u32(f.abi.argOffs[i]), true)
+			}
+		}
+		if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.prescanBlock(arm.D, true)
+			f.prescanBlock(arm.D, false)
+		} else {
+			f.prescanExpr(arm.D, true)
+			f.prescanExpr(arm.D, false)
+		}
+
+		prolSubPos := cCtx.avrEmitHelperPrologue(h.Lbl, needArgPtr, f.envSaveOff, f.hasArgSave, f.argSaveOff)
+		if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.emitBlock(arm.D)
+		} else {
+			f.emitCallOrDiscard(arm.D)
+		}
+		cCtx.avrEmitHelperEpilogue(f.epilogueLbl, prolSubPos, f.maxFrame, needArgPtr)
+		return
+	}
+
+	if h.Kind == AvrHHKBody {
+		f.isHandleBody = true
+		f.dispResOff = pctx.resOff
+		if (n.Flags&1) != 0 && cCtx.S.Nodes[n.A].Kind == syntax.NKBlock {
+			f.prescanBlock(n.A, true)
+			f.prescanBlock(n.A, false)
+		} else {
+			f.prescanExpr(n.A, true)
+			f.prescanExpr(n.A, false)
+		}
+		prolSubPos := cCtx.avrEmitHelperPrologue(h.Lbl, false, f.envSaveOff, false, 0)
+		if hi.IsExpr && resTy != 0 {
+			rsz, _ := cCtx.T.LayoutOf(resTy)
+			tmp := f.allocLocal(rsz)
+			if (n.Flags&1) != 0 && cCtx.S.Nodes[n.A].Kind == syntax.NKBlock {
+				f.avrEmitBlockExpr(n.A, tmp, false, resTy)
+			} else {
+				f.emitExprToSlot(n.A, tmp, false, resTy)
+			}
+			// Copy result to *(handlerY + pctx.resOff)
+			cCtx.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+			cCtx.avrMovw(AR30, AR22)
+			cCtx.avrAddConstToZ(pctx.resOff)
+			cCtx.avrMovw(AR26, AR30)
+			cCtx.avrLeaSlotToZ(tmp, false)
+			cCtx.avrCopyZToX(u32(rsz))
+		} else if (n.Flags&1) != 0 && cCtx.S.Nodes[n.A].Kind == syntax.NKBlock {
+			f.emitBlock(n.A)
+		} else {
+			f.emitCallOrDiscard(n.A)
+		}
+		cCtx.avrEmitHelperEpilogue(f.epilogueLbl, prolSubPos, f.maxFrame, false)
+		return
+	}
+
+	// AvrHHKDisp: recursive dispatcher `_fc_avr_hdisp(op u8) [-> resTy]` with r12:r13 = handlerY
+	f.isHandleDisp = true
+	f.dispContOff = pctx.contOff
+	f.dispResOff = pctx.resOff
+	f.dispEarlyOff = pctx.earlyRetOff
+	f.dispLbl = h.DispLbl
+	f.nParams = 1
+	f.params[0] = types.TYU8
+	if hi.IsExpr && resTy != 0 {
+		f.nResults = 1
+		f.results[0] = resTy
+	}
+	f.abi = cCtx.avrComputeCallABI(0, f.params[:1], f.results[:usize(f.nResults)])
+	needArgPtr = f.abi.totalSize > 0
+	if needArgPtr {
+		f.argSaveOff = f.allocLocal(2)
+		f.hasArgSave = true
+	}
+
+	// Prescan all arm bodies and allocate arm parameter locals
+	for i := u32(0); i < n.C; i++ {
+		an := cCtx.S.ListPool[n.B+i]
+		arm := cCtx.S.Nodes[an]
+		for pi := u32(0); pi < arm.C; pi++ {
+			psym := cCtx.T.NodeSym[cCtx.S.ListPool[arm.B+pi]]
+			if psym != 0 {
+				if _, _, exists := f.findVar(psym); !exists {
+					psz, _ := cCtx.T.LayoutOf(f.symType(psym))
+					f.setVar(psym, f.allocLocal(psz), false)
+				}
+			}
+		}
+		if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.prescanBlock(arm.D, true)
+			f.prescanBlock(arm.D, false)
+		} else {
+			f.prescanExpr(arm.D, true)
+			f.prescanExpr(arm.D, false)
+		}
+	}
+
+	prolSubPos := cCtx.avrEmitHelperPrologue(h.Lbl, needArgPtr, f.envSaveOff, f.hasArgSave, f.argSaveOff)
+
+	// If op == 0: child finished normally! Copy *(handlerY + dispResOff) -> retSlot and return.
+	notZeroLbl := cCtx.avrNewLabel()
+	cCtx.avrLoadSlotToA(u32(f.abi.argOffs[0]), true, types.TYU8)
+	cCtx.avrTst(AR22)
+	cCtx.avrJne(notZeroLbl)
+	if hi.IsExpr && resTy != 0 {
+		rsz, _ := cCtx.T.LayoutOf(resTy)
+		cCtx.avrLeaSlotToZ(u32(f.abi.retOffs[0]), true)
+		cCtx.avrMovw(AR26, AR30)
+		cCtx.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+		cCtx.avrMovw(AR30, AR22)
+		cCtx.avrAddConstToZ(pctx.resOff)
+		cCtx.avrCopyZToX(u32(rsz))
+	}
+	cCtx.avrJmp(f.epilogueLbl)
+	cCtx.avrBindLabel(notZeroLbl)
+
+	// Dispatch each arm `op == opIdx + 1`
+	for i := u32(0); i < n.C; i++ {
+		an := cCtx.S.ListPool[n.B+i]
+		arm := cCtx.S.Nodes[an]
+		opIdx := cCtx.T.HandleArmOpIdx[an]
+		nextArmLbl := cCtx.avrNewLabel()
+
+		cCtx.avrLoadSlotToA(u32(f.abi.argOffs[0]), true, types.TYU8)
+		cCtx.avrCpi(AR22, u8(opIdx+1))
+		cCtx.avrJne(nextArmLbl)
+
+		// Unpack op arguments from *(cont.arg0) into arm parameter locals
+		if arm.C > 0 {
+			_, rawOpSig, _ := cCtx.T.FindEffectOp(effTy, arm.A)
+			opSigTy := f.subst(rawOpSig)
+			opSig := cCtx.T.Types[opSigTy]
+			var opPs [16]u32
+			nOP := opSig.B
+			if nOP > 16 {
+				nOP = 16
+			}
+			for pi := u32(0); pi < nOP; pi++ {
+				opPs[pi] = f.subst(cCtx.T.TypeList[opSig.A+pi])
+			}
+			opAbi := cCtx.avrComputeCallABI(0, opPs[:usize(nOP)], nil)
+			argPtrSlot := f.allocLocal(2)
+			cCtx.avrLoadSlotToA(f.envSaveOff, false, types.TYU16)
+			cCtx.avrMovw(AR30, AR22)
+			cCtx.avrAddConstToZ(pctx.contOff)
+			cCtx.avrLddZ(AR22, 6) // cont.arg0
+			cCtx.avrLddZ(AR23, 7)
+			cCtx.avrStoreAToSlot(argPtrSlot, false, types.TYU16)
+			for pi := u32(0); pi < arm.C && pi < nOP; pi++ {
+				psym := cCtx.T.NodeSym[cCtx.S.ListPool[arm.B+pi]]
+				if psym != 0 {
+					if poff, pIsArg, pok := f.findVar(psym); pok {
+						psz, _ := cCtx.T.LayoutOf(opPs[pi])
+						cCtx.avrLeaSlotToZ(poff, pIsArg)
+						cCtx.avrMovw(AR26, AR30)
+						cCtx.avrLoadSlotToA(argPtrSlot, false, types.TYU16)
+						cCtx.avrMovw(AR30, AR22)
+						cCtx.avrAddConstToZ(u32(opAbi.argOffs[pi]))
+						cCtx.avrCopyZToX(u32(psz))
+					}
+				}
+			}
+		}
+
+		// Emit arm body
+		if hi.IsExpr && resTy != 0 {
+			if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+				f.avrEmitBlockExpr(arm.D, u32(f.abi.retOffs[0]), true, resTy)
+			} else {
+				f.emitExprToSlot(arm.D, u32(f.abi.retOffs[0]), true, resTy)
+			}
+		} else if cCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+			f.emitBlock(arm.D)
+		} else {
+			f.emitCallOrDiscard(arm.D)
+		}
+		cCtx.avrJmp(f.epilogueLbl)
+		cCtx.avrBindLabel(nextArmLbl)
+	}
+
+	cCtx.avrEmitHelperEpilogue(f.epilogueLbl, prolSubPos, f.maxFrame, needArgPtr)
+}
+
+func (cCtx *Ctx) avrEmitHelperPrologue(lbl u32, needArgPtr bool, envSaveOff u32, hasArgSave bool, argSaveOff u32) u32 {
+	cCtx.avrBindLabel(lbl)
+	if needArgPtr {
+		cCtx.AvrPush(AR14)
+		cCtx.AvrPush(AR15)
+	}
+	cCtx.AvrPush(AR28)
+	cCtx.AvrPush(AR29)
+	if needArgPtr {
+		cCtx.AvrIn(AR14, AVRIoSPL)
+		cCtx.AvrIn(AR15, AVRIoSPH)
+		cCtx.AvrLdi(AR16, 7)
+		cCtx.avrAdd(AR14, AR16)
+		cCtx.avrAdc(AR15, AR1)
+	}
+	prolSubPos := cCtx.Cg.Avr.AvrPos
+	cCtx.AvrIn(AR28, AVRIoSPL)
+	cCtx.AvrIn(AR29, AVRIoSPH)
+	cCtx.avrSubi(AR28, 0)
+	cCtx.avrSbci(AR29, 0)
+	cCtx.AvrCli()
+	cCtx.AvrOut(AVRIoSPH, AR29)
+	cCtx.AvrOut(AVRIoSPL, AR28)
+	cCtx.AvrSei()
+	cCtx.avrAdiw(28, 1)
+
+	cCtx.avrMovw(AR22, AR12)
+	cCtx.avrStoreAToSlot(envSaveOff, false, types.TYU16)
+	if hasArgSave {
+		cCtx.avrMovw(AR22, AR14)
+		cCtx.avrStoreAToSlot(argSaveOff, false, types.TYU16)
+	}
+	return prolSubPos
+}
+
+func (cCtx *Ctx) avrEmitHelperEpilogue(epilogueLbl u32, prolSubPos u32, frameBytes u32, needArgPtr bool) {
+	cCtx.avrBindLabel(epilogueLbl)
+	lo := u8(frameBytes & 0xFF)
+	hi := u8((frameBytes >> 8) & 0xFF)
+	wSubi := u16(0x5000) | (u16(lo&0xF0) << 4) | (u16(AR28&0x0F) << 4) | u16(lo&0x0F)
+	wSbci := u16(0x4000) | (u16(hi&0xF0) << 4) | (u16(AR29&0x0F) << 4) | u16(hi&0x0F)
+	if usize(prolSubPos+7) < len(cCtx.Cg.Avr.AvrFlashBuf) {
+		cCtx.Cg.Avr.AvrFlashBuf[usize(prolSubPos+4)] = byte(wSubi & 0xFF)
+		cCtx.Cg.Avr.AvrFlashBuf[usize(prolSubPos+5)] = byte((wSubi >> 8) & 0xFF)
+		cCtx.Cg.Avr.AvrFlashBuf[usize(prolSubPos+6)] = byte(wSbci & 0xFF)
+		cCtx.Cg.Avr.AvrFlashBuf[usize(prolSubPos+7)] = byte((wSbci >> 8) & 0xFF)
+	}
+	if frameBytes > 0 {
+		cCtx.avrAddSP(frameBytes)
+	}
+	cCtx.AvrPop(AR29)
+	cCtx.AvrPop(AR28)
+	if needArgPtr {
+		cCtx.AvrPop(AR15)
+		cCtx.AvrPop(AR14)
+	}
+	cCtx.AvrRet()
+}

@@ -228,31 +228,6 @@ _fc_rt_strlen:
 .L_sl_done:
     ret
 
-.global _fc_rt_str_cmp
-_fc_rt_str_cmp:
-    movq    %rsi, %r8
-    cmpq    %rcx, %r8
-    jbe     .L_sc_min_ok
-    movq    %rcx, %r8
-.L_sc_min_ok:
-    xorq    %r9, %r9
-.L_sc_loop:
-    cmpq    %r8, %r9
-    jae     .L_sc_len
-    movzbq  (%rdi, %r9, 1), %rax
-    movzbq  (%rdx, %r9, 1), %r10
-    cmpq    %r10, %rax
-    jne     .L_sc_diff
-    incq    %r9
-    jmp     .L_sc_loop
-.L_sc_diff:
-    subq    %r10, %rax
-    ret
-.L_sc_len:
-    movq    %rsi, %rax
-    subq    %rcx, %rax
-    ret
-
 .global _fc_rt_bytes_eq
 _fc_rt_bytes_eq:
     cmpq    %rcx, %rsi
@@ -271,34 +246,6 @@ _fc_rt_bytes_eq:
     ret
 .L_be_no:
     xorq    %rax, %rax
-    ret
-
-.global _fc_rt_parse_uint
-_fc_rt_parse_uint:
-    testq   %rsi, %rsi
-    jz      .L_pu_bad
-    xorq    %rax, %rax
-    xorq    %rcx, %rcx
-    movq    $10, %r8
-.L_pu_loop:
-    cmpq    %rsi, %rcx
-    jae     .L_pu_ok
-    movzbq  (%rdi, %rcx, 1), %r9
-    subq    $'0', %r9
-    cmpq    $9, %r9
-    ja      .L_pu_bad
-    mulq    %r8
-    jc      .L_pu_bad
-    addq    %r9, %rax
-    jc      .L_pu_bad
-    incq    %rcx
-    jmp     .L_pu_loop
-.L_pu_ok:
-    movq    $1, %rdx
-    ret
-.L_pu_bad:
-    xorq    %rax, %rax
-    xorq    %rdx, %rdx
     ret
 
 .global _fc_rt_format_uint
@@ -746,12 +693,6 @@ _fc_rt_panic_bounds:
     movq    $19, %rsi
     call    _fc_rt_panic
 
-.global _fc_rt_panic_div0
-_fc_rt_panic_div0:
-    leaq    .L_panic_div0(%rip), %rdi
-    movq    $16, %rsi
-    call    _fc_rt_panic
-
 .global _fc_rt_print_err
 _fc_rt_print_err:
     pushq   %rbp
@@ -878,120 +819,11 @@ _fc_rt_getenv:
 # ---------------------------------------------------------------------------
 # Clock & Deterministic Simulation (QPC + FileTime + Sleep)
 
-.global _fc_rt_sim_enter
-_fc_rt_sim_enter:
-    movq    %rdi, _fc_sim_mono_ns(%rip)
-    movq    %rsi, _fc_sim_unix_ns(%rip)
-    movq    $1, _fc_sim_active(%rip)
-    ret
-
-.global _fc_rt_sim_exit
-_fc_rt_sim_exit:
-    movq    $0, _fc_sim_active(%rip)
-    movq    $0, _fc_sim_chaos_permille(%rip)
-    movq    $0, _fc_sim_latency_ns(%rip)
-    ret
-
-.global _fc_rt_sim_advance
-_fc_rt_sim_advance:
-    addq    %rdi, _fc_sim_mono_ns(%rip)
-    addq    %rdi, _fc_sim_unix_ns(%rip)
-    ret
-
-.global _fc_rt_sim_now
-_fc_rt_sim_now:
-    movq    _fc_sim_mono_ns(%rip), %rax
-    ret
-
-# _fc_rt_sim_set_chaos(%rdi = seed, %rsi = permille, %rdx = max_latency_ns)
-.global _fc_rt_sim_set_chaos
-_fc_rt_sim_set_chaos:
-    movq    %rdi, _fc_sim_seed(%rip)
-    movabsq $0x9e3779b97f4a7c15, %rax
-    xorq    %rdi, %rax
-    movq    %rax, _fc_sim_rng_state(%rip)
-    movq    %rsi, _fc_sim_chaos_permille(%rip)
-    movq    %rdx, _fc_sim_latency_ns(%rip)
-    movq    $0, _fc_sim_net_ops(%rip)
-    movq    $0, _fc_sim_fault_count(%rip)
-    ret
-
-# _fc_rt_sim_next_u64() -> %rax (SplitMix64 deterministic PRNG)
-.global _fc_rt_sim_next_u64
-_fc_rt_sim_next_u64:
-    movabsq $0x9e3779b97f4a7c15, %rcx
-    addq    %rcx, _fc_sim_rng_state(%rip)
-    movq    _fc_sim_rng_state(%rip), %rax
-    movq    %rax, %rdx
-    shrq    $30, %rdx
-    xorq    %rdx, %rax
-    movabsq $0xbf58476d1ce4e5b9, %rcx
-    imulq   %rcx, %rax
-    movq    %rax, %rdx
-    shrq    $27, %rdx
-    xorq    %rdx, %rax
-    movabsq $0x94d049bb133111eb, %rcx
-    imulq   %rcx, %rax
-    movq    %rax, %rdx
-    shrq    $31, %rdx
-    xorq    %rdx, %rax
-    ret
-
-# _fc_rt_sim_fault_check() -> %rax (1 if chaos fault injected, 0 otherwise)
-.global _fc_rt_sim_fault_check
-_fc_rt_sim_fault_check:
-    cmpq    $0, _fc_sim_active(%rip)
-    je      .L_sfc_none
-    incq    _fc_sim_net_ops(%rip)
-    movq    _fc_sim_latency_ns(%rip), %rcx
-    testq   %rcx, %rcx
-    jz      .L_sfc_check_drop
-    call    _fc_rt_sim_next_u64
-    xorq    %rdx, %rdx
-    movq    _fc_sim_latency_ns(%rip), %rcx
-    divq    %rcx
-    addq    %rdx, _fc_sim_mono_ns(%rip)
-    addq    %rdx, _fc_sim_unix_ns(%rip)
-.L_sfc_check_drop:
-    movq    _fc_sim_chaos_permille(%rip), %rcx
-    testq   %rcx, %rcx
-    jz      .L_sfc_none
-    call    _fc_rt_sim_next_u64
-    xorq    %rdx, %rdx
-    movq    $1000, %rcx
-    divq    %rcx
-    cmpq    _fc_sim_chaos_permille(%rip), %rdx
-    jae     .L_sfc_none
-    incq    _fc_sim_fault_count(%rip)
-    movq    $1, %rax
-    ret
-.L_sfc_none:
-    xorq    %rax, %rax
-    ret
-
-.global _fc_rt_sim_get_seed
-_fc_rt_sim_get_seed:
-    movq    _fc_sim_seed(%rip), %rax
-    ret
-
-.global _fc_rt_sim_get_chaos
-_fc_rt_sim_get_chaos:
-    movq    _fc_sim_chaos_permille(%rip), %rax
-    ret
-
-.global _fc_rt_sim_get_ops
-_fc_rt_sim_get_ops:
-    movq    _fc_sim_net_ops(%rip), %rax
-    ret
-
-.global _fc_rt_sim_get_faults
-_fc_rt_sim_get_faults:
-    movq    _fc_sim_fault_count(%rip), %rax
-    ret
-
-.global _fc_rt_hot_apply
-_fc_rt_hot_apply:
-    movq    $-1, %rax
+# Minimal 2-instruction bridge for pure-FinCore std/sim virtual clock & chaos hook.
+# Layout at _fc_sim_active: [0]=active, [8]=mono_ns, [16]=unix_ns, [24]=fault_fn
+.global _fc_rt_sim_clock_ptr
+_fc_rt_sim_clock_ptr:
+    leaq    _fc_sim_active(%rip), %rax
     ret
 
 # _fc_rt_clock_now() -> %rax = monotonic ns
@@ -1160,29 +992,45 @@ _fc_rt_ambient_set:
 .global _fc_rt_ambient_push_timeout
 _fc_rt_ambient_push_timeout:
     pushq   %rbx
-    movq    %rsi, %rbx
+    pushq   %r12
+    movq    %rdi, %rbx              # dur_ns
+    movq    %rsi, %r12              # save16_ptr
     movq    _fc_ambient_state(%rip), %rax
     movq    _fc_ambient_deadline(%rip), %rdx
-    movq    %rax, 0(%rbx)
-    movq    %rdx, 8(%rbx)
-    movq    %rdi, %rsi              # dur_ns
-    movq    %rdx, %rdi              # old_deadline
-    call    _fc_rt_ctx_with_timeout
+    movq    %rax, 0(%r12)
+    movq    %rdx, 8(%r12)
+    movq    %rdx, %r12              # old_deadline
+    call    _fc_rt_clock_now
+    addq    %rbx, %rax              # new_dl = now + dur_ns
+    testq   %rax, %rax
+    jnz     .L_wapt_nz
+    movq    $1, %rax
+.L_wapt_nz:
+    testq   %r12, %r12
+    jz      .L_wapt_set
+    cmpq    %r12, %rax
+    jbe     .L_wapt_set
+    movq    %r12, %rax
+.L_wapt_set:
     movq    %rax, _fc_ambient_deadline(%rip)
+    popq    %r12
     popq    %rbx
     ret
 
 .global _fc_rt_ambient_push_shield
 _fc_rt_ambient_push_shield:
     pushq   %rbx
-    movq    %rsi, %rbx
+    movq    %rdi, %rbx              # dur_ns
     movq    _fc_ambient_state(%rip), %rax
     movq    _fc_ambient_deadline(%rip), %rdx
-    movq    %rax, 0(%rbx)
-    movq    %rdx, 8(%rbx)
-    movq    %rdi, %rsi
-    xorq    %rdi, %rdi
-    call    _fc_rt_ctx_with_timeout
+    movq    %rax, 0(%rsi)
+    movq    %rdx, 8(%rsi)
+    xorq    %rax, %rax
+    testq   %rbx, %rbx
+    jz      .L_waps_set
+    call    _fc_rt_clock_now
+    addq    %rbx, %rax
+.L_waps_set:
     movq    $0, _fc_ambient_state(%rip)
     movq    %rax, _fc_ambient_deadline(%rip)
     popq    %rbx
@@ -1441,19 +1289,6 @@ _fc_rt_fs_rename:
     popq    %r12
     popq    %rbx
     popq    %rbp
-    ret
-
-.global _fc_rt_serial_open
-_fc_rt_serial_open:
-.global _fc_rt_serial_touch1200
-_fc_rt_serial_touch1200:
-.global _fc_rt_serial_read_ms
-_fc_rt_serial_read_ms:
-.global _fc_rt_serial_write
-_fc_rt_serial_write:
-.global _fc_rt_serial_close
-_fc_rt_serial_close:
-    movq    $-1, %rax
     ret
 
 # _fc_rt_fs_is_dir(%rdi = path_ptr, %rsi = path_len) -> %rax (0/1)
@@ -2668,7 +2503,6 @@ _fc_rt_fs_mkdir_all:
 .section .rodata
 .L_panic_prefix: .ascii "panic: "
 .L_panic_bounds: .ascii "index out of bounds"
-.L_panic_div0:   .ascii "division by zero"
 .L_panic_at:     .ascii "panic at "
 .L_panic_colon:  .ascii ":"
 .L_panic_idx:    .ascii ": index "
@@ -2707,12 +2541,8 @@ _fc_win_proc_table:    .skip 256
 _fc_sim_active:        .skip 8
 _fc_sim_mono_ns:       .skip 8
 _fc_sim_unix_ns:       .skip 8
-_fc_sim_seed:          .skip 8
-_fc_sim_rng_state:     .skip 8
-_fc_sim_chaos_permille: .skip 8
-_fc_sim_latency_ns:    .skip 8
-_fc_sim_net_ops:       .skip 8
-_fc_sim_fault_count:   .skip 8
+.global _fc_sim_fault_fn
+_fc_sim_fault_fn:      .skip 8
 _fc_ambient_state:     .skip 8
 _fc_ambient_deadline:  .skip 8
 _fc_tmp_seq:           .skip 8

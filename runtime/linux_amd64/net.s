@@ -48,8 +48,6 @@
 .equ ERR_CLOSED,      5
 .equ ERR_IO,          6
 
-.equ CTX_POOL_CAP,    64
-
 # fc_ctx_state (16 bytes):
 #   +0:  cancelled (u32, atomic)
 #   +4:  rfd       (i32)
@@ -57,49 +55,7 @@
 #   +12: used      (u32)
 
 # ---------------------------------------------------------------------------
-# Context & Signals
-
-# _fc_rt_new_ctx() -> %rax = state_ptr (or 0 if pool exhausted)
-.global _fc_rt_new_ctx
-_fc_rt_new_ctx:
-    pushq   %rbx
-    subq    $16, %rsp
-    leaq    _fc_ctx_pool(%rip), %rbx
-    xorq    %rcx, %rcx
-.L_nc_find:
-    cmpq    $CTX_POOL_CAP, %rcx
-    jae     .L_nc_none
-    xorl    %eax, %eax
-    movl    $1, %edx
-    lock cmpxchgl %edx, 12(%rbx)
-    je      .L_nc_got
-    addq    $16, %rbx
-    incq    %rcx
-    jmp     .L_nc_find
-.L_nc_got:
-    movl    $0, 0(%rbx)
-    movl    $-1, 4(%rbx)
-    movl    $-1, 8(%rbx)
-    movq    $SYS_pipe2, %rax
-    movq    %rsp, %rdi
-    movq    $(O_NONBLOCK | O_CLOEXEC), %rsi
-    syscall
-    testq   %rax, %rax
-    jl      .L_nc_nopipe
-    movl    0(%rsp), %eax
-    movl    %eax, 4(%rbx)     # rfd
-    movl    4(%rsp), %eax
-    movl    %eax, 8(%rbx)     # wfd
-.L_nc_nopipe:
-    movq    %rbx, %rax
-    addq    $16, %rsp
-    popq    %rbx
-    ret
-.L_nc_none:
-    xorq    %rax, %rax
-    addq    $16, %rsp
-    popq    %rbx
-    ret
+# Signals & Cancellation
 
 # _fc_rt_ctx_cancel_state(%rdi = state_ptr) — idempotent, async-signal-safe
 .weak _fc_rt_fiber_wake_all
@@ -124,46 +80,6 @@ _fc_rt_ctx_cancel_state:
 .L_ccs_done:
     ret
 
-# _fc_rt_cancel_fn — FinCore ABI closure (CancelFunc: %r12 = state_ptr, no args/rets)
-.global _fc_rt_cancel_fn
-_fc_rt_cancel_fn:
-    pushq   %rbp
-    movq    %rsp, %rbp
-    movq    %r12, %rdi
-    call    _fc_rt_ctx_cancel_state
-    popq    %rbp
-    ret
-
-# _fc_rt_ctx_done(%rdi = state_ptr, %rsi = deadline_ns) -> %rax (0/1)
-.global _fc_rt_ctx_done
-_fc_rt_ctx_done:
-    call    _fc_rt_ctx_err
-    testq   %rax, %rax
-    setne   %al
-    movzbq  %al, %rax
-    ret
-
-# _fc_rt_ctx_with_timeout(%rdi = old_deadline, %rsi = dur_ns) -> %rax = new_deadline
-.global _fc_rt_ctx_with_timeout
-_fc_rt_ctx_with_timeout:
-    pushq   %rdi
-    pushq   %rsi
-    call    _fc_rt_clock_now
-    popq    %rsi
-    popq    %rdi
-    addq    %rsi, %rax
-    testq   %rax, %rax
-    jnz     .L_cwt_nz
-    movq    $1, %rax
-.L_cwt_nz:
-    testq   %rdi, %rdi
-    jz      .L_cwt_ret
-    cmpq    %rdi, %rax
-    jbe     .L_cwt_ret
-    movq    %rdi, %rax
-.L_cwt_ret:
-    ret
-
 # Async-signal-safe restorer and handler
 .L_sig_restorer:
     movq    $SYS_rt_sigreturn, %rax
@@ -172,48 +88,6 @@ _fc_rt_ctx_with_timeout:
 .L_sig_handler:
     movq    _fc_sig_ctx(%rip), %rdi
     call    _fc_rt_ctx_cancel_state
-    ret
-
-# _fc_rt_sig_notify(%rdi = sig_bitmask) -> %rax = state_ptr
-.global _fc_rt_sig_notify
-_fc_rt_sig_notify:
-    pushq   %rbx
-    pushq   %r12
-    subq    $32, %rsp         # kernel_sigaction (32 bytes)
-    movq    %rdi, %rbx        # sig mask
-    call    _fc_rt_new_ctx
-    movq    %rax, %r12
-    movq    %r12, _fc_sig_ctx(%rip)
-    # Prepare sigaction
-    leaq    .L_sig_handler(%rip), %rax
-    movq    %rax, 0(%rsp)
-    movq    $SA_RESTORER, 8(%rsp)
-    leaq    .L_sig_restorer(%rip), %rax
-    movq    %rax, 16(%rsp)
-    movq    $0, 24(%rsp)
-    # Install for each bit 1..31 set in rbx
-    movq    $1, %rcx
-.L_sn_loop:
-    cmpq    $32, %rcx
-    jae     .L_sn_done
-    btq     %rcx, %rbx
-    jnc     .L_sn_next
-    pushq   %rcx
-    movq    $SYS_rt_sigaction, %rax
-    movq    %rcx, %rdi
-    leaq    8(%rsp), %rsi
-    xorq    %rdx, %rdx
-    movq    $8, %r10
-    syscall
-    popq    %rcx
-.L_sn_next:
-    incq    %rcx
-    jmp     .L_sn_loop
-.L_sn_done:
-    movq    %r12, %rax
-    addq    $32, %rsp
-    popq    %r12
-    popq    %rbx
     ret
 
 # _fc_rt_sig_cancel_scope(%rdi = sig_bitmask, %rsi = fscope)
@@ -678,9 +552,12 @@ _fc_rt_net_dial_tcp:
     movq    %rsi, %r13
     cmpq    $0, _fc_sim_active(%rip)
     je      .L_dt_no_sim
+    movq    _fc_sim_fault_fn(%rip), %rax
+    testq   %rax, %rax
+    jz      .L_dt_no_sim
     pushq   %rdx
     pushq   %rcx
-    call    _fc_rt_sim_fault_check
+    call    *%rax
     popq    %rcx
     popq    %rdx
     testq   %rax, %rax
@@ -827,7 +704,10 @@ _fc_rt_conn_read:
     movq    %r8,  %r15
     cmpq    $0, _fc_sim_active(%rip)
     je      .L_cr_loop
-    call    _fc_rt_sim_fault_check
+    movq    _fc_sim_fault_fn(%rip), %rax
+    testq   %rax, %rax
+    jz      .L_cr_loop
+    call    *%rax
     testq   %rax, %rax
     jnz     .L_cr_io
 .L_cr_loop:
@@ -892,7 +772,10 @@ _fc_rt_conn_write:
     movq    %r8,  %r15
     cmpq    $0, _fc_sim_active(%rip)
     je      .L_cw_loop
-    call    _fc_rt_sim_fault_check
+    movq    _fc_sim_fault_fn(%rip), %rax
+    testq   %rax, %rax
+    jz      .L_cw_loop
+    call    *%rax
     testq   %rax, %rax
     jnz     .L_cw_io
 .L_cw_loop:
@@ -971,5 +854,3 @@ _fc_rt_close_fd:
 .section .bss
 .balign 8
 _fc_sig_ctx:   .skip 8
-.balign 16
-_fc_ctx_pool:  .skip (CTX_POOL_CAP * 16)

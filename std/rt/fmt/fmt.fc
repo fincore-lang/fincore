@@ -1,0 +1,341 @@
+// Package rtfmt provides the zero-allocation, pure-FinCore implementation of the
+// built-in `formatTo` formatter (replacing the legacy 638-line x86-64 `fmt.s`).
+package rtfmt
+
+// State holds the caller's stack-allocated destination slice, bytes written,
+// and scratch buffer for right-justified custom `Format([]byte) usize` methods.
+// Field layout is matched by compiler/codegen/codegen_call.fc:
+//   +0:  Buf     ([]byte, 24 bytes)
+//   +24: N       (usize, 8 bytes)
+//   +32: Scratch ([64]byte, 64 bytes)
+type State struct {
+	Buf     []byte
+	N       usize
+	Scratch [64]byte
+}
+
+func hexDigit(v u64) byte {
+	d := v & 15
+	if d < 10 {
+		return byte('0' + d)
+	}
+	return byte('a' + (d - 10))
+}
+
+func putByte(s *State, b byte) {
+	if s.N < len(s.Buf) {
+		s.Buf[s.N] = b
+		s.N++
+	}
+}
+
+func fillBytes(s *State, ch byte, count usize) {
+	if count == 0 || s.N >= len(s.Buf) {
+		return
+	}
+	rem := len(s.Buf) - s.N
+	n := count
+	if n > rem {
+		n = rem
+	}
+	for i := usize(0); i < n; i++ {
+		s.Buf[s.N+i] = ch
+	}
+	s.N += n
+}
+
+func padLeft(s *State, itemLen usize, width i64) {
+	if width > 0 {
+		w := usize(width)
+		if w > itemLen {
+			fillBytes(s, ' ', w-itemLen)
+		}
+	}
+}
+
+func padRight(s *State, itemLen usize, width i64) {
+	if width < 0 {
+		w := usize(0 - width)
+		if w > itemLen {
+			fillBytes(s, ' ', w-itemLen)
+		}
+	}
+}
+
+func writeBytes(s *State, src const []byte) {
+	if len(src) == 0 || s.N >= len(s.Buf) {
+		return
+	}
+	rem := len(s.Buf) - s.N
+	n := len(src)
+	if n > rem {
+		n = rem
+	}
+	for i := usize(0); i < n; i++ {
+		s.Buf[s.N+i] = src[i]
+	}
+	s.N += n
+}
+
+func writePadded(s *State, src const []byte, width i64) {
+	padLeft(s, len(src), width)
+	writeBytes(s, src)
+	padRight(s, len(src), width)
+}
+
+func Lit(s *State, lit string) {
+	writeBytes(s, const []byte(lit))
+}
+
+func Str(s *State, val string, width i64) {
+	writePadded(s, const []byte(val), width)
+}
+
+func Byte(s *State, ch u8, width i64) {
+	padLeft(s, 1, width)
+	putByte(s, ch)
+	padRight(s, 1, width)
+}
+
+func Bool(s *State, b bool, width i64) {
+	if b {
+		Str(s, "true", width)
+	} else {
+		Str(s, "false", width)
+	}
+}
+
+func fmtNum(s *State, mag u64, neg bool, base u64, width i64, zeroPad bool) {
+	if base < 2 {
+		return
+	}
+	var digits [32]byte
+	pos := usize(32)
+	v := mag
+	for step := u32(0); step < 32; step++ {
+		rem := v % base
+		v = v / base
+		pos--
+		digits[pos] = hexDigit(rem)
+		if v == 0 {
+			break
+		}
+	}
+	ndigits := 32 - pos
+	totalLen := ndigits
+	if neg {
+		totalLen++
+	}
+	if zeroPad && width > 0 && usize(width) > totalLen {
+		if neg {
+			putByte(s, '-')
+		}
+		fillBytes(s, '0', usize(width)-totalLen)
+	} else {
+		padLeft(s, totalLen, width)
+		if neg {
+			putByte(s, '-')
+		}
+	}
+	writeBytes(s, digits[pos:32])
+	padRight(s, totalLen, width)
+}
+
+func Uint(s *State, val u64, width i64, zeroPad bool) {
+	fmtNum(s, val, false, 10, width, zeroPad)
+}
+
+func Hex(s *State, val u64, width i64, zeroPad bool) {
+	fmtNum(s, val, false, 16, width, zeroPad)
+}
+
+func Int(s *State, val i64, width i64, zeroPad bool) {
+	if val < 0 {
+		fmtNum(s, u64(0)-u64(val), true, 10, width, zeroPad)
+	} else {
+		fmtNum(s, u64(val), false, 10, width, zeroPad)
+	}
+}
+
+func HexInt(s *State, val i64, width i64, zeroPad bool) {
+	if val < 0 {
+		fmtNum(s, u64(0)-u64(val), true, 16, width, zeroPad)
+	} else {
+		fmtNum(s, u64(val), false, 16, width, zeroPad)
+	}
+}
+
+func Quote(s *State, val string, width i64) {
+	src := const []byte(val)
+	qlen := usize(2)
+	for i := usize(0); i < len(src); i++ {
+		c := src[i]
+		if c == '\n' || c == '\r' || c == '\t' || c == '\\' || c == '"' {
+			qlen += 2
+		} else if c < 0x20 || c >= 0x7f {
+			qlen += 4
+		} else {
+			qlen++
+		}
+	}
+	padLeft(s, qlen, width)
+	putByte(s, '"')
+	for i := usize(0); i < len(src); i++ {
+		c := src[i]
+		if c == '\n' {
+			putByte(s, '\\')
+			putByte(s, 'n')
+		} else if c == '\r' {
+			putByte(s, '\\')
+			putByte(s, 'r')
+		} else if c == '\t' {
+			putByte(s, '\\')
+			putByte(s, 't')
+		} else if c == '\\' {
+			putByte(s, '\\')
+			putByte(s, '\\')
+		} else if c == '"' {
+			putByte(s, '\\')
+			putByte(s, '"')
+		} else if c < 0x20 || c >= 0x7f {
+			putByte(s, '\\')
+			putByte(s, 'x')
+			putByte(s, hexDigit(u64(c>>4)))
+			putByte(s, hexDigit(u64(c&15)))
+		} else {
+			putByte(s, c)
+		}
+	}
+	putByte(s, '"')
+	padRight(s, qlen, width)
+}
+
+func Float(s *State, val f64, bits u64, width i64) {
+	neg := (bits >> 63) != 0
+	exp := (bits >> 52) & 0x7ff
+	mant := bits & 0x000fffffffffffff
+	if exp == 0x7ff {
+		if mant != 0 {
+			Str(s, "NaN", width)
+		} else if neg {
+			Str(s, "-Inf", width)
+		} else {
+			Str(s, "+Inf", width)
+		}
+		return
+	}
+	av := val
+	if neg {
+		av = -av
+	}
+	var intPart u64 = 0
+	var fracPart u64 = 0
+	if av >= 1000000000000.0 {
+		intPart = u64(i64(av))
+		fracPart = 0
+	} else {
+		scaled := u64(i64(av*1000000.0 + 0.5))
+		intPart = scaled / 1000000
+		fracPart = scaled % 1000000
+	}
+	var buf [48]byte
+	pos := usize(48)
+	fp := fracPart
+	for i := u32(0); i < 6; i++ {
+		pos--
+		buf[pos] = byte('0' + (fp % 10))
+		fp = fp / 10
+	}
+	pos--
+	buf[pos] = '.'
+	ip := intPart
+	for step := u32(0); step < 24; step++ {
+		pos--
+		buf[pos] = byte('0' + (ip % 10))
+		ip = ip / 10
+		if ip == 0 {
+			break
+		}
+	}
+	if neg {
+		pos--
+		buf[pos] = '-'
+	}
+	writePadded(s, buf[pos:48], width)
+}
+
+func Dst(s *State, width i64) ([]byte, bool) {
+	rem := usize(0)
+	if s.N < len(s.Buf) {
+		rem = len(s.Buf) - s.N
+	}
+	if width > 0 {
+		w := usize(width)
+		if rem < w {
+			if w > 64 {
+				w = 64
+			}
+			return s.Scratch[:w], true
+		}
+	}
+	return s.Buf[s.N:], false
+}
+
+func Advance(s *State, written usize, width i64, inScratch bool) {
+	if inScratch {
+		w := usize(width)
+		if w > 64 {
+			w = 64
+		}
+		n := written
+		if n > w {
+			n = w
+		}
+		writePadded(s, s.Scratch[:n], width)
+		return
+	}
+	rem := usize(0)
+	if s.N < len(s.Buf) {
+		rem = len(s.Buf) - s.N
+	}
+	n := written
+	if n > rem {
+		n = rem
+	}
+	if width > 0 && usize(width) > n {
+		w := usize(width)
+		pad := w - n
+		base := s.N
+		if base+pad+n <= len(s.Buf) {
+			for i := n; i > 0; i-- {
+				s.Buf[base+pad+i-1] = s.Buf[base+i-1]
+			}
+			for i := usize(0); i < pad; i++ {
+				s.Buf[base+i] = ' '
+			}
+		}
+		s.N += w
+		return
+	}
+	s.N += n
+	padRight(s, n, width)
+}
+
+func ParseUint(src const []byte) (u64, error) {
+	if len(src) == 0 {
+		return 0, ErrParse
+	}
+	var val u64 = 0
+	for i := usize(0); i < len(src); i++ {
+		c := src[i]
+		if c < '0' || c > '9' {
+			return 0, ErrParse
+		}
+		d := u64(c - '0')
+		if val > 1844674407370955161 || (val == 1844674407370955161 && d > 5) {
+			return 0, ErrParse
+		}
+		val = val*10 + d
+	}
+	return val, nil
+}

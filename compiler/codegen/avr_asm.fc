@@ -1,0 +1,591 @@
+package codegen pure
+
+import "finc/pool"
+
+// Native zero-dependency AVR (ATmega32U4) in-memory text assembler (`avr_asm.fc`).
+// Assembles `runtime/avr/*.s` (e.g. `runtime/avr/effect.s`) directly into the
+// AVR Flash buffer using the exact 16/32-bit instruction encoders in `avr_emit.fc`.
+
+type AvrAsmSym struct {
+	Name string
+	Val  u16
+}
+
+type AvrAsmExport struct {
+	Name string
+	Lbl  u32
+}
+
+type avrAsmEqu struct {
+	Name [32]byte
+	Len  usize
+	Val  u16
+}
+
+type avrAsmLbl struct {
+	Name [48]byte
+	Len  usize
+	Lbl  u32
+}
+
+func avrIsSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r'
+}
+
+func avrTrim(s const []byte) const []byte {
+	lo := usize(0)
+	hi := len(s)
+	for lo < hi && avrIsSpace(s[lo]) {
+		lo++
+	}
+	for hi > lo && avrIsSpace(s[hi-1]) {
+		hi--
+	}
+	return s[lo:hi]
+}
+
+func avrStripComment(line const []byte) const []byte {
+	for i := usize(0); i < len(line); i++ {
+		if line[i] == '#' || line[i] == ';' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func avrParseU16Lit(s const []byte) (u16, bool) {
+	t := avrTrim(s)
+	if len(t) == 0 {
+		return 0, false
+	}
+	if len(t) > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X') {
+		var v u32 = 0
+		for i := usize(2); i < len(t); i++ {
+			c := t[i]
+			var d u32 = 0
+			if c >= '0' && c <= '9' {
+				d = u32(c - '0')
+			} else if c >= 'a' && c <= 'f' {
+				d = u32(c-'a') + 10
+			} else if c >= 'A' && c <= 'F' {
+				d = u32(c-'A') + 10
+			} else {
+				return 0, false
+			}
+			v = (v << 4) | d
+		}
+		return u16(v), true
+	}
+	var v u32 = 0
+	for i := usize(0); i < len(t); i++ {
+		c := t[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + u32(c-'0')
+	}
+	return u16(v), true
+}
+
+func avrParseReg(s const []byte) (u8, bool) {
+	t := avrTrim(s)
+	if len(t) < 2 || (t[0] != 'r' && t[0] != 'R') {
+		return 0, false
+	}
+	v, ok := avrParseU16Lit(t[1:])
+	if !ok || v > 31 {
+		return 0, false
+	}
+	return u8(v), true
+}
+
+func avrParseDisp(s const []byte, base byte) (u8, bool) {
+	t := avrTrim(s)
+	if len(t) == 1 && (t[0] == base || t[0] == base+32) {
+		return 0, true
+	}
+	if len(t) >= 3 && (t[0] == base || t[0] == base+32) && t[1] == '+' {
+		v, ok := avrParseU16Lit(t[2:])
+		if ok && v <= 63 {
+			return u8(v), true
+		}
+	}
+	return 0, false
+}
+
+func avrResolveVal(tok const []byte, equs const []avrAsmEqu, nEqu usize, syms const []AvrAsmSym) (u16, bool) {
+	t := avrTrim(tok)
+	// Handle `sym+off` (e.g. `_fc_avr_cur_cont+1`)
+	plusIdx := len(t)
+	for i := usize(0); i < len(t); i++ {
+		if t[i] == '+' {
+			plusIdx = i
+			break
+		}
+	}
+	var addend u16 = 0
+	if plusIdx < len(t) {
+		a, okA := avrParseU16Lit(t[plusIdx+1:])
+		if !okA {
+			return 0, false
+		}
+		addend = a
+		t = avrTrim(t[:plusIdx])
+	}
+	if v, ok := avrParseU16Lit(t); ok {
+		return v + addend, true
+	}
+	for i := usize(0); i < nEqu; i++ {
+		if pool.SliceEq(t, equs[i].Name[:equs[i].Len]) {
+			return equs[i].Val + addend, true
+		}
+	}
+	for i := usize(0); i < len(syms); i++ {
+		if pool.SliceEq(t, const []byte(syms[i].Name)) {
+			return syms[i].Val + addend, true
+		}
+	}
+	return 0, false
+}
+
+func (cCtx *Ctx) avrAsmFindOrNewLabel(name const []byte, lbls []avrAsmLbl, nLbl *usize, exports const []AvrAsmExport) u32 {
+	for i := usize(0); i < *nLbl; i++ {
+		if pool.SliceEq(name, lbls[i].Name[:lbls[i].Len]) {
+			return lbls[i].Lbl
+		}
+	}
+	var id u32 = 0
+	for i := usize(0); i < len(exports); i++ {
+		if pool.SliceEq(name, const []byte(exports[i].Name)) {
+			id = exports[i].Lbl
+			break
+		}
+	}
+	if id == 0 {
+		id = cCtx.avrNewLabel()
+	}
+	if *nLbl < len(lbls) {
+		idx := *nLbl
+		nl := len(name)
+		if nl > 48 {
+			nl = 48
+		}
+		for j := usize(0); j < nl; j++ {
+			lbls[idx].Name[j] = name[j]
+		}
+		lbls[idx].Len = nl
+		lbls[idx].Lbl = id
+		*nLbl = idx + 1
+	}
+	return id
+}
+
+func avrSplitTwoOps(rest const []byte) (const []byte, const []byte, bool) {
+	for i := usize(0); i < len(rest); i++ {
+		if rest[i] == ',' {
+			return avrTrim(rest[:i]), avrTrim(rest[i+1:]), true
+		}
+	}
+	return rest, rest[:0], false
+}
+
+// AvrAssembleUnit parses and emits an AVR `.s` assembly file directly into
+// `cCtx.Cg.Avr.AvrFlashBuf`, resolving external data addresses via `syms` and
+// binding exported `.global` labels directly to the caller's label IDs in `exports`.
+func (cCtx *Ctx) AvrAssembleUnit(src const []byte, syms const []AvrAsmSym, exports const []AvrAsmExport) bool {
+	var equs [64]avrAsmEqu
+	nEqu := usize(0)
+	var lbls [128]avrAsmLbl
+	nLbl := usize(0)
+
+	pos := usize(0)
+	for lineStep := usize(0); lineStep < 4096 && pos < len(src); lineStep++ {
+		end := pos
+		for end < len(src) && src[end] != '\n' {
+			end++
+		}
+		raw := avrTrim(avrStripComment(src[pos:end]))
+		if end < len(src) {
+			pos = end + 1
+		} else {
+			pos = end
+		}
+		if len(raw) == 0 {
+			continue
+		}
+
+		// Label definition: `name:`
+		if raw[len(raw)-1] == ':' {
+			lname := avrTrim(raw[:len(raw)-1])
+			lid := cCtx.avrAsmFindOrNewLabel(lname, lbls[:], &nLbl, exports)
+			cCtx.avrBindLabel(lid)
+			continue
+		}
+
+		// Split mnemonic and operands
+		sp := usize(0)
+		for sp < len(raw) && !avrIsSpace(raw[sp]) {
+			sp++
+		}
+		mn := raw[:sp]
+		rest := avrTrim(raw[sp:])
+
+		// Directives
+		if mn[0] == '.' {
+			if pool.SliceEq(mn, const []byte(".equ")) {
+				a, b, ok := avrSplitTwoOps(rest)
+				if !ok {
+					return false
+				}
+				v, okV := avrResolveVal(b, equs[:], nEqu, syms)
+				if !okV {
+					return false
+				}
+				if nEqu < len(equs) {
+					nl := len(a)
+					if nl > 32 {
+						nl = 32
+					}
+					for j := usize(0); j < nl; j++ {
+						equs[nEqu].Name[j] = a[j]
+					}
+					equs[nEqu].Len = nl
+					equs[nEqu].Val = v
+					nEqu++
+				}
+			}
+			// `.global`, `.text`, `.balign` handled implicitly
+			continue
+		}
+
+		// 0-operand instructions
+		if pool.SliceEq(mn, const []byte("ret")) {
+			cCtx.AvrRet()
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("reti")) {
+			cCtx.AvrReti()
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("icall")) {
+			cCtx.avrIcall()
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("cli")) {
+			cCtx.AvrCli()
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("sei")) {
+			cCtx.AvrSei()
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("sleep")) {
+			cCtx.avrSleep()
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("wdr")) {
+			cCtx.avrWdr()
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("nop")) {
+			cCtx.avrEmit16(0x0000)
+			continue
+		}
+
+		// 1-operand branch / jump instructions
+		if pool.SliceEq(mn, const []byte("rjmp")) {
+			cCtx.avrRjmp(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("jmp")) {
+			cCtx.avrJmp(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("call")) {
+			cCtx.avrCall(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("breq")) {
+			cCtx.avrBreq(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("brne")) {
+			cCtx.avrBrne(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("brcs")) || pool.SliceEq(mn, const []byte("brlo")) {
+			cCtx.avrBrcs(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("brcc")) || pool.SliceEq(mn, const []byte("brsh")) {
+			cCtx.avrBrcc(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("brlt")) {
+			cCtx.avrBrlt(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("brge")) {
+			cCtx.avrBrge(cCtx.avrAsmFindOrNewLabel(rest, lbls[:], &nLbl, exports))
+			continue
+		}
+
+		// 1-register instructions
+		if pool.SliceEq(mn, const []byte("push")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.AvrPush(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("pop")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.AvrPop(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("clr")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrClr(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("tst")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrTst(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("inc")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrInc(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("dec")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrDec(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("lsl")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrLsl(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("lsr")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrLsr(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("rol")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrRol(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("ror")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrRor(r)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("com")) {
+			r, ok := avrParseReg(rest)
+			if !ok {
+				return false
+			}
+			cCtx.avrCom(r)
+			continue
+		}
+
+		// 2-operand instructions
+		op1, op2, ok2 := avrSplitTwoOps(rest)
+		if !ok2 {
+			return false
+		}
+		if pool.SliceEq(mn, const []byte("in")) {
+			rd, okR := avrParseReg(op1)
+			ioa, okA := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okA {
+				return false
+			}
+			cCtx.AvrIn(rd, u8(ioa))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("out")) {
+			ioa, okA := avrResolveVal(op1, equs[:], nEqu, syms)
+			rr, okR := avrParseReg(op2)
+			if !okA || !okR {
+				return false
+			}
+			cCtx.AvrOut(u8(ioa), rr)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("lds")) {
+			rd, okR := avrParseReg(op1)
+			addr, okA := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okA {
+				return false
+			}
+			cCtx.avrLds(rd, addr)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("sts")) {
+			addr, okA := avrResolveVal(op1, equs[:], nEqu, syms)
+			rr, okR := avrParseReg(op2)
+			if !okA || !okR {
+				return false
+			}
+			cCtx.avrSts(addr, rr)
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("ldd")) {
+			rd, okR := avrParseReg(op1)
+			if !okR {
+				return false
+			}
+			if qz, okZ := avrParseDisp(op2, 'Z'); okZ {
+				cCtx.avrLddZ(rd, qz)
+				continue
+			}
+			if qy, okY := avrParseDisp(op2, 'Y'); okY {
+				cCtx.avrLddY(rd, qy)
+				continue
+			}
+			return false
+		}
+		if pool.SliceEq(mn, const []byte("std")) {
+			rr, okR := avrParseReg(op2)
+			if !okR {
+				return false
+			}
+			if qz, okZ := avrParseDisp(op1, 'Z'); okZ {
+				cCtx.avrStdZ(qz, rr)
+				continue
+			}
+			if qy, okY := avrParseDisp(op1, 'Y'); okY {
+				cCtx.avrStdY(qy, rr)
+				continue
+			}
+			return false
+		}
+		if pool.SliceEq(mn, const []byte("ldi")) {
+			rd, okR := avrParseReg(op1)
+			imm, okI := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okI {
+				return false
+			}
+			cCtx.AvrLdi(rd, u8(imm))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("cpi")) {
+			rd, okR := avrParseReg(op1)
+			imm, okI := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okI {
+				return false
+			}
+			cCtx.avrCpi(rd, u8(imm))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("subi")) {
+			rd, okR := avrParseReg(op1)
+			imm, okI := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okI {
+				return false
+			}
+			cCtx.avrSubi(rd, u8(imm))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("sbci")) {
+			rd, okR := avrParseReg(op1)
+			imm, okI := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okI {
+				return false
+			}
+			cCtx.avrSbci(rd, u8(imm))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("andi")) {
+			rd, okR := avrParseReg(op1)
+			imm, okI := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okI {
+				return false
+			}
+			cCtx.avrAndi(rd, u8(imm))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("adiw")) {
+			rd, okR := avrParseReg(op1)
+			imm, okI := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okI {
+				return false
+			}
+			cCtx.avrAdiw(rd, u8(imm))
+			continue
+		}
+		if pool.SliceEq(mn, const []byte("sbiw")) {
+			rd, okR := avrParseReg(op1)
+			imm, okI := avrResolveVal(op2, equs[:], nEqu, syms)
+			if !okR || !okI {
+				return false
+			}
+			cCtx.avrSbiw(rd, u8(imm))
+			continue
+		}
+
+		// 2-register ALU/mov instructions
+		rd, okD := avrParseReg(op1)
+		rr, okR := avrParseReg(op2)
+		if !okD || !okR {
+			return false
+		}
+		if pool.SliceEq(mn, const []byte("mov")) {
+			cCtx.avrMov(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("movw")) {
+			cCtx.avrMovw(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("add")) {
+			cCtx.avrAdd(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("adc")) {
+			cCtx.avrAdc(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("sub")) {
+			cCtx.avrSub(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("sbc")) {
+			cCtx.avrSbc(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("and")) {
+			cCtx.avrAnd(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("or")) {
+			cCtx.avrOr(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("eor")) {
+			cCtx.avrEor(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("cp")) {
+			cCtx.avrCp(rd, rr)
+		} else if pool.SliceEq(mn, const []byte("cpc")) {
+			cCtx.avrCpc(rd, rr)
+		} else {
+			return false
+		}
+	}
+	return true
+}

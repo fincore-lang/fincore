@@ -10,7 +10,7 @@ FINC    := $(BIN)/finc
 SEED_GZ := bootstrap/seed/finc_seed.s.gz
 FUEL    ?= 1000000
 GIT_TAG := $(shell git describe --tags --abbrev=0 2>/dev/null)
-VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.41.1)
+VERSION ?= $(if $(GIT_TAG),$(patsubst v%,%,$(GIT_TAG)),0.42.0)
 DEFINE_VERSION := --define=finc/version.Current=$(VERSION)
 
 export CGO_ENABLED ?= 0
@@ -33,11 +33,11 @@ finc-seed: ## assemble rolling self-hosting seed compiler from bootstrap/seed/fi
 	@set -eo pipefail; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	gzip -dc $(SEED_GZ) > "$$d/seed.s"; \
 	as --64 -o "$$d/seed.o" "$$d/seed.s"; \
-	for f in sys fmt net scope effect fiber; do \
+	for f in sys net scope effect fiber; do \
 	  as --64 -o "$$d/rt_$$f.o" "runtime/linux_amd64/$$f.s"; \
 	done; \
 	ld -static -z noexecstack --build-id=none -o $(FINCSEED) \
-	  "$$d/rt_sys.o" "$$d/rt_fmt.o" "$$d/rt_net.o" "$$d/rt_scope.o" "$$d/rt_effect.o" "$$d/rt_fiber.o" "$$d/seed.o"
+	  "$$d/rt_sys.o" "$$d/rt_net.o" "$$d/rt_scope.o" "$$d/rt_effect.o" "$$d/rt_fiber.o" "$$d/seed.o"
 
 bundle: ## pack embedded runtime/*.s and std/*.fc archives into compiler/bundle/*.bin
 	@./scripts/pack_bundle.sh
