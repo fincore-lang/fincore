@@ -1,104 +1,85 @@
-// Variant of examples/tcp_echo.fc for TestEchoFunctional (ZERO Context!).
+// Variant of examples/tcp_echo.fc for TestEchoFunctional (pure-FinCore std/fiber + std/net + std/signals).
 package main
+
+import (
+	"std/fiber"
+	"std/net"
+	"std/signals"
+)
 
 const (
 	MaxConns     = 1024
 	BufSize      = 4096
-	IdleTimeout  = 30 * Second
 	DrainHorizon = 5 * Second
 )
 
-func PoolType(maxConns usize, bufSize usize) Type {
-	return [maxConns][bufSize]u8
-}
-
-type ConnPool = PoolType(MaxConns, BufSize)
-
-func writeAll(conn Conn, data const []byte) error {
-	for rem := data; len(rem) > 0; {
-		n, err := conn.Write(rem)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return ErrZeroWrite
-		}
-		rem = rem[n:]
-	}
-	return nil
-}
-
-func handleConn(conn Conn, draining *Atomic[u64]) with Guarded {
-	defer conn.Close()
+func handleConn(conn net.Conn, draining *Atomic[u64]) with Guarded {
 	var buf [BufSize]byte
 
 	for {
-		if draining.Load() != 0 {
+		if draining.Load() != 0 || fiber.IsCancelled() {
 			_ = conn.CloseWrite()
 			return
 		}
-		var n usize = 0
-		var err error = nil
-		timeout(IdleTimeout) {
-			n, err = conn.Read(buf[:])
-		}
-		if err != nil {
+		n, err := conn.ReadInto(buf[:])
+		if err != nil || n == 0 {
 			return
 		}
-		if err := writeAll(conn, buf[:n]); err != nil {
+		if conn.WriteAll(buf[:n]) != nil {
 			return
 		}
 	}
 }
 
-func main(net Net, sig Signals, env Env, io Stdio) error with Guarded {
+func main(sys Syscall, env Env, io Stdio) error with Guarded {
+	netCap := net.FromSyscall(sys)
+	rt := fiber.FromSyscall(sys)
+	sig := signals.FromSyscall(sys)
+	sig.Block(signals.SIGINT, signals.SIGTERM)
+
 	addr := "127.0.0.1:0"
 	if env.ArgsCount() > 1 {
 		addr = env.Arg(1)
 	}
-	ln, err := net.ListenTCP(addr)
-	if err != nil {
-		return err
-	}
+	ln := netCap.ListenTCP(addr)?
+	var lnPtr const *net.Listener = &ln
+
 	var line [128]byte
 	var addrBuf [32]byte
 	n := formatTo(line[:], "listening on %s\n", ln.Addr(addrBuf[:]))
-	if err := io.WriteStdout(line[:n]); err != nil {
-		ln.Close()
-		return err
-	}
+	io.WriteStdout(line[:n])?
 
 	var draining Atomic[u64]
 	dPtr := &draining
 
-	scope conns := NewFiberScope(4, MaxConns) {
-		scope acceptor := NewFiberScope(1, 2) {
-			sig.CancelOn(acceptor, SIGINT, SIGTERM)
-			_ = acceptor.Go(func() {
-				defer ln.Close()
-				for Cancelled() == nil {
-					if err := conns.Ready(); err != nil {
+	conns := rt.NewScope(4, MaxConns)
+	var connsPtr const *fiber.Scope = &conns
+	{
+		acceptor := rt.NewScope(1, 2)
+		sig.CancelOn(&acceptor, signals.SIGINT, signals.SIGTERM)
+		acceptor.Go(func() with Guarded {
+			for !fiber.IsCancelled() {
+				if connsPtr.Ready() != nil {
+					break
+				}
+				conn, aerr := lnPtr.Accept()
+				if aerr != nil {
+					if fiber.IsCancelled() {
 						break
 					}
-					conn, aerr := ln.Accept()
-					if aerr != nil {
-						if Cancelled() != nil {
-							break
-						}
-						continue
-					}
-					_ = conns.Go(func() {
-						handleConn(conn, dPtr)
-					})
+					continue
 				}
-				dPtr.Store(1)
-			})
-		}
+				connsPtr.Go(func() with Guarded {
+					handleConn(conn, dPtr)
+				})
+			}
+			dPtr.Store(1)
+		})
+	}
 
-		if !conns.WaitTimeout(DrainHorizon) {
-			conns.Cancel()
-			conns.Wait()
-		}
+	if !conns.WaitTimeout(DrainHorizon) {
+		conns.Cancel()
+		conns.Wait()
 	}
 
 	return nil

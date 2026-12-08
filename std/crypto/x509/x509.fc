@@ -1,0 +1,627 @@
+// Pure-FinCore X.509 v3 certificate parser, RFC 6125 hostname/wildcard matcher,
+// certificate chain verifier, TrustStore, and RFC 8446 TLS 1.3 CertificateVerify.
+// 100% Layer-2 provably total, zero heap allocation.
+package x509 pure
+
+const (
+	// Signature algorithm enum
+	SigUnknown          u8 = 0
+	SigECDSAP256SHA256  u8 = 1 // 1.2.840.10045.4.3.2
+	SigRSAPKCS1SHA256   u8 = 2 // 1.2.840.113549.1.1.11
+	SigRSAPSSSHA256     u8 = 3 // 1.2.840.113549.1.1.10 (with SHA-256)
+	SigEd25519          u8 = 4 // 1.3.101.112
+
+	// Public key algorithm enum
+	PubUnknown   u8 = 0
+	PubECDSAP256 u8 = 1 // 1.2.840.10045.2.1 + prime256v1 (1.2.840.10045.3.1.7)
+	PubRSA       u8 = 2 // 1.2.840.113549.1.1.1
+	PubEd25519   u8 = 3 // 1.3.101.112
+
+	// TLS 1.3 signature schemes (RFC 8446 §4.2.3)
+	TLS13SigRSAPKCS1SHA256 u16 = 0x0401
+	TLS13SigECDSAP256SHA256 u16 = 0x0403
+	TLS13SigRSAPSSSHA256   u16 = 0x0804
+	TLS13SigEd25519        u16 = 0x0807
+
+	MaxSANs        usize = 16
+	MaxTrustRoots  usize = 16
+	MaxTrustDERBuf usize = 32768
+)
+
+// Standard ASN.1 OID byte values (without 0x06 tag/length)
+const (
+	oidECDSASHA256 [8]byte = [8]byte{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02}             // 1.2.840.10045.4.3.2
+	oidRSAPKCS1256 [9]byte = [9]byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b}       // 1.2.840.113549.1.1.11
+	oidRSAPSS      [9]byte = [9]byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a}       // 1.2.840.113549.1.1.10
+	oidEd25519     [3]byte = [3]byte{0x2b, 0x65, 0x70}                                           // 1.3.101.112
+	oidECPubKey    [7]byte = [7]byte{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01}                   // 1.2.840.10045.2.1
+	oidPrime256v1  [8]byte = [8]byte{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07}             // 1.2.840.10045.3.1.7
+	oidRSAPubKey   [9]byte = [9]byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01}       // 1.2.840.113549.1.1.1
+	oidCommonName  [3]byte = [3]byte{0x55, 0x04, 0x03}                                           // 2.5.4.3
+	oidExtSAN      [3]byte = [3]byte{0x55, 0x1d, 0x11}                                           // 2.5.29.17
+	oidExtBasicCon [3]byte = [3]byte{0x55, 0x1d, 0x13}                                           // 2.5.29.19
+)
+
+// Cert holds parsed zero-copy spans and metadata for an X.509 v3 DER certificate.
+// All Span offsets refer into the original DER byte slice passed to ParseCert.
+type Cert struct {
+	TBSSpan        Span
+	IssuerSpan     Span
+	SubjectSpan    Span
+	SubjectCNSpan  Span
+	NotBefore      i64
+	NotAfter       i64
+	SigAlg         u8
+	SigValSpan     Span
+	PubAlg         u8
+	PubKeySpan     Span // EC: 65-byte SEC1; Ed25519: 32-byte pub
+	RSAModSpan     Span // RSA modulus bytes (unsigned)
+	RSAExpSpan     Span // RSA public exponent bytes (unsigned)
+	IsCA           bool
+	HasBasicConstr bool
+	SANs           [MaxSANs]Span
+	SANCount       usize
+}
+
+func parseSigAlgID(der const []byte, off usize, end usize) (u8, usize, bool) {
+	seq, ok := ReadTLV(der, off, end)
+	if !ok || seq.Tag != TagSequence {
+		return SigUnknown, 0, false
+	}
+	oid, okO := ReadTLV(der, seq.ValOff, seq.NextOff)
+	if !okO || oid.Tag != TagOID {
+		return SigUnknown, 0, false
+	}
+	ob := der[oid.ValOff : oid.ValOff+oid.ValLen]
+	alg := SigUnknown
+	if EqualBytes(ob, oidECDSASHA256[:]) {
+		alg = SigECDSAP256SHA256
+	} else if EqualBytes(ob, oidRSAPKCS1256[:]) {
+		alg = SigRSAPKCS1SHA256
+	} else if EqualBytes(ob, oidRSAPSS[:]) {
+		alg = SigRSAPSSSHA256
+	} else if EqualBytes(ob, oidEd25519[:]) {
+		alg = SigEd25519
+	}
+	return alg, seq.NextOff, true
+}
+
+func extractSubjectCN(der const []byte, start usize, end usize) Span {
+	var cn Span
+	pos := start
+	for step := usize(0); step < 64 && pos < end; step++ {
+		rdn, ok := ReadTLV(der, pos, end)
+		if !ok {
+			break
+		}
+		if rdn.Tag == TagSet {
+			aPos := rdn.ValOff
+			for aStep := usize(0); aStep < 16 && aPos < rdn.NextOff; aStep++ {
+				atv, okA := ReadTLV(der, aPos, rdn.NextOff)
+				if !okA || atv.Tag != TagSequence {
+					break
+				}
+				oid, okO := ReadTLV(der, atv.ValOff, atv.NextOff)
+				if okO && oid.Tag == TagOID && EqualBytes(der[oid.ValOff:oid.ValOff+oid.ValLen], oidCommonName[:]) {
+					val, okV := ReadTLV(der, oid.NextOff, atv.NextOff)
+					if okV {
+						cn = Span{Off: u32(val.ValOff), Len: u32(val.ValLen)}
+					}
+				}
+				aPos = atv.NextOff
+			}
+		}
+		pos = rdn.NextOff
+	}
+	return cn
+}
+
+func parseExtensions(der const []byte, start usize, end usize, c *Cert) {
+	// Extensions ::= SEQUENCE OF Extension
+	extSeq, ok := ReadTLV(der, start, end)
+	if !ok || extSeq.Tag != TagSequence {
+		return
+	}
+	pos := extSeq.ValOff
+	for step := usize(0); step < 64 && pos < extSeq.NextOff; step++ {
+		ext, okE := ReadTLV(der, pos, extSeq.NextOff)
+		if !okE || ext.Tag != TagSequence {
+			break
+		}
+		oid, okO := ReadTLV(der, ext.ValOff, ext.NextOff)
+		if !okO || oid.Tag != TagOID {
+			pos = ext.NextOff
+			continue
+		}
+		cur := oid.NextOff
+		nxt, okN := ReadTLV(der, cur, ext.NextOff)
+		if !okN {
+			pos = ext.NextOff
+			continue
+		}
+		// Optional critical BOOLEAN
+		if nxt.Tag == TagBool {
+			nxt, okN = ReadTLV(der, nxt.NextOff, ext.NextOff)
+			if !okN {
+				pos = ext.NextOff
+				continue
+			}
+		}
+		if nxt.Tag == TagOctetStr {
+			ob := der[oid.ValOff : oid.ValOff+oid.ValLen]
+			vStart := nxt.ValOff
+			vEnd := nxt.NextOff
+			if EqualBytes(ob, oidExtBasicCon[:]) {
+				c.HasBasicConstr = true
+				bcSeq, okB := ReadTLV(der, vStart, vEnd)
+				if okB && bcSeq.Tag == TagSequence && bcSeq.ValLen > 0 {
+					caBool, okCB := ReadTLV(der, bcSeq.ValOff, bcSeq.NextOff)
+					if okCB && caBool.Tag == TagBool && caBool.ValLen == 1 && der[caBool.ValOff] != 0 {
+						c.IsCA = true
+					}
+				}
+			} else if EqualBytes(ob, oidExtSAN[:]) {
+				sanSeq, okS := ReadTLV(der, vStart, vEnd)
+				if okS && sanSeq.Tag == TagSequence {
+					sp := sanSeq.ValOff
+					for si := usize(0); si < 64 && sp < sanSeq.NextOff; si++ {
+						gn, okG := ReadTLV(der, sp, sanSeq.NextOff)
+						if !okG {
+							break
+						}
+						// Tag 0x82 = context-specific [2] IMPLICIT dNSName (IA5String)
+						if gn.Tag == 0x82 && gn.ValLen > 0 && c.SANCount < MaxSANs {
+							c.SANs[c.SANCount] = Span{Off: u32(gn.ValOff), Len: u32(gn.ValLen)}
+							c.SANCount++
+						}
+						sp = gn.NextOff
+					}
+				}
+			}
+		}
+		pos = ext.NextOff
+	}
+}
+
+// ParseCert parses an X.509 v3 DER certificate from `der`.
+func ParseCert(der const []byte) (Cert, bool) {
+	var c Cert
+	root, ok := ReadTLV(der, 0, len(der))
+	if !ok || root.Tag != TagSequence || root.NextOff != len(der) {
+		return c, false
+	}
+	// 1. tbsCertificate (SEQUENCE)
+	tbs, okT := ReadTLV(der, root.ValOff, root.NextOff)
+	if !okT || tbs.Tag != TagSequence {
+		return c, false
+	}
+	c.TBSSpan = Span{Off: u32(tbs.StartOff), Len: u32(tbs.NextOff - tbs.StartOff)}
+
+	// 2. signatureAlgorithm (AlgorithmIdentifier)
+	sigAlg, nextAfterAlg, okA := parseSigAlgID(der, tbs.NextOff, root.NextOff)
+	if !okA {
+		return c, false
+	}
+	c.SigAlg = sigAlg
+
+	// 3. signatureValue (BIT STRING, 0 unused bits)
+	sigBS, okSB := ReadTLV(der, nextAfterAlg, root.NextOff)
+	if !okSB || sigBS.Tag != TagBitString || sigBS.ValLen < 2 || der[sigBS.ValOff] != 0 {
+		return c, false
+	}
+	c.SigValSpan = Span{Off: u32(sigBS.ValOff + 1), Len: u32(sigBS.ValLen - 1)}
+
+	// ---- Parse tbsCertificate fields ----
+	pos := tbs.ValOff
+	tbsEnd := tbs.NextOff
+	// Optional [0] EXPLICIT version
+	f0, ok0 := ReadTLV(der, pos, tbsEnd)
+	if !ok0 {
+		return c, false
+	}
+	if f0.Tag == TagCtx0 {
+		pos = f0.NextOff
+	}
+	// serialNumber (INTEGER)
+	ser, okSer := ReadTLV(der, pos, tbsEnd)
+	if !okSer || ser.Tag != TagInt {
+		return c, false
+	}
+	pos = ser.NextOff
+	// signature (AlgorithmIdentifier inside TBS)
+	_, nextAfterTbsAlg, okTA := parseSigAlgID(der, pos, tbsEnd)
+	if !okTA {
+		return c, false
+	}
+	pos = nextAfterTbsAlg
+	// issuer (Name SEQUENCE)
+	iss, okIss := ReadTLV(der, pos, tbsEnd)
+	if !okIss || iss.Tag != TagSequence {
+		return c, false
+	}
+	c.IssuerSpan = Span{Off: u32(iss.StartOff), Len: u32(iss.NextOff - iss.StartOff)}
+	pos = iss.NextOff
+	// validity (SEQUENCE { notBefore, notAfter })
+	valSeq, okVal := ReadTLV(der, pos, tbsEnd)
+	if !okVal || valSeq.Tag != TagSequence {
+		return c, false
+	}
+	nb, afterNB, okNB := ParseASN1Time(der, valSeq.ValOff, valSeq.NextOff)
+	if !okNB {
+		return c, false
+	}
+	na, _, okNA := ParseASN1Time(der, afterNB, valSeq.NextOff)
+	if !okNA {
+		return c, false
+	}
+	c.NotBefore = nb
+	c.NotAfter = na
+	pos = valSeq.NextOff
+	// subject (Name SEQUENCE)
+	subj, okSub := ReadTLV(der, pos, tbsEnd)
+	if !okSub || subj.Tag != TagSequence {
+		return c, false
+	}
+	c.SubjectSpan = Span{Off: u32(subj.StartOff), Len: u32(subj.NextOff - subj.StartOff)}
+	c.SubjectCNSpan = extractSubjectCN(der, subj.ValOff, subj.NextOff)
+	pos = subj.NextOff
+
+	// subjectPublicKeyInfo (SEQUENCE { algorithm, subjectPublicKey BIT STRING })
+	spki, okSpki := ReadTLV(der, pos, tbsEnd)
+	if !okSpki || spki.Tag != TagSequence {
+		return c, false
+	}
+	algSeq, okAS := ReadTLV(der, spki.ValOff, spki.NextOff)
+	if !okAS || algSeq.Tag != TagSequence {
+		return c, false
+	}
+	algOID, okAO := ReadTLV(der, algSeq.ValOff, algSeq.NextOff)
+	if !okAO || algOID.Tag != TagOID {
+		return c, false
+	}
+	pkBS, okPB := ReadTLV(der, algSeq.NextOff, spki.NextOff)
+	if !okPB || pkBS.Tag != TagBitString || pkBS.ValLen < 2 || der[pkBS.ValOff] != 0 {
+		return c, false
+	}
+	pkOff := pkBS.ValOff + 1
+	pkLen := pkBS.ValLen - 1
+	aob := der[algOID.ValOff : algOID.ValOff+algOID.ValLen]
+	if EqualBytes(aob, oidECPubKey[:]) {
+		// Check curve OID parameter == prime256v1
+		curveOID, okCO := ReadTLV(der, algOID.NextOff, algSeq.NextOff)
+		if okCO && curveOID.Tag == TagOID && EqualBytes(der[curveOID.ValOff:curveOID.ValOff+curveOID.ValLen], oidPrime256v1[:]) {
+			if pkLen == 65 && der[pkOff] == 0x04 {
+				c.PubAlg = PubECDSAP256
+				c.PubKeySpan = Span{Off: u32(pkOff), Len: u32(pkLen)}
+			}
+		}
+	} else if EqualBytes(aob, oidRSAPubKey[:]) {
+		// RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+		rsaSeq, okRS := ReadTLV(der, pkOff, pkOff+pkLen)
+		if okRS && rsaSeq.Tag == TagSequence {
+			mo, ml, nxtE, okM := ReadIntBytes(der, rsaSeq.ValOff, rsaSeq.NextOff)
+			eo, el, _, okE := ReadIntBytes(der, nxtE, rsaSeq.NextOff)
+			if okM && okE && ml >= 64 && ml <= 512 && el >= 1 && el <= 8 {
+				c.PubAlg = PubRSA
+				c.RSAModSpan = Span{Off: u32(mo), Len: u32(ml)}
+				c.RSAExpSpan = Span{Off: u32(eo), Len: u32(el)}
+			}
+		}
+	} else if EqualBytes(aob, oidEd25519[:]) {
+		if pkLen == 32 {
+			c.PubAlg = PubEd25519
+			c.PubKeySpan = Span{Off: u32(pkOff), Len: 32}
+		}
+	}
+	pos = spki.NextOff
+
+	// Optional trailing fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+	for step := usize(0); step < 4 && pos < tbsEnd; step++ {
+		opt, okOpt := ReadTLV(der, pos, tbsEnd)
+		if !okOpt {
+			break
+		}
+		if opt.Tag == TagCtx3 {
+			parseExtensions(der, opt.ValOff, opt.NextOff, &c)
+		}
+		pos = opt.NextOff
+	}
+	return c, true
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6125 Hostname & Single-Label Wildcard Matching
+
+func toLowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + 32
+	}
+	return b
+}
+
+func equalFoldASCII(a const []byte, b const []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if toLowerASCII(a[i]) != toLowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// MatchHostname checks whether `host` matches a certificate DNS pattern per RFC 6125:
+//   - Case-insensitive exact match
+//   - Single-label leftmost wildcard `*.example.com` (requires >= 2 dots in pattern,
+//     matches `foo.example.com`, does NOT match `example.com` or `a.b.example.com`).
+func MatchHostname(pattern const []byte, host const []byte) bool {
+	if len(pattern) == 0 || len(host) == 0 {
+		return false
+	}
+	// Trim optional trailing dot on host
+	h := host
+	if h[len(h)-1] == '.' {
+		h = h[:len(h)-1]
+	}
+	if len(h) == 0 {
+		return false
+	}
+	if len(pattern) >= 3 && pattern[0] == '*' && pattern[1] == '.' {
+		suffix := pattern[1:] // ".example.com"
+		// Require at least one dot inside the non-wildcard suffix (disallow "*.com")
+		dots := usize(0)
+		for i := usize(1); i < len(suffix); i++ {
+			if suffix[i] == '.' {
+				dots++
+			}
+		}
+		if dots == 0 {
+			return false
+		}
+		// Find first dot in host
+		firstDot := usize(0)
+		foundDot := false
+		for i := usize(0); i < len(h); i++ {
+			if h[i] == '.' {
+				firstDot = i
+				foundDot = true
+				break
+			}
+		}
+		if !foundDot || firstDot == 0 {
+			return false
+		}
+		return equalFoldASCII(suffix, h[firstDot:])
+	}
+	return equalFoldASCII(pattern, h)
+}
+
+// VerifyHostname validates `host` against the certificate's SAN dNSName list (if present)
+// or falls back to Subject CN when no SAN dNSName entries exist (RFC 6125 §6.4.4).
+func (c const *Cert) VerifyHostname(der const []byte, host string) bool {
+	hb := const []byte(host)
+	if len(hb) == 0 {
+		return false
+	}
+	if c.SANCount > 0 {
+		for i := usize(0); i < c.SANCount; i++ {
+			sp := c.SANs[i]
+			pat := der[usize(sp.Off) : usize(sp.Off)+usize(sp.Len)]
+			if MatchHostname(pat, hb) {
+				return true
+			}
+		}
+		return false
+	}
+	if c.SubjectCNSpan.Len > 0 {
+		cn := der[usize(c.SubjectCNSpan.Off) : usize(c.SubjectCNSpan.Off)+usize(c.SubjectCNSpan.Len)]
+		return MatchHostname(cn, hb)
+	}
+	return false
+}
+
+// IsValidAt checks `NotBefore <= nowUnixSec <= NotAfter`.
+func (c const *Cert) IsValidAt(nowUnixSec i64) bool {
+	return nowUnixSec >= c.NotBefore && nowUnixSec <= c.NotAfter
+}
+
+// VerifySignatureFrom verifies that `child` (`childDer`) was signed by `parent` (`parentDer`).
+func (child const *Cert) VerifySignatureFrom(childDer const []byte, parent const *Cert, parentDer const []byte) bool {
+	tbs := childDer[usize(child.TBSSpan.Off) : usize(child.TBSSpan.Off)+usize(child.TBSSpan.Len)]
+	sig := childDer[usize(child.SigValSpan.Off) : usize(child.SigValSpan.Off)+usize(child.SigValSpan.Len)]
+	if child.SigAlg == SigECDSAP256SHA256 && parent.PubAlg == PubECDSAP256 {
+		pub := parentDer[usize(parent.PubKeySpan.Off) : usize(parent.PubKeySpan.Off)+usize(parent.PubKeySpan.Len)]
+		return VerifyP256SHA256(pub, tbs, sig)
+	}
+	if child.SigAlg == SigRSAPKCS1SHA256 && parent.PubAlg == PubRSA {
+		mod := parentDer[usize(parent.RSAModSpan.Off) : usize(parent.RSAModSpan.Off)+usize(parent.RSAModSpan.Len)]
+		exp := parentDer[usize(parent.RSAExpSpan.Off) : usize(parent.RSAExpSpan.Off)+usize(parent.RSAExpSpan.Len)]
+		return VerifyRSAPKCS1SHA256(mod, exp, tbs, sig)
+	}
+	if child.SigAlg == SigRSAPSSSHA256 && parent.PubAlg == PubRSA {
+		mod := parentDer[usize(parent.RSAModSpan.Off) : usize(parent.RSAModSpan.Off)+usize(parent.RSAModSpan.Len)]
+		exp := parentDer[usize(parent.RSAExpSpan.Off) : usize(parent.RSAExpSpan.Off)+usize(parent.RSAExpSpan.Len)]
+		return VerifyRSAPSSSHA256(mod, exp, tbs, sig)
+	}
+	if child.SigAlg == SigEd25519 && parent.PubAlg == PubEd25519 {
+		pub := parentDer[usize(parent.PubKeySpan.Off) : usize(parent.PubKeySpan.Off)+usize(parent.PubKeySpan.Len)]
+		return VerifyEd25519(pub, tbs, sig)
+	}
+	return false
+}
+
+// VerifyTLS13CertVerify verifies the RFC 8446 §4.4.3 server CertificateVerify signature
+// over `64*0x20 || "TLS 1.3, server CertificateVerify\x00" || transcriptHash(32)`.
+func VerifyTLS13CertVerify(leaf const *Cert, leafDer const []byte, sigScheme u16, transcriptHash const []byte, sig const []byte) bool {
+	if len(transcriptHash) != 32 {
+		return false
+	}
+	// Construct 64 + 34 + 32 = 130 byte signed content
+	var msg [130]byte
+	for i := usize(0); i < 64; i++ {
+		msg[i] = 0x20
+	}
+	ctxStr := const []byte("TLS 1.3, server CertificateVerify")
+	for i := usize(0); i < 33; i++ {
+		msg[64+i] = ctxStr[i]
+	}
+	msg[97] = 0x00
+	for i := usize(0); i < 32; i++ {
+		msg[98+i] = transcriptHash[i]
+	}
+
+	if sigScheme == TLS13SigECDSAP256SHA256 && leaf.PubAlg == PubECDSAP256 {
+		pub := leafDer[usize(leaf.PubKeySpan.Off) : usize(leaf.PubKeySpan.Off)+usize(leaf.PubKeySpan.Len)]
+		return VerifyP256SHA256(pub, msg[:], sig)
+	}
+	if sigScheme == TLS13SigRSAPSSSHA256 && leaf.PubAlg == PubRSA {
+		mod := leafDer[usize(leaf.RSAModSpan.Off) : usize(leaf.RSAModSpan.Off)+usize(leaf.RSAModSpan.Len)]
+		exp := leafDer[usize(leaf.RSAExpSpan.Off) : usize(leaf.RSAExpSpan.Off)+usize(leaf.RSAExpSpan.Len)]
+		return VerifyRSAPSSSHA256(mod, exp, msg[:], sig)
+	}
+	if sigScheme == TLS13SigRSAPKCS1SHA256 && leaf.PubAlg == PubRSA {
+		mod := leafDer[usize(leaf.RSAModSpan.Off) : usize(leaf.RSAModSpan.Off)+usize(leaf.RSAModSpan.Len)]
+		exp := leafDer[usize(leaf.RSAExpSpan.Off) : usize(leaf.RSAExpSpan.Off)+usize(leaf.RSAExpSpan.Len)]
+		return VerifyRSAPKCS1SHA256(mod, exp, msg[:], sig)
+	}
+	if sigScheme == TLS13SigEd25519 && leaf.PubAlg == PubEd25519 {
+		pub := leafDer[usize(leaf.PubKeySpan.Off) : usize(leaf.PubKeySpan.Off)+usize(leaf.PubKeySpan.Len)]
+		return VerifyEd25519(pub, msg[:], sig)
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Zero-GC Root CA TrustStore & Chain Verification
+
+type TrustStore struct {
+	derBuf   [MaxTrustDERBuf]byte
+	derLen   usize
+	rootOffs [MaxTrustRoots]usize
+	rootLens [MaxTrustRoots]usize
+	roots    [MaxTrustRoots]Cert
+	Count    usize
+}
+
+// AddDER appends a single DER-encoded root CA certificate to the TrustStore.
+func (ts *TrustStore) AddDER(der const []byte) bool {
+	if ts.Count >= MaxTrustRoots || len(der) == 0 || ts.derLen+len(der) > MaxTrustDERBuf {
+		return false
+	}
+	c, ok := ParseCert(der)
+	if !ok {
+		return false
+	}
+	off := ts.derLen
+	for i := usize(0); i < len(der); i++ {
+		ts.derBuf[off+i] = der[i]
+	}
+	ts.derLen += len(der)
+	ts.rootOffs[ts.Count] = off
+	ts.rootLens[ts.Count] = len(der)
+	ts.roots[ts.Count] = c
+	ts.Count++
+	return true
+}
+
+// AddPEM parses all `-----BEGIN CERTIFICATE-----` blocks from `pem` and adds them as trusted roots.
+// Returns the number of certificates added.
+func (ts *TrustStore) AddPEM(pem const []byte) usize {
+	added := usize(0)
+	pos := usize(0)
+	var tmp [4096]byte
+	for step := usize(0); step < MaxTrustRoots && pos < len(pem); step++ {
+		n, nextPos, ok := DecodePEMCert(tmp[:], pem, pos)
+		if !ok {
+			break
+		}
+		pos = nextPos
+		if ts.AddDER(tmp[:n]) {
+			added++
+		}
+	}
+	return added
+}
+
+// VerifyChain validates a server certificate chain `[0..nCerts-1]` (leaf first, in `chainBuf`)
+// against `ts`:
+//   1. Parses every certificate in the chain.
+//   2. Verifies leaf hostname matches `serverName` (if `serverName` is non-empty).
+//   3. Verifies every certificate's validity window if `nowUnixSec > 0`.
+//   4. Verifies every link `cert[i]` is signed by `cert[i+1]` (with `cert[i+1].IsCA`).
+//   5. Verifies the chain terminates at or is directly signed by a trusted root in `ts`.
+func (ts const *TrustStore) VerifyChain(
+	chainBuf const []byte,
+	certOffs const []usize,
+	certLens const []usize,
+	nCerts usize,
+	serverName string,
+	nowUnixSec i64,
+) bool {
+	if nCerts == 0 || nCerts > 8 || ts.Count == 0 {
+		return false
+	}
+	var parsed [8]Cert
+	for i := usize(0); i < nCerts; i++ {
+		off := certOffs[i]
+		ln := certLens[i]
+		if off+ln > len(chainBuf) {
+			return false
+		}
+		c, ok := ParseCert(chainBuf[off : off+ln])
+		if !ok {
+			return false
+		}
+		if nowUnixSec > 0 && !c.IsValidAt(nowUnixSec) {
+			return false
+		}
+		parsed[i] = c
+	}
+	if len(const []byte(serverName)) > 0 {
+		leafDer := chainBuf[certOffs[0] : certOffs[0]+certLens[0]]
+		if !parsed[0].VerifyHostname(leafDer, serverName) {
+			return false
+		}
+	}
+	// Verify links in chain; at any point if cert[i] is directly signed by (or identical to) a trusted root, succeed!
+	for i := usize(0); i < nCerts; i++ {
+		cDer := chainBuf[certOffs[i] : certOffs[i]+certLens[i]]
+		cSubj := cDer[usize(parsed[i].SubjectSpan.Off) : usize(parsed[i].SubjectSpan.Off)+usize(parsed[i].SubjectSpan.Len)]
+		cIss := cDer[usize(parsed[i].IssuerSpan.Off) : usize(parsed[i].IssuerSpan.Off)+usize(parsed[i].IssuerSpan.Len)]
+
+		// Check against all trusted roots
+		for r := usize(0); r < ts.Count; r++ {
+			rDer := ts.derBuf[ts.rootOffs[r] : ts.rootOffs[r]+ts.rootLens[r]]
+			if nowUnixSec > 0 && !ts.roots[r].IsValidAt(nowUnixSec) {
+				continue
+			}
+			// Exact match to a pinned trusted root/leaf
+			if EqualBytes(cDer, rDer) {
+				return true
+			}
+			rSubj := rDer[usize(ts.roots[r].SubjectSpan.Off) : usize(ts.roots[r].SubjectSpan.Off)+usize(ts.roots[r].SubjectSpan.Len)]
+			if EqualBytes(cIss, rSubj) && parsed[i].VerifySignatureFrom(cDer, &ts.roots[r], rDer) {
+				return true
+			}
+			_ = cSubj
+		}
+
+		// Otherwise must chain to cert[i+1]
+		if i+1 >= nCerts {
+			return false
+		}
+		pDer := chainBuf[certOffs[i+1] : certOffs[i+1]+certLens[i+1]]
+		if !parsed[i+1].IsCA {
+			return false
+		}
+		pSubj := pDer[usize(parsed[i+1].SubjectSpan.Off) : usize(parsed[i+1].SubjectSpan.Off)+usize(parsed[i+1].SubjectSpan.Len)]
+		if !EqualBytes(cIss, pSubj) {
+			return false
+		}
+		if !parsed[i].VerifySignatureFrom(cDer, &parsed[i+1], pDer) {
+			return false
+		}
+	}
+	return false
+}

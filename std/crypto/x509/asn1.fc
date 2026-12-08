@@ -1,0 +1,260 @@
+// Package x509 implements pure-FinCore, Layer-2 total, zero-GC ASN.1/DER parsing,
+// X.509 v3 certificate chain validation, hostname/SAN wildcard matching, PEM root
+// CA loading, and cryptographic signature verification for ECDSA P-256 (SHA-256),
+// RSA-PSS (SHA-256), RSA PKCS#1 v1.5 (SHA-256), and Ed25519 (SHA-512).
+package x509 pure
+
+import (
+	"std/encoding/base64"
+)
+
+const (
+	TagBool       u8 = 0x01
+	TagInt        u8 = 0x02
+	TagBitString  u8 = 0x03
+	TagOctetStr   u8 = 0x04
+	TagNull       u8 = 0x05
+	TagOID        u8 = 0x06
+	TagUTF8Str    u8 = 0x0C
+	TagPrintStr   u8 = 0x13
+	TagIA5Str     u8 = 0x16
+	TagUTCTime    u8 = 0x17
+	TagGenTime    u8 = 0x18
+	TagSequence   u8 = 0x30
+	TagSet        u8 = 0x31
+	TagCtx0       u8 = 0xA0
+	TagCtx3       u8 = 0xA3
+)
+
+// Span records a byte slice range `[Off : Off+Len]` inside a certificate DER buffer.
+type Span struct {
+	Off u32
+	Len u32
+}
+
+// TLV represents one decoded DER Tag-Length-Value element inside a buffer.
+type TLV struct {
+	Tag      u8
+	StartOff usize // offset of tag byte
+	ValOff   usize // offset of value bytes
+	ValLen   usize // length of value bytes
+	NextOff  usize // offset immediately after this element
+}
+
+// ReadTLV parses a single strict DER TLV starting at `off` in `buf[:end]`.
+func ReadTLV(buf const []byte, off usize, end usize) (TLV, bool) {
+	var t TLV
+	if off >= end || end > len(buf) || off+2 > end {
+		return t, false
+	}
+	t.StartOff = off
+	t.Tag = buf[off]
+	b1 := buf[off+1]
+	pos := off + 2
+	var vlen usize = 0
+	if (b1 & 0x80) == 0 {
+		vlen = usize(b1)
+	} else {
+		nBytes := usize(b1 & 0x7F)
+		if nBytes == 0 || nBytes > 4 || pos+nBytes > end {
+			return t, false
+		}
+		// Strict DER: reject non-minimal leading zero in length
+		if buf[pos] == 0 {
+			return t, false
+		}
+		for i := usize(0); i < nBytes; i++ {
+			vlen = (vlen << 8) | usize(buf[pos+i])
+		}
+		pos += nBytes
+		if vlen < 128 {
+			return t, false
+		}
+	}
+	if pos+vlen > end {
+		return t, false
+	}
+	t.ValOff = pos
+	t.ValLen = vlen
+	t.NextOff = pos + vlen
+	return t, true
+}
+
+func EqualBytes(a const []byte, b const []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadIntBytes strips a single leading 0x00 sign byte from a non-negative DER INTEGER.
+func ReadIntBytes(buf const []byte, off usize, end usize) (usize, usize, usize, bool) {
+	tlv, ok := ReadTLV(buf, off, end)
+	if !ok || tlv.Tag != TagInt || tlv.ValLen == 0 {
+		return 0, 0, 0, false
+	}
+	vo := tlv.ValOff
+	vl := tlv.ValLen
+	// Negative integer not allowed for positive crypto scalars/moduli
+	if (buf[vo] & 0x80) != 0 {
+		return 0, 0, 0, false
+	}
+	if vl > 1 && buf[vo] == 0 {
+		vo++
+		vl--
+	}
+	return vo, vl, tlv.NextOff, true
+}
+
+func parseDigits(b const []byte, off usize, n usize) (i64, bool) {
+	if off+n > len(b) {
+		return 0, false
+	}
+	var v i64 = 0
+	for i := usize(0); i < n; i++ {
+		c := b[off+i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + i64(c-'0')
+	}
+	return v, true
+}
+
+// civilToDays converts a Gregorian date (year, month 1..12, day 1..31) to days since 1970-01-01
+// (Howard Hinnant's exact civil-from-days algorithm).
+func civilToDays(year i64, month i64, day i64) i64 {
+	y := year
+	if month <= 2 {
+		y--
+	}
+	var era i64 = 0
+	if y >= 0 {
+		era = y / 400
+	} else {
+		era = (y - 399) / 400
+	}
+	yoe := y - era*400
+	var mp i64 = 0
+	if month > 2 {
+		mp = month - 3
+	} else {
+		mp = month + 9
+	}
+	doy := (153*mp+2)/5 + day - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
+// ParseASN1Time parses DER UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`)
+// into Unix epoch seconds.
+func ParseASN1Time(buf const []byte, off usize, end usize) (i64, usize, bool) {
+	tlv, ok := ReadTLV(buf, off, end)
+	if !ok {
+		return 0, 0, false
+	}
+	s := buf[tlv.ValOff : tlv.ValOff+tlv.ValLen]
+	var year i64 = 0
+	var pos usize = 0
+	if tlv.Tag == TagUTCTime {
+		if len(s) != 13 || s[12] != 'Z' {
+			return 0, 0, false
+		}
+		yy, okY := parseDigits(s, 0, 2)
+		if !okY {
+			return 0, 0, false
+		}
+		if yy >= 50 {
+			year = 1900 + yy
+		} else {
+			year = 2000 + yy
+		}
+		pos = 2
+	} else if tlv.Tag == TagGenTime {
+		if len(s) != 15 || s[14] != 'Z' {
+			return 0, 0, false
+		}
+		yyyy, okY := parseDigits(s, 0, 4)
+		if !okY {
+			return 0, 0, false
+		}
+		year = yyyy
+		pos = 4
+	} else {
+		return 0, 0, false
+	}
+	mon, okM := parseDigits(s, pos, 2)
+	day, okD := parseDigits(s, pos+2, 2)
+	hr, okH := parseDigits(s, pos+4, 2)
+	min, okMin := parseDigits(s, pos+6, 2)
+	sec, okS := parseDigits(s, pos+8, 2)
+	if !okM || !okD || !okH || !okMin || !okS {
+		return 0, 0, false
+	}
+	if mon < 1 || mon > 12 || day < 1 || day > 31 || hr > 23 || min > 59 || sec > 60 {
+		return 0, 0, false
+	}
+	days := civilToDays(year, mon, day)
+	unix := days*86400 + hr*3600 + min*60 + sec
+	return unix, tlv.NextOff, true
+}
+
+func findSubstr(hay const []byte, start usize, needle const []byte) (usize, bool) {
+	if len(needle) == 0 || start+len(needle) > len(hay) {
+		return 0, false
+	}
+	lim := len(hay) - len(needle)
+	for i := start; i <= lim; i++ {
+		ok := true
+		for j := usize(0); j < len(needle); j++ {
+			if hay[i+j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// DecodePEMCert decodes the next `-----BEGIN CERTIFICATE-----` block in `pem[start:]`
+// into `dst` (DER bytes) and returns `(derLen, nextPemOff, ok)`.
+func DecodePEMCert(dst []byte, pem const []byte, start usize) (usize, usize, bool) {
+	hdr := const []byte("-----BEGIN CERTIFICATE-----")
+	ftr := const []byte("-----END CERTIFICATE-----")
+	bIdx, okB := findSubstr(pem, start, hdr)
+	if !okB {
+		return 0, start, false
+	}
+	bodyStart := bIdx + len(hdr)
+	eIdx, okE := findSubstr(pem, bodyStart, ftr)
+	if !okE {
+		return 0, start, false
+	}
+	// Strip ASCII whitespace (\r, \n, ' ', \t) into bounded base64 staging buffer
+	var b64 [8192]byte
+	blen := usize(0)
+	for i := bodyStart; i < eIdx; i++ {
+		c := pem[i]
+		if c == '\r' || c == '\n' || c == ' ' || c == '\t' {
+			continue
+		}
+		if blen >= len(b64) {
+			return 0, start, false
+		}
+		b64[blen] = c
+		blen++
+	}
+	n, err := base64.Decode(dst, b64[:blen])
+	if err != nil {
+		return 0, start, false
+	}
+	return n, eIdx + len(ftr), true
+}

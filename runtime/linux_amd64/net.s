@@ -74,55 +74,6 @@ _fc_rt_ctx_cancel_state:
 .L_ccs_done:
     ret
 
-# Async-signal-safe restorer and handler
-.L_sig_restorer:
-    movq    $SYS_rt_sigreturn, %rax
-    syscall
-
-.L_sig_handler:
-    movq    _fc_sig_ctx(%rip), %rdi
-    call    _fc_rt_ctx_cancel_state
-    ret
-
-# _fc_rt_sig_cancel_scope(%rdi = sig_bitmask, %rsi = fscope)
-.global _fc_rt_sig_cancel_scope
-_fc_rt_sig_cancel_scope:
-    testq   %rsi, %rsi
-    jz      .L_scs_ret
-    pushq   %rbx
-    subq    $32, %rsp
-    movq    %rdi, %rbx        # sig mask
-    leaq    128(%rsi), %rax   # &fscope->cancel_state
-    movq    %rax, _fc_sig_ctx(%rip)
-    leaq    .L_sig_handler(%rip), %rax
-    movq    %rax, 0(%rsp)
-    movq    $SA_RESTORER, 8(%rsp)
-    leaq    .L_sig_restorer(%rip), %rax
-    movq    %rax, 16(%rsp)
-    movq    $0, 24(%rsp)
-    movq    $1, %rcx
-.L_scs_loop:
-    cmpq    $32, %rcx
-    jae     .L_scs_done
-    btq     %rcx, %rbx
-    jnc     .L_scs_next
-    pushq   %rcx
-    movq    $SYS_rt_sigaction, %rax
-    movq    %rcx, %rdi
-    leaq    8(%rsp), %rsi
-    xorq    %rdx, %rdx
-    movq    $8, %r10
-    syscall
-    popq    %rcx
-.L_scs_next:
-    incq    %rcx
-    jmp     .L_scs_loop
-.L_scs_done:
-    addq    $32, %rsp
-    popq    %rbx
-.L_scs_ret:
-    ret
-
 # ---------------------------------------------------------------------------
 # Internal: poll one fd + optional ctx cancel pipe with optional deadline
 # _fc_rt_poll_wait(%rdi = fd, %rsi = events(POLLIN/POLLOUT), %rdx = ctx_state, %rcx = ctx_deadline) -> %rax = err
@@ -614,63 +565,6 @@ _fc_rt_net_dial_tcp:
     popq    %rbx
     ret
 
-# _fc_rt_net_dial_udp(%rdi = ctx_state, %rsi = ctx_deadline, %rdx = addr_ptr, %rcx = addr_len)
-# -> (%rax = conn_fd, %rdx = err)  (connected non-blocking IPv4 UDP socket)
-.global _fc_rt_net_dial_udp
-_fc_rt_net_dial_udp:
-    pushq   %rbx
-    subq    $32, %rsp
-    # Check ctx cancellation before dialing
-    pushq   %rdx
-    pushq   %rcx
-    call    _fc_rt_ctx_err
-    popq    %rcx
-    popq    %rdx
-    testq   %rax, %rax
-    jnz     .L_du_ctx_err
-    movq    %rdx, %rdi
-    movq    %rcx, %rsi
-    call    .L_parse_ipv4_port
-    testq   %rcx, %rcx
-    jz      .L_du_err_io
-    movw    $AF_INET, 0(%rsp)
-    movw    %dx, 2(%rsp)
-    movl    %eax, 4(%rsp)
-    movq    $0, 8(%rsp)
-    movq    $SYS_socket, %rax
-    movq    $AF_INET, %rdi
-    movq    $(SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC), %rsi
-    xorq    %rdx, %rdx
-    syscall
-    testq   %rax, %rax
-    jl      .L_du_err_io
-    movq    %rax, %rbx
-    movq    $SYS_connect, %rax
-    movq    %rbx, %rdi
-    movq    %rsp, %rsi
-    movq    $16, %rdx
-    syscall
-    testq   %rax, %rax
-    jl      .L_du_close_io
-    movq    %rbx, %rax
-    xorq    %rdx, %rdx
-    jmp     .L_du_ret
-.L_du_close_io:
-    movq    $SYS_close, %rax
-    movq    %rbx, %rdi
-    syscall
-.L_du_err_io:
-    movq    $-1, %rax
-    movq    $ERR_IO, %rdx
-    jmp     .L_du_ret
-.L_du_ctx_err:
-    movq    %rax, %rdx
-    movq    $-1, %rax
-.L_du_ret:
-    addq    $32, %rsp
-    popq    %rbx
-    ret
-
 # _fc_rt_conn_read(%rdi = fd, %rsi = ctx_state, %rdx = ctx_deadline, %rcx = buf_ptr, %r8 = buf_len)
 # -> (%rax = n, %rdx = err)
 .global _fc_rt_conn_read
@@ -833,7 +727,3 @@ _fc_rt_close_fd:
 
 .section .rodata
 .L_localhost: .ascii "localhost"
-
-.section .bss
-.balign 8
-_fc_sig_ctx:   .skip 8

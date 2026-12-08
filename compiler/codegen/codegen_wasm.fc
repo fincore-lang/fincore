@@ -206,6 +206,8 @@ type WasmFuncEntry struct {
 	evCount       u32
 	isSuspendable bool
 	isHelper      bool
+	nTargs        u32
+	targs         [8]u32
 }
 
 
@@ -536,7 +538,38 @@ func (cCtx *Ctx) wasmEmitFmtAppendU64(dstPtrLoc u32, dstCapLoc u32, posLoc u32, 
 	cCtx.wEmitB(WOpEnd)
 }
 
+func (cCtx *Ctx) wasmSubst(ty u32) u32 {
+	if cCtx.Cg.Wasm.wasmCurNTP == 0 || ty == 0 {
+		return ty
+	}
+	return cCtx.T.SubstType(ty, cCtx.Cg.Wasm.wasmCurTpSyms[:usize(cCtx.Cg.Wasm.wasmCurNTP)], cCtx.Cg.Wasm.wasmCurTargs[:usize(cCtx.Cg.Wasm.wasmCurNTP)])
+}
+
+func (cCtx *Ctx) wasmNodeTy(nid u32) u32 {
+	if nid == 0 || nid >= cCtx.S.NodeCount {
+		return 0
+	}
+	return cCtx.wasmSubst(cCtx.T.NodeType[nid])
+}
+
+func (cCtx *Ctx) wasmLookupConstParam(sym u32) (u64, bool) {
+	if sym == 0 || cCtx.Cg.Wasm.wasmCurNTP == 0 {
+		return 0, false
+	}
+	for i := u32(0); i < cCtx.Cg.Wasm.wasmCurNTP; i++ {
+		if cCtx.Cg.Wasm.wasmCurTpSyms[i] == sym {
+			ta := cCtx.Cg.Wasm.wasmCurTargs[i]
+			if ta != 0 && ta < cCtx.T.TypeCount && cCtx.T.Types[ta].Kind == types.TKindConstArg {
+				return cCtx.T.Types[ta].LenVal, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
 func (cCtx *Ctx) wasmIsScalar(ty u32) bool {
+	ty = cCtx.wasmSubst(ty)
 	u := cCtx.T.Under(ty)
 	if u == 0 {
 		return true
@@ -556,6 +589,7 @@ func (cCtx *Ctx) wasmIsScalar(ty u32) bool {
 }
 
 func (cCtx *Ctx) wasmValType(ty u32) u8 {
+	ty = cCtx.wasmSubst(ty)
 	u := cCtx.T.Under(ty)
 	if u == types.TYU64 || u == types.TYI64 || u == types.TYInt || u == types.TYUntypedInt || u == types.TYError {
 		return WasmValI64
@@ -570,6 +604,7 @@ func (cCtx *Ctx) wasmValType(ty u32) u8 {
 }
 
 func (cCtx *Ctx) wasmIsUnsigned(ty u32) bool {
+	ty = cCtx.wasmSubst(ty)
 	u := cCtx.T.Under(ty)
 	return u == types.TYU8 || u == types.TYU16 || u == types.TYU32 || u == types.TYU64 || u == types.TYUsize || u == types.TYBool
 }
@@ -903,11 +938,158 @@ func (cCtx *Ctx) wasmLookupImportIdx(sym u32) (u32, bool) {
 func (cCtx *Ctx) wasmLookupFuncIdx(sym u32) (u32, usize, bool) {
 	base := 1 + cCtx.Cg.Wasm.wasmImportCount
 	for i := usize(0); i < cCtx.Cg.Wasm.wasmFuncCount; i++ {
-		if cCtx.Cg.Wasm.wasmFuncs[i].symID == sym {
+		if cCtx.Cg.Wasm.wasmFuncs[i].symID == sym && cCtx.Cg.Wasm.wasmFuncs[i].nTargs == 0 {
 			return u32(base + i), i, true
 		}
 	}
 	return 0, 0, false
+}
+
+func (cCtx *Ctx) wasmRequestFunc(sym u32, targs []u32) (u32, usize, bool) {
+	base := 1 + cCtx.Cg.Wasm.wasmImportCount
+	nt := u32(len(targs))
+	if nt > 8 {
+		nt = 8
+	}
+	for i := usize(0); i < cCtx.Cg.Wasm.wasmFuncCount; i++ {
+		fe := &cCtx.Cg.Wasm.wasmFuncs[i]
+		if fe.symID == sym && fe.nTargs == nt {
+			eq := true
+			for k := u32(0); k < nt; k++ {
+				if !cCtx.T.TypeEqual(fe.targs[k], targs[usize(k)]) {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return u32(base + i), i, true
+			}
+		}
+	}
+	if nt == 0 {
+		return 0, 0, false
+	}
+	if sym == 0 || sym >= cCtx.T.SymCount || cCtx.Cg.Wasm.wasmFuncCount >= len(cCtx.Cg.Wasm.wasmFuncs) {
+		return 0, 0, false
+	}
+	dn := cCtx.T.Syms[sym].DeclNode
+	if dn == 0 || cCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl || cCtx.S.Nodes[dn].D == 0 {
+		return 0, 0, false
+	}
+	d := cCtx.S.Nodes[dn]
+	// Save enclosing substitution context and install this specialization's bindings
+	savedNTP := cCtx.Cg.Wasm.wasmCurNTP
+	var savedTp [8]u32
+	var savedTa [8]u32
+	for k := u32(0); k < savedNTP && k < 8; k++ {
+		savedTp[k] = cCtx.Cg.Wasm.wasmCurTpSyms[k]
+		savedTa[k] = cCtx.Cg.Wasm.wasmCurTargs[k]
+	}
+	nInst := cCtx.T.NodeInstCount[dn]
+	instSt := cCtx.T.NodeInstStart[dn]
+	bindN := nt
+	if nInst < bindN {
+		bindN = nInst
+	}
+	for k := u32(0); k < bindN; k++ {
+		cCtx.Cg.Wasm.wasmCurTpSyms[k] = cCtx.T.TypeList[instSt+k]
+		cCtx.Cg.Wasm.wasmCurTargs[k] = targs[usize(k)]
+	}
+	cCtx.Cg.Wasm.wasmCurNTP = bindN
+
+	evCount := cCtx.T.FnEvCount[dn]
+	sigTy := cCtx.wasmSubst(cCtx.T.Syms[sym].TypeID)
+	sig := cCtx.T.Types[sigTy]
+	var ws WasmSig
+	np := usize(0)
+	if d.B != 0 && np < 16 {
+		rty := cCtx.wasmSubst(cCtx.T.NodeType[d.B])
+		if cCtx.wasmIsScalar(rty) {
+			ws.pars[np] = cCtx.wasmValType(rty)
+		} else {
+			ws.pars[np] = WasmValI32
+		}
+		np++
+	}
+	for k := u32(0); k < sig.B && np < 16; k++ {
+		pt := cCtx.wasmSubst(cCtx.T.TypeList[sig.A+k])
+		if cCtx.wasmIsScalar(pt) {
+			ws.pars[np] = cCtx.wasmValType(pt)
+		} else {
+			ws.pars[np] = WasmValI32
+		}
+		np++
+	}
+	for ei := u32(0); ei < evCount && np < 16; ei++ {
+		ws.pars[np] = WasmValI32
+		np++
+	}
+	hasSret := false
+	var sretFcTy u32 = 0
+	if sig.D >= 2 {
+		if np < 16 {
+			hasSret = true
+			sretFcTy = cCtx.wasmSubst(cCtx.T.TypeList[sig.C])
+			ws.pars[np] = WasmValI32
+			np++
+		}
+	} else if sig.D == 1 {
+		rt := cCtx.wasmSubst(cCtx.T.TypeList[sig.C])
+		if cCtx.wasmIsScalar(rt) {
+			ws.nRet = 1
+			ws.rets[0] = cCtx.wasmValType(rt)
+		} else if np < 16 {
+			hasSret = true
+			sretFcTy = rt
+			ws.pars[np] = WasmValI32
+			np++
+		}
+	}
+	ws.nPar = u8(np)
+	sigIdx := cCtx.wasmInternSig(ws)
+	isSusp := false
+	if cCtx.Cg.Wasm.WasmContEnabled && !cCtx.wasmNodeCallsContHost(d.D) && cCtx.wasmNodeCanSuspend(d.D) {
+		isSusp = true
+	}
+
+	// Restore enclosing substitution context
+	for k := u32(0); k < savedNTP && k < 8; k++ {
+		cCtx.Cg.Wasm.wasmCurTpSyms[k] = savedTp[k]
+		cCtx.Cg.Wasm.wasmCurTargs[k] = savedTa[k]
+	}
+	cCtx.Cg.Wasm.wasmCurNTP = savedNTP
+
+	idx := cCtx.Cg.Wasm.wasmFuncCount
+	var entry WasmFuncEntry
+	entry.symID = sym
+	entry.sigIdx = sigIdx
+	entry.hasSret = hasSret
+	entry.sretFcTy = sretFcTy
+	entry.evCount = evCount
+	entry.isSuspendable = isSusp
+	entry.nTargs = nt
+	for k := u32(0); k < nt; k++ {
+		entry.targs[k] = targs[usize(k)]
+	}
+	cCtx.Cg.Wasm.wasmFuncs[idx] = entry
+	cCtx.Cg.Wasm.wasmFuncCompiled[idx] = false
+	cCtx.Cg.Wasm.wasmFuncCount++
+	return u32(base + idx), idx, true
+}
+
+func (cCtx *Ctx) wasmResolveCallFunc(ci types.CallInfo) (u32, usize, bool) {
+	if ci.TargCount > 0 {
+		var subTargs [8]u32
+		nt := ci.TargCount
+		if nt > 8 {
+			nt = 8
+		}
+		for k := u32(0); k < nt; k++ {
+			subTargs[k] = cCtx.wasmSubst(cCtx.T.TypeList[ci.TargStart+k])
+		}
+		return cCtx.wasmRequestFunc(ci.CalleeSym, subTargs[:usize(nt)])
+	}
+	return cCtx.wasmLookupFuncIdx(ci.CalleeSym)
 }
 
 func (cCtx *Ctx) wasmLookupLocal(sym u32) (usize, bool) {
@@ -941,6 +1123,7 @@ func (cCtx *Ctx) wasmAllocFrame(size u64, align u64) u32 {
 }
 
 func (cCtx *Ctx) wasmAllocLocalSlot(sym u32, fcTy u32, forceMem bool) usize decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	fcTy = cCtx.wasmSubst(fcTy)
 	inMem := forceMem || cCtx.Cg.Wasm.wasmCurSuspendable || !cCtx.wasmIsScalar(fcTy)
 	if inMem {
 		sz, al := cCtx.T.LayoutOf(fcTy)
@@ -980,6 +1163,7 @@ func (cCtx *Ctx) wasmAllocLocalSlot(sym u32, fcTy u32, forceMem bool) usize decr
 
 func (cCtx *Ctx) wasmRetTupleLayout(sigTy u32) (u32, [16]u32) {
 	var offs [16]u32
+	sigTy = cCtx.wasmSubst(sigTy)
 	sig := cCtx.T.Types[sigTy]
 	var cur u32 = 0
 	_lim := sig.D
@@ -987,7 +1171,7 @@ func (cCtx *Ctx) wasmRetTupleLayout(sigTy u32) (u32, [16]u32) {
 		_lim = 16
 	}
 	for i := u32(0); i < _lim; i++ {
-		rt := cCtx.T.TypeList[sig.C+i]
+		rt := cCtx.wasmSubst(cCtx.T.TypeList[sig.C+i])
 		sz, al := cCtx.T.LayoutOf(rt)
 		a := u32(al)
 		if a < 4 {
@@ -1120,6 +1304,7 @@ func (cCtx *Ctx) wasmEmitMemCopyConst(size u64) {
 }
 
 func (cCtx *Ctx) wasmEmitLoadScalarAt(ty u32, off u32) {
+	ty = cCtx.wasmSubst(ty)
 	u := cCtx.T.Under(ty)
 	if u == types.TYBool || u == types.TYU8 {
 		cCtx.wEmitB(WOpI32Load8U)
@@ -1158,6 +1343,7 @@ func (cCtx *Ctx) wasmEmitLoadScalarAt(ty u32, off u32) {
 }
 
 func (cCtx *Ctx) wasmEmitStoreScalarAt(ty u32, off u32) {
+	ty = cCtx.wasmSubst(ty)
 	u := cCtx.T.Under(ty)
 	if u == types.TYBool || u == types.TYU8 || u == types.TYI8 {
 		cCtx.wEmitB(WOpI32Store8)
@@ -1500,11 +1686,11 @@ func (cCtx *Ctx) wasmEmitAddr(en u32) bool decreases(MaxCodegenDepth - cCtx.Cg.A
 		return false
 	}
 	if n.Kind == syntax.NKUnary && n.Op == syntax.TKMul {
-		cCtx.wasmEmitScalar(n.A, cCtx.T.NodeType[n.A])
+		cCtx.wasmEmitScalar(n.A, cCtx.wasmNodeTy(n.A))
 		return true
 	}
 	if n.Kind == syntax.NKSelector {
-		baseTy := cCtx.T.NodeType[n.A]
+		baseTy := cCtx.wasmNodeTy(n.A)
 		isPtr := cCtx.T.Types[cCtx.T.Under(baseTy)].Kind == types.TKindPtr
 		structTy := baseTy
 		if isPtr {
@@ -1528,7 +1714,7 @@ func (cCtx *Ctx) wasmEmitAddr(en u32) bool decreases(MaxCodegenDepth - cCtx.Cg.A
 		return true
 	}
 	if n.Kind == syntax.NKIndex {
-		baseTy := cCtx.T.NodeType[n.A]
+		baseTy := cCtx.wasmNodeTy(n.A)
 		u := cCtx.T.Under(baseTy)
 		if cCtx.T.Types[u].Kind == types.TKindArray {
 			if !cCtx.wasmEmitAddr(n.A) {
@@ -1655,8 +1841,9 @@ func (cCtx *Ctx) wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth 
 		cCtx.wEmitSleb(0)
 		return
 	}
+	targetTy = cCtx.wasmSubst(targetTy)
 	n := cCtx.S.Nodes[en]
-	et := cCtx.T.NodeType[en]
+	et := cCtx.wasmNodeTy(en)
 	if et == 0 || types.IsUntyped(et) {
 		if targetTy != 0 && !types.IsUntyped(targetTy) {
 			et = targetTy
@@ -1732,6 +1919,21 @@ func (cCtx *Ctx) wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth 
 	}
 	if n.Kind == syntax.NKIdent {
 		sym := cCtx.T.NodeSym[en]
+		if sym != 0 && cCtx.T.Syms[sym].Kind == types.SymTypeParam {
+			if cv, ok := cCtx.wasmLookupConstParam(sym); ok {
+				if vt == WasmValI64 {
+					cCtx.wEmitB(WOpI64Const)
+					cCtx.wEmitSleb(i64(cv))
+				} else {
+					cCtx.wEmitB(WOpI32Const)
+					cCtx.wEmitSleb(i64(i32(cv)))
+				}
+				if targetTy != 0 && !types.IsUntyped(targetTy) {
+					cCtx.wasmEmitConv(et, targetTy)
+				}
+				return
+			}
+		}
 		if sym != 0 && cCtx.T.Syms[sym].Kind == types.SymConst && cCtx.T.Syms[sym].ValID != 0 {
 			v := cCtx.Sem.Vals[cCtx.T.Syms[sym].ValID]
 			if v.Kind == sema.VKBool {
@@ -1818,7 +2020,7 @@ func (cCtx *Ctx) wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth 
 			return
 		}
 		if n.Op == syntax.TKMul {
-			cCtx.wasmEmitScalar(n.A, cCtx.T.NodeType[n.A])
+			cCtx.wasmEmitScalar(n.A, cCtx.wasmNodeTy(n.A))
 			cCtx.wasmEmitLoadScalarAt(et, 0)
 			if targetTy != 0 && !types.IsUntyped(targetTy) {
 				cCtx.wasmEmitConv(et, targetTy)
@@ -1964,8 +2166,8 @@ func (cCtx *Ctx) wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth 
 		}
 		opTy := et
 		if n.Op == syntax.TKEql || n.Op == syntax.TKNeq || n.Op == syntax.TKLss || n.Op == syntax.TKLeq || n.Op == syntax.TKGtr || n.Op == syntax.TKGeq {
-			lt := cCtx.T.NodeType[n.A]
-			rt := cCtx.T.NodeType[n.B]
+			lt := cCtx.wasmNodeTy(n.A)
+			rt := cCtx.wasmNodeTy(n.B)
 			if lt != 0 && !types.IsUntyped(lt) {
 				opTy = lt
 			} else if rt != 0 && !types.IsUntyped(rt) {
@@ -2171,7 +2373,7 @@ func (cCtx *Ctx) wasmEmitScalar(en u32, targetTy u32) decreases(MaxCodegenDepth 
 		return
 	}
 	if n.Kind == syntax.NKMatchExpr {
-		et := cCtx.T.NodeType[en]
+		et := cCtx.wasmNodeTy(en)
 		if targetTy != 0 && !types.IsUntyped(targetTy) {
 			et = targetTy
 		}
@@ -2206,9 +2408,9 @@ func (cCtx *Ctx) wasmEmitExprToMem(en u32, dstOff u32, targetTy u32) decreases(M
 		return
 	}
 	n := cCtx.S.Nodes[en]
-	et := targetTy
+	et := cCtx.wasmSubst(targetTy)
 	if et == 0 || types.IsUntyped(et) {
-		et = cCtx.T.NodeType[en]
+		et = cCtx.wasmNodeTy(en)
 	}
 	if cCtx.wasmIsScalar(et) {
 		cCtx.wEmitB(WOpLocalGet)
@@ -2333,7 +2535,7 @@ func (cCtx *Ctx) wasmEmitExprToMem(en u32, dstOff u32, targetTy u32) decreases(M
 		return
 	}
 	if n.Kind == syntax.NKSlice {
-		baseTy := cCtx.T.NodeType[n.A]
+		baseTy := cCtx.wasmNodeTy(n.A)
 		bu := cCtx.T.Under(baseTy)
 		var elemTy u32 = types.TYU8
 		isPtrArr := cCtx.T.Types[bu].Kind == types.TKindPtr && cCtx.T.Types[cCtx.T.Under(cCtx.T.Types[bu].A)].Kind == types.TKindArray
@@ -2483,7 +2685,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 	}
 
 	if ci.Kind == types.CKValue {
-		fnTy := cCtx.T.NodeType[n.A]
+		fnTy := cCtx.wasmNodeTy(n.A)
 		sig := cCtx.T.Types[cCtx.T.Under(fnTy)]
 		fnAddrLoc := cCtx.wasmNewTemp(WasmValI32)
 		if cCtx.wasmEmitAddr(n.A) {
@@ -2634,7 +2836,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 	}
 
 	if ci.Kind == types.CKVariant {
-		eu := cCtx.T.Under(ci.VarType)
+		eu := cCtx.T.Under(cCtx.wasmSubst(ci.VarType))
 		tagSize, totalSize, _ := cCtx.T.EnumLayout(eu)
 		cCtx.wasmEmitMemZero(dstOff, totalSize)
 		cCtx.wasmEmitEnumTagStore(dstOff, tagSize, ci.VarIdx)
@@ -2645,26 +2847,27 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 		}
 		for i := u32(0); i < _lim_i; i++ {
 			po := u32(cCtx.T.EnumPayloadOffset(eu, ci.VarIdx, i))
-			cCtx.wasmEmitExprToMem(cCtx.S.ListPool[n.B+i], dstOff+po, cCtx.T.TypeList[vr.PayStart+i])
+			cCtx.wasmEmitExprToMem(cCtx.S.ListPool[n.B+i], dstOff+po, cCtx.wasmSubst(cCtx.T.TypeList[vr.PayStart+i]))
 		}
 		return
 	}
 
 	if ci.Kind == types.CKConv {
 		src := cCtx.S.ListPool[n.B]
-		srcTy := cCtx.T.NodeType[src]
+		srcTy := cCtx.wasmNodeTy(src)
+		convTy := cCtx.wasmSubst(ci.ConvType)
 		if wantScalar {
 			if srcTy == 0 || types.IsUntyped(srcTy) {
-				cCtx.wasmEmitScalar(src, ci.ConvType)
+				cCtx.wasmEmitScalar(src, convTy)
 			} else {
 				cCtx.wasmEmitScalar(src, srcTy)
-				cCtx.wasmEmitConv(srcTy, ci.ConvType)
+				cCtx.wasmEmitConv(srcTy, convTy)
 			}
 			if targetTy != 0 && !types.IsUntyped(targetTy) {
-				cCtx.wasmEmitConv(ci.ConvType, targetTy)
+				cCtx.wasmEmitConv(convTy, targetTy)
 			}
 		} else {
-			if cCtx.T.IsStringType(ci.ConvType) && srcTy != 0 && cCtx.T.Types[cCtx.T.Under(srcTy)].Kind == types.TKindSlice {
+			if cCtx.T.IsStringType(convTy) && srcTy != 0 && cCtx.T.Types[cCtx.T.Under(srcTy)].Kind == types.TKindSlice {
 				tmpOff := cCtx.wasmAllocFrame(12, 4)
 				cCtx.wasmEmitExprToMem(src, tmpOff, srcTy)
 				cCtx.wEmitB(WOpLocalGet)
@@ -2683,7 +2886,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 				cCtx.wEmitMemArg(2, tmpOff+4)
 				cCtx.wEmitB(WOpI32Store)
 				cCtx.wEmitMemArg(2, dstOff+4)
-			} else if cCtx.T.IsByteSlice(ci.ConvType) && srcTy != 0 && cCtx.T.IsStringType(srcTy) {
+			} else if cCtx.T.IsByteSlice(convTy) && srcTy != 0 && cCtx.T.IsStringType(srcTy) {
 				tmpOff := cCtx.wasmAllocFrame(8, 4)
 				cCtx.wasmEmitExprToMem(src, tmpOff, srcTy)
 				cCtx.wEmitB(WOpLocalGet)
@@ -2711,7 +2914,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 				cCtx.wEmitB(WOpI32Store)
 				cCtx.wEmitMemArg(2, dstOff+8)
 			} else {
-				cCtx.wasmEmitExprToMem(src, dstOff, ci.ConvType)
+				cCtx.wasmEmitExprToMem(src, dstOff, convTy)
 			}
 		}
 		return
@@ -2745,7 +2948,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 			return
 		}
 		if (bid >= types.BFFieldCount && bid <= types.BFFieldElemKind) || bid == types.BFFieldElemLen {
-			pt := cCtx.T.Under(cCtx.T.NodeType[cCtx.S.ListPool[n.B]])
+			pt := cCtx.T.Under(cCtx.wasmNodeTy(cCtx.S.ListPool[n.B]))
 			var st u32 = types.TYInvalid
 			if cCtx.T.Types[pt].Kind == types.TKindPtr {
 				st = cCtx.T.Under(cCtx.T.Types[pt].A)
@@ -2903,7 +3106,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 		}
 		if bid == types.BFLen || bid == types.BFCap {
 			arg := cCtx.S.ListPool[n.B]
-			at := cCtx.T.NodeType[arg]
+			at := cCtx.wasmNodeTy(arg)
 			au := cCtx.T.Under(at)
 			if cCtx.T.Types[au].Kind == types.TKindArray {
 				cCtx.wEmitB(WOpI32Const)
@@ -3497,11 +3700,11 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 			if ci.AutoAddr != 0 {
 				_ = cCtx.wasmEmitAddr(ci.RecvExpr)
 			} else {
-				cCtx.wasmEmitScalar(ci.RecvExpr, ci.RecvType)
+				cCtx.wasmEmitScalar(ci.RecvExpr, cCtx.wasmSubst(ci.RecvType))
 			}
 			cCtx.wEmitB(WOpLocalSet)
 			cCtx.wEmitUleb(u64(addrLoc))
-			elemTy := cCtx.T.TypeList[ci.TargStart]
+			elemTy := cCtx.wasmSubst(cCtx.T.TypeList[ci.TargStart])
 			evt := cCtx.wasmValType(elemTy)
 			if bm == types.BMAtomicLoad {
 				cCtx.wEmitB(WOpLocalGet)
@@ -3791,26 +3994,28 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 				return
 			}
 		}
-		fidx, feIdx, ok := cCtx.wasmLookupFuncIdx(ci.CalleeSym)
+		fidx, feIdx, ok := cCtx.wasmResolveCallFunc(ci)
 		if !ok {
 			if wantScalar {
 				cCtx.wasmEmitZero(targetTy)
 			}
 			return
 		}
-		sig := cCtx.T.Types[ci.SigType]
+		sigTy := cCtx.wasmSubst(ci.SigType)
+		sig := cCtx.T.Types[sigTy]
 		// Receiver (for methods)
 		if ci.Kind == types.CKMethod {
-			if cCtx.wasmIsScalar(ci.RecvType) {
+			recvTy := cCtx.wasmSubst(ci.RecvType)
+			if cCtx.wasmIsScalar(recvTy) {
 				if ci.AutoAddr != 0 {
 					_ = cCtx.wasmEmitAddr(ci.RecvExpr)
 				} else {
-					cCtx.wasmEmitScalar(ci.RecvExpr, ci.RecvType)
+					cCtx.wasmEmitScalar(ci.RecvExpr, recvTy)
 				}
 			} else {
-				rsz, ral := cCtx.T.LayoutOf(ci.RecvType)
+				rsz, ral := cCtx.T.LayoutOf(recvTy)
 				roff := cCtx.wasmAllocFrame(rsz, ral)
-				cCtx.wasmEmitExprToMem(ci.RecvExpr, roff, ci.RecvType)
+				cCtx.wasmEmitExprToMem(ci.RecvExpr, roff, recvTy)
 				cCtx.wEmitB(WOpLocalGet)
 				cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
 				if roff > 0 {
@@ -3826,7 +4031,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 			_lim_i = sig.B
 		}
 		for i := u32(0); i < _lim_i; i++ {
-			pt := cCtx.T.TypeList[sig.A+i]
+			pt := cCtx.wasmSubst(cCtx.T.TypeList[sig.A+i])
 			arg := cCtx.S.ListPool[n.B+i]
 			if cCtx.wasmIsScalar(pt) {
 				cCtx.wasmEmitScalar(arg, pt)
@@ -3871,7 +4076,7 @@ func (cCtx *Ctx) wasmEmitCall(en u32, dstOff u32, targetTy u32, wantScalar bool)
 			if !wantScalar {
 				cCtx.wEmitB(WOpDrop)
 			} else if targetTy != 0 && !types.IsUntyped(targetTy) {
-				cCtx.wasmEmitConv(cCtx.T.TypeList[sig.C], targetTy)
+				cCtx.wasmEmitConv(cCtx.wasmSubst(cCtx.T.TypeList[sig.C]), targetTy)
 			}
 		}
 	}
@@ -3960,23 +4165,25 @@ func (cCtx *Ctx) wasmEmitMultiCallToMem(en u32, retBaseOff u32) (u32, [16]u32, b
 	if ci.Kind != types.CKFunc && ci.Kind != types.CKMethod {
 		return 0, emptyOffs, false
 	}
-	fidx, feIdx, ok := cCtx.wasmLookupFuncIdx(ci.CalleeSym)
+	fidx, feIdx, ok := cCtx.wasmResolveCallFunc(ci)
 	if !ok {
 		return 0, emptyOffs, false
 	}
-	sig := cCtx.T.Types[ci.SigType]
-	_, offs := cCtx.wasmRetTupleLayout(ci.SigType)
+	sigTy := cCtx.wasmSubst(ci.SigType)
+	sig := cCtx.T.Types[sigTy]
+	_, offs := cCtx.wasmRetTupleLayout(sigTy)
 	if ci.Kind == types.CKMethod {
-		if cCtx.wasmIsScalar(ci.RecvType) {
+		recvTy := cCtx.wasmSubst(ci.RecvType)
+		if cCtx.wasmIsScalar(recvTy) {
 			if ci.AutoAddr != 0 {
 				_ = cCtx.wasmEmitAddr(ci.RecvExpr)
 			} else {
-				cCtx.wasmEmitScalar(ci.RecvExpr, ci.RecvType)
+				cCtx.wasmEmitScalar(ci.RecvExpr, recvTy)
 			}
 		} else {
-			rsz, ral := cCtx.T.LayoutOf(ci.RecvType)
+			rsz, ral := cCtx.T.LayoutOf(recvTy)
 			roff := cCtx.wasmAllocFrame(rsz, ral)
-			cCtx.wasmEmitExprToMem(ci.RecvExpr, roff, ci.RecvType)
+			cCtx.wasmEmitExprToMem(ci.RecvExpr, roff, recvTy)
 			cCtx.wEmitB(WOpLocalGet)
 			cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
 			if roff > 0 {
@@ -3991,7 +4198,7 @@ func (cCtx *Ctx) wasmEmitMultiCallToMem(en u32, retBaseOff u32) (u32, [16]u32, b
 		_lim_i = sig.B
 	}
 	for i := u32(0); i < _lim_i; i++ {
-		pt := cCtx.T.TypeList[sig.A+i]
+		pt := cCtx.wasmSubst(cCtx.T.TypeList[sig.A+i])
 		arg := cCtx.S.ListPool[n.B+i]
 		if cCtx.wasmIsScalar(pt) {
 			cCtx.wasmEmitScalar(arg, pt)
@@ -4008,6 +4215,18 @@ func (cCtx *Ctx) wasmEmitMultiCallToMem(en u32, retBaseOff u32) (u32, [16]u32, b
 			}
 		}
 	}
+	// Evidence pointers for multi-return calls with user-defined effects
+	evCnt := cCtx.T.CallEvCount[cid]
+	evSt := cCtx.T.CallEvStart[cid]
+	feEvCnt := cCtx.Cg.Wasm.wasmFuncs[feIdx].evCount
+	for ei := u32(0); ei < feEvCnt; ei++ {
+		if ei < evCnt {
+			cCtx.wasmEmitLoadEvSym(cCtx.T.CallEvSyms[evSt+ei])
+		} else {
+			cCtx.wEmitB(WOpI32Const)
+			cCtx.wEmitSleb(0)
+		}
+	}
 	if cCtx.Cg.Wasm.wasmFuncs[feIdx].hasSret {
 		cCtx.wEmitB(WOpLocalGet)
 		cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
@@ -4021,7 +4240,7 @@ func (cCtx *Ctx) wasmEmitMultiCallToMem(en u32, retBaseOff u32) (u32, [16]u32, b
 	cCtx.wEmitUleb(u64(fidx))
 	if sig.D == 1 && !cCtx.Cg.Wasm.wasmFuncs[feIdx].hasSret {
 		// Scalar single-return stored into retBaseOff
-		rt0 := cCtx.T.TypeList[sig.C]
+		rt0 := cCtx.wasmSubst(cCtx.T.TypeList[sig.C])
 		tmp := cCtx.wasmNewTemp(cCtx.wasmValType(rt0))
 		cCtx.wEmitB(WOpLocalSet)
 		cCtx.wEmitUleb(u64(tmp))
@@ -4054,8 +4273,9 @@ func (cCtx *Ctx) wasmEmitAllDefers() decreases(MaxCodegenDepth - cCtx.Cg.Asm.cod
 		if cid != 0 {
 			ci := cCtx.T.Calls[cid]
 			if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
-				if fidx, feIdx, ok := cCtx.wasmLookupFuncIdx(ci.CalleeSym); ok {
-					sig := cCtx.T.Types[ci.SigType]
+				if fidx, feIdx, ok := cCtx.wasmResolveCallFunc(ci); ok {
+					sigTy := cCtx.wasmSubst(ci.SigType)
+					sig := cCtx.T.Types[sigTy]
 					if de.hasRecv {
 						if cCtx.wasmIsScalar(de.recvTy) {
 							cCtx.wEmitB(WOpLocalGet)
@@ -4160,7 +4380,7 @@ func (cCtx *Ctx) wasmEmitTryEarlyReturn(errLoc u32) decreases(MaxCodegenDepth - 
 
 func (cCtx *Ctx) wasmEmitTry(en u32, dstOff u32, targetTy u32, wantScalar bool, isDiscard bool) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
 	inner := cCtx.S.Nodes[en].A
-	innerTy := cCtx.T.NodeType[inner]
+	innerTy := cCtx.wasmNodeTy(inner)
 	if innerTy == 0 {
 		if wantScalar {
 			cCtx.wasmEmitZero(targetTy)
@@ -4177,7 +4397,7 @@ func (cCtx *Ctx) wasmEmitTry(en u32, dstOff u32, targetTy u32, wantScalar bool, 
 			}
 			return
 		}
-		sigTy := cCtx.T.Calls[cid].SigType
+		sigTy := cCtx.wasmSubst(cCtx.T.Calls[cid].SigType)
 		rtot, _ := cCtx.wasmRetTupleLayout(sigTy)
 		retBuf := cCtx.wasmAllocFrame(u64(rtot), 8)
 		nRet, roffs, ok := cCtx.wasmEmitMultiCallToMem(inner, retBuf)
@@ -4323,7 +4543,7 @@ func (cCtx *Ctx) wasmEmitMatchPatBinds(pn u32, scrutOff u32, su u32) {
 		bn := cCtx.S.ListPool[p.B+bi]
 		if cCtx.S.Nodes[bn].A != cCtx.S.KwBlank && cCtx.T.NodeSym[bn] != 0 {
 			po := u32(cCtx.T.EnumPayloadOffset(su, vidx, bi))
-			pty := cCtx.T.TypeList[vr.PayStart+bi]
+			pty := cCtx.wasmSubst(cCtx.T.TypeList[vr.PayStart+bi])
 			cCtx.wasmEmitStoreLocalFromMem(cCtx.T.NodeSym[bn], pty, scrutOff+po)
 		}
 	}
@@ -4331,7 +4551,7 @@ func (cCtx *Ctx) wasmEmitMatchPatBinds(pn u32, scrutOff u32, su u32) {
 
 func (cCtx *Ctx) wasmEmitMatch(mn u32, isExpr bool, dstOff u32, wantTy u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
 	n := cCtx.S.Nodes[mn]
-	st := cCtx.T.NodeType[n.A]
+	st := cCtx.wasmNodeTy(n.A)
 	su := cCtx.T.Under(st)
 	var scrutOff u32 = 0
 	var scrutLoc u32 = 0
@@ -4392,7 +4612,7 @@ func (cCtx *Ctx) wasmEmitSelectArm(armNode u32, doneDepth u32) decreases(MaxCode
 	if cid == 0 {
 		return
 	}
-	sigTy := cCtx.T.Calls[cid].SigType
+	sigTy := cCtx.wasmSubst(cCtx.T.Calls[cid].SigType)
 	rtot, _ := cCtx.wasmRetTupleLayout(sigTy)
 	retBuf := cCtx.wasmAllocFrame(u64(rtot), 8)
 	nRet, roffs, ok := cCtx.wasmEmitMultiCallToMem(callNode, retBuf)
@@ -4400,8 +4620,8 @@ func (cCtx *Ctx) wasmEmitSelectArm(armNode u32, doneDepth u32) decreases(MaxCode
 		return
 	}
 	if arm.Op == syntax.SelRecv && nRet >= 3 {
-		tu := cCtx.T.NodeType[callNode]
-		valTy := cCtx.T.TypeList[cCtx.T.Types[tu].A]
+		tu := cCtx.wasmNodeTy(callNode)
+		valTy := cCtx.wasmSubst(cCtx.T.TypeList[cCtx.T.Types[tu].A])
 		// Ready if got != 0 || open == 0
 		cCtx.wEmitB(WOpLocalGet)
 		cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
@@ -4537,11 +4757,27 @@ func (cCtx *Ctx) wasmEmitNodeDrops(nodeID u32) {
 			continue
 		}
 		lv := cCtx.Cg.Wasm.wasmLocals[lidx]
-		msym, hasDrop := cCtx.T.LookupDropMethod(lv.fcTy)
+		dropTy := cCtx.wasmSubst(lv.fcTy)
+		msym, hasDrop := cCtx.T.LookupDropMethod(dropTy)
 		if !hasDrop {
 			continue
 		}
-		fidx, _, fok := cCtx.wasmLookupFuncIdx(msym)
+		var fidx u32 = 0
+		fok := false
+		dn := cCtx.T.Syms[msym].DeclNode
+		if cCtx.T.Types[dropTy].Kind == types.TKindNamed && cCtx.T.Types[dropTy].D > 0 && dn != 0 && cCtx.T.NodeInstCount[dn] > 0 {
+			var dtargs [8]u32
+			nt := cCtx.T.Types[dropTy].D
+			if nt > 8 {
+				nt = 8
+			}
+			for ti := u32(0); ti < nt; ti++ {
+				dtargs[ti] = cCtx.T.TypeList[cCtx.T.Types[dropTy].C+ti]
+			}
+			fidx, _, fok = cCtx.wasmRequestFunc(msym, dtargs[:usize(nt)])
+		} else {
+			fidx, _, fok = cCtx.wasmLookupFuncIdx(msym)
+		}
 		if !fok {
 			continue
 		}
@@ -4602,7 +4838,7 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 		d := cCtx.S.Nodes[s.A]
 		if d.Kind == syntax.NKVarDecl {
 			sym := cCtx.T.NodeSym[s.A]
-			ty := cCtx.T.NodeType[s.A]
+			ty := cCtx.wasmNodeTy(s.A)
 			at := usize(sym) < len(addrTaken) && addrTaken[usize(sym)]
 			lidx := cCtx.wasmAllocLocalSlot(sym, ty, at)
 			lv := cCtx.Cg.Wasm.wasmLocals[lidx]
@@ -4626,7 +4862,8 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 			rn := cCtx.S.ListPool[s.C]
 			cid := cCtx.T.NodeCall[rn]
 			if cid != 0 {
-				rtot, _ := cCtx.wasmRetTupleLayout(cCtx.T.Calls[cid].SigType)
+				callSigTy := cCtx.wasmSubst(cCtx.T.Calls[cid].SigType)
+				rtot, _ := cCtx.wasmRetTupleLayout(callSigTy)
 				retBuf := cCtx.wasmAllocFrame(u64(rtot), 8)
 				nRet, roffs, ok := cCtx.wasmEmitMultiCallToMem(rn, retBuf)
 				if ok {
@@ -4639,9 +4876,9 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 						if cCtx.S.Nodes[ln].A == cCtx.S.KwBlank || cCtx.T.NodeSym[ln] == 0 {
 							continue
 						}
-						lty := cCtx.T.NodeType[ln]
+						lty := cCtx.wasmNodeTy(ln)
 						if lty == 0 {
-							lty = cCtx.T.TypeList[cCtx.T.Types[cCtx.T.Calls[cid].SigType].C+i]
+							lty = cCtx.wasmSubst(cCtx.T.TypeList[cCtx.T.Types[callSigTy].C+i])
 						}
 						cCtx.wasmEmitStoreLocalFromMem(cCtx.T.NodeSym[ln], lty, retBuf+roffs[i])
 					}
@@ -4657,14 +4894,22 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 			ln := cCtx.S.ListPool[s.A+i]
 			rn := cCtx.S.ListPool[s.C+i]
 			sym := cCtx.T.NodeSym[ln]
-			ty := cCtx.T.NodeType[ln]
+			ty := cCtx.wasmNodeTy(ln)
 			if ty == 0 {
-				ty = types.DefaultType(cCtx.T.NodeType[rn])
+				ty = types.DefaultType(cCtx.wasmNodeTy(rn))
 			}
 			if cCtx.S.Nodes[ln].A == cCtx.S.KwBlank || sym == 0 {
-				if cCtx.wasmIsScalar(ty) {
+				if ty == 0 || ty == types.TYInvalid {
+					if cCtx.S.Nodes[rn].Kind == syntax.NKCall {
+						cCtx.wasmEmitCall(rn, 0, 0, false)
+					}
+				} else if cCtx.wasmIsScalar(ty) {
 					cCtx.wasmEmitScalar(rn, ty)
 					cCtx.wEmitB(WOpDrop)
+				} else if cCtx.S.Nodes[rn].Kind == syntax.NKCall {
+					sz, al := cCtx.T.LayoutOf(ty)
+					tmp := cCtx.wasmAllocFrame(sz, al)
+					cCtx.wasmEmitCall(rn, tmp, ty, false)
 				}
 				continue
 			}
@@ -4688,7 +4933,7 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 		if s.Op != syntax.TKAssign {
 			ln := cCtx.S.ListPool[s.A]
 			rn := cCtx.S.ListPool[s.C]
-			ty := cCtx.T.NodeType[ln]
+			ty := cCtx.wasmNodeTy(ln)
 			ovt := cCtx.wasmValType(ty)
 			uns := cCtx.wasmIsUnsigned(ty)
 			if cCtx.S.Nodes[ln].Kind == syntax.NKIdent {
@@ -4732,7 +4977,7 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 						if cCtx.S.Nodes[ln].Kind == syntax.NKIdent && cCtx.S.Nodes[ln].A == cCtx.S.KwBlank {
 							continue
 						}
-						lty := cCtx.T.NodeType[ln]
+						lty := cCtx.wasmNodeTy(ln)
 						if cCtx.S.Nodes[ln].Kind == syntax.NKIdent && cCtx.T.NodeSym[ln] != 0 {
 							if _, found := cCtx.wasmLookupLocal(cCtx.T.NodeSym[ln]); found {
 								cCtx.wasmEmitStoreLocalFromMem(cCtx.T.NodeSym[ln], lty, retBuf+roffs[i])
@@ -4774,14 +5019,22 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 			ln := cCtx.S.ListPool[s.A+i]
 			rn := cCtx.S.ListPool[s.C+i]
 			if cCtx.S.Nodes[ln].Kind == syntax.NKIdent && cCtx.S.Nodes[ln].A == cCtx.S.KwBlank {
-				rt := cCtx.T.NodeType[rn]
-				if cCtx.wasmIsScalar(rt) {
+				rt := cCtx.wasmNodeTy(rn)
+				if rt == 0 || rt == types.TYInvalid {
+					if cCtx.S.Nodes[rn].Kind == syntax.NKCall {
+						cCtx.wasmEmitCall(rn, 0, 0, false)
+					}
+				} else if cCtx.wasmIsScalar(rt) {
 					cCtx.wasmEmitScalar(rn, rt)
 					cCtx.wEmitB(WOpDrop)
+				} else if cCtx.S.Nodes[rn].Kind == syntax.NKCall {
+					sz, al := cCtx.T.LayoutOf(rt)
+					tmp := cCtx.wasmAllocFrame(sz, al)
+					cCtx.wasmEmitCall(rn, tmp, rt, false)
 				}
 				continue
 			}
-			ty := cCtx.T.NodeType[ln]
+			ty := cCtx.wasmNodeTy(ln)
 			if cCtx.S.Nodes[ln].Kind == syntax.NKIdent {
 				if lidx, ok := cCtx.wasmLookupLocal(cCtx.T.NodeSym[ln]); ok && !cCtx.Cg.Wasm.wasmLocals[lidx].inMemory {
 					cCtx.wasmEmitScalar(rn, ty)
@@ -4818,7 +5071,7 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 		return
 	}
 	if s.Kind == syntax.NKIncDec {
-		ty := cCtx.T.NodeType[s.A]
+		ty := cCtx.wasmNodeTy(s.A)
 		ovt := cCtx.wasmValType(ty)
 		var op u8 = syntax.TKAddAssign
 		if s.Op == syntax.TKDec {
@@ -4922,11 +5175,11 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 		return
 	}
 	if s.Kind == syntax.NKForRange {
-		rt := cCtx.T.NodeType[s.C]
+		rt := cCtx.wasmNodeTy(s.C)
 		ru := cCtx.T.Under(rt)
 		var keyTy u32 = types.TYUsize
-		if s.A != 0 && cCtx.T.NodeType[s.A] != 0 {
-			keyTy = cCtx.T.NodeType[s.A]
+		if s.A != 0 && cCtx.wasmNodeTy(s.A) != 0 {
+			keyTy = cCtx.wasmNodeTy(s.A)
 		} else if cCtx.T.IsIntType(rt) {
 			keyTy = rt
 		}
@@ -5409,22 +5662,24 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 		if cid != 0 && cCtx.Cg.Wasm.wasmDeferCount < len(cCtx.Cg.Wasm.wasmDefers) {
 			ci := cCtx.T.Calls[cid]
 			cn := cCtx.S.Nodes[callNode]
-			sig := cCtx.T.Types[ci.SigType]
+			sigTy := cCtx.wasmSubst(ci.SigType)
+			sig := cCtx.T.Types[sigTy]
 			var de WasmDeferEntry
 			de.activeLocal = cCtx.wasmNewTemp(WasmValI32)
 			de.callNode = callNode
 			if ci.Kind == types.CKMethod {
+				recvTy := cCtx.wasmSubst(ci.RecvType)
 				de.hasRecv = true
-				de.recvTy = ci.RecvType
-				rsz, ral := cCtx.T.LayoutOf(ci.RecvType)
+				de.recvTy = recvTy
+				rsz, ral := cCtx.T.LayoutOf(recvTy)
 				de.recvOff = cCtx.wasmAllocFrame(rsz, ral)
 				if ci.AutoAddr != 0 {
 					cCtx.wEmitB(WOpLocalGet)
 					cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
 					_ = cCtx.wasmEmitAddr(ci.RecvExpr)
-					cCtx.wasmEmitStoreScalarAt(ci.RecvType, de.recvOff)
+					cCtx.wasmEmitStoreScalarAt(recvTy, de.recvOff)
 				} else {
-					cCtx.wasmEmitExprToMem(ci.RecvExpr, de.recvOff, ci.RecvType)
+					cCtx.wasmEmitExprToMem(ci.RecvExpr, de.recvOff, recvTy)
 				}
 			}
 			_lim_a := cn.C
@@ -5436,7 +5691,7 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 			}
 			de.nArgs = _lim_a
 			for ai := u32(0); ai < _lim_a; ai++ {
-				pt := cCtx.T.TypeList[sig.A+ai]
+				pt := cCtx.wasmSubst(cCtx.T.TypeList[sig.A+ai])
 				asz, aal := cCtx.T.LayoutOf(pt)
 				aoff := cCtx.wasmAllocFrame(asz, aal)
 				de.argOffs[ai] = aoff
@@ -5478,7 +5733,7 @@ func (cCtx *Ctx) wasmEmitStmt(sn u32, addrTaken []bool) decreases(MaxCodegenDept
 		return
 	}
 	if s.Kind == syntax.NKExprStmt {
-		et := cCtx.T.NodeType[s.A]
+		et := cCtx.wasmNodeTy(s.A)
 		if cCtx.S.Nodes[s.A].Kind == syntax.NKTry {
 			cCtx.wasmEmitTry(s.A, 0, et, false, true)
 		} else if cCtx.S.Nodes[s.A].Kind == syntax.NKCall {
@@ -5572,7 +5827,26 @@ func (cCtx *Ctx) wasmCompileFunc(feIdx usize) decreases(MaxCodegenDepth - cCtx.C
 	dn := cCtx.T.Syms[sym].DeclNode
 	d := cCtx.S.Nodes[dn]
 	sn := cCtx.S.Nodes[d.C]
-	sig := cCtx.T.Types[cCtx.T.Syms[sym].TypeID]
+	// Install generic type-parameter bindings if this is a monomorphized instance
+	cCtx.Cg.Wasm.wasmCurNTP = 0
+	if fe.nTargs > 0 {
+		nInst := cCtx.T.NodeInstCount[dn]
+		instSt := cCtx.T.NodeInstStart[dn]
+		bindN := fe.nTargs
+		if nInst < bindN {
+			bindN = nInst
+		}
+		if bindN > 8 {
+			bindN = 8
+		}
+		for k := u32(0); k < bindN; k++ {
+			cCtx.Cg.Wasm.wasmCurTpSyms[k] = cCtx.T.TypeList[instSt+k]
+			cCtx.Cg.Wasm.wasmCurTargs[k] = fe.targs[k]
+		}
+		cCtx.Cg.Wasm.wasmCurNTP = bindN
+	}
+	sigTy := cCtx.wasmSubst(cCtx.T.Syms[sym].TypeID)
+	sig := cCtx.T.Types[sigTy]
 
 	sc := usize(cCtx.T.SymCount)
 	if sc > len(cCtx.Cg.Wasm.wasmAddrTaken) {
@@ -5603,16 +5877,16 @@ func (cCtx *Ctx) wasmCompileFunc(feIdx usize) decreases(MaxCodegenDepth - cCtx.C
 	cCtx.Cg.Wasm.wasmCurSuspendable = fe.isSuspendable
 	cCtx.Cg.Wasm.wasmCurCapCount = 0
 	if sig.D >= 1 {
-		cCtx.Cg.Wasm.wasmCurRetFcTy = cCtx.T.TypeList[sig.C]
+		cCtx.Cg.Wasm.wasmCurRetFcTy = cCtx.wasmSubst(cCtx.T.TypeList[sig.C])
 		cCtx.Cg.Wasm.wasmCurRetValTy = cCtx.wasmValType(cCtx.Cg.Wasm.wasmCurRetFcTy)
 		_lim_r := sig.D
 		if 16 < _lim_r {
 			_lim_r = 16
 		}
 		for ri := u32(0); ri < _lim_r; ri++ {
-			cCtx.Cg.Wasm.wasmCurRetTypes[ri] = cCtx.T.TypeList[sig.C+ri]
+			cCtx.Cg.Wasm.wasmCurRetTypes[ri] = cCtx.wasmSubst(cCtx.T.TypeList[sig.C+ri])
 		}
-		cCtx.Cg.Wasm.wasmCurRetTotal, cCtx.Cg.Wasm.wasmCurRetOffs = cCtx.wasmRetTupleLayout(cCtx.T.Syms[sym].TypeID)
+		cCtx.Cg.Wasm.wasmCurRetTotal, cCtx.Cg.Wasm.wasmCurRetOffs = cCtx.wasmRetTupleLayout(sigTy)
 	}
 
 	// Count Wasm parameters (receiver + params + evidence params + optional sret)
@@ -5628,7 +5902,7 @@ func (cCtx *Ctx) wasmCompileFunc(feIdx usize) decreases(MaxCodegenDepth - cCtx.C
 
 	if d.B != 0 {
 		rsym := cCtx.T.NodeSym[d.B]
-		rty := cCtx.T.NodeType[d.B]
+		rty := cCtx.wasmNodeTy(d.B)
 		isAgg := !cCtx.wasmIsScalar(rty)
 		if fe.isSuspendable {
 			var roff u32 = 0
@@ -5692,7 +5966,7 @@ func (cCtx *Ctx) wasmCompileFunc(feIdx usize) decreases(MaxCodegenDepth - cCtx.C
 	for i := u32(0); i < sn.D; i++ {
 		pn := cCtx.S.ListPool[sn.C+i]
 		psym := cCtx.T.NodeSym[pn]
-		pty := cCtx.T.NodeType[pn]
+		pty := cCtx.wasmNodeTy(pn)
 		isAgg := !cCtx.wasmIsScalar(pty)
 		if fe.isSuspendable {
 			var poff u32 = 0
@@ -5890,6 +6164,10 @@ func (cCtx *Ctx) GenerateWasm32() bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.c
 	cCtx.Cg.Wasm.wasmSigCount = 0
 	cCtx.Cg.Wasm.wasmImportCount = 0
 	cCtx.Cg.Wasm.wasmFuncCount = 0
+	cCtx.Cg.Wasm.wasmCurNTP = 0
+	for fi := usize(0); fi < len(cCtx.Cg.Wasm.wasmFuncCompiled); fi++ {
+		cCtx.Cg.Wasm.wasmFuncCompiled[fi] = false
+	}
 	cCtx.Cg.Wasm.wasmTableCount = 0
 	cCtx.Cg.Wasm.wasmNeedTags = false
 	cCtx.Cg.Wasm.wasmTagAbortSig = 0
@@ -6167,16 +6445,36 @@ func (cCtx *Ctx) GenerateWasm32() bool decreases(MaxCodegenDepth - cCtx.Cg.Asm.c
 		cCtx.wasmMarkSuspendableFuncs()
 	}
 
-	// Compile all collected FinCore functions
-	for i := usize(0); i < userFuncCount; i++ {
-		cCtx.wasmCompileFunc(i)
+	// Mark runtime helper functions (added by wasmReserveContRuntime) as already reserved
+	for i := userFuncCount; i < cCtx.Cg.Wasm.wasmFuncCount; i++ {
+		cCtx.Cg.Wasm.wasmFuncCompiled[i] = true
 	}
 
-	// Compile all queued closure / effect arm / effect body / dispatcher helpers
-	// (loop checks wasmHelperCount dynamically since nested handles/closures may enqueue more!)
-	for hIdx := usize(0); hIdx < cCtx.Cg.Wasm.wasmHelperCount; hIdx++ {
-		cCtx.wasmCompileHelper(hIdx)
+	// Demand-driven compile loop: compiles all non-generic functions, newly monomorphized
+	// generic functions/methods, and queued closure / effect helpers until fixed point!
+	hIdx := usize(0)
+	for pass := u32(0); pass < 64; pass++ {
+		progressed := false
+		for i := usize(0); i < cCtx.Cg.Wasm.wasmFuncCount; i++ {
+			if !cCtx.Cg.Wasm.wasmFuncCompiled[i] && !cCtx.Cg.Wasm.wasmFuncs[i].isHelper {
+				cCtx.Cg.Wasm.wasmFuncCompiled[i] = true
+				cCtx.wasmCompileFunc(i)
+				progressed = true
+			}
+		}
+		for step := usize(0); step < len(cCtx.Cg.Wasm.wasmHelpers); step++ {
+			if hIdx >= cCtx.Cg.Wasm.wasmHelperCount {
+				break
+			}
+			cCtx.wasmCompileHelper(hIdx)
+			hIdx++
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
 	}
+	cCtx.Cg.Wasm.wasmCurNTP = 0
 
 	// Emit WASM 3.0 continuation runtime bodies now that wasmTableCount / sigs are known
 	if cCtx.Cg.Wasm.WasmContEnabled {

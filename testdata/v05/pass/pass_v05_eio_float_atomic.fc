@@ -1,6 +1,11 @@
 // SINCE: v0.5
 package main
 
+import (
+	"std/fiber"
+	"std/net"
+)
+
 func incAtomic(p *Atomic[u64], times u32) {
 	for i := u32(0); i < times; i++ {
 		_ = p.Add(1)
@@ -12,18 +17,19 @@ func computeCircle(r f64) f64 {
 	return pi * r * r
 }
 
-func handleEcho(conn Conn, served *Atomic[u64]) {
-	defer conn.Close()
+func handleEcho(conn net.Conn, served *Atomic[u64]) with Guarded {
 	var buf [128]byte
-	n, err := conn.Read(buf[:])
+	n, err := conn.ReadInto(buf[:])
 	if err != nil || n == 0 {
 		return
 	}
-	_, _ = conn.Write(buf[:n])
+	_ = conn.WriteAll(buf[:n])
 	_ = served.Add(1)
 }
 
-func main(io Stdio, net Net, clock Clock) error with Guarded {
+func main(io Stdio, sys Syscall, clock Clock) error with Guarded {
+	netCap := net.FromSyscall(sys)
+	rt := fiber.FromSyscall(sys)
 	// 1. SSE2 f64 & f32 arithmetic, unary minus, compound assign, comparisons, conversions
 	area := computeCircle(2.0)
 	var x f64 = 10.5
@@ -47,70 +53,68 @@ func main(io Stdio, net Net, clock Clock) error with Guarded {
 	flag.Store(false)
 	casB := flag.CompareAndSwap(false, true)
 
-	// 3. M:N epoll FiberScope: 32 fibers over 4 OS threads + Atomic[u64] contention + FiberYield + Sleep
+	// 3. M:N epoll std/fiber: 32 fibers over 4 OS threads + Atomic[u64] contention + Yield + Sleep
 	var total Atomic[u64]
-
-	scope fs := NewFiberScope(4, 64) {
+	totalPtr := &total
+	{
+		fs := rt.NewScope(4, 64)
 		for w := u32(0); w < 32; w++ {
-			_ = fs.Spawn(func() {
-				incAtomic(&total, 500)
-				FiberYield()
+			fs.Go(func() with Guarded {
+				incAtomic(totalPtr, 500)
+				fiber.Yield()
 				_ = clock.Sleep(2 * Millisecond)
-				incAtomic(&total, 500)
+				incAtomic(totalPtr, 500)
 			})
 		}
 		fs.Wait()
 	}
 
-	// 4. Real TCP echo over M:N epoll FiberScope (ZERO Slot, ZERO ConnPool, ZERO Context!)
-	ln, err := net.ListenTCP("127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	defer ln.Close()
+	// 4. Real TCP echo over pure-FinCore std/fiber + std/net
+	ln := netCap.ListenTCP("127.0.0.1:0")?
+	var lnPtr const *net.Listener = &ln
 	var addrBuf [32]byte
 	addr := ln.Addr(addrBuf[:])
 
 	var served Atomic[u64]
 	var clientOk Atomic[u64]
+	servedPtr := &served
+	clientOkPtr := &clientOk
 
-	scope netScope := NewFiberScope(4, 128) {
-		// Accept loop runs as a fiber!
-		_ = netScope.Spawn(func() with Guarded {
-			for Cancelled() == nil {
-				if rerr := netScope.Ready(); rerr != nil {
+	{
+		netScope := rt.NewScope(4, 128)
+		var netScopePtr const *fiber.Scope = &netScope
+		netScope.Go(func() with Guarded {
+			for !fiber.IsCancelled() {
+				if rerr := netScopePtr.Ready(); rerr != nil {
 					break
 				}
-				conn, aerr := ln.Accept()
+				conn, aerr := lnPtr.Accept()
 				if aerr != nil {
 					break
 				}
-				if serr := netScope.Spawn(func() {
-					handleEcho(conn, &served)
-				}); serr != nil {
-					break
-				}
+				netScopePtr.Go(func() with Guarded {
+					handleEcho(conn, servedPtr)
+				})
 			}
 		})
 
 		// 16 concurrent TCP clients running as fibers!
-		scope clients := NewFiberScope(4, 32) {
+		{
+			clients := rt.NewScope(4, 32)
 			for c := u32(0); c < 16; c++ {
-				_ = clients.Spawn(func() with Guarded {
-					conn, derr := net.DialTCP(addr)
+				clients.Go(func() with Guarded {
+					conn, derr := netCap.DialTCP(addr)
 					if derr != nil {
 						return
 					}
-					defer conn.Close()
 					msg := const []byte("ping-v05")
-					_, werr := conn.Write(msg)
-					if werr != nil {
+					if conn.WriteAll(msg) != nil {
 						return
 					}
 					var rbuf [32]byte
-					rn, rerr := conn.Read(rbuf[:])
+					rn, rerr := conn.ReadInto(rbuf[:])
 					if rerr == nil && bytesEqual(rbuf[:rn], msg) {
-						_ = clientOk.Add(1)
+						_ = clientOkPtr.Add(1)
 					}
 				})
 			}

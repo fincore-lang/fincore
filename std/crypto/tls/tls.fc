@@ -1,16 +1,13 @@
-// Package tls implements an RFC 8446 TLS 1.3 client and pure-FinCore UDP DNS
-// A-record resolver with zero libc, zero OpenSSL, and zero GC.
+// Package tls implements an RFC 8446 TLS 1.3 client with X.509 v3 certificate
+// chain & CertificateVerify signature verification (ECDSA P-256, RSA-PSS,
+// RSA PKCS#1 v1.5, Ed25519) and pure-FinCore UDP DNS A-record resolver — zero
+// libc, zero OpenSSL, and zero GC.
 //
 // Supported cipher suites:
 //   - TLS_CHACHA20_POLY1305_SHA256 (0x1303)
 //   - TLS_AES_128_GCM_SHA256       (0x1301)
 // Key exchange:
 //   - X25519 (RFC 7748, group 0x001D)
-//
-// Security note: this initial v0.12 client verifies X25519 ECDHE key agreement,
-// full AEAD record integrity, and the server `Finished` HMAC over the complete
-// handshake transcript. Full X.509 certificate chain & signature verification
-// against a root CA bundle is planned next.
 package tls with Guarded
 
 import (
@@ -19,6 +16,7 @@ import (
 	"std/crypto/x25519"
 	"std/crypto/chacha20poly1305"
 	"std/crypto/aesgcm"
+	"std/crypto/x509"
 	"std/net"
 )
 
@@ -298,17 +296,15 @@ func BuildClientHello(dst []byte, serverName string, clientRandom const []byte, 
 	}
 	pos += 32
 
-	// 5. signature_algorithms (0x000D)
+	// 5. signature_algorithms (0x000D) — prefer algorithms verified natively by std/crypto/x509
 	putBE16(dst, pos, 0x000d)
-	putBE16(dst, pos+2, 14)
-	putBE16(dst, pos+4, 12)
+	putBE16(dst, pos+2, 10)
+	putBE16(dst, pos+4, 8)
 	putBE16(dst, pos+6, 0x0403)  // ecdsa_secp256r1_sha256
 	putBE16(dst, pos+8, 0x0804)  // rsa_pss_rsae_sha256
-	putBE16(dst, pos+10, 0x0401) // rsa_pkcs1_sha256
-	putBE16(dst, pos+12, 0x0807) // ed25519
-	putBE16(dst, pos+14, 0x0503) // ecdsa_secp384r1_sha384
-	putBE16(dst, pos+16, 0x0805) // rsa_pss_rsae_sha384
-	pos += 18
+	putBE16(dst, pos+10, 0x0807) // ed25519
+	putBE16(dst, pos+12, 0x0401) // rsa_pkcs1_sha256
+	pos += 14
 
 	// 6. ALPN (0x0010): "http/1.1"
 	alpn := const []byte("http/1.1")
@@ -419,7 +415,96 @@ func ParseServerHello(msg const []byte) (ServerHelloInfo, bool) {
 }
 
 // ---------------------------------------------------------------------------
+// RFC 8446 §4.4.2 Certificate & §4.4.3 CertificateVerify Wire Parsers
+
+// ParseCertificateMessage extracts DER certificates from a TLS 1.3 Certificate
+// handshake message (including 4-byte handshake header) into `outDER`, populating
+// `certOffs` and `certLens`. Returns `(nCerts, usedBytes, ok)`.
+func ParseCertificateMessage(msg const []byte, outDER []byte, certOffs []usize, certLens []usize) (usize, usize, bool) {
+	if len(msg) < 8 || msg[0] != HSCertificate {
+		return 0, 0, false
+	}
+	bodyLen := usize(getBE24(msg, 1))
+	if 4+bodyLen > len(msg) {
+		return 0, 0, false
+	}
+	pos := usize(4)
+	end := 4 + bodyLen
+	// certificate_request_context (1-byte length + bytes)
+	ctxLen := usize(msg[pos])
+	pos += 1 + ctxLen
+	if pos+3 > end {
+		return 0, 0, false
+	}
+	listLen := usize(getBE24(msg, pos))
+	pos += 3
+	listEnd := pos + listLen
+	if listEnd > end {
+		return 0, 0, false
+	}
+	nCerts := usize(0)
+	used := usize(0)
+	maxC := len(certOffs)
+	if len(certLens) < maxC {
+		maxC = len(certLens)
+	}
+	for step := usize(0); step < 16 && pos < listEnd; step++ {
+		if pos+3 > listEnd {
+			return 0, 0, false
+		}
+		cLen := usize(getBE24(msg, pos))
+		pos += 3
+		if pos+cLen+2 > listEnd {
+			return 0, 0, false
+		}
+		if nCerts < maxC && used+cLen <= len(outDER) {
+			for i := usize(0); i < cLen; i++ {
+				outDER[used+i] = msg[pos+i]
+			}
+			certOffs[nCerts] = used
+			certLens[nCerts] = cLen
+			used += cLen
+			nCerts++
+		}
+		pos += cLen
+		// Skip per-certificate extensions
+		extLen := usize(getBE16(msg, pos))
+		pos += 2
+		if pos+extLen > listEnd {
+			return 0, 0, false
+		}
+		pos += extLen
+	}
+	return nCerts, used, nCerts > 0
+}
+
+// ParseCertificateVerifyMessage parses a TLS 1.3 CertificateVerify handshake message
+// (including 4-byte header) and returns `(sigScheme, sigOff, sigLen, ok)`.
+func ParseCertificateVerifyMessage(msg const []byte) (u16, usize, usize, bool) {
+	if len(msg) < 8 || msg[0] != HSCertificateVerify {
+		return 0, 0, 0, false
+	}
+	bodyLen := usize(getBE24(msg, 1))
+	if 4+bodyLen > len(msg) || bodyLen < 4 {
+		return 0, 0, 0, false
+	}
+	scheme := getBE16(msg, 4)
+	sigLen := usize(getBE16(msg, 6))
+	if 8+sigLen != 4+bodyLen {
+		return 0, 0, 0, false
+	}
+	return scheme, 8, sigLen, true
+}
+
+// ---------------------------------------------------------------------------
 // Stateful TLS 1.3 Client Session over FinCore `Conn`
+
+// Config configures optional X.509 certificate chain & hostname verification.
+type Config struct {
+	VerifyPeer bool
+	NowUnixSec i64
+	Roots      const *x509.TrustStore
+}
 
 type Session struct {
 	Cipher        u16
@@ -428,6 +513,7 @@ type Session struct {
 	HandshakeDone bool
 	Closed        bool
 	GotCert       bool
+	PeerVerified  bool
 	CertCount     u32
 
 	// Record & plaintext reassembly buffers (zero heap!)
@@ -465,16 +551,49 @@ func (s *Session) readRawRecord(conn *net.Conn) (byte, usize, error) with Guarde
 	return recType, recLen, nil
 }
 
-// Handshake performs a full RFC 8446 TLS 1.3 client handshake over `conn`.
+// Handshake performs an RFC 8446 TLS 1.3 client handshake over `conn` without
+// root CA chain verification (still verifies CertificateVerify signature when
+// the server uses ECDSA P-256, RSA-PSS, RSA-PKCS1, or Ed25519).
+// For strict X.509 chain & hostname verification, use HandshakeVerified or HandshakeWithConfig.
+func (s *Session) Handshake(conn *net.Conn, serverName string, entropy const []byte) error with Guarded {
+	var cfg Config
+	return s.HandshakeWithConfig(conn, serverName, entropy, &cfg)
+}
+
+// HandshakeVerified performs a strict RFC 8446 TLS 1.3 client handshake verifying
+// the server's X.509 v3 certificate chain against `roots`, hostname/SAN matching
+// against `serverName`, validity at `nowUnixSec` (if > 0), and CertificateVerify signature.
+func (s *Session) HandshakeVerified(
+	conn *net.Conn,
+	serverName string,
+	entropy const []byte,
+	roots const *x509.TrustStore,
+	nowUnixSec i64,
+) error with Guarded {
+	cfg := Config{
+		VerifyPeer: true,
+		NowUnixSec: nowUnixSec,
+		Roots:      roots,
+	}
+	return s.HandshakeWithConfig(conn, serverName, entropy, &cfg)
+}
+
+// HandshakeWithConfig performs a full RFC 8446 TLS 1.3 client handshake over `conn`.
 // `entropy` must provide at least 96 unpredictable bytes (32 for client_random,
 // 32 for session_id, 32 for ephemeral X25519 private key).
-func (s *Session) Handshake(conn *net.Conn, serverName string, entropy const []byte) error with Guarded {
+func (s *Session) HandshakeWithConfig(
+	conn *net.Conn,
+	serverName string,
+	entropy const []byte,
+	cfg const *Config,
+) error with Guarded {
 	if len(entropy) < 96 {
 		return ErrIO
 	}
 	s.HandshakeDone = false
 	s.Closed = false
 	s.GotCert = false
+	s.PeerVerified = false
 	s.CertCount = 0
 	s.plainPos = 0
 	s.plainLen = 0
@@ -544,6 +663,15 @@ func (s *Session) Handshake(conn *net.Conn, serverName string, entropy const []b
 
 	// 4. Read encrypted server handshake flight (reassembling fragmented or coalesced messages)
 	var hsBuf [24576]byte
+	var certBuf [16384]byte
+	var certOffs [8]usize
+	var certLens [8]usize
+	var nCerts usize = 0
+	var certUsed usize = 0
+	var leafCert x509.Cert
+	hasLeafCert := false
+	gotCertVerify := false
+	certVerifyOK := false
 	hsPos := usize(0)
 	hsLen := usize(0)
 	gotFinished := false
@@ -613,8 +741,48 @@ func (s *Session) Handshake(conn *net.Conn, serverName string, entropy const []b
 		hsPos += msgTotal
 
 		if msgType == HSCertificate {
+			nc, used, okC := ParseCertificateMessage(msgSlice, certBuf[:], certOffs[:], certLens[:])
+			if !okC || nc == 0 {
+				return ErrIO
+			}
+			nCerts = nc
+			certUsed = used
 			s.GotCert = true
-			s.CertCount++
+			s.CertCount = u32(nc)
+			if lc, okL := x509.ParseCert(certBuf[certOffs[0] : certOffs[0]+certLens[0]]); okL {
+				leafCert = lc
+				hasLeafCert = true
+			} else if cfg != nil && cfg.VerifyPeer {
+				return ErrIO
+			}
+			transcript.Write(msgSlice)
+		} else if msgType == HSCertificateVerify {
+			if !hasLeafCert {
+				if cfg != nil && cfg.VerifyPeer {
+					return ErrIO
+				}
+			} else {
+				scheme, sigOff, sigLen, okCV := ParseCertificateVerifyMessage(msgSlice)
+				if !okCV {
+					return ErrIO
+				}
+				preCVHash := transcript.Sum()
+				leafDer := certBuf[certOffs[0] : certOffs[0]+certLens[0]]
+				sigSlice := msgSlice[sigOff : sigOff+sigLen]
+				isKnownScheme := scheme == x509.TLS13SigECDSAP256SHA256 ||
+					scheme == x509.TLS13SigRSAPSSSHA256 ||
+					scheme == x509.TLS13SigRSAPKCS1SHA256 ||
+					scheme == x509.TLS13SigEd25519
+				if isKnownScheme {
+					if !x509.VerifyTLS13CertVerify(&leafCert, leafDer, scheme, preCVHash[:], sigSlice) {
+						return ErrIO
+					}
+					certVerifyOK = true
+				} else if cfg != nil && cfg.VerifyPeer {
+					return ErrIO
+				}
+			}
+			gotCertVerify = true
 			transcript.Write(msgSlice)
 		} else if msgType == HSCertificateRequest {
 			gotCertReq = true
@@ -622,6 +790,15 @@ func (s *Session) Handshake(conn *net.Conn, serverName string, entropy const []b
 		} else if msgType == HSFinished {
 			if msgBodyLen != 32 {
 				return ErrIO
+			}
+			if cfg != nil && cfg.VerifyPeer {
+				if !s.GotCert || !hasLeafCert || !gotCertVerify || !certVerifyOK || cfg.Roots == nil {
+					return ErrIO
+				}
+				if !cfg.Roots.VerifyChain(certBuf[:certUsed], certOffs[:nCerts], certLens[:nCerts], nCerts, serverName, cfg.NowUnixSec) {
+					return ErrIO
+				}
+				s.PeerVerified = true
 			}
 			hBeforeFin := transcript.Sum()
 			wantFin := ComputeFinishedVerifyData(ks.ServerHSTraffic[:], hBeforeFin[:])
@@ -631,7 +808,7 @@ func (s *Session) Handshake(conn *net.Conn, serverName string, entropy const []b
 			transcript.Write(msgSlice)
 			gotFinished = true
 		} else {
-			// EncryptedExtensions, CertificateVerify, etc.
+			// EncryptedExtensions, etc.
 			transcript.Write(msgSlice)
 		}
 	}
