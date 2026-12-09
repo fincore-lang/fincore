@@ -1,6 +1,6 @@
 # FinCore
 
-**FinCore** (`v0.39.2`) is a finitist systems programming language with **Go ergonomics** that compiles directly to **standalone native machine code** with **zero external toolchain** — **no `libc`, no garbage collector, no runtime VM, no `gcc`/`clang`/`lld`**.
+**FinCore** (`v0.49`) is a finitist systems programming language with **Go ergonomics** and **zero `unsafe` keyword** that compiles directly to **standalone native machine code** with **zero external toolchain** — **no `libc`, no garbage collector, no runtime VM, no `gcc`/`clang`/`lld`**.
 
 Read the full language manifesto, mathematical foundations, and roadmap in [`VISION.md`](VISION.md).
 
@@ -8,11 +8,17 @@ Read the full language manifesto, mathematical foundations, and roadmap in [`VIS
 
 | Classical limit | FinCore rule |
 | :--- | :--- |
-| Girard–Hurkens paradox (`Type : Type`) | Clean 2-tier totality lattice: **provably terminating Layer-2 total functions** (`func`, default) < **`with Guarded`** (productive coinduction `▷`, `E4006`), plus fuel-bounded `comptime` and orthogonal **`with Unsafe`** (raw memory/FFI) / **`with Globals`** (mutable global state) effects. |
+| Girard–Hurkens paradox (`Type : Type`) | Clean 2-tier totality lattice: **provably terminating Layer-2 total functions** (`func`, default) < **`with Guarded`** (productive coinduction `▷`, `E4006`), plus fuel-bounded `comptime` and orthogonal **`with FFI`** (external C/DLL ABI) / **`with Globals`** (mutable global state) effects. |
 | Cantor-style diagonalization | **Stratified intensional type codes** (`Code n` / `El`), **zero hidden heap/string arenas** (`string` is a zero-alloc `const []byte` newtype), and **statically bounded capacities** (`E3014` on `NewArena`, `NewScope`, `NewFiberScope`, `NewParScope`). |
-| Parametricity vs. ambient authority | **Zero ambient authority** via scoped OS capability values (`Syscall`, `FS`, `Net`, `Exec`, `Stdio`, `Clock`, `Env`, `Signals`, `Mem`), **first-class user-defined `type Name capability { ... }`** (`E5006`, e.g. `std/cap.ReadOnlyFS`), **package-level capability ceilings** (`package foo pure` / `package foo with ...`, `E5004`), and **linear resources** closed exactly once (`E3003`–`E3005`). |
+| Parametricity vs. ambient authority | **Zero ambient authority & zero `unsafe`:** scoped OS capability values (`Syscall`, `FS`, `Net`, `Exec`, `Stdio`, `Clock`, `Env`, `Signals`, `Mem`, `MMIO`), typed **`extern "syscall:NR"`** kernel ABI contracts with **`where`** pre/post-conditions, **`opaque type`** encapsulation, **first-class user-defined `type Name capability { ... }`** (`E5006`, e.g. `std/cap.ReadOnlyFS`), **package-level capability ceilings** (`package foo pure` / `package foo with ...`, `E5004`), and **linear resources** (`FD`, `MemMap`, `Thread`) closed exactly once (`E3003`–`E3005`). |
 
-## Highlights (`v0.39.2`)
+## Highlights (`v0.49`)
+
+- **Zero-`unsafe` Typed Kernel/Hardware ABI & `opaque` Encapsulation (`v0.48`–`v0.49`):**
+  - **No `unsafe` keyword anywhere in the language:** `unsafe {}`, `with Unsafe`, `Syscall.Raw6`, `ptrAddr`, `memRead*`/`memWrite*`, `mmioRead*`/`mmioWrite*`, and `.fci` sidecar files are completely eliminated.
+  - **Typed `extern "syscall:NR"` + `where` ABI contracts:** Kernel syscalls declare exact typed pointers/slices (flattened to atomic `(ptr, len)` pairs), linear `FD` handles, `where` pre-conditions (`E2013`), and return `where` post-conditions (`(n i64 where n <= i64(len(buf)))`) that discharge slice bounds checks (`buf[:usize(n)]`) statically.
+  - **First-class `opaque type` & `MMIO` algebraic effect:** Encapsulation (`opaque type Conn struct { ... }`) and package capability ceilings live directly in `.fc` files; bare-metal register access uses the `MMIO` effect (`Read8`/`Write8`/`Read32`/`Write32`).
+  - **Scoped `with FFI` for C/GPU/Win32 libraries:** External C/DLL/Vulkan/Web calls require `with FFI` (`E3011`) and support typed `*T` / `[]T` parameters with `where` size invariants.
 
 - **First-Class Capabilities & Guarded Productivity (`v0.35.0`–`v0.39.2`):**
   - **User-defined `type Name capability { ... }` (`E5006`):** Non-forgeable, non-global capability attenuation tokens (e.g. `std/cap.ReadOnlyFS`) that integrate with `package ... with` ceilings (`E5004`/`E5005`) and cannot be forged via struct/array literals or uninitialized locals.
@@ -41,9 +47,9 @@ Read the full language manifesto, mathematical foundations, and roadmap in [`VIS
 - **Compile-Time Soundness & Architecture Invariants:**
   - `E2006`: package import cycles forbidden.
   - `E2016` / `E2017`: unused private top-level functions and cross-package unexported symbol/field/method/type access forbidden.
-  - `E3010`–`E3014`: static data-race detection, `Unsafe` boundary enforcement, deterministic `ParScope` checks, $O(V+E)$ Kosaraju SCC WCSE stack proofs, and bounded arena/scope capacities.
+  - `E3010`–`E3014`: static data-race detection, `FFI` boundary enforcement (`E3011`), deterministic `ParScope` checks, $O(V+E)$ Kosaraju SCC WCSE stack proofs, and bounded arena/scope capacities.
   - `E4002` / `E4004` / `E4006`: $O(V+E)$ Kosaraju SCC totality prover (T1–T3), integer type-checked `decreases(expr)`, and static `with Guarded` productivity verifier (loops + self/mutual recursion).
-  - `E5001` / `E5004` / `E5005` / `E5006`: orthogonal `Guarded` vs `Unsafe` vs `Globals` enforcement, package capability ceilings (`package ... pure` / `with ...`), rejection of unnecessary `with Guarded` or unused capability parameters/ceilings, and non-forgeable user `capability` types.
+  - `E5001` / `E5004` / `E5005` / `E5006`: orthogonal `Guarded` vs `FFI` vs `Syscall` vs `Globals` enforcement, package capability ceilings (`package ... pure` / `with ...`), rejection of unnecessary `with Guarded` or unused capability parameters/ceilings, and non-forgeable user `capability` types.
   - `E6001`: strict backend guard rejecting any unsupported AST/MIR construct rather than silently dropping it.
 
 - **Language Features:** Algebraic effects (`effect`/`with`/`handle`) & one-shot linear continuations (`resume`), indexed dependent array types (`[m + n]T`) with `where` refinement proofs & bounds-check elimination, immutable views (`const []T`, `const *T`, zero-alloc `string` ↔ `const []byte`), comptime reflection & specialization (`typeKind`, `hasMethod`, `fieldCount`, `fieldRef`), compile-time embedding (`embed`/`embedBytes`), bounded scoped `Arena`, event-driven M:N Fiber Scheduler (`NewFiberScope`), deterministic parallel workers (`NewParScope`), lock-free `Atomic[T]`, shallow generic constraints (`Equal`/`Ordered`/`Numeric`), typestates & session protocols, Go-style `select`, dataflow pipe `|>`, `datalog[...]` / `flow[...]` blocks, and `finc.mod` + SHA-256 `finc.lock` modules.

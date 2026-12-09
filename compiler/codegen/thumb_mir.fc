@@ -194,7 +194,7 @@ func (cCtx *Ctx) thTryEmitFromMIR(mi u32) bool decreases(MaxCodegenDepth - cCtx.
 	if !cCtx.mirTryLowerMonoFunc(mi, types.TargetRP2040) {
 		return false
 	}
-	if !cCtx.mirCheckSupport(&cCtx.Cg.Asm.mirCurFunc, 4, false, true, true, true, true, true) {
+	if !cCtx.mirCheckSupportTarget(&cCtx.Cg.Asm.mirCurFunc, 4, false, true, true, true, true, true, false, true, false) {
 		return false
 	}
 	it := cCtx.Cg.Asm.MonoItems[mi]
@@ -374,7 +374,21 @@ func (cCtx *Ctx) thTryEmitFromMIR(mi u32) bool decreases(MaxCodegenDepth - cCtx.
 		}
 		if op == mir.Opcode.IndexAddr {
 			kind := ins.SubOp & mir.IdxKindMask
+			proven := (ins.SubOp & mir.IdxFlagBoundsProven) != 0
 			cCtx.thMirLoadToR0(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, ins.B)
+			if !proven {
+				if kind == mir.IdxSlice {
+					soff, sbase := thMirLocInfo(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, ins.A)
+					cCtx.thBaseAddr(3, sbase, soff)
+					cCtx.thLdr(2, 3, 4) // slice/string len at +4
+					cCtx.thCmpReg(0, 2)
+					cCtx.thBccCall(ThCondCS, cCtx.Cg.Th.thLblPanic)
+				} else if kind == mir.IdxArray && ins.Aux > 0 {
+					cCtx.thLoadU32(2, ins.Aux)
+					cCtx.thCmpReg(0, 2)
+					cCtx.thBccCall(ThCondCS, cCtx.Cg.Th.thLblPanic)
+				}
+			}
 			if ins.Imm != 1 {
 				cCtx.thLoadU32(1, u32(ins.Imm))
 				cCtx.thMul(0, 1)
@@ -401,7 +415,11 @@ func (cCtx *Ctx) thTryEmitFromMIR(mi u32) bool decreases(MaxCodegenDepth - cCtx.
 			cCtx.thBaseAddr(3, dbase, doff)
 			cCtx.thStr(0, 3, 4)
 			if dloc.Size >= 12 {
-				cCtx.thStr(0, 3, 8) // cap = len
+				if ins.Aux != 0 && ins.Aux < u32(cCtx.Cg.Asm.mirCurFunc.NumLocals) {
+					cCtx.thMirLoadToR0(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, u16(ins.Aux))
+					cCtx.thBaseAddr(3, dbase, doff)
+				}
+				cCtx.thStr(0, 3, 8)
 			}
 			continue
 		}
@@ -411,7 +429,11 @@ func (cCtx *Ctx) thTryEmitFromMIR(mi u32) bool decreases(MaxCodegenDepth - cCtx.
 			} else {
 				soff, sbase := thMirLocInfo(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, ins.A)
 				cCtx.thBaseAddr(3, sbase, soff)
-				cCtx.thLdr(0, 3, 4) // slice/string len at +4
+				if ins.SubOp == 2 && cCtx.Cg.Asm.mirCurFunc.Locals[ins.A].Size >= 12 {
+					cCtx.thLdr(0, 3, 8) // slice cap at +8
+				} else {
+					cCtx.thLdr(0, 3, 4) // slice/string len at +4
+				}
 			}
 			cCtx.thMirStoreR0(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, ins.Dst)
 			continue
@@ -537,6 +559,53 @@ func (cCtx *Ctx) thTryEmitFromMIR(mi u32) bool decreases(MaxCodegenDepth - cCtx.
 			continue
 		}
 		if op == mir.Opcode.Call {
+			if ins.SubOp == mir.CallBuiltin {
+				bid := u16(ins.Aux)
+				if bid == types.BFPanic {
+					cCtx.thBL(cCtx.Cg.Th.thLblPanic)
+					continue
+				}
+				if bid == types.BFCopy && ins.B >= 2 {
+					argBase := usize(ins.A)
+					dstLoc := cCtx.Cg.Asm.mirCurFunc.Args[argBase]
+					srcLoc := cCtx.Cg.Asm.mirCurFunc.Args[argBase+1]
+					dstTy := cCtx.Cg.Asm.mirCurFunc.Locals[dstLoc].TypeID
+					var stride u32 = 1
+					du := cCtx.T.Under(dstTy)
+					if cCtx.T.Types[du].Kind == types.TKindSlice {
+						es, ea := cCtx.T.LayoutOf(cCtx.T.Types[du].A)
+						stride = u32(types.AlignUp64Safe(es, ea))
+						if stride == 0 {
+							stride = 1
+						}
+					}
+					doff, dbase := thMirLocInfo(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, dstLoc)
+					soff, sbase := thMirLocInfo(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, srcLoc)
+					cCtx.thBaseAddr(3, dbase, doff)
+					cCtx.thLdr(2, 3, 4) // r2 = dst.len
+					cCtx.thBaseAddr(3, sbase, soff)
+					cCtx.thLdr(3, 3, 4) // r3 = src.len
+					cCtx.thCmpReg(2, 3)
+					okLbl := cCtx.thNewLabel()
+					cCtx.thBccShort(ThCondLS, okLbl)
+					cCtx.thMovReg(2, 3)
+					cCtx.thBindLabel(okLbl)
+					if ins.Dst != 0 {
+						cCtx.thMovReg(0, 2)
+						cCtx.thMirStoreR0(&cCtx.Cg.Asm.mirCurFunc, &abi, hasRecv, ins.Dst)
+					}
+					if stride != 1 {
+						cCtx.thLoadU32(3, stride)
+						cCtx.thMul(2, 3)
+					}
+					cCtx.thBaseAddr(3, dbase, doff)
+					cCtx.thLdr(0, 3, 0) // r0 = dst.ptr
+					cCtx.thBaseAddr(3, sbase, soff)
+					cCtx.thLdr(1, 3, 0) // r1 = src.ptr
+					cCtx.thBL(cCtx.Cg.Th.thLblMemcpy)
+					continue
+				}
+			}
 			csym := ins.Aux
 			var empty [0]u32
 			cmi := cCtx.requestFunc(csym, empty[:])

@@ -1,0 +1,3096 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// ---------------------------------------------------------------------------
+// Call Checker (conversions, variants, builtins, builtin methods, user funcs/methods)
+
+func (sCtx *Ctx) newCallInfo(ci types.CallInfo) u32 {
+	if sCtx.T.CallCount >= types.MaxCalls {
+		return 0
+	}
+	id := sCtx.T.CallCount
+	sCtx.T.CallCount++
+	sCtx.T.Calls[id] = ci
+	return id
+}
+
+func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	_ = hint
+	n := c.x.S.Nodes[en]
+	fun := n.A
+	fn := c.x.S.Nodes[fun]
+
+	// 1. Type conversion `T(x)` (e.g. `u32(x)`, `usize(i)`, `NodeID(1)`)
+	if convTy := c.x.resolveExprAsType(c.PkgID, fun); convTy != 0 {
+		// Make sure it's not shadowed by a local variable!
+		shadowed := false
+		if fn.Kind == syntax.NKIdent {
+			if _, ok := c.lookupLocal(fn.A); ok {
+				shadowed = true
+			}
+		}
+		if !shadowed {
+			if n.C != 1 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "type conversion requires exactly 1 argument")
+				return convTy
+			}
+			arg := c.x.S.ListPool[n.B]
+			argHint := convTy
+			if c.x.T.IsTypedIntEnum(convTy) {
+				argHint = c.x.T.EnumBaseIntType(convTy)
+			} else if c.x.T.IsStringType(convTy) || c.x.T.IsByteSlice(convTy) {
+				argHint = 0
+			}
+			at := c.checkExpr(arg, argHint)
+			if c.x.T.IsByteSlice(convTy) && !c.x.T.IsConstView(convTy) && c.x.T.IsStringType(at) {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot convert string to mutable []byte; use const []byte(s) or copy into a []byte buffer")
+			} else if !c.x.T.Convertible(at, convTy) {
+				c.x.emitTypeMismatch(n.FileID, n.Off, "cannot convert expression", at, convTy)
+			}
+			c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKConv, ConvType: convTy})
+			if c.x.T.NodeVal[arg] != 0 {
+				if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
+					c.x.T.NodeVal[en] = v
+				}
+			}
+			return convTy
+		}
+	}
+
+	// 2. Builtin function call `len(...)`, `formatTo(...)`, `memMapAs[T](&m)`, `memMapAsSlice[T](&m)`, ...
+	if fn.Kind == syntax.NKIndex && fn.C == 1 && c.x.S.Nodes[fn.A].Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(c.x.S.Nodes[fn.A].A); !isLoc {
+			if sym := c.x.lookupPkgOrUniverse(c.PkgID, c.x.S.Nodes[fn.A].A); sym != 0 && c.x.T.Syms[sym].Kind == types.SymBuiltin {
+				targNode := c.x.S.ListPool[fn.B]
+				if c.x.T.Syms[sym].Builtin == types.BFMemMapAs {
+					return c.checkMemMapAsCall(en, targNode, false)
+				}
+				if c.x.T.Syms[sym].Builtin == types.BFMemMapAsSlice {
+					return c.checkMemMapAsCall(en, targNode, true)
+				}
+			}
+		}
+	}
+	if fn.Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
+			if sym := c.x.lookupPkgOrUniverse(c.PkgID, fn.A); sym != 0 && c.x.T.Syms[sym].Kind == types.SymBuiltin {
+				return c.checkBuiltinCall(en, c.x.T.Syms[sym].Builtin, hint)
+			}
+		}
+	}
+
+	// 3. Selector call: enum variant ctor, pkg.Func, builtin method, or user method!
+	if fn.Kind == syntax.NKSelector {
+		// 3a. Package-qualified function `pkg.Fn(...)`
+		if c.x.S.Nodes[fn.A].Kind == syntax.NKIdent {
+			if _, isLoc := c.lookupLocal(c.x.S.Nodes[fn.A].A); !isLoc {
+				if targetPkg, ok := c.x.lookupFileImport(fn.FileID, c.x.S.Nodes[fn.A].A); ok {
+					sym := c.x.LookupPkgSym(targetPkg, fn.B)
+					if sym != 0 && targetPkg != c.PkgID && !types.IsExportedName(c.x.P, fn.B) {
+						c.x.P.AddDiagStr(pool.E2017, fn.FileID, fn.Off, "cannot reference unexported symbol from another package")
+						return types.TYInvalid
+					}
+					if sym != 0 && c.x.T.Syms[sym].Kind == types.SymFunc {
+						return c.checkUserFuncCall(en, sym, 0, 0)
+					}
+				}
+				// 3a2. Static associated trait method call `T.Zero()`, `T.One()`
+				if tpSym := c.x.lookupActiveTP(c.x.S.Nodes[fn.A].A); tpSym != 0 {
+					tpTy := c.x.T.Syms[tpSym].TypeID
+					if tpTy != 0 && c.x.T.Types[tpTy].Kind == types.TKindTypeParam && (c.x.T.Types[tpTy].Flags&1) == 0 {
+						traitTy := c.x.T.Types[tpTy].B
+						if traitTy != 0 && c.x.T.Types[c.x.T.Under(traitTy)].Kind == types.TKindTrait {
+							if rawSig, ok := c.x.T.LookupTraitMethod(traitTy, fn.B); ok {
+								sigTy := c.x.T.SubstSelf(rawSig, tpTy)
+								sig := c.x.T.Types[sigTy]
+								if sig.Op == syntax.EffGuarded && c.fnEff != syntax.EffGuarded {
+									c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Guarded trait method from total function")
+								}
+								c.checkCallArgs(en, sig)
+								c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+										Kind:      types.CKTraitMethod,
+										CalleeSym: fn.B,
+										RecvExpr:  0,
+										RecvType:  tpTy,
+										VarType:   tpTy,
+										SigType:   sigTy,
+								})
+								return c.x.sigResultType(sig)
+							}
+							c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "method not declared in trait constraint")
+							return types.TYInvalid
+						}
+					}
+				}
+			}
+		}
+		// 3b. Enum variant constructor `Shape.Circle(2)` / `Option[u32].Some(40)`
+		if et := c.x.resolveExprAsType(c.PkgID, fn.A); et != 0 && c.x.T.Types[c.x.T.Under(et)].Kind == types.TKindEnum {
+			vidx, ok := c.x.T.FindEnumVariant(et, fn.B)
+			if !ok {
+				c.x.P.AddDiagStr(pool.E2001, fn.FileID, fn.Off, "unknown enum variant")
+				return et
+			}
+			vGlobal := c.x.T.Types[c.x.T.Under(et)].A + vidx
+			vr := c.x.T.Variants[vGlobal]
+			resEt := et
+			if vGlobal < types.MaxVariants && c.x.T.VariantGadtRet[vGlobal] != 0 {
+				gret := c.x.T.VariantGadtRet[vGlobal]
+				if c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].D > 0 && !c.x.T.VariantGadtCompatible(et, vGlobal) {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "GADT variant index type mismatch")
+				}
+				resEt = gret
+			}
+			if n.C != vr.PayCount {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "wrong number of variant payload arguments")
+			}
+			allConst := true
+			lim := n.C
+			if vr.PayCount < lim {
+				lim = vr.PayCount
+			}
+			for i := u32(0); i < lim; i++ {
+				arg := c.x.S.ListPool[n.B+i]
+				pt := c.x.T.TypeList[vr.PayStart+i]
+				at := c.checkExpr(arg, pt)
+				if !c.checkAssignable(arg, at, pt) {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "variant argument type mismatch")
+				}
+				if c.x.T.ClassOf(pt) == types.ClsLinear {
+					c.consumeLinear(arg)
+				}
+				if c.x.T.NodeVal[arg] == 0 {
+					allConst = false
+				}
+			}
+			c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKVariant, VarType: resEt, VarIdx: vidx})
+			if allConst && c.x.T.ClassOf(resEt) == types.ClsValue {
+				c.x.T.NodeType[en] = resEt
+				if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
+					c.x.T.NodeVal[en] = v
+				}
+			}
+			return resEt
+		}
+		// 3b2. Qualified effect operation call `Effect.Op(args...)` / `pkg.Effect.Op(args...)` / `Emit[T].Yield(x)`
+		if et := c.x.resolveExprAsType(c.PkgID, fn.A); et != 0 && c.x.T.Types[c.x.T.Under(et)].Kind == types.TKindEffect {
+			effTy := c.x.T.Under(et)
+			c.x.T.NodeType[fn.A] = effTy
+			if c.x.T.Types[effTy].A != 0 {
+				c.x.T.NodeSym[fn.A] = c.x.T.Types[effTy].A
+			}
+			if opIdx, opSig, ok := c.x.T.FindEffectOp(effTy, fn.B); ok {
+				evSym, actualEffTy, st := c.findActiveEffectMatch(effTy, n.FileID, n.Off)
+				if st == 1 {
+					useEff := effTy
+					useIdx := opIdx
+					useSig := opSig
+					if actualEffTy != 0 && !c.x.T.TypeEqual(actualEffTy, effTy) {
+						if aIdx, aSig, aOk := c.x.T.FindEffectOp(actualEffTy, fn.B); aOk {
+							useEff = actualEffTy
+							useIdx = aIdx
+							useSig = aSig
+						}
+					}
+					c.checkCallArgs(en, c.x.T.Types[useSig])
+					c.checkOSEffectOpRules(en, useEff, useIdx)
+					c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+						Kind:      types.CKEffectOp,
+						CalleeSym: evSym,
+						RecvType:  useEff,
+						VarIdx:    useIdx,
+						SigType:   useSig,
+					})
+					return c.x.sigResultType(c.x.T.Types[useSig])
+				}
+				if st == 0 {
+					c.x.P.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by effect operation call")
+				}
+				return types.TYInvalid
+			}
+			c.x.P.AddDiagStr(pool.E2001, fn.FileID, fn.Off, "unknown effect operation")
+			return types.TYInvalid
+		}
+		// 3c. Method call `recv.M(...)` or named effect instance call `inst.Op(...)`
+		rty := c.checkExpr(fn.A, 0)
+		if rty == 0 {
+			return types.TYInvalid
+		}
+		if c.x.T.Types[c.x.T.Under(rty)].Kind == types.TKindEffect {
+			effTy := c.x.T.Under(rty)
+			if opIdx, opSig, ok := c.x.T.FindEffectOp(effTy, fn.B); ok {
+				var evSym u32 = 0
+				if c.x.S.Nodes[fn.A].Kind == syntax.NKIdent {
+					evSym = c.x.T.NodeSym[fn.A]
+				}
+				c.checkCallArgs(en, c.x.T.Types[opSig])
+				c.checkOSEffectOpRules(en, effTy, opIdx)
+				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+					Kind:      types.CKEffectOp,
+					CalleeSym: evSym,
+					RecvExpr:  fn.A,
+					RecvType:  effTy,
+					VarIdx:    opIdx,
+					SigType:   opSig,
+				})
+				return c.x.sigResultType(c.x.T.Types[opSig])
+			}
+			c.x.P.AddDiagStr(pool.E2001, fn.FileID, fn.Off, "unknown effect operation")
+			return types.TYInvalid
+		}
+		// Check builtin capability/resource method first
+		if bm := c.x.T.LookupBuiltinMethod(c.x.P, c.x.T.Under(rty), fn.B); bm != types.BMNone {
+			return c.checkBuiltinMethodCall(en, fn.A, rty, bm)
+		}
+		// Check builtin methods on *Atomic[T], *FD, *MemMap, *Thread (pointer receiver auto-deref)
+		if c.x.T.Types[c.x.T.Under(rty)].Kind == types.TKindPtr {
+			ptElem := c.x.T.Under(c.x.T.Types[c.x.T.Under(rty)].A)
+			if c.x.T.IsAtomicType(ptElem) || ptElem == types.TYFD || ptElem == types.TYMemMap || ptElem == types.TYThread {
+				if bm := c.x.T.LookupBuiltinMethod(c.x.P, ptElem, fn.B); bm != types.BMNone {
+					return c.checkBuiltinMethodCall(en, fn.A, rty, bm)
+				}
+			}
+		}
+		// Check user method on receiver type (with auto-deref or auto-addr)
+		baseTy := rty
+		isPtr := false
+		if c.x.T.Types[c.x.T.Under(baseTy)].Kind == types.TKindPtr {
+			baseTy = c.x.T.Types[c.x.T.Under(baseTy)].A
+			isPtr = true
+		}
+		origSym := c.x.T.TypeOriginSym(baseTy)
+		if origSym != 0 {
+			if mSym, ok := c.x.T.FindUserMethodForType(baseTy, fn.B); ok {
+				if c.x.T.Syms[mSym].PkgID != c.PkgID && !types.IsExportedName(c.x.P, fn.B) {
+					c.x.P.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot call unexported method from another package")
+					return types.TYInvalid
+				}
+				return c.checkUserMethodCall(en, fn.A, rty, baseTy, isPtr, mSym)
+			}
+			if mSym, existsOtherState := c.x.T.FindUserMethod(origSym, fn.B); existsOtherState {
+				if c.x.T.Syms[mSym].PkgID != c.PkgID && !types.IsExportedName(c.x.P, fn.B) {
+					c.x.P.AddDiagStr(pool.E2017, n.FileID, n.Off, "cannot call unexported method from another package")
+					return types.TYInvalid
+				}
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "method not valid for current typestate/protocol state")
+				return types.TYInvalid
+			}
+		}
+		// 3c2. Trait-constrained type parameter method call `x.Add(y)`
+		if baseTy != 0 && c.x.T.Types[baseTy].Kind == types.TKindTypeParam && (c.x.T.Types[baseTy].Flags&1) == 0 {
+			traitTy := c.x.T.Types[baseTy].B
+			if traitTy != 0 && c.x.T.Types[c.x.T.Under(traitTy)].Kind == types.TKindTrait {
+				if rawSig, ok := c.x.T.LookupTraitMethod(traitTy, fn.B); ok {
+					sigTy := c.x.T.SubstSelf(rawSig, baseTy)
+					sig := c.x.T.Types[sigTy]
+					if sig.Op == syntax.EffGuarded && c.fnEff != syntax.EffGuarded {
+						c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Guarded trait method from total function")
+					}
+					c.checkCallArgs(en, sig)
+					c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+							Kind:      types.CKTraitMethod,
+							CalleeSym: fn.B,
+							RecvExpr:  fn.A,
+							RecvType:  rty,
+							VarType:   baseTy,
+							SigType:   sigTy,
+					})
+					return c.x.sigResultType(sig)
+				}
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "method not declared in trait constraint")
+				return types.TYInvalid
+			}
+		}
+		// Otherwise maybe a struct field of function type! Fall through to CallValue.
+	}
+
+	// 4. Generic function call `fn[T, ...](args...)`
+	if fn.Kind == syntax.NKIndex {
+		ft := c.checkIndex(fun, 0)
+		if (c.x.T.NodeFlags[fun] & types.NFGenericInst) != 0 {
+			return c.checkUserFuncCall(en, c.x.T.NodeSym[fun], c.x.T.NodeInstStart[fun], c.x.T.NodeInstCount[fun])
+		}
+		_ = ft
+	}
+
+	// 4b. Linear one-shot continuation `resume(...)` inside a handle arm
+	if fn.Kind == syntax.NKIdent && fn.A == c.x.S.KwResume {
+		if idx, isLoc := c.lookupLocal(fn.A); isLoc {
+			rsym := c.locals[idx].symID
+			rty := c.x.T.Syms[rsym].TypeID
+			if c.x.T.Types[rty].Kind == types.TKindResume {
+				c.x.T.NodeSym[fun] = rsym
+				c.x.T.NodeType[fun] = rty
+				c.consumeLinear(fun)
+				opRetTy := c.x.T.Types[rty].A
+				hResTy := c.x.T.Types[rty].B
+				if opRetTy == 0 {
+					if n.C != 0 {
+						c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume takes no arguments for void effect operation")
+					}
+				} else if c.x.T.Types[c.x.T.Under(opRetTy)].Kind == types.TKindTuple {
+					tup := c.x.T.Types[c.x.T.Under(opRetTy)]
+					if n.C != tup.B {
+						c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume argument count mismatch for multi-return effect operation")
+					} else {
+						for ri := u32(0); ri < tup.B; ri++ {
+							arg := c.x.S.ListPool[n.B+ri]
+							et := c.x.T.TypeList[tup.A+ri]
+							got := c.checkExpr(arg, et)
+							if !c.checkAssignable(arg, got, et) {
+								c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "resume argument type mismatch")
+							}
+						}
+					}
+				} else {
+					if n.C != 1 {
+						c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "resume expects 1 argument")
+					} else {
+						arg := c.x.S.ListPool[n.B]
+						got := c.checkExpr(arg, opRetTy)
+						if !c.checkAssignable(arg, got, opRetTy) {
+							c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "resume argument type mismatch")
+						}
+					}
+				}
+				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+						Kind:      types.CKResume,
+						CalleeSym: c.curHandleNode,
+						VarIdx:    c.curHandleArm,
+						SigType:   opRetTy,
+						ConvType:  hResTy,
+				})
+				if hResTy == 0 {
+					return types.TYInvalid
+				}
+				return hResTy
+			}
+		}
+	}
+
+	// 4c. Effect operation call `op(args...)` from active lexical effect capability
+	if fn.Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
+			if evSym, effTy, opIdx, opSig, ok := c.findActiveEffectOp(fn.A); ok {
+				c.checkCallArgs(en, c.x.T.Types[opSig])
+				c.checkOSEffectOpRules(en, effTy, opIdx)
+				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+						Kind:      types.CKEffectOp,
+						CalleeSym: evSym,
+						RecvType:  effTy,
+						VarIdx:    opIdx,
+						SigType:   opSig,
+				})
+				return c.x.sigResultType(c.x.T.Types[opSig])
+			}
+		}
+	}
+
+	// 5. Direct user function call `fn(args...)`
+	if fn.Kind == syntax.NKIdent {
+		if _, isLoc := c.lookupLocal(fn.A); !isLoc {
+			if sym := c.x.lookupPkgOrUniverse(c.PkgID, fn.A); sym != 0 && c.x.T.Syms[sym].Kind == types.SymFunc {
+				return c.checkUserFuncCall(en, sym, 0, 0)
+			}
+		}
+	}
+
+	// 6. Call through function value (`func(...) ...`)
+	ft := c.checkExpr(fun, 0)
+	fu := c.x.T.Under(ft)
+	if c.x.T.Types[fu].Kind != types.TKindSig {
+		c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot call non-function value")
+		return types.TYInvalid
+	}
+	sig := c.x.T.Types[fu]
+	if sig.Op == syntax.EffGuarded || sig.Op == syntax.EffPoly {
+		c.usedDiv = true
+	}
+	if sig.Op == syntax.EffGuarded && c.fnEff != syntax.EffGuarded {
+		c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Guarded function value from total function (mark caller 'with Guarded')")
+	} else if sig.Op == syntax.EffPoly && c.fnEff != syntax.EffGuarded && sig.Origin != c.fnPolyEffSym {
+		c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call effect-polymorphic function from total function without matching effect")
+	}
+	if (sig.Flags&8) != 0 && !c.inFFI {
+		c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling function value with FFI effect requires 'with FFI'")
+	}
+	c.checkCallArgs(en, sig)
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKValue, SigType: fu})
+	return c.x.sigResultType(sig)
+}
+
+func (sCtx *Ctx) sigResultType(sig types.Type) u32 {
+	if sig.D == 0 {
+		return types.TYInvalid
+	}
+	if sig.D == 1 {
+		return sCtx.T.TypeList[sig.C]
+	}
+	var rs [16]u32
+	for i := u32(0); i < sig.D; i++ {
+		rs[i] = sCtx.T.TypeList[sig.C+i]
+	}
+	return sCtx.T.MakeTupleType(rs[:usize(sig.D)])
+}
+
+func (c *Checker) checkCallArgs(en u32, sig types.Type) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	// Multi-result call as sole argument `f(g())`
+	if n.C == 1 && sig.B > 1 {
+		a0 := c.x.S.ListPool[n.B]
+		at := c.checkExpr(a0, 0)
+		if at != 0 && c.x.T.Types[at].Kind == types.TKindTuple && c.x.T.Types[at].B == sig.B {
+			for i := u32(0); i < sig.B; i++ {
+				et := c.x.T.TypeList[c.x.T.Types[at].A+i]
+				wt := c.x.T.TypeList[sig.A+i]
+				if !c.x.T.Assignable(et, wt) {
+					c.x.emitTypeMismatch(c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "argument type mismatch", et, wt)
+				}
+			}
+			return
+		}
+	}
+	if n.C != sig.B {
+		c.x.emitArityMismatch(n.FileID, n.Off, "wrong number of arguments in call", n.C, sig.B)
+		return
+	}
+	for i := u32(0); i < n.C; i++ {
+		arg := c.x.S.ListPool[n.B+i]
+		want := c.x.T.TypeList[sig.A+i]
+		got := c.checkExpr(arg, want)
+		if !c.checkAssignable(arg, got, want) {
+			c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "argument type mismatch", got, want)
+		}
+		// General `send func(...)` parameter: mark closure literal (or named fn) for by-value capture and verify E3010 data-race freedom!
+		if want != 0 && c.x.T.Types[c.x.T.Under(want)].Kind == types.TKindSig && (c.x.T.Types[c.x.T.Under(want)].Flags&types.TYFlagSendSig) != 0 {
+			if c.x.S.Nodes[arg].Kind == syntax.NKFuncLit {
+				c.x.T.NodeFlags[arg] |= types.NFSendLit
+				c.checkSpawnDataRace(arg)
+			} else if c.x.S.Nodes[arg].Kind == syntax.NKIdent || c.x.S.Nodes[arg].Kind == syntax.NKSelector {
+				asym := c.x.T.NodeSym[arg]
+				if asym != 0 && c.x.T.Syms[asym].Kind == types.SymFunc && c.x.T.Syms[asym].DeclNode != 0 {
+					c.x.T.NodeFlags[c.x.T.Syms[asym].DeclNode] |= types.NFSendLit
+				}
+			}
+		}
+		if c.x.T.ClassOf(want) == types.ClsLinear {
+			_, isDropTy := c.x.T.LookupDropMethod(want)
+			if sig.Op == syntax.EffGuarded || isDropTy || c.x.T.IsStrictLinearType(want) {
+				c.consumeLinear(arg)
+			}
+		}
+	}
+}
+
+func (c *Checker) inferGenericFromPair(want u32, got u32, tpsyms []u32, targs []u32, depth u8) decreases(8 - depth) {
+	if depth >= 8 || want == 0 || got == 0 || got == types.TYInvalid {
+		return
+	}
+	wt := c.x.T.Types[want]
+	if wt.Kind == types.TKindTypeParam && (wt.Flags&1) == 0 {
+		for k := usize(0); k < len(tpsyms); k++ {
+			if tpsyms[k] == wt.A && targs[k] == 0 {
+				targs[k] = got
+				return
+			}
+		}
+		return
+	}
+	wu := c.x.T.Under(want)
+	gu := c.x.T.Under(got)
+	wt = c.x.T.Types[wu]
+	gt := c.x.T.Types[gu]
+	if wt.Kind == types.TKindArray && gt.Kind == types.TKindArray {
+		if wt.B != 0 && wt.B < types.MaxDimExprs {
+			de := c.x.T.DimExprs[wt.B]
+			if de.Kind == types.DimParam {
+				for k := usize(0); k < len(tpsyms); k++ {
+					if tpsyms[k] == de.A && targs[k] == 0 {
+						targs[k] = c.x.T.NewType(types.Type{Kind: types.TKindConstArg, LenVal: gt.LenVal})
+						break
+					}
+				}
+			}
+		}
+		c.inferGenericFromPair(wt.A, gt.A, tpsyms, targs, depth+1)
+		return
+	}
+	if (wt.Kind == types.TKindSlice && gt.Kind == types.TKindSlice) ||
+		(wt.Kind == types.TKindPtr && gt.Kind == types.TKindPtr) {
+		c.inferGenericFromPair(wt.A, gt.A, tpsyms, targs, depth+1)
+		return
+	}
+	if c.x.T.IsSignalType(want) && c.x.T.IsSignalType(got) {
+		c.inferGenericFromPair(c.x.T.SignalElemType(want), c.x.T.SignalElemType(got), tpsyms, targs, depth+1)
+		return
+	}
+	if wt.Kind == types.TKindSig && wt.Op == syntax.EffPoly && gt.Kind == types.TKindSig {
+		esym := wt.Origin
+		for k := usize(0); k < len(tpsyms); k++ {
+			if tpsyms[k] == esym {
+				if gt.Op == syntax.EffGuarded {
+					targs[k] = types.TYEffGuarded
+				} else if gt.Op == syntax.EffPoly {
+					if targs[k] != types.TYEffGuarded {
+						targs[k] = c.x.T.Syms[gt.Origin].TypeID
+					}
+				} else if targs[k] == 0 {
+					targs[k] = types.TYEffPure
+				}
+				return
+			}
+		}
+	}
+}
+
+func (c *Checker) checkUserFuncCall(en u32, sym u32, targStart u32, targCount u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	dn := c.x.T.Syms[sym].DeclNode
+	sigTy := c.x.T.Syms[sym].TypeID
+	if sigTy == 0 {
+		return types.TYInvalid
+	}
+	// Substitute generic type arguments (and auto-infer omitted type, const-length `[N]`, and `E effect` params!)
+	argsAlreadyChecked := false
+	if c.x.T.NodeInstCount[dn] > 0 {
+		var tpsyms [16]u32
+		var targs [16]u32
+		ntp := usize(c.x.T.NodeInstCount[dn])
+		for i := usize(0); i < ntp; i++ {
+			tpsyms[i] = c.x.T.TypeList[usize(c.x.T.NodeInstStart[dn])+i]
+		}
+		for i := u32(0); i < targCount; i++ {
+			if !(usize(i) < 16) {
+				break
+			}
+			targs[i] = c.x.T.TypeList[targStart+i]
+		}
+		needInfer := usize(targCount) < ntp
+		if targCount > 0 {
+			sigTy = c.x.T.SubstType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		}
+		if needInfer {
+			sigPre := c.x.T.Types[sigTy]
+			if n.C == sigPre.B {
+				var gotTys [32]u32
+				_lim_i := n.C
+				if 32 < _lim_i {
+					_lim_i = 32
+				}
+				for i := u32(0); i < _lim_i; i++ {
+					arg := c.x.S.ListPool[n.B+i]
+					want := c.x.T.TypeList[sigPre.A+i]
+					hint := want
+					wu := c.x.T.Under(want)
+					if c.x.T.Types[wu].Kind == types.TKindSig && c.x.T.Types[wu].Op == syntax.EffPoly {
+						hop := c.fnEff
+						var horig u32 = 0
+						if c.fnEff == syntax.EffTotal && c.fnPolyEffSym != 0 {
+							hop = syntax.EffPoly
+							horig = c.fnPolyEffSym
+						}
+						ws := c.x.T.Types[wu]
+						hint = c.x.T.NewType(types.Type{Kind: types.TKindSig, Op: hop, Flags: ws.Flags, A: ws.A, B: ws.B, C: ws.C, D: ws.D, Origin: horig})
+					} else if c.x.T.Types[wu].Kind == types.TKindTypeParam || (c.x.T.Types[wu].Kind == types.TKindArray && c.x.T.Types[wu].B != 0) {
+						hint = 0
+					}
+					got := c.checkExpr(arg, hint)
+					gotTys[i] = got
+					c.inferGenericFromPair(want, got, tpsyms[:ntp], targs[:ntp], 0)
+				}
+				for k := usize(targCount); k < ntp; k++ {
+					if targs[k] == 0 && (c.x.T.Syms[tpsyms[k]].Flags&u8(syntax.TPFlagEffect)) != 0 {
+						targs[k] = types.TYEffPure
+					}
+				}
+				allInferred := true
+				for k := usize(0); k < ntp; k++ {
+					if targs[k] == 0 {
+						allInferred = false
+						break
+					}
+				}
+				if allInferred {
+					targStart, targCount = c.x.T.PushTypeList(targs[:ntp])
+					sigTy = c.x.T.SubstType(c.x.T.Syms[sym].TypeID, tpsyms[:ntp], targs[:ntp])
+				}
+				sigPost := c.x.T.Types[sigTy]
+				_lim_i := n.C
+				if 32 < _lim_i {
+					_lim_i = 32
+				}
+				for i := u32(0); i < _lim_i; i++ {
+					arg := c.x.S.ListPool[n.B+i]
+					want := c.x.T.TypeList[sigPost.A+i]
+					if !c.checkAssignable(arg, gotTys[i], want) {
+						c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "argument type mismatch", gotTys[i], want)
+					}
+					if want != 0 && c.x.T.Types[c.x.T.Under(want)].Kind == types.TKindSig && (c.x.T.Types[c.x.T.Under(want)].Flags&types.TYFlagSendSig) != 0 {
+						if c.x.S.Nodes[arg].Kind == syntax.NKFuncLit {
+							c.x.T.NodeFlags[arg] |= types.NFSendLit
+							c.checkSpawnDataRace(arg)
+						} else if c.x.S.Nodes[arg].Kind == syntax.NKIdent || c.x.S.Nodes[arg].Kind == syntax.NKSelector {
+							asym := c.x.T.NodeSym[arg]
+							if asym != 0 && c.x.T.Syms[asym].Kind == types.SymFunc && c.x.T.Syms[asym].DeclNode != 0 {
+								c.x.T.NodeFlags[c.x.T.Syms[asym].DeclNode] |= types.NFSendLit
+							}
+						}
+					}
+					_, isDropTy := c.x.T.LookupDropMethod(want)
+					if (sigPost.Op == syntax.EffGuarded || isDropTy || c.x.T.IsStrictLinearType(want)) && c.x.T.ClassOf(want) == types.ClsLinear {
+						c.consumeLinear(arg)
+					}
+				}
+				argsAlreadyChecked = true
+			}
+		}
+	}
+	if targCount > 0 && c.x.isComptimeGenericSym(sym) {
+		if sym < types.MaxSyms {
+			c.x.Sem.symFnRef[sym] = true
+		}
+		var sTArgs [8]u32
+		nt := usize(targCount)
+		if nt > 8 {
+			nt = 8
+		}
+		for k := usize(0); k < nt; k++ {
+			sTArgs[k] = c.x.T.TypeList[usize(targStart)+k]
+		}
+		specSym := c.x.specializeComptimeGeneric(sym, sTArgs[:nt], sigTy)
+		if specSym != sym {
+			sym = specSym
+			dn = c.x.T.Syms[sym].DeclNode
+			targStart = 0
+			targCount = 0
+		}
+	}
+	if sym < types.MaxSyms {
+		c.x.Sem.symFnRef[sym] = true
+	}
+	sig := c.x.T.Types[sigTy]
+	if sig.Op == syntax.EffGuarded || sig.Op == syntax.EffPoly || sym == c.fnSym {
+		c.usedDiv = true
+	}
+	if sym == c.fnSym {
+		c.sawSelfRec = true
+	}
+	if sig.Op == syntax.EffGuarded && c.fnEff != syntax.EffGuarded {
+		c.x.emitDivCallViolation(n.FileID, n.Off, sym, c.fnSym)
+	} else if sig.Op == syntax.EffPoly && c.fnEff != syntax.EffGuarded && sig.Origin != c.fnPolyEffSym {
+		c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call effect-polymorphic function from total function without matching effect")
+	}
+	if dn != 0 && (c.x.S.Nodes[dn].Flags&syntax.FnFlagExtern) != 0 && !c.inFFI && !c.x.isTypedExternSig(sigTy) && !c.x.isInternalRtExtern(dn) {
+		c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling extern C function requires 'with FFI'")
+	} else if (c.x.T.Syms[sym].Flags&types.SymFlagFFI) != 0 && !c.inFFI {
+		c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling function with FFI effect requires 'with FFI'")
+	}
+	// Record call graph edge for totality check
+	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal {
+		c.x.recordTotalityCallEdge(c.fnSym, sym, n.FileID, n.Off)
+	}
+	if c.inParTask && c.x.Sem.parCallCount < 512 {
+		c.x.Sem.parCallCallee[c.x.Sem.parCallCount] = sym
+		c.x.Sem.parCallFile[c.x.Sem.parCallCount] = n.FileID
+		c.x.Sem.parCallOff[c.x.Sem.parCallCount] = n.Off
+		c.x.Sem.parCallCount++
+	}
+	if !argsAlreadyChecked {
+		c.checkCallArgs(en, sig)
+	}
+	// Verify parameter `where` refinement constraints statically at call site (E2013)!
+	if dn != 0 && c.x.S.Nodes[dn].C != 0 {
+		var wTPSyms [16]u32
+		var wTArgs [16]u32
+		ntp := usize(c.x.T.NodeInstCount[dn])
+		_lim_k := ntp
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := usize(0); k < _lim_k; k++ {
+			wTPSyms[k] = c.x.T.TypeList[usize(c.x.T.NodeInstStart[dn])+k]
+		}
+		_lim_k := targCount
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := u32(0); k < _lim_k; k++ {
+			wTArgs[k] = c.x.T.TypeList[targStart+k]
+		}
+		calSig := c.x.S.Nodes[c.x.S.Nodes[dn].C]
+		for k := u32(0); k < calSig.D; k++ {
+			wh := c.x.S.ParamWhere[c.x.S.ListPool[calSig.C+k]]
+			if wh != 0 {
+				if !c.proveWhereClauseAtCall(wh, en, dn, wTPSyms[:ntp], wTArgs[:usize(targCount)]) {
+					c.x.P.AddDiagStr(pool.E2013, n.FileID, n.Off, "refinement constraint (where) not proven at call site")
+				}
+			}
+		}
+	}
+	c.invalidateMutPtrCallArgs(en, sig)
+	c.pushCallOutWhereFacts(en, dn)
+	cid := c.x.newCallInfo(types.CallInfo{
+			Kind:      types.CKFunc,
+			CalleeSym: sym,
+			SigType:   sigTy,
+			TargStart: targStart,
+			TargCount: targCount,
+	})
+	c.x.T.NodeCall[en] = cid
+	// Resolve required `with E1, E2` effect capabilities from caller's lexical scope
+	ec := c.x.T.SigTypeEffCount[sigTy]
+	if ec > 0 {
+		var evs [16]u32
+		nev := usize(0)
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			reqEff := c.x.T.TypeList[c.x.T.SigTypeEffStart[sigTy]+i]
+			evSym, _, st := c.findActiveEffectMatch(reqEff, n.FileID, n.Off)
+			if st == 0 {
+				c.x.P.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by function call")
+			}
+			evs[nev] = evSym
+			nev++
+		}
+		es, ec2 := c.x.T.PushEvSyms(evs[:nev])
+		c.x.T.CallEvStart[cid] = es
+		c.x.T.CallEvCount[cid] = ec2
+	}
+	// Fold comptime calls at compile time!
+	retTy := c.x.sigResultType(sig)
+	if sig.Op == syntax.EffComptime {
+		if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
+			c.x.T.NodeVal[en] = v
+			_ = c.x.rewriteNodeToValLit(en, v, retTy)
+		}
+	}
+	return retTy
+}
+
+func (c *Checker) checkUserMethodCall(en u32, recvExpr u32, recvTy u32, baseTy u32, isPtr bool, mSym u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	dn := c.x.T.Syms[mSym].DeclNode
+	needPtr := (c.x.T.Syms[mSym].Flags & types.SymFlagPtrRecv) != 0
+	isConstRecv := (c.x.T.Syms[mSym].Flags & types.SymFlagConstRecv) != 0
+	var autoAddr u8 = 0
+	finalRecvTy := recvTy
+	if needPtr && !isPtr {
+		if (c.x.T.NodeFlags[recvExpr] & types.NFAddressable) == 0 {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "cannot call pointer-receiver method on non-addressable value")
+		}
+		autoAddr = 1
+		if isConstRecv {
+			finalRecvTy = c.x.T.MakeConstPtrType(baseTy)
+		} else {
+			finalRecvTy = c.x.T.MakePtrType(baseTy)
+		}
+	} else if !needPtr && isPtr {
+		finalRecvTy = baseTy
+	} else if needPtr && isPtr && c.x.T.IsConstView(recvTy) && !isConstRecv {
+		c.x.P.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot call mutable pointer-receiver method on const pointer")
+	}
+	// Calling a mutable pointer-receiver method invalidates any previously borrowed views from this receiver!
+	if needPtr && !isConstRecv && c.x.S.Nodes[recvExpr].Kind == syntax.NKIdent {
+		if rsym := c.x.T.NodeSym[recvExpr]; rsym != 0 {
+			c.invalidateBorrowsFrom(rsym)
+		}
+	}
+
+	// Receiver type arguments for generic / typestate methods
+	sigTy := c.x.T.Syms[mSym].TypeID
+	var targStart u32 = 0
+	var targCount u32 = 0
+	if c.x.T.NodeInstCount[dn] > 0 {
+		var tpsyms [16]u32
+		var targs [16]u32
+		ntp := usize(c.x.T.NodeInstCount[dn])
+		if ntp > 16 {
+			ntp = 16
+		}
+		for i := usize(0); i < ntp; i++ {
+			tpsyms[i] = c.x.T.TypeList[usize(c.x.T.NodeInstStart[dn])+i]
+		}
+		recvPat := c.x.T.NodeType[c.x.S.Nodes[dn].B]
+		if recvPat != 0 && c.x.T.Types[recvPat].Kind == types.TKindPtr {
+			recvPat = c.x.T.Types[recvPat].A
+		}
+		if recvPat != 0 && c.x.T.UnifyTypePattern(recvPat, baseTy, tpsyms[:ntp], targs[:ntp]) {
+			allBound := true
+			for i := usize(0); i < ntp; i++ {
+				if targs[i] == 0 {
+					allBound = false
+					break
+				}
+			}
+			if allBound {
+				targStart, targCount = c.x.T.PushTypeList(targs[:ntp])
+				sigTy = c.x.T.SubstType(sigTy, tpsyms[:ntp], targs[:ntp])
+			}
+		} else if c.x.T.Types[baseTy].Kind == types.TKindNamed && c.x.T.Types[baseTy].D > 0 {
+			targStart = c.x.T.Types[baseTy].C
+			targCount = c.x.T.Types[baseTy].D
+			_lim_i := targCount
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				targs[i] = c.x.T.TypeList[targStart+i]
+			}
+			sigTy = c.x.T.SubstType(sigTy, tpsyms[:ntp], targs[:usize(targCount)])
+		}
+	}
+	if mSym < types.MaxSyms {
+		c.x.Sem.symFnRef[mSym] = true
+	}
+	sig := c.x.T.Types[sigTy]
+	if sig.Op == syntax.EffGuarded || sig.Op == syntax.EffPoly || mSym == c.fnSym {
+		c.usedDiv = true
+	}
+	if mSym == c.fnSym {
+		c.sawSelfRec = true
+	}
+	if sig.Op == syntax.EffGuarded && c.fnEff != syntax.EffGuarded {
+		c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "cannot call Guarded method from total function (mark caller 'with Guarded')")
+	}
+	if (c.x.T.Syms[mSym].Flags&types.SymFlagFFI) != 0 && !c.inFFI {
+		c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "calling method with FFI effect requires 'with FFI'")
+	}
+	if c.fnEff == syntax.EffTotal && sig.Op == syntax.EffTotal {
+		c.x.recordTotalityCallEdge(c.fnSym, mSym, n.FileID, n.Off)
+	}
+	if c.x.T.IsParAccType(c.x.P, baseTy) && pool.SliceEq(c.x.P.StrSlice(c.x.T.Syms[mSym].NameStr), const []byte("Get")) {
+		if c.inParTask {
+			c.x.P.AddDiagStr(pool.E3012, n.FileID, n.Off, "cannot read Reducer/LVar (.Get) inside deterministic ParScope (read after scope exits)")
+		}
+		if c.fnSym != 0 && c.fnSym < types.MaxSyms {
+			c.x.Sem.symParObserves[c.fnSym] = true
+		}
+	} else if c.inParTask && c.x.Sem.parCallCount < 512 {
+		c.x.Sem.parCallCallee[c.x.Sem.parCallCount] = mSym
+		c.x.Sem.parCallFile[c.x.Sem.parCallCount] = n.FileID
+		c.x.Sem.parCallOff[c.x.Sem.parCallCount] = n.Off
+		c.x.Sem.parCallCount++
+	}
+	if !needPtr && isPtr && c.x.T.IsStrictLinearType(baseTy) {
+		c.x.P.AddDiagStr(pool.E3003, n.FileID, n.Off, "cannot consume linear value through pointer")
+	}
+	if !needPtr && !isPtr && c.x.T.ClassOf(baseTy) == types.ClsLinear {
+		c.consumeLinear(recvExpr)
+	}
+	c.checkCallArgs(en, sig)
+	// Verify parameter `where` refinement constraints statically at call site (E2013)!
+	if dn != 0 && c.x.S.Nodes[dn].C != 0 {
+		var wTPSyms [16]u32
+		var wTArgs [16]u32
+		ntp := usize(c.x.T.NodeInstCount[dn])
+		_lim_k := ntp
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := usize(0); k < _lim_k; k++ {
+			wTPSyms[k] = c.x.T.TypeList[usize(c.x.T.NodeInstStart[dn])+k]
+		}
+		_lim_k := targCount
+		if 16 < _lim_k {
+			_lim_k = 16
+		}
+		for k := u32(0); k < _lim_k; k++ {
+			wTArgs[k] = c.x.T.TypeList[targStart+k]
+		}
+		calSig := c.x.S.Nodes[c.x.S.Nodes[dn].C]
+		for k := u32(0); k < calSig.D; k++ {
+			wh := c.x.S.ParamWhere[c.x.S.ListPool[calSig.C+k]]
+			if wh != 0 {
+				if !c.proveWhereClauseAtCall(wh, en, dn, wTPSyms[:ntp], wTArgs[:usize(targCount)]) {
+					c.x.P.AddDiagStr(pool.E2013, n.FileID, n.Off, "refinement constraint (where) not proven at call site")
+				}
+			}
+		}
+	}
+	c.invalidateMutPtrCallArgs(en, sig)
+	c.pushCallOutWhereFacts(en, dn)
+	cid := c.x.newCallInfo(types.CallInfo{
+			Kind:      types.CKMethod,
+			AutoAddr:  autoAddr,
+			CalleeSym: mSym,
+			RecvExpr:  recvExpr,
+			RecvType:  finalRecvTy,
+			SigType:   sigTy,
+			TargStart: targStart,
+			TargCount: targCount,
+	})
+	c.x.T.NodeCall[en] = cid
+	ec := c.x.T.SigTypeEffCount[sigTy]
+	if ec > 0 {
+		var evs [16]u32
+		nev := usize(0)
+		_lim_i := ec
+		if 16 < _lim_i {
+			_lim_i = 16
+		}
+		for i := u32(0); i < _lim_i; i++ {
+			reqEff := c.x.T.TypeList[c.x.T.SigTypeEffStart[sigTy]+i]
+			evSym, _, st := c.findActiveEffectMatch(reqEff, n.FileID, n.Off)
+			if st == 0 {
+				c.x.P.AddDiagStr(pool.E5003, n.FileID, n.Off, "missing effect capability required by method call")
+			}
+			evs[nev] = evSym
+			nev++
+		}
+		es, ec2 := c.x.T.PushEvSyms(evs[:nev])
+		c.x.T.CallEvStart[cid] = es
+		c.x.T.CallEvCount[cid] = ec2
+	}
+	return c.x.sigResultType(sig)
+}
+
+func (c *Checker) checkMemMapAsCall(en u32, targNode u32, isSlice bool) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	elemTy := c.x.resolveExprAsType(c.PkgID, targNode)
+	if elemTy == 0 {
+		elemTy = c.x.resolveTypeNode(c.PkgID, targNode)
+	}
+	if elemTy == 0 || elemTy == types.TYInvalid {
+		return types.TYInvalid
+	}
+	if c.x.isUninitForbidden(elemTy) {
+		c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "memMapAs target type cannot contain linear, scoped, or capability fields")
+		return types.TYInvalid
+	}
+	sz, al := c.x.T.LayoutOf(elemTy)
+	if sz == 0 || al > 16 {
+		c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "memMapAs target type must be non-empty with alignment <= 16 bytes")
+		return types.TYInvalid
+	}
+	isConstPtr := false
+	if n.C != 1 {
+		c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "memMapAs[T] requires 1 argument (*MemMap or const *MemMap)")
+	} else {
+		a0 := c.x.S.ListPool[n.B]
+		at := c.checkExpr(a0, 0)
+		au := c.x.T.Under(at)
+		if at != types.TYInvalid {
+			if c.x.T.Types[au].Kind != types.TKindPtr || c.x.T.Under(c.x.T.Types[au].A) != types.TYMemMap {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "memMapAs[T] argument must be *MemMap or const *MemMap")
+			} else {
+				isConstPtr = (c.x.T.Types[au].Flags & 1) != 0
+				if !isSlice && !c.proveMemMapMinSize(a0, sz) {
+					c.x.P.AddDiagStr(pool.E2013, n.FileID, n.Off, "MemMap size not statically proven >= sizeof(T) for memMapAs[T]")
+				}
+			}
+		}
+	}
+	var retTy u32 = 0
+	var bid u16 = types.BFMemMapAs
+	if isSlice {
+		bid = types.BFMemMapAsSlice
+		retTy = c.x.T.MakeSliceType(elemTy)
+	} else {
+		retTy = c.x.T.MakePtrType(elemTy)
+	}
+	_ = isConstPtr
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+		Kind:      types.CKBuiltin,
+		BuiltinID: bid,
+		ConvType:  elemTy,
+	})
+	return retTy
+}
+
+func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	var retTy u32 = types.TYInvalid
+	var tstart u32 = 0
+	var tcnt u32 = 0
+
+	if bid == types.BFLen || bid == types.BFCap {
+		retTy = types.TYUsize
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "len/cap requires 1 argument")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			u := c.x.T.Under(at)
+			hasConstLen := false
+			var constLen u64 = 0
+			if c.x.T.Types[u].Kind == types.TKindArray && c.x.T.Types[u].B == 0 && (c.x.T.Types[u].Flags&types.TYFlagAutoSized) == 0 {
+				hasConstLen = true
+				constLen = c.x.T.Types[u].LenVal
+			} else if c.x.T.Types[u].Kind == types.TKindPtr && c.x.T.Types[c.x.T.Under(c.x.T.Types[u].A)].Kind == types.TKindArray && c.x.T.Types[c.x.T.Under(c.x.T.Types[u].A)].B == 0 && (c.x.T.Types[c.x.T.Under(c.x.T.Types[u].A)].Flags&types.TYFlagAutoSized) == 0 {
+				hasConstLen = true
+				constLen = c.x.T.Types[c.x.T.Under(c.x.T.Types[u].A)].LenVal
+			} else if bid == types.BFLen && (u == types.TYString || u == types.TYUntypedStr) && c.x.T.NodeVal[c.x.S.ListPool[n.B]] != 0 {
+				hasConstLen = true
+				constLen = u64(len(c.x.P.StrSlice(c.x.Sem.Vals[c.x.T.NodeVal[c.x.S.ListPool[n.B]]].A)))
+			}
+			if hasConstLen {
+				// C5: adapt constant len(arr)/cap(arr) to integer hint (e.g. `for i := u32(0); i < len(arr); i++`)
+				if hint != 0 && c.x.T.IsIntType(hint) && c.x.enumTagFitsInt(Val{Kind: VKInt, U64Val: constLen}, hint) {
+					retTy = hint
+				}
+				c.x.T.NodeVal[en] = c.x.makeIntVal(constLen, c.x.T.IsSignedInt(retTy), retTy)
+			}
+		}
+	} else if bid == types.BFCopy {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "copy requires 2 arguments")
+		} else {
+			dt := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			if c.x.T.IsConstView(dt) {
+				c.x.P.AddDiagStr(pool.E2014, c.x.S.Nodes[c.x.S.ListPool[n.B]].FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "cannot copy into const slice")
+			}
+			srcHint := dt
+			if c.x.T.Types[c.x.T.Under(dt)].Kind == types.TKindSlice {
+				elemTy := c.x.T.Types[c.x.T.Under(dt)].A
+				srcHint = c.x.T.MakeConstSliceType(elemTy)
+				var el [1]u32
+				el[0] = elemTy
+				tstart, tcnt = c.x.T.PushTypeList(el[:])
+			}
+			srcArg := c.x.S.ListPool[n.B+1]
+			st := c.checkExpr(srcArg, srcHint)
+			_ = c.checkAssignable(srcArg, st, srcHint)
+		}
+		retTy = types.TYUsize
+	} else if bid == types.BFBytesEqual {
+		if n.C == 2 {
+			wantB := c.x.T.MakeConstSliceType(types.TYU8)
+			a0 := c.x.S.ListPool[n.B]
+			a1 := c.x.S.ListPool[n.B+1]
+			_ = c.checkBuiltinArg(a0, wantB, "bytesEqual requires const []byte")
+			_ = c.checkBuiltinArg(a1, wantB, "bytesEqual requires const []byte")
+		}
+		retTy = types.TYBool
+	} else if bid == types.BFFormatUint {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "formatUint requires 2 arguments (u64, []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU64, "formatUint first argument must be u64")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeSliceType(types.TYU8), "formatUint second argument must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bid == types.BFParseUint {
+		c.x.T.HasParseUint = true
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "parseUint requires 1 argument (const []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], c.x.T.MakeConstSliceType(types.TYU8), "parseUint argument must be const []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYU64
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bid == types.BFNewScope {
+		if n.C == 1 {
+			a0 := c.x.S.ListPool[n.B]
+			_ = c.checkBuiltinArg(a0, types.TYUsize, "NewScope capacity must be usize")
+			if bound, ok := c.proveStaticUpperBound(a0); ok {
+				c.x.S.NodeBoundCap[a0] = bound
+			} else {
+				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded NewScope capacity (use a constant or guard with 'if n <= MaxCap')")
+			}
+		}
+		retTy = types.TYScope
+	} else if bid == types.BFNewFiberScope {
+		c.usedDiv = true
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "NewFiberScope requires 2 arguments (workers, maxFibers)")
+		} else {
+			a0 := c.x.S.ListPool[n.B]
+			a1 := c.x.S.ListPool[n.B+1]
+			_ = c.checkBuiltinArg(a0, types.TYUsize, "NewFiberScope workers must be usize")
+			_ = c.checkBuiltinArg(a1, types.TYUsize, "NewFiberScope maxFibers must be usize")
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				c.x.S.NodeBoundCap[a0] = b0
+			} else {
+				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded NewFiberScope workers (use a constant or guard with 'if w <= MaxWorkers')")
+			}
+			if b1, ok := c.proveStaticUpperBound(a1); ok {
+				c.x.S.NodeBoundCap[a1] = b1
+			} else {
+				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "unbounded NewFiberScope maxFibers (use a constant or guard with 'if m <= MaxFibers')")
+			}
+		}
+		retTy = types.TYScope
+	} else if bid == types.BFNewParScope {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "NewParScope requires 2 arguments (workers, maxTasks)")
+		} else {
+			a0 := c.x.S.ListPool[n.B]
+			a1 := c.x.S.ListPool[n.B+1]
+			_ = c.checkBuiltinArg(a0, types.TYUsize, "NewParScope workers must be usize")
+			_ = c.checkBuiltinArg(a1, types.TYUsize, "NewParScope maxTasks must be usize")
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				c.x.S.NodeBoundCap[a0] = b0
+			} else {
+				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded NewParScope workers (use a constant or guard with 'if w <= MaxWorkers')")
+			}
+			if b1, ok := c.proveStaticUpperBound(a1); ok {
+				c.x.S.NodeBoundCap[a1] = b1
+			} else {
+				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "unbounded NewParScope maxTasks (use a constant or guard with 'if m <= MaxTasks')")
+			}
+		}
+		retTy = types.TYParScope
+	} else if bid == types.BFFiberYield {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FiberYield takes no arguments")
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFFiberPark {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "FiberPark requires 'with Guarded'")
+		}
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FiberPark requires 1 argument (*u8 flag pointer)")
+		} else {
+			pU8 := c.x.T.MakePtrType(types.TYU8)
+			at := c.checkExpr(c.x.S.ListPool[n.B], pU8)
+			if !c.x.T.Assignable(at, pU8) {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "FiberPark argument must be *u8")
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFFiberParkTimeout {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FiberParkTimeout requires 2 arguments (*u8 flag pointer, u64 durNs)")
+		} else {
+			pU8 := c.x.T.MakePtrType(types.TYU8)
+			at := c.checkExpr(c.x.S.ListPool[n.B], pU8)
+			if !c.x.T.Assignable(at, pU8) {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "FiberParkTimeout first argument must be *u8")
+			}
+			dt := c.checkExpr(c.x.S.ListPool[n.B+1], types.TYU64)
+			if !c.x.T.IsNumericOrUntyped(dt) {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "FiberParkTimeout second argument must be integer duration (ns)")
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFFiberWake {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FiberWake requires 1 argument (*u8 flag pointer)")
+		} else {
+			pU8 := c.x.T.MakePtrType(types.TYU8)
+			at := c.checkExpr(c.x.S.ListPool[n.B], pU8)
+			if !c.x.T.Assignable(at, pU8) {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "FiberWake argument must be *u8")
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFContStartOn {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "contStartOn requires 'with Guarded'")
+		}
+		if n.C != 4 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contStartOn requires 4 arguments (cont []byte, stack []byte, task func() with Guarded, tag u64)")
+		} else {
+			slByte := c.x.T.MakeSliceType(types.TYU8)
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], slByte, "contStartOn arg 1 (cont) must be []byte")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], slByte, "contStartOn arg 2 (stack) must be []byte")
+			ft := c.checkExpr(c.x.S.ListPool[n.B+2], 0)
+			if ft != types.TYInvalid {
+				fu := c.x.T.Under(ft)
+				if c.x.T.Types[fu].Kind != types.TKindSig || c.x.T.Types[fu].B != 0 || c.x.T.Types[fu].D != 0 {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B+2]].Off, "contStartOn arg 3 (task) must be a zero-arg function")
+				}
+			}
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+3], types.TYU64, "contStartOn arg 4 (tag) must be u64")
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFContYield {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "contYield requires 'with Guarded'")
+		}
+		if n.C != 3 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contYield requires 3 u64 arguments (op, arg0, arg1)")
+		} else {
+			for i := u32(0); i < 3; i++ {
+				_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+i], types.TYU64, "contYield argument must be u64")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFContResume {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "contResume requires 'with Guarded'")
+		}
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contResume requires 2 arguments (cont []byte, val u64)")
+		} else {
+			slByte := c.x.T.MakeSliceType(types.TYU8)
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], slByte, "contResume arg 1 (cont) must be []byte")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], types.TYU64, "contResume arg 2 (val) must be u64")
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFContTag {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contTag takes no arguments")
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFContWaitReady {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "contWaitReady requires 1 argument (cont const []byte)")
+		} else {
+			cslByte := c.x.T.MakeConstSliceType(types.TYU8)
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], cslByte, "contWaitReady argument must be const []byte")
+		}
+		retTy = types.TYBool
+	} else if bid == types.BFCloneClosure {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "cloneClosure requires 2 arguments (dst []byte, fn)")
+			retTy = types.TYInvalid
+		} else {
+			slByte := c.x.T.MakeSliceType(types.TYU8)
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], slByte, "cloneClosure arg 1 (dst) must be []byte")
+			ft := c.checkExpr(c.x.S.ListPool[n.B+1], 0)
+			if ft != types.TYInvalid && c.x.T.Types[c.x.T.Under(ft)].Kind != types.TKindSig {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B+1]].Off, "cloneClosure arg 2 must be a function value")
+				ft = types.TYInvalid
+			}
+			var rs [2]u32
+			rs[0] = ft
+			rs[1] = types.TYBool
+			retTy = c.x.T.MakeTupleType(rs[:])
+		}
+	} else if bid == types.BFThreadSpawn {
+		if n.C != 4 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "threadSpawn requires 4 arguments (sys Syscall, stack []byte, fn func(Syscall, *T) with Guarded, ctx *T)")
+		} else {
+			slByte := c.x.T.MakeSliceType(types.TYU8)
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYSyscall, "threadSpawn arg 1 must be Syscall")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], slByte, "threadSpawn arg 2 (stack) must be []byte")
+			a2 := c.x.S.ListPool[n.B+2]
+			ft := c.checkExpr(a2, 0)
+			var wantCtx u32 = 0
+			if ft != types.TYInvalid {
+				fu := c.x.T.Under(ft)
+				ftObj := c.x.T.Types[fu]
+				if ftObj.Kind != types.TKindSig || ftObj.B != 2 || ftObj.D != 0 {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[a2].Off, "threadSpawn arg 3 must be func(Syscall, *T)")
+				} else {
+					p0 := c.x.T.Under(c.x.T.TypeList[ftObj.A])
+					p1 := c.x.T.TypeList[ftObj.A+1]
+					if p0 != types.TYSyscall || c.x.T.Types[c.x.T.Under(p1)].Kind != types.TKindPtr {
+						c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[a2].Off, "threadSpawn arg 3 must be func(Syscall, *T)")
+					} else {
+						wantCtx = p1
+					}
+				}
+			}
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+3], wantCtx, "threadSpawn arg 4 (ctx) does not match entry function parameter")
+		}
+		retTy = types.TYThread
+	} else if bid == types.BFThreadJoin {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "threadJoin requires 1 argument (Thread)")
+		} else {
+			a0 := c.x.S.ListPool[n.B]
+			_ = c.checkBuiltinArg(a0, types.TYThread, "threadJoin argument must be Thread")
+			c.consumeLinear(a0)
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFEmptyFD {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "emptyFD takes no arguments")
+		}
+		retTy = types.TYFD
+	} else if bid == types.BFEmptyMemMap {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "emptyMemMap takes no arguments")
+		}
+		retTy = types.TYMemMap
+	} else if bid == types.BFEmptyThread {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "emptyThread takes no arguments")
+		}
+		retTy = types.TYThread
+	} else if bid == types.BFMemMapAlloc {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "memMapAlloc requires 1 argument (size usize)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYUsize, "memMapAlloc size must be usize")
+		}
+		var rs [2]u32
+		rs[0] = types.TYMemMap
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bid == types.BFMemMapFree {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "memMapFree requires 1 argument (MemMap)")
+		} else {
+			a0 := c.x.S.ListPool[n.B]
+			_ = c.checkBuiltinArg(a0, types.TYMemMap, "memMapFree argument must be MemMap")
+			c.consumeLinear(a0)
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFStackSizeOf || bid == types.BFEnvSizeOf {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "stackSizeOf/envSizeOf requires 1 function argument")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			if at != types.TYInvalid && c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindSig {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "stackSizeOf/envSizeOf argument must be a function")
+			}
+		}
+		retTy = types.TYUsize
+	} else if bid == types.BFCancelled {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Cancelled takes no arguments")
+		}
+		retTy = types.TYError
+	} else if bid == types.BFEmbed || bid == types.BFEmbedBytes {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "embed requires 1 argument (string literal path)")
+		} else {
+			arg := c.x.S.ListPool[n.B]
+			_ = c.checkExpr(arg, types.TYString)
+			if c.x.S.Nodes[arg].Kind != syntax.NKStrLit {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[arg].Off, "embed path must be a string literal")
+			} else if c.x.Sem.NodeEmbedID[en] == 0 && c.x.Sem.nodeEmbedErr[en] == 0 {
+				c.x.P.AddDiagStr(pool.E2001, n.FileID, c.x.S.Nodes[arg].Off, "embedded file not loaded")
+			}
+		}
+		if bid == types.BFEmbed {
+			retTy = types.TYString
+		} else {
+			retTy = c.x.T.MakeConstSliceType(types.TYU8)
+		}
+	} else if bid == types.BFSpirvBytes || bid == types.BFWgslSource {
+		if n.C != 1 {
+			if bid == types.BFWgslSource {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "wgslSource requires 1 argument (shader function)")
+			} else {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "spirvBytes requires 1 argument (shader function)")
+			}
+		} else {
+			arg := c.x.S.ListPool[n.B]
+			_ = c.checkExpr(arg, 0)
+			fsym := c.x.T.NodeSym[arg]
+			if fsym == 0 || c.x.T.Syms[fsym].Kind != types.SymFunc || c.x.T.Syms[fsym].DeclNode == 0 || c.x.S.FnShaderStage[c.x.T.Syms[fsym].DeclNode] == syntax.ShaderNone {
+				if bid == types.BFWgslSource {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "wgslSource argument must be a shader(vertex|fragment|compute) function")
+				} else {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "spirvBytes argument must be a shader(vertex|fragment|compute) function")
+				}
+			}
+		}
+		retTy = c.x.T.MakeConstSliceType(types.TYU8)
+	} else if bid == types.BFCFuncPtr {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "cFuncPtr requires 1 argument (exportc function)")
+		} else {
+			arg := c.x.S.ListPool[n.B]
+			_ = c.checkExpr(arg, 0)
+			fsym := c.x.T.NodeSym[arg]
+			if fsym == 0 || c.x.T.Syms[fsym].Kind != types.SymFunc || c.x.T.Syms[fsym].DeclNode == 0 || c.x.S.FnIsExportC[c.x.T.Syms[fsym].DeclNode] == 0 {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "cFuncPtr argument must be an 'exportc func'")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFCstr {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "cstr requires 1 argument (string literal)")
+		} else {
+			arg := c.x.S.ListPool[n.B]
+			_ = c.checkBuiltinArg(arg, types.TYString, "cstr argument must be string")
+			if c.x.S.Nodes[arg].Kind != syntax.NKStrLit {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "cstr argument must be a compile-time string literal")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFPtrAddr {
+		if !c.inFFI {
+			c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "ffiPtr requires 'with FFI'")
+		}
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "ffiPtr requires 1 argument (pointer)")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "ffiPtr requires a pointer argument")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFSlicePtr {
+		if !c.inFFI {
+			c.x.P.AddDiagStr(pool.E3011, n.FileID, n.Off, "ffiSlicePtr requires 'with FFI'")
+		}
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "ffiSlicePtr requires 1 argument (slice)")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindSlice {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "ffiSlicePtr requires a slice argument")
+			}
+		}
+		retTy = types.TYU64
+	} else if bid == types.BFPanic {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "panic requires 'with Guarded'")
+		}
+		if n.C == 1 {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "panic argument must be string")
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFCompileError {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "compileError requires 1 string argument")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "compileError argument must be string")
+		}
+		retTy = types.TYInvalid
+	} else if bid == types.BFJvp || bid == types.BFGrad {
+		return c.checkAutoDiffCall(en, bid)
+	} else if bid == types.BFStopGrad {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "stop_grad requires 1 argument")
+			retTy = types.TYInvalid
+		} else {
+			retTy = c.checkExpr(c.x.S.ListPool[n.B], 0)
+		}
+	} else if bid == types.BFFormatTo {
+		return c.checkFormatToCall(en)
+	} else if (bid >= types.BFCodeBool && bid <= types.BFCodeUniv) || (bid >= types.BFCodeF32 && bid <= types.BFCodeStructAdd) {
+		for i := u32(0); i < n.C; i++ {
+			_ = c.checkExpr(c.x.S.ListPool[n.B+i], 0)
+		}
+		if bid == types.BFCodeField || bid == types.BFCodeFieldTagged {
+			retTy = types.TYFieldCode
+		} else if bid == types.BFCodeUniv {
+			var lvl u32 = 1
+			if n.C == 1 {
+				if v, ok := c.x.evalConstExpr(c.PkgID, c.x.S.ListPool[n.B], 0); ok && c.x.Sem.Vals[v].Kind == VKInt {
+					lvl = u32(c.x.Sem.Vals[v].U64Val) + 1
+				}
+			}
+			retTy = c.x.T.NewType(types.Type{Kind: types.TKindCode, A: lvl})
+		} else {
+			retTy = c.x.T.NewType(types.Type{Kind: types.TKindCode, A: 0})
+		}
+		if v, ok := c.x.evalConstExpr(c.PkgID, en, 0); ok {
+			c.x.T.NodeVal[en] = v
+		}
+	} else if bid == types.BFFieldCount {
+		var at u32 = 0
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldCount requires 1 argument (*T or const *T)")
+		} else {
+			at = c.checkExpr(c.x.S.ListPool[n.B], 0)
+			if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "fieldCount requires a pointer argument")
+			}
+		}
+		retTy = types.TYUsize
+		if at != 0 && !c.x.typeContainsParam(at) {
+			au := c.x.T.Under(at)
+			if c.x.T.Types[au].Kind == types.TKindPtr {
+				et := c.x.T.Types[au].A
+				if et != 0 && c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].B == 0 && c.x.T.Types[et].A != 0 {
+					c.x.resolveTypeDeclSym(c.x.T.Types[et].A)
+				}
+				st := c.x.T.Under(et)
+				var nf u64 = 0
+				if st != types.TYInvalid && c.x.T.Types[st].Kind == types.TKindStruct {
+					nf = u64(c.x.T.Types[st].B)
+				}
+				val := c.x.makeIntVal(nf, false, types.TYUsize)
+				c.x.T.NodeVal[en] = val
+				if c.x.rewriteNodeToValLit(en, val, retTy) {
+					return retTy
+				}
+			}
+		}
+	} else if (bid >= types.BFFieldName && bid <= types.BFFieldElemKind) || bid == types.BFFieldElemLen {
+		var at u32 = 0
+		var arg1 u32 = 0
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "field introspection builtin requires 2 arguments (*T, idx)")
+		} else {
+			at = c.checkExpr(c.x.S.ListPool[n.B], 0)
+			if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a pointer")
+			}
+			arg1 = c.x.S.ListPool[n.B+1]
+			_ = c.checkExpr(arg1, types.TYUsize)
+		}
+		if bid == types.BFFieldName || bid == types.BFFieldTag {
+			retTy = types.TYString
+		} else if bid == types.BFFieldKind || bid == types.BFFieldElemKind {
+			retTy = types.TYU8
+		} else {
+			retTy = types.TYUsize
+		}
+		if at != 0 && arg1 != 0 && !c.x.typeContainsParam(at) {
+			iv := c.x.T.NodeVal[arg1]
+			if iv == 0 {
+				if ev, ok := c.x.evalConstExpr(c.PkgID, arg1, 0); ok {
+					iv = ev
+				}
+			}
+			if iv != 0 && c.x.Sem.Vals[iv].Kind == VKInt {
+				au := c.x.T.Under(at)
+				if c.x.T.Types[au].Kind == types.TKindPtr {
+					et := c.x.T.Types[au].A
+					if et != 0 && c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].B == 0 && c.x.T.Types[et].A != 0 {
+						c.x.resolveTypeDeclSym(c.x.T.Types[et].A)
+					}
+					st := c.x.T.Under(et)
+					var nf u32 = 0
+					var fstart u32 = 0
+					if st != types.TYInvalid && c.x.T.Types[st].Kind == types.TKindStruct {
+						fstart = c.x.T.Types[st].A
+						nf = c.x.T.Types[st].B
+					}
+					idx := c.x.Sem.Vals[iv].U64Val
+					var val u32 = 0
+					if idx >= u64(nf) {
+						if bid == types.BFFieldName || bid == types.BFFieldTag {
+							val = c.x.makeStrVal(0)
+						} else if bid == types.BFFieldKind || bid == types.BFFieldElemKind {
+							val = c.x.makeIntVal(0, false, types.TYU8)
+						} else {
+							val = c.x.makeIntVal(0, false, types.TYUsize)
+						}
+					} else {
+						fld := c.x.T.Fields[fstart+u32(idx)]
+						if bid == types.BFFieldName {
+							val = c.x.makeStrVal(fld.NameStr)
+						} else if bid == types.BFFieldTag {
+							val = c.x.makeStrVal(fld.TagStr)
+						} else if bid == types.BFFieldOffset {
+							val = c.x.makeIntVal(c.x.T.StructFieldOffset(st, u32(idx)), false, types.TYUsize)
+						} else if bid == types.BFFieldKind {
+							val = c.x.makeIntVal(u64(c.x.T.StructFieldKindCode(fld.TypeID)), false, types.TYU8)
+						} else if bid == types.BFFieldElemKind {
+							fu := c.x.T.Under(fld.TypeID)
+							fk := c.x.T.Types[fu].Kind
+							if fk == types.TKindArray || fk == types.TKindSlice {
+								val = c.x.makeIntVal(u64(c.x.T.StructFieldKindCode(c.x.T.Types[fu].A)), false, types.TYU8)
+							} else {
+								val = c.x.makeIntVal(0, false, types.TYU8)
+							}
+						} else if bid == types.BFFieldLen {
+							fu := c.x.T.Under(fld.TypeID)
+							if c.x.T.Types[fu].Kind == types.TKindArray {
+								val = c.x.makeIntVal(c.x.T.Types[fu].LenVal, false, types.TYUsize)
+							} else {
+								val = c.x.makeIntVal(0, false, types.TYUsize)
+							}
+						} else if bid == types.BFFieldElemLen {
+							fu := c.x.T.Under(fld.TypeID)
+							if c.x.T.Types[fu].Kind == types.TKindArray {
+								eu := c.x.T.Under(c.x.T.Types[fu].A)
+								if c.x.T.Types[eu].Kind == types.TKindArray {
+									val = c.x.makeIntVal(c.x.T.Types[eu].LenVal, false, types.TYUsize)
+								} else {
+									val = c.x.makeIntVal(0, false, types.TYUsize)
+								}
+							} else {
+								val = c.x.makeIntVal(0, false, types.TYUsize)
+							}
+						}
+					}
+					if val != 0 {
+						c.x.T.NodeVal[en] = val
+						if c.x.rewriteNodeToValLit(en, val, retTy) {
+							return retTy
+						}
+					}
+				}
+			}
+		}
+	} else if bid == types.BFTypeKind {
+		retTy = types.TYU8
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "typeKind requires 1 argument (*T or const *T)")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			au := c.x.T.Under(at)
+			if c.x.T.Types[au].Kind != types.TKindPtr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "typeKind requires a pointer argument")
+			} else if !c.x.typeContainsParam(at) {
+				et := c.x.T.Types[au].A
+				if et != 0 && c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].B == 0 && c.x.T.Types[et].A != 0 {
+					c.x.resolveTypeDeclSym(c.x.T.Types[et].A)
+				}
+				kc := c.x.T.StructFieldKindCode(et)
+				val := c.x.makeIntVal(u64(kc), false, types.TYU8)
+				c.x.T.NodeVal[en] = val
+				if c.x.rewriteNodeToValLit(en, val, retTy) {
+					return retTy
+				}
+			}
+		}
+	} else if bid == types.BFHasMethod {
+		retTy = types.TYBool
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "hasMethod requires 2 arguments (*T, methodName)")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			arg1 := c.x.S.ListPool[n.B+1]
+			_ = c.checkExpr(arg1, types.TYString)
+			au := c.x.T.Under(at)
+			if c.x.T.Types[au].Kind != types.TKindPtr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "hasMethod first argument must be a pointer")
+			} else if !c.x.typeContainsParam(at) {
+				mv := c.x.T.NodeVal[arg1]
+				if mv == 0 {
+					if ev, ok := c.x.evalConstExpr(c.PkgID, arg1, 0); ok {
+						mv = ev
+					}
+				}
+				if mv == 0 || c.x.Sem.Vals[mv].Kind != VKStr {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[arg1].Off, "hasMethod second argument must be a compile-time string")
+				} else {
+					et := c.x.T.Types[au].A
+					_, has := c.x.T.FindUserMethodForType(et, c.x.Sem.Vals[mv].A)
+					val := c.x.makeBoolVal(has)
+					c.x.T.NodeVal[en] = val
+					if c.x.rewriteNodeToValLit(en, val, retTy) {
+						return retTy
+					}
+				}
+			}
+		}
+	} else if bid == types.BFFieldRef {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldRef requires 2 arguments (*T, constIdx)")
+			return types.TYInvalid
+		}
+		arg0 := c.x.S.ListPool[n.B]
+		arg1 := c.x.S.ListPool[n.B+1]
+		at := c.checkExpr(arg0, 0)
+		_ = c.checkExpr(arg1, types.TYUsize)
+		au := c.x.T.Under(at)
+		if c.x.T.Types[au].Kind != types.TKindPtr {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[arg0].Off, "fieldRef first argument must be a pointer to struct")
+			return types.TYInvalid
+		}
+		isConstPtr := (c.x.T.Types[au].Flags & 1) != 0
+		et := c.x.T.Types[au].A
+		if et != 0 && c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].B == 0 && c.x.T.Types[et].A != 0 {
+			c.x.resolveTypeDeclSym(c.x.T.Types[et].A)
+		}
+		st := c.x.T.Under(et)
+		if st == types.TYInvalid || c.x.T.Types[st].Kind != types.TKindStruct {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[arg0].Off, "fieldRef requires a pointer to a struct type")
+			return types.TYInvalid
+		}
+		iv := c.x.T.NodeVal[arg1]
+		if iv == 0 {
+			if ev, ok := c.x.evalConstExpr(c.PkgID, arg1, 0); ok {
+				iv = ev
+			}
+		}
+		if iv == 0 || c.x.Sem.Vals[iv].Kind != VKInt {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[arg1].Off, "fieldRef index must be a compile-time constant integer")
+			return types.TYInvalid
+		}
+		fi := c.x.Sem.Vals[iv].U64Val
+		nf := c.x.T.Types[st].B
+		if fi >= u64(nf) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[arg1].Off, "fieldRef index out of bounds for struct")
+			return types.TYInvalid
+		}
+		fld := c.x.T.Fields[c.x.T.Types[st].A+u32(fi)]
+		sel := c.x.S.NewNode(c.x.P, syntax.NKSelector, n.FileID, n.Off)
+		c.x.S.Nodes[sel].A = arg0
+		c.x.S.Nodes[sel].B = fld.NameStr
+		c.x.T.NodeType[sel] = fld.TypeID
+		c.x.T.NodeSelIdx[sel] = u32(fi)
+		c.x.T.NodeFlags[sel] = types.NFAddressable
+		if isConstPtr {
+			retTy = c.x.T.MakeConstPtrType(fld.TypeID)
+		} else {
+			retTy = c.x.T.MakePtrType(fld.TypeID)
+		}
+		c.x.S.Nodes[en] = syntax.Node{Kind: syntax.NKUnary, Op: syntax.TKAnd, FileID: n.FileID, Off: n.Off, A: sel}
+		c.x.T.NodeCall[en] = 0
+		c.x.T.NodeType[en] = retTy
+		return retTy
+	} else if bid == types.BFVariantCount {
+		retTy = types.TYUsize
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "variantCount requires 1 argument (*T or const *T)")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			au := c.x.T.Under(at)
+			if c.x.T.Types[au].Kind != types.TKindPtr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "variantCount requires a pointer argument")
+			} else if !c.x.typeContainsParam(at) {
+				et := c.x.T.Types[au].A
+				if et != 0 && c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].B == 0 && c.x.T.Types[et].A != 0 {
+					c.x.resolveTypeDeclSym(c.x.T.Types[et].A)
+				}
+				eu := c.x.T.Under(et)
+				var nv u64 = 0
+				if eu != types.TYInvalid && c.x.T.Types[eu].Kind == types.TKindEnum {
+					nv = u64(c.x.T.Types[eu].B)
+				}
+				val := c.x.makeIntVal(nv, false, types.TYUsize)
+				c.x.T.NodeVal[en] = val
+				if c.x.rewriteNodeToValLit(en, val, retTy) {
+					return retTy
+				}
+			}
+		}
+	} else if bid == types.BFVariantName || bid == types.BFVariantPayCount {
+		if bid == types.BFVariantName {
+			retTy = types.TYString
+		} else {
+			retTy = types.TYUsize
+		}
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "variant introspection builtin requires 2 arguments (*T, idx)")
+		} else {
+			at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+			arg1 := c.x.S.ListPool[n.B+1]
+			_ = c.checkExpr(arg1, types.TYUsize)
+			au := c.x.T.Under(at)
+			if c.x.T.Types[au].Kind != types.TKindPtr {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a pointer")
+			} else if !c.x.typeContainsParam(at) {
+				iv := c.x.T.NodeVal[arg1]
+				if iv == 0 {
+					if ev, ok := c.x.evalConstExpr(c.PkgID, arg1, 0); ok {
+						iv = ev
+					}
+				}
+				if iv != 0 && c.x.Sem.Vals[iv].Kind == VKInt {
+					et := c.x.T.Types[au].A
+					if et != 0 && c.x.T.Types[et].Kind == types.TKindNamed && c.x.T.Types[et].B == 0 && c.x.T.Types[et].A != 0 {
+						c.x.resolveTypeDeclSym(c.x.T.Types[et].A)
+					}
+					eu := c.x.T.Under(et)
+					idx := c.x.Sem.Vals[iv].U64Val
+					var val u32 = 0
+					if eu != types.TYInvalid && c.x.T.Types[eu].Kind == types.TKindEnum && idx < u64(c.x.T.Types[eu].B) {
+						vinfo := c.x.T.Variants[c.x.T.Types[eu].A+u32(idx)]
+						if bid == types.BFVariantName {
+							val = c.x.makeStrVal(vinfo.NameStr)
+						} else {
+							val = c.x.makeIntVal(u64(vinfo.PayCount), false, types.TYUsize)
+						}
+					} else if bid == types.BFVariantName {
+						val = c.x.makeStrVal(0)
+					} else {
+						val = c.x.makeIntVal(0, false, types.TYUsize)
+					}
+					c.x.T.NodeVal[en] = val
+					if c.x.rewriteNodeToValLit(en, val, retTy) {
+						return retTy
+					}
+				}
+			}
+		}
+	} else if (bid >= types.BFFieldGetBool && bid <= types.BFFieldSetElemU64) || (bid >= types.BFFieldGetF64 && bid <= types.BFFieldSetElemF64) {
+		if bid == types.BFFieldGetBool || bid == types.BFFieldGetI64 || bid == types.BFFieldGetU64 || bid == types.BFFieldGetF64 {
+			if n.C != 2 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldGet requires 2 arguments (*T, idx)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+			}
+			if bid == types.BFFieldGetBool {
+				retTy = types.TYBool
+			} else if bid == types.BFFieldGetI64 {
+				retTy = types.TYI64
+			} else if bid == types.BFFieldGetF64 {
+				retTy = types.TYF64
+			} else {
+				retTy = types.TYU64
+			}
+		} else if bid == types.BFFieldSetBool || bid == types.BFFieldSetI64 || bid == types.BFFieldSetU64 || bid == types.BFFieldSetF64 {
+			if n.C != 3 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldSet requires 3 arguments (*T, idx, val)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr || (c.x.T.Types[c.x.T.Under(at)].Flags&1) != 0 {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a mutable pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+				if bid == types.BFFieldSetBool {
+					_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYBool)
+				} else if bid == types.BFFieldSetI64 {
+					_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYI64)
+				} else if bid == types.BFFieldSetF64 {
+					_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYF64)
+				} else {
+					_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYU64)
+				}
+			}
+			retTy = types.TYInvalid
+		} else if bid == types.BFFieldReadBytes {
+			if n.C != 3 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldReadBytes requires 3 arguments (*T, idx, dst []byte)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+2], c.x.T.MakeSliceType(types.TYU8))
+			}
+			retTy = types.TYUsize
+		} else if bid == types.BFFieldWriteBytes {
+			if n.C != 3 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldWriteBytes requires 3 arguments (*T, idx, src const []byte)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr || (c.x.T.Types[c.x.T.Under(at)].Flags&1) != 0 {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a mutable pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+2], c.x.T.MakeConstSliceType(types.TYU8))
+			}
+			retTy = types.TYInvalid
+		} else if bid == types.BFFieldGetElemU64 || bid == types.BFFieldGetElemF64 {
+			if n.C != 3 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldGetElem requires 3 arguments (*T, fieldIdx, elemIdx)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYUsize)
+			}
+			if bid == types.BFFieldGetElemF64 {
+				retTy = types.TYF64
+			} else {
+				retTy = types.TYU64
+			}
+		} else if bid == types.BFFieldSetElemU64 || bid == types.BFFieldSetElemF64 {
+			if n.C != 4 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldSetElem requires 4 arguments (*T, fieldIdx, elemIdx, val)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr || (c.x.T.Types[c.x.T.Under(at)].Flags&1) != 0 {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a mutable pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYUsize)
+				if bid == types.BFFieldSetElemF64 {
+					_ = c.checkExpr(c.x.S.ListPool[n.B+3], types.TYF64)
+				} else {
+					_ = c.checkExpr(c.x.S.ListPool[n.B+3], types.TYU64)
+				}
+			}
+			retTy = types.TYInvalid
+		} else if bid == types.BFFieldReadElemBytes {
+			if n.C != 4 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldReadElemBytes requires 4 arguments (*T, fieldIdx, elemIdx, dst []byte)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+3], c.x.T.MakeSliceType(types.TYU8))
+			}
+			retTy = types.TYUsize
+		} else if bid == types.BFFieldWriteElemBytes {
+			if n.C != 4 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "fieldWriteElemBytes requires 4 arguments (*T, fieldIdx, elemIdx, src const []byte)")
+			} else {
+				at := c.checkExpr(c.x.S.ListPool[n.B], 0)
+				if c.x.T.Types[c.x.T.Under(at)].Kind != types.TKindPtr || (c.x.T.Types[c.x.T.Under(at)].Flags&1) != 0 {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "first argument must be a mutable pointer")
+				}
+				_ = c.checkExpr(c.x.S.ListPool[n.B+1], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+2], types.TYUsize)
+				_ = c.checkExpr(c.x.S.ListPool[n.B+3], c.x.T.MakeConstSliceType(types.TYU8))
+			}
+			retTy = types.TYInvalid
+		}
+	}
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKBuiltin, BuiltinID: bid, TargStart: tstart, TargCount: tcnt})
+	return retTy
+}
+
+// checkFormatToCall parses & validates formatTo(dst, fmtStr, args...) at compile time!
+func (c *Checker) checkAutoDiffCall(en u32, bid u16) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	if n.C < 2 {
+		c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "jvp/grad requires a target function and at least one float input")
+		return types.TYInvalid
+	}
+	fnArg := c.x.S.ListPool[n.B]
+	fnNode := c.x.S.Nodes[fnArg]
+	// Staged `grad(e, w)` inside ordinary `func` operating on `Signal[T]`!
+	if bid == types.BFGrad && n.C == 2 {
+		isSignalArg := false
+		if fnNode.Kind == syntax.NKIdent {
+			if _, okL := c.lookupLocal(fnNode.A); okL {
+				isSignalArg = true
+			}
+		} else if fnNode.Kind != syntax.NKSelector {
+			isSignalArg = true
+		}
+		if isSignalArg {
+			t0 := c.checkExpr(fnArg, 0)
+			if c.x.T.IsSignalType(t0) {
+				t1 := c.checkExpr(c.x.S.ListPool[n.B+1], 0)
+				if !c.x.T.IsSignalType(t1) {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "grad(signal, param) expects a Signal parameter")
+					return types.TYInvalid
+				}
+				c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKBuiltin, BuiltinID: types.BFGrad})
+				c.x.T.NodeSelIdx[en] = 0x7FFFFFF2
+				return t1
+			}
+		}
+	}
+	var fnSym u32 = 0
+	if fnNode.Kind == syntax.NKIdent {
+		fnSym = c.x.lookupPkgOrUniverse(c.PkgID, fnNode.A)
+	} else if fnNode.Kind == syntax.NKSelector && c.x.S.Nodes[fnNode.A].Kind == syntax.NKIdent {
+		if targetPkg, ok := c.x.lookupFileImport(fnNode.FileID, c.x.S.Nodes[fnNode.A].A); ok {
+			fnSym = c.x.LookupPkgSym(targetPkg, fnNode.B)
+			if fnSym != 0 && targetPkg != c.PkgID && !types.IsExportedName(c.x.P, fnNode.B) {
+				c.x.P.AddDiagStr(pool.E2017, fnNode.FileID, fnNode.Off, "cannot differentiate unexported function from another package")
+				return types.TYInvalid
+			}
+		}
+	}
+	if fnSym == 0 || c.x.T.Syms[fnSym].Kind != types.SymFunc {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "first argument to jvp/grad must be a named pure function")
+		return types.TYInvalid
+	}
+	c.x.T.NodeSym[fnArg] = fnSym
+	if fnSym < types.MaxSyms {
+		c.x.Sem.symFnRef[fnSym] = true
+	}
+	sigTy := c.x.T.Syms[fnSym].TypeID
+	sig := c.x.T.Types[sigTy]
+	if sig.Kind != types.TKindSig {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "target of jvp/grad must be a function")
+		return types.TYInvalid
+	}
+	// Static purity verification via FinCore's algebraic effect system!
+	if sig.Op != syntax.EffTotal || (c.x.T.Syms[fnSym].Flags&types.SymFlagFFI) != 0 || c.x.T.SigTypeEffCount[sigTy] > 0 {
+		c.x.P.AddDiagStr(pool.E5001, fnNode.FileID, fnNode.Off, "jvp/grad requires a pure function (no Guarded, FFI, or capability effects)")
+		return types.TYInvalid
+	}
+	dn := c.x.T.Syms[fnSym].DeclNode
+	if dn == 0 || c.x.T.NodeInstCount[dn] > 0 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must be a concrete non-generic function")
+		return types.TYInvalid
+	}
+	k := sig.B
+	if k < 1 || k > 14 || sig.D != 1 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must take 1..8 float parameters (or 1 [N]float array), plus optional passive data args, and return 1 float")
+		return types.TYInvalid
+	}
+	floatTy := c.x.T.Under(c.x.T.TypeList[sig.C])
+	if floatTy != types.TYF32 && floatTy != types.TYF64 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must return f32 or f64")
+		return types.TYInvalid
+	}
+	// M1+: Vector-array mode (`func(p [N]f64, extra...) f64` with `1 <= N <= 16`, 0..6 passive data args)!
+	var arrTy u32 = 0
+	var arrLen u32 = 0
+	if k >= 1 {
+		p0Raw := c.x.T.TypeList[sig.A]
+		p0U := c.x.T.Under(p0Raw)
+		if c.x.T.Types[p0U].Kind == types.TKindArray && c.x.T.Under(c.x.T.Types[p0U].A) == floatTy {
+			ln := c.x.T.Types[p0U].LenVal
+			if ln < 1 || ln > 16 {
+				c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "vector jvp/grad array length must be between 1 and 16")
+				return types.TYInvalid
+			}
+			arrTy = p0Raw
+			arrLen = u32(ln)
+		}
+	}
+	if arrTy != 0 {
+		nExtra := k - 1
+		if nExtra > 6 {
+			c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "vector jvp/grad supports at most 6 trailing passive data arguments")
+			return types.TYInvalid
+		}
+		wantArgs := u32(2) + nExtra
+		if bid == types.BFJvp {
+			wantArgs = u32(3) + nExtra
+		}
+		if n.C != wantArgs {
+			c.x.emitArityMismatch(n.FileID, n.Off, "wrong number of arguments to vector jvp/grad", n.C, wantArgs)
+			return types.TYInvalid
+		}
+		activeArgCount := u32(1)
+		if bid == types.BFJvp {
+			activeArgCount = 2
+		}
+		for i := u32(0); i < activeArgCount; i++ {
+			arg := c.x.S.ListPool[n.B+1+i]
+			got := c.checkExpr(arg, arrTy)
+			if !c.checkAssignable(arg, got, arrTy) {
+				c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "vector jvp/grad argument type mismatch", got, arrTy)
+			}
+		}
+		for i := u32(0); i < nExtra; i++ {
+			arg := c.x.S.ListPool[n.B+1+activeArgCount+i]
+			pty := c.x.T.TypeList[sig.A+1+i]
+			got := c.checkExpr(arg, pty)
+			if !c.checkAssignable(arg, got, pty) {
+				c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "jvp/grad passive data argument type mismatch", got, pty)
+			}
+		}
+		c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+				Kind:      types.CKBuiltin,
+				BuiltinID: bid,
+				CalleeSym: fnSym,
+				RecvType:  arrTy,
+				SigType:   sigTy,
+				VarType:   floatTy,
+				VarIdx:    arrLen,
+				TargCount: nExtra,
+		})
+		if bid == types.BFJvp {
+			var rt [2]u32
+			rt[0] = floatTy
+			rt[1] = floatTy
+			return c.x.T.MakeTupleType(rt[:])
+		}
+		return arrTy
+	}
+	// Scalar mode: leading 1..8 float parameters are differentiated; trailing non-float
+	// (and any subsequent) parameters are passed through as passive constant data!
+	nActive := u32(0)
+	for i := u32(0); i < k; i++ {
+		if c.x.T.Under(c.x.T.TypeList[sig.A+i]) == floatTy {
+			nActive++
+		} else {
+			break
+		}
+	}
+	if nActive == 0 || nActive > 8 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad target must take 1..8 leading float parameters (or [N]float)")
+		return types.TYInvalid
+	}
+	nExtra := k - nActive
+	if nExtra > 6 {
+		c.x.P.AddDiagStr(pool.E2002, fnNode.FileID, fnNode.Off, "jvp/grad supports at most 6 trailing passive data arguments")
+		return types.TYInvalid
+	}
+	wantArgs := u32(1) + nActive + nExtra
+	if bid == types.BFJvp {
+		wantArgs = u32(1) + 2*nActive + nExtra
+	}
+	if n.C != wantArgs {
+		c.x.emitArityMismatch(n.FileID, n.Off, "wrong number of arguments to jvp/grad", n.C, wantArgs)
+		return types.TYInvalid
+	}
+	activeArgCount := nActive
+	if bid == types.BFJvp {
+		activeArgCount = 2 * nActive
+	}
+	for i := u32(0); i < activeArgCount; i++ {
+		arg := c.x.S.ListPool[n.B+1+i]
+		got := c.checkExpr(arg, floatTy)
+		if !c.checkAssignable(arg, got, floatTy) {
+			c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "jvp/grad argument type mismatch", got, floatTy)
+		}
+	}
+	for i := u32(0); i < nExtra; i++ {
+		arg := c.x.S.ListPool[n.B+1+activeArgCount+i]
+		pty := c.x.T.TypeList[sig.A+nActive+i]
+		got := c.checkExpr(arg, pty)
+		if !c.checkAssignable(arg, got, pty) {
+			c.x.emitTypeMismatch(c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "jvp/grad passive data argument type mismatch", got, pty)
+		}
+	}
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+			Kind:      types.CKBuiltin,
+			BuiltinID: bid,
+			CalleeSym: fnSym,
+			SigType:   sigTy,
+			VarType:   floatTy,
+			VarIdx:    nActive,
+			TargCount: nExtra,
+	})
+	if bid == types.BFJvp {
+		var rt [2]u32
+		rt[0] = floatTy
+		rt[1] = floatTy
+		return c.x.T.MakeTupleType(rt[:])
+	}
+	if nActive == 1 {
+		return floatTy
+	}
+	var rt [8]u32
+	for i := u32(0); i < nActive; i++ {
+		rt[i] = floatTy
+	}
+	return c.x.T.MakeTupleType(rt[:usize(nActive)])
+}
+
+func (c *Checker) checkFormatToCall(en u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	if n.C < 2 {
+		c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "formatTo requires dst and format string")
+		return types.TYUsize
+	}
+	dstT := c.checkExpr(c.x.S.ListPool[n.B], c.x.T.MakeSliceType(types.TYU8))
+	if !c.x.T.IsByteSlice(dstT) {
+		c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[c.x.S.ListPool[n.B]].FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "formatTo destination must be []byte")
+	} else if c.x.T.IsConstView(dstT) {
+		c.x.P.AddDiagStr(pool.E2014, c.x.S.Nodes[c.x.S.ListPool[n.B]].FileID, c.x.S.Nodes[c.x.S.ListPool[n.B]].Off, "cannot formatTo into const []byte")
+	}
+	fmtArg := c.x.S.ListPool[n.B+1]
+	ft := c.checkExpr(fmtArg, types.TYString)
+	if (ft != types.TYString && ft != types.TYUntypedStr) || c.x.T.NodeVal[fmtArg] == 0 || c.x.Sem.Vals[c.x.T.NodeVal[fmtArg]].Kind != VKStr {
+		c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[fmtArg].FileID, c.x.S.Nodes[fmtArg].Off, "formatTo format string must be a compile-time constant string")
+		return types.TYUsize
+	}
+	var argTypes [32]u32
+	nArgs := n.C - 2
+	limArgs := nArgs
+	if limArgs > 32 {
+		limArgs = 32
+	}
+	for i := u32(0); i < limArgs; i++ {
+		argTypes[i] = c.checkExpr(c.x.S.ListPool[n.B+2+i], 0)
+	}
+
+	fb := c.x.P.StrSlice(c.x.Sem.Vals[c.x.T.NodeVal[fmtArg]].A)
+	itemStart := c.x.T.FmtItemCount
+	var argIdx u32 = 0
+	var litBuf [512]byte
+	litLen := usize(0)
+
+	i := usize(0)
+	for step := usize(0); step < len(fb)+1; step++ {
+		if i >= len(fb) {
+			break
+		}
+		if fb[i] != '%' {
+			if litLen == len(litBuf) {
+				if c.x.T.FmtItemCount < types.MaxFmtItems {
+					c.x.T.FmtItems[c.x.T.FmtItemCount] = types.FmtItem{Kind: types.FmtLit, LitStrID: c.x.P.InternBytes(litBuf[:litLen])}
+					c.x.T.FmtItemCount++
+				}
+				litLen = 0
+			}
+			litBuf[litLen] = fb[i]
+			litLen++
+			i++
+			continue
+		}
+		// Flush accumulated literal
+		if litLen > 0 {
+			if c.x.T.FmtItemCount < types.MaxFmtItems {
+				c.x.T.FmtItems[c.x.T.FmtItemCount] = types.FmtItem{Kind: types.FmtLit, LitStrID: c.x.P.InternBytes(litBuf[:litLen])}
+				c.x.T.FmtItemCount++
+			}
+			litLen = 0
+		}
+		i++ // skip '%'
+		if i >= len(fb) {
+			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[fmtArg].FileID, c.x.S.Nodes[fmtArg].Off, "incomplete format directive")
+			break
+		}
+		if fb[i] == '%' {
+			if litLen < len(litBuf) {
+				litBuf[litLen] = '%'
+				litLen++
+			}
+			i++
+			continue
+		}
+		var leftAlign u8 = 0
+		if fb[i] == '-' {
+			leftAlign = 1
+			i++
+		}
+		var zeroPad u8 = 0
+		if i < len(fb) && fb[i] == '0' {
+			zeroPad = 1
+			i++
+		}
+		var width u16 = 0
+		for w := usize(0); w < 8; w++ {
+			if i >= len(fb) || !syntax.IsDigit(fb[i]) {
+				break
+			}
+			width = width*10 + u16(fb[i]-'0')
+			i++
+		}
+		if i >= len(fb) {
+			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[fmtArg].FileID, c.x.S.Nodes[fmtArg].Off, "incomplete format directive")
+			break
+		}
+		verb := fb[i]
+		i++
+		if argIdx >= nArgs {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "not enough arguments for formatTo")
+			break
+		}
+		at := argTypes[argIdx]
+		argNode := c.x.S.ListPool[n.B+2+argIdx]
+		untypedNeg := at == types.TYUntypedInt && c.x.T.NodeVal[argNode] != 0 && c.x.Sem.Vals[c.x.T.NodeVal[argNode]].Kind == VKInt && c.x.Sem.Vals[c.x.T.NodeVal[argNode]].Flags != 0
+		if c.x.T.ClassOf(at) != types.ClsValue && !c.x.T.IsByteSlice(at) {
+			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "formatTo argument must be a Value type or []byte")
+		}
+		var item types.FmtItem
+		item.ZeroPad = zeroPad
+		item.LeftAlign = leftAlign
+		item.Width = width
+		item.ArgIdx = argIdx
+		if verb == 'd' {
+			if c.x.T.IsSignedInt(at) || untypedNeg {
+				item.Kind = types.FmtInt
+			} else if c.x.T.IsUnsignedInt(at) || at == types.TYUntypedInt {
+				item.Kind = types.FmtUint
+			} else {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "%d requires integer argument")
+			}
+		} else if verb == 'x' {
+			if c.x.T.IsSignedInt(at) || untypedNeg {
+				item.Kind = types.FmtHexInt
+			} else if c.x.T.IsUnsignedInt(at) || at == types.TYUntypedInt {
+				item.Kind = types.FmtHex
+			} else {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "%x requires integer argument")
+			}
+		} else if verb == 's' {
+			if c.x.T.IsStringType(at) {
+				item.Kind = types.FmtStr
+			} else if c.x.T.IsByteSlice(at) {
+				item.Kind = types.FmtBytes
+			} else {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "%s requires string or []byte")
+			}
+		} else if verb == 'q' {
+			item.Kind = types.FmtQuote
+			if c.x.T.IsByteSlice(at) {
+				item.IsBytes = 1
+			} else if !c.x.T.IsStringType(at) {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "%q requires string or []byte")
+			}
+		} else if verb == 'c' {
+			item.Kind = types.FmtChar
+			if c.x.T.Under(at) != types.TYU8 && at != types.TYUntypedInt {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "%c requires u8/byte")
+			}
+		} else if verb == 'f' {
+			item.Kind = types.FmtFloat
+			if !c.x.T.IsFloatType(at) && at != types.TYUntypedFloat {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "%f requires f32 or f64 argument")
+			}
+		} else if verb == 'v' {
+			// Check user Format method FIRST (even on named basic types like `type Temp i32`)!
+			handledFmtMeth := false
+			if origSym := c.x.T.TypeOriginSym(at); origSym != 0 {
+				if mSym, ok := c.x.T.FindUserMethod(origSym, c.x.T.StrFormat); ok {
+					handledFmtMeth = true
+					msig := c.x.T.Types[c.x.T.Syms[mSym].TypeID]
+					if (c.x.T.Syms[mSym].Flags&types.SymFlagPtrRecv) == 0 && msig.B == 1 && c.x.T.IsByteSlice(c.x.T.TypeList[msig.A]) && msig.D == 1 && c.x.T.Under(c.x.T.TypeList[msig.C]) == types.TYUsize {
+						item.Kind = types.FmtMethod
+						item.MethSym = mSym
+						item.ArgType = at
+						if c.fnEff == syntax.EffTotal && msig.Op == syntax.EffTotal {
+							c.x.recordTotalityCallEdge(c.fnSym, mSym, n.FileID, n.Off)
+						}
+					} else {
+						c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[argNode].FileID, c.x.S.Nodes[argNode].Off, "Format method must have signature func (T) Format([]byte) usize")
+					}
+				}
+			}
+			if !handledFmtMeth {
+				if c.x.T.IsBoolType(at) {
+					item.Kind = types.FmtBool
+				} else if c.x.T.IsFloatType(at) || at == types.TYUntypedFloat {
+					item.Kind = types.FmtFloat
+				} else if c.x.T.IsSignedInt(at) || untypedNeg {
+					item.Kind = types.FmtInt
+				} else if c.x.T.IsUnsignedInt(at) || at == types.TYUntypedInt {
+					item.Kind = types.FmtUint
+				} else if c.x.T.IsStringType(at) {
+					item.Kind = types.FmtStr
+				} else if c.x.T.IsByteSlice(at) {
+					item.Kind = types.FmtBytes
+				} else {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[c.x.S.ListPool[n.B+2+argIdx]].FileID, c.x.S.Nodes[c.x.S.ListPool[n.B+2+argIdx]].Off, "type has no Format method for %v")
+				}
+			}
+		} else {
+			c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[fmtArg].FileID, c.x.S.Nodes[fmtArg].Off, "unknown format verb")
+		}
+		if c.x.T.FmtItemCount < types.MaxFmtItems {
+			c.x.T.FmtItems[c.x.T.FmtItemCount] = item
+			c.x.T.FmtItemCount++
+		}
+		argIdx++
+	}
+	if litLen > 0 {
+		if c.x.T.FmtItemCount < types.MaxFmtItems {
+			c.x.T.FmtItems[c.x.T.FmtItemCount] = types.FmtItem{Kind: types.FmtLit, LitStrID: c.x.P.InternBytes(litBuf[:litLen])}
+			c.x.T.FmtItemCount++
+		}
+	}
+	if argIdx != nArgs {
+		c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "wrong number of arguments for formatTo")
+	}
+	specID := c.x.T.FmtSpecCount
+	if c.x.T.FmtSpecCount < types.MaxFmtSpecs {
+		c.x.T.FmtSpecs[specID] = types.FmtSpec{ItemStart: itemStart, ItemCount: c.x.T.FmtItemCount - itemStart}
+		c.x.T.FmtSpecCount++
+	}
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{Kind: types.CKBuiltin, BuiltinID: types.BFFormatTo, FmtSpecID: specID})
+	return types.TYUsize
+}
+
+func (c *Checker) checkOSEffectOpRules(en u32, effTy u32, opIdx u32) {
+	bm := c.x.T.OSEffectOpBuiltinID(effTy, opIdx)
+	if bm == types.BMNone {
+		return
+	}
+	n := c.x.S.Nodes[en]
+	if bm == types.BMNetListenTCP || bm == types.BMNetDialTCP || bm == types.BMNetDialUDP {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Net.ListenTCP/DialTCP/DialUDP requires 'with Guarded'")
+		}
+		return
+	}
+	if bm == types.BMExecRun {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Exec.Run requires 'with Guarded'")
+		}
+		return
+	}
+	if bm == types.BMClockSleep {
+		c.usedDiv = true
+		return
+	}
+	if bm == types.BMMemReserve && n.C >= 1 {
+		a0 := c.x.S.ListPool[n.B]
+		if b0, ok := c.proveStaticUpperBound(a0); ok {
+			c.x.S.NodeBoundCap[a0] = b0
+		} else {
+			c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded Mem.Reserve capacity (use a constant or guard with 'if cap <= MaxCap')")
+		}
+	}
+}
+
+func (c *Checker) checkBuiltinMethodCall(en u32, recvExpr u32, recvTy u32, bm u16) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	var retTy u32 = types.TYInvalid
+	var tstart u32 = 0
+	var tcnt u32 = 0
+
+	if bm == types.BMNetListenTCP {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Net.ListenTCP requires 'with Guarded'")
+		}
+		if n.C == 1 {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "Net.ListenTCP address must be string")
+		}
+		var rs [2]u32
+		rs[0] = types.TYListener
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMNetDialTCP || bm == types.BMNetDialUDP {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Net.DialTCP/DialUDP requires 'with Guarded'")
+		}
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Net.DialTCP/DialUDP requires 1 argument (addr string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "Net.Dial address must be string")
+		}
+		var rs [2]u32
+		rs[0] = types.TYConn
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMListenerAddr {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Listener.Addr requires 1 argument (dst []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], c.x.T.MakeSliceType(types.TYU8), "Listener.Addr destination must be mutable []byte")
+		}
+		retTy = types.TYString
+	} else if bm == types.BMListenerAccept {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Listener.Accept requires 'with Guarded'")
+		}
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Listener.Accept takes no arguments")
+		}
+		var rs [2]u32
+		rs[0] = types.TYConn
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMListenerClose || bm == types.BMConnClose {
+		c.consumeLinear(recvExpr)
+		retTy = types.TYError
+	} else if bm == types.BMConnCloseWrite {
+		retTy = types.TYError
+	} else if bm == types.BMConnRead || bm == types.BMConnWrite {
+		c.usedDiv = true
+		bufTy := c.x.T.MakeSliceType(types.TYU8)
+		if bm == types.BMConnWrite {
+			bufTy = c.x.T.MakeConstSliceType(types.TYU8)
+		}
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Conn.Read/Write requires 1 argument (buf)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], bufTy, "Conn.Read/Write buffer type mismatch")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMSignalsCancelOn {
+		if n.C < 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Signals.CancelOn requires (scope, sig...)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYScope, "Signals.CancelOn first argument must be Scope")
+			for i := u32(1); i < n.C; i++ {
+				_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+i], types.TYU32, "Signals.CancelOn signal must be u32")
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMClockNow || bm == types.BMClockUnixNs {
+		retTy = types.TYU64
+	} else if bm == types.BMClockSleep {
+		c.usedDiv = true
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Clock.Sleep requires 1 argument (durNs u64)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU64, "Clock.Sleep duration must be u64")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMScopeGo {
+		if n.C == 1 {
+			// Clean structured-concurrency form: `scope.Go(func() { ... }) -> error`
+			drvVoidSig := c.x.T.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffGuarded})
+			a0 := c.x.S.ListPool[n.B]
+			ft := c.checkExpr(a0, drvVoidSig)
+			fu := c.x.T.Under(ft)
+			if ft != types.TYInvalid && (c.x.T.Types[fu].Kind != types.TKindSig || c.x.T.Types[fu].B != 0 || c.x.T.Types[fu].D != 0) {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "Scope.Go task must be func()")
+			}
+			c.checkSpawnDataRace(a0)
+			retTy = types.TYError
+		} else {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Go requires 1 argument (fn)")
+			retTy = types.TYError
+		}
+	} else if bm == types.BMScopeSpawn {
+		drvVoidSig := c.x.T.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffGuarded})
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Spawn requires 1 argument (fn)")
+		} else {
+			a0 := c.x.S.ListPool[n.B]
+			ft := c.checkExpr(a0, drvVoidSig)
+			fu := c.x.T.Under(ft)
+			if ft != types.TYInvalid && (c.x.T.Types[fu].Kind != types.TKindSig || c.x.T.Types[fu].B != 0 || c.x.T.Types[fu].D != 0) {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "Scope.Spawn task must be func()")
+			}
+			c.checkSpawnDataRace(a0)
+		}
+		retTy = types.TYError
+	} else if bm == types.BMScopeReady {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Ready takes no arguments")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMParScopeGo {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "ParScope.Go requires 1 argument (pure func())")
+		} else {
+			totalVoidSig := c.x.T.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffTotal})
+			a0 := c.x.S.ListPool[n.B]
+			savedInPar := c.inParTask
+			c.inParTask = true
+			ft := c.checkExpr(a0, totalVoidSig)
+			c.inParTask = savedInPar
+			fu := c.x.T.Under(ft)
+			if ft != types.TYInvalid {
+				if c.x.T.Types[fu].Kind != types.TKindSig || c.x.T.Types[fu].B != 0 || c.x.T.Types[fu].D != 0 {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "ParScope.Go task must be pure func()")
+				} else if c.x.T.Types[fu].Op != syntax.EffTotal {
+					c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "ParScope.Go task must be a pure total func(), not with Guarded")
+				}
+			}
+			c.checkSpawnDataRace(a0)
+			// Hermetically forbid capturing OS capabilities / IO handles inside deterministic ParScope!
+			if c.x.S.Nodes[a0].Kind == syntax.NKFuncLit {
+				pcs := c.x.T.LitCapStart[a0]
+				pcc := c.x.T.LitCapCount[a0]
+				for pi := u32(0); pi < pcc; pi++ {
+					pcty := c.x.T.Under(c.x.T.Syms[c.x.T.CapPool[pcs+pi]].TypeID)
+					if types.IsCapabilityType(pcty) || pcty == types.TYConn || pcty == types.TYListener || pcty == types.TYScope {
+						c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "deterministic ParScope task cannot capture OS/IO capability")
+					}
+				}
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMParScopeForEachMut {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "ParScope.ForEachMut requires 2 arguments (dst []T, fn func(usize, *T))")
+		} else {
+			a0 := c.x.S.ListPool[n.B]
+			a1 := c.x.S.ListPool[n.B+1]
+			dstTy := c.checkExpr(a0, 0)
+			du := c.x.T.Under(dstTy)
+			if dstTy != types.TYInvalid {
+				if c.x.T.Types[du].Kind != types.TKindSlice {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "ParScope.ForEachMut first argument must be a mutable slice []T")
+				} else if c.x.T.Types[du].Flags != 0 {
+					c.x.P.AddDiagStr(pool.E2014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "cannot pass const slice to ParScope.ForEachMut")
+				} else {
+					elemTy := c.x.T.Types[du].A
+					ptrElem := c.x.T.MakePtrType(elemTy)
+					var ps [2]u32
+					ps[0] = types.TYUsize
+					ps[1] = ptrElem
+					pStart, pCnt := c.x.T.PushTypeList(ps[:])
+					wantSig := c.x.T.NewType(types.Type{Kind: types.TKindSig, Op: syntax.EffTotal, A: pStart, B: pCnt})
+					savedInPar := c.inParTask
+					c.inParTask = true
+					ft := c.checkExpr(a1, wantSig)
+					c.inParTask = savedInPar
+					fu := c.x.T.Under(ft)
+					if ft != types.TYInvalid {
+						if c.x.T.Types[fu].Kind != types.TKindSig || c.x.T.Types[fu].B != 2 || c.x.T.Types[fu].D != 0 ||
+						!c.x.T.TypeEqual(c.x.T.TypeList[c.x.T.Types[fu].A], types.TYUsize) ||
+						!c.x.T.TypeEqual(c.x.T.TypeList[c.x.T.Types[fu].A+1], ptrElem) {
+							c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "ParScope.ForEachMut callback must be pure func(usize, *T)")
+						} else if c.x.T.Types[fu].Op != syntax.EffTotal {
+							c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "ParScope.ForEachMut callback must be a pure total func(usize, *T), not with Guarded")
+						}
+					}
+					c.checkSpawnDataRace(a1)
+					if c.x.S.Nodes[a1].Kind == syntax.NKFuncLit {
+						dstRoot := c.x.extractExprRootSym(a0)
+						pcs := c.x.T.LitCapStart[a1]
+						pcc := c.x.T.LitCapCount[a1]
+						for pi := u32(0); pi < pcc; pi++ {
+							csym := c.x.T.CapPool[pcs+pi]
+							if dstRoot != 0 && csym == dstRoot {
+								c.x.P.AddDiagStr(pool.E3010, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "data race: ParScope.ForEachMut closure cannot also capture destination slice/array")
+							}
+							pcty := c.x.T.Under(c.x.T.Syms[csym].TypeID)
+							if types.IsCapabilityType(pcty) || pcty == types.TYConn || pcty == types.TYListener || pcty == types.TYScope {
+								c.x.P.AddDiagStr(pool.E5001, c.x.S.Nodes[a1].FileID, c.x.S.Nodes[a1].Off, "deterministic ParScope task cannot capture OS/IO capability")
+							}
+						}
+						c.x.checkForEachMutCapturedWrites(c.x.S.Nodes[a1].B, a1)
+					}
+				}
+			}
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMScopeCancel {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Scope.Cancel takes no arguments")
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMScopeWait {
+		retTy = types.TYInvalid
+	} else if bm == types.BMScopeWaitTimeout {
+		if n.C == 1 {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU64, "Scope.WaitTimeout duration must be u64")
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMFSReadFileInto {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.ReadFileInto requires 2 arguments (path string, dst []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.ReadFileInto path must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeSliceType(types.TYU8), "FS.ReadFileInto destination must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMFSWriteFile {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.WriteFile requires 2 arguments (path string, data const []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.WriteFile path must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeConstSliceType(types.TYU8), "FS.WriteFile data must be const []byte")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMFSIsDir {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.IsDir requires 1 argument (path string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.IsDir path must be string")
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMFSListSourceFiles {
+		if n.C != 3 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.ListSourceFiles requires 3 arguments (dir string, names []string, nameBuf []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.ListSourceFiles dir must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeSliceType(types.TYString), "FS.ListSourceFiles names must be []string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+2], c.x.T.MakeSliceType(types.TYU8), "FS.ListSourceFiles nameBuf must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMFSMkdirTemp {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.MkdirTemp requires 2 arguments (prefix string, dst []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.MkdirTemp prefix must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeSliceType(types.TYU8), "FS.MkdirTemp destination must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYString
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMFSRemoveAll {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.RemoveAll requires 1 argument (path string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.RemoveAll path must be string")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMFSRename {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.Rename requires 2 arguments (oldPath string, newPath string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.Rename oldPath must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], types.TYString, "FS.Rename newPath must be string")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMFSExists {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.Exists requires 1 argument (path string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.Exists path must be string")
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMFSWriteFile2 {
+		if n.C != 3 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.WriteFile2 requires 3 arguments (path string, part1 const []byte, part2 const []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.WriteFile2 path must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeConstSliceType(types.TYU8), "FS.WriteFile2 part1 must be const []byte")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+2], c.x.T.MakeConstSliceType(types.TYU8), "FS.WriteFile2 part2 must be const []byte")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMFSListDir {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.ListDir requires 2 arguments (dir string, dst []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.ListDir dir must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeSliceType(types.TYU8), "FS.ListDir destination must be mutable []byte")
+		}
+		retTy = types.TYUsize
+	} else if bm == types.BMFSFileSize {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.FileSize requires 1 argument (path string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.FileSize path must be string")
+		}
+		var rs [2]u32
+		rs[0] = types.TYU64
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMFSReadFileAt {
+		if n.C != 3 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.ReadFileAt requires 3 arguments (path string, offset u64, dst []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.ReadFileAt path must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], types.TYU64, "FS.ReadFileAt offset must be u64")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+2], c.x.T.MakeSliceType(types.TYU8), "FS.ReadFileAt destination must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMFSMkdirAll {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.MkdirAll requires 1 argument (path string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.MkdirAll path must be string")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMFSAppendFile {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FS.AppendFile requires 2 arguments (path string, data const []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "FS.AppendFile path must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeConstSliceType(types.TYU8), "FS.AppendFile data must be const []byte")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMEnvArgsCount {
+		retTy = types.TYUsize
+	} else if bm == types.BMEnvArg {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Env.Arg requires 1 argument (index usize)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYUsize, "Env.Arg index must be usize")
+		}
+		retTy = types.TYString
+	} else if bm == types.BMEnvGetenv {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Env.Getenv requires 1 argument (key string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "Env.Getenv key must be string")
+		}
+		var rs [2]u32
+		rs[0] = types.TYString
+		rs[1] = types.TYBool
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMEnvGetwd {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Env.Getwd requires 1 argument (dst []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], c.x.T.MakeSliceType(types.TYU8), "Env.Getwd destination must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMStdioWriteStdout || bm == types.BMStdioWriteStderr {
+		if n.C == 1 {
+			arg := c.x.S.ListPool[n.B]
+			wantBytes := c.x.T.MakeConstSliceType(types.TYU8)
+			at := c.checkExpr(arg, wantBytes)
+			if !c.checkAssignable(arg, at, wantBytes) {
+				c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "WriteStdout/WriteStderr requires const []byte")
+			}
+		}
+		retTy = types.TYError
+	} else if bm == types.BMStdioReadStdin {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Stdio.ReadStdin requires 1 argument ([]byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], c.x.T.MakeSliceType(types.TYU8), "Stdio.ReadStdin buffer must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMStdioEnableRawMode || bm == types.BMStdioRestoreMode {
+		retTy = types.TYError
+	} else if bm == types.BMStdioTermSize {
+		var rs [3]u32
+		rs[0] = types.TYU32
+		rs[1] = types.TYU32
+		rs[2] = types.TYBool
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMStdioReadStdinTimeout {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "ReadStdinTimeout requires ([]byte, u32)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], c.x.T.MakeSliceType(types.TYU8), "ReadStdinTimeout buffer must be mutable []byte")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], types.TYU32, "ReadStdinTimeout timeoutMs must be u32")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMExecRun {
+		c.usedDiv = true
+		if c.fnEff != syntax.EffGuarded {
+			c.x.P.AddDiagStr(pool.E5001, n.FileID, n.Off, "Exec.Run requires 'with Guarded'")
+		}
+		for i := u32(0); i < n.C; i++ {
+			_ = c.checkExpr(c.x.S.ListPool[n.B+i], 0)
+		}
+		var rs [3]u32
+		rs[0] = types.TYExitStatus
+		rs[1] = types.TYUsize
+		rs[2] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMExecSpawn {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Exec.Spawn requires 2 arguments (bin string, args const []string)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYString, "Exec.Spawn bin must be string")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], c.x.T.MakeConstSliceType(types.TYString), "Exec.Spawn args must be const []string")
+		}
+		var rs [2]u32
+		rs[0] = types.TYProc
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMProcWrite {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Proc.Write requires 1 argument (data const []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], c.x.T.MakeConstSliceType(types.TYU8), "Proc.Write data must be const []byte")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMProcReadNonBlock {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Proc.ReadNonBlock requires 1 argument (dst []byte)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], c.x.T.MakeSliceType(types.TYU8), "Proc.ReadNonBlock destination must be mutable []byte")
+		}
+		var rs [2]u32
+		rs[0] = types.TYUsize
+		rs[1] = types.TYError
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMProcPollRead {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Proc.PollRead requires 1 argument (timeoutMs u32)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU32, "Proc.PollRead timeoutMs must be u32")
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMProcPollWithStdin {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Proc.PollWithStdin requires 1 argument (timeoutMs u32)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU32, "Proc.PollWithStdin timeoutMs must be u32")
+		}
+		var rs [2]u32
+		rs[0] = types.TYBool
+		rs[1] = types.TYBool
+		retTy = c.x.T.MakeTupleType(rs[:])
+	} else if bm == types.BMProcClose {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Proc.Close takes no arguments")
+		}
+		retTy = types.TYError
+	} else if bm == types.BMMemReserve {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Mem.Reserve requires 1 argument (capacity in bytes)")
+		} else {
+			a0 := c.x.S.ListPool[n.B]
+			_ = c.checkBuiltinArg(a0, types.TYUsize, "Mem.Reserve capacity must be usize")
+			if b0, ok := c.proveStaticUpperBound(a0); ok {
+				c.x.S.NodeBoundCap[a0] = b0
+			} else {
+				c.x.P.AddDiagStr(pool.E3014, c.x.S.Nodes[a0].FileID, c.x.S.Nodes[a0].Off, "unbounded Mem.Reserve capacity (use a constant or guard with 'if cap <= MaxCap')")
+			}
+		}
+		retTy = types.TYSlab
+	} else if bm == types.BMMemL2CacheBytes {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Mem.L2CacheBytes takes no arguments")
+		}
+		retTy = types.TYU64
+	} else if bm == types.BMSlabBytes {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Slab.Bytes takes no arguments")
+		}
+		retTy = c.x.T.MakeSliceType(types.TYU8)
+	} else if bm == types.BMSlabLen {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Slab.Len takes no arguments")
+		}
+		retTy = types.TYUsize
+	} else if bm == types.BMFDIsValid {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FD.IsValid takes no arguments")
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMFDTake {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FD.Take takes no arguments")
+		}
+		if c.x.isConstLValue(recvExpr) {
+			c.x.P.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot call FD.Take on const FD")
+		}
+		retTy = types.TYFD
+	} else if bm == types.BMFDRaw {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "FD.Raw takes no arguments")
+		}
+		retTy = types.TYI32
+	} else if bm == types.BMMemMapBytes {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MemMap.Bytes takes no arguments")
+		}
+		retTy = c.x.T.MakeSliceType(types.TYU8)
+	} else if bm == types.BMMemMapLen {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MemMap.Len takes no arguments")
+		}
+		retTy = types.TYUsize
+	} else if bm == types.BMMemMapIsValid {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MemMap.IsValid takes no arguments")
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMMemMapTake {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MemMap.Take takes no arguments")
+		}
+		if c.x.isConstLValue(recvExpr) {
+			c.x.P.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot call MemMap.Take on const MemMap")
+		}
+		if c.x.S.Nodes[recvExpr].Kind == syntax.NKIdent {
+			c.invalidateBorrowsFrom(c.x.T.NodeSym[recvExpr])
+		}
+		retTy = types.TYMemMap
+	} else if bm == types.BMThreadIsValid {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Thread.IsValid takes no arguments")
+		}
+		retTy = types.TYBool
+	} else if bm == types.BMThreadTake {
+		if n.C != 0 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Thread.Take takes no arguments")
+		}
+		if c.x.isConstLValue(recvExpr) {
+			c.x.P.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot call Thread.Take on const Thread")
+		}
+		retTy = types.TYThread
+	} else if bm == types.BMMMIORead8 {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MMIO.Read8 requires 1 argument (addr u32)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU32, "MMIO.Read8 addr must be u32")
+		}
+		retTy = types.TYU8
+	} else if bm == types.BMMMIOWrite8 {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MMIO.Write8 requires 2 arguments (addr u32, val u8)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU32, "MMIO.Write8 addr must be u32")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], types.TYU8, "MMIO.Write8 val must be u8")
+		}
+		retTy = types.TYInvalid
+	} else if bm == types.BMMMIORead32 {
+		if n.C != 1 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MMIO.Read32 requires 1 argument (addr u32)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU32, "MMIO.Read32 addr must be u32")
+		}
+		retTy = types.TYU32
+	} else if bm == types.BMMMIOWrite32 {
+		if n.C != 2 {
+			c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "MMIO.Write32 requires 2 arguments (addr u32, val u32)")
+		} else {
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B], types.TYU32, "MMIO.Write32 addr must be u32")
+			_ = c.checkBuiltinArg(c.x.S.ListPool[n.B+1], types.TYU32, "MMIO.Write32 val must be u32")
+		}
+		retTy = types.TYInvalid
+	} else if bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS {
+		if c.inParTask {
+			c.x.P.AddDiagStr(pool.E3012, n.FileID, n.Off, "cannot access raw Atomic inside deterministic ParScope (use std/par reducers/LVars)")
+		} else if c.fnSym != 0 && c.fnSym < types.MaxSyms && !pool.SliceEq(c.x.P.StrSlice(c.x.T.Pkgs[c.PkgID].ImportPathStr), const []byte("std/par")) && !pool.BytesEndsWith(c.x.P.StrSlice(c.x.T.Pkgs[c.PkgID].ImportPathStr), "/std/par") {
+			c.x.Sem.symParObserves[c.fnSym] = true
+		}
+		atTy := c.x.T.Under(recvTy)
+		var isPtrRecv bool = false
+		if c.x.T.Types[atTy].Kind == types.TKindPtr {
+			isPtrRecv = true
+			if bm != types.BMAtomicLoad && c.x.T.Types[atTy].Flags != 0 {
+				c.x.P.AddDiagStr(pool.E2014, n.FileID, n.Off, "cannot mutate const *Atomic")
+			}
+			atTy = c.x.T.Under(c.x.T.Types[atTy].A)
+		} else if (c.x.T.NodeFlags[recvExpr] & types.NFAddressable) == 0 {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic method requires addressable value or pointer")
+		}
+		elemTy := c.x.T.AtomicElemType(atTy)
+		if !c.x.T.IsAtomicSupportedElem(elemTy) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic[T] requires u32, u64, i32, i64, usize, int, or bool")
+		}
+		var ta [1]u32
+		ta[0] = elemTy
+		tstart, tcnt = c.x.T.PushTypeList(ta[:])
+		if bm == types.BMAtomicLoad {
+			if n.C != 0 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Load takes no arguments")
+			}
+			retTy = elemTy
+		} else if bm == types.BMAtomicStore {
+			if n.C != 1 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Store requires 1 argument")
+			} else {
+				arg := c.x.S.ListPool[n.B]
+				gt := c.checkExpr(arg, elemTy)
+				if !c.checkAssignable(arg, gt, elemTy) {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "Atomic.Store value type mismatch")
+				}
+			}
+			retTy = types.TYInvalid
+		} else if bm == types.BMAtomicAdd {
+			if !c.x.T.IsIntType(elemTy) {
+				c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic.Add requires integer Atomic[T]")
+			}
+			if n.C != 1 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Add requires 1 argument")
+			} else {
+				arg := c.x.S.ListPool[n.B]
+				gt := c.checkExpr(arg, elemTy)
+				if !c.checkAssignable(arg, gt, elemTy) {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "Atomic.Add delta type mismatch")
+				}
+			}
+			retTy = elemTy
+		} else if bm == types.BMAtomicSwap {
+			if n.C != 1 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.Swap requires 1 argument")
+			} else {
+				arg := c.x.S.ListPool[n.B]
+				gt := c.checkExpr(arg, elemTy)
+				if !c.checkAssignable(arg, gt, elemTy) {
+					c.x.P.AddDiagStr(pool.E2002, c.x.S.Nodes[arg].FileID, c.x.S.Nodes[arg].Off, "Atomic.Swap value type mismatch")
+				}
+			}
+			retTy = elemTy
+		} else if bm == types.BMAtomicCAS {
+			if n.C != 2 {
+				c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "Atomic.CompareAndSwap requires 2 arguments (old, new)")
+			} else {
+				a0 := c.x.S.ListPool[n.B]
+				a1 := c.x.S.ListPool[n.B+1]
+				g0 := c.checkExpr(a0, elemTy)
+				g1 := c.checkExpr(a1, elemTy)
+				if !c.checkAssignable(a0, g0, elemTy) || !c.checkAssignable(a1, g1, elemTy) {
+					c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "Atomic.CompareAndSwap argument type mismatch")
+				}
+			}
+			retTy = types.TYBool
+		}
+		var aa u8 = 1
+		if isPtrRecv {
+			aa = 0
+		}
+		c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+				Kind:      types.CKBuiltinMeth,
+				AutoAddr:  aa,
+				BuiltinID: bm,
+				RecvExpr:  recvExpr,
+				RecvType:  recvTy,
+				TargStart: tstart,
+				TargCount: tcnt,
+		})
+		return retTy
+	}
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+			Kind:      types.CKBuiltinMeth,
+			BuiltinID: bm,
+			RecvExpr:  recvExpr,
+			RecvType:  recvTy,
+			TargStart: tstart,
+			TargCount: tcnt,
+	})
+	return retTy
+}

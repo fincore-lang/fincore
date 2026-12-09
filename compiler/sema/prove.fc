@@ -19,8 +19,10 @@ const (
 	AtomVar   u8 = 2 // sym = SymLocal / SymParam
 	AtomLen   u8 = 3 // sym = SymLocal / SymParam (len(s))
 	AtomDim   u8 = 4 // sym = DimExpr ID
-	AtomField u8 = 5 // sym = base var SymLocal/SymParam, val = fieldNameStr
-	AtomFloat u8 = 6 // val = IEEE-754 f64 bit pattern
+	AtomField  u8 = 5 // sym = base var SymLocal/SymParam, val = fieldNameStr
+	AtomFloat  u8 = 6 // val = IEEE-754 f64 bit pattern
+	AtomSum    u8 = 7 // sym = var a, Val = var b (bit63=0) or const K (bit63=1): a + b or a + K
+	AtomLenSub u8 = 8 // sym = slice/str s, Val = var pos (bit63=0) or const K (bit63=1): len(s) - pos or len(s) - K
 )
 
 func f64BitsIsNaN(bits u64) bool {
@@ -75,7 +77,7 @@ func (sCtx *Ctx) atomEq(a FactAtom, b FactAtom) bool decreases(MaxProveDepth - s
 	if a.Kind == AtomDim {
 		return sCtx.T.DimCmp(a.sym, b.sym) == 0
 	}
-	if a.Kind == AtomField {
+	if a.Kind == AtomField || a.Kind == AtomSum || a.Kind == AtomLenSub {
 		return a.sym == b.sym && a.Val == b.Val
 	}
 	return a.sym == b.sym
@@ -87,6 +89,15 @@ func (sCtx *Ctx) isAtomUnsigned(a FactAtom) bool {
 	}
 	if a.Kind == AtomVar && a.sym != 0 {
 		return sCtx.T.IsUnsignedInt(sCtx.T.Syms[a.sym].TypeID)
+	}
+	if a.Kind == AtomSum && a.sym != 0 {
+		if !sCtx.T.IsUnsignedInt(sCtx.T.Syms[a.sym].TypeID) {
+			return false
+		}
+		if (a.Val >> 63) != 0 {
+			return true
+		}
+		return u32(a.Val) != 0 && sCtx.T.IsUnsignedInt(sCtx.T.Syms[u32(a.Val)].TypeID)
 	}
 	if a.Kind == AtomField && a.sym != 0 {
 		bt := sCtx.T.Syms[a.sym].TypeID
@@ -156,7 +167,18 @@ func (c *Checker) pushFact(lhs FactAtom, op u8, rhs FactAtom) {
 }
 
 func factMentionsSym(a FactAtom, sym u32) bool {
-	return (a.Kind == AtomVar || a.Kind == AtomLen || a.Kind == AtomField) && a.sym == sym
+	if (a.Kind == AtomVar || a.Kind == AtomLen || a.Kind == AtomField) && a.sym == sym {
+		return true
+	}
+	if a.Kind == AtomSum || a.Kind == AtomLenSub {
+		if a.sym == sym {
+			return true
+		}
+		if (a.Val>>63) == 0 && u32(a.Val) == sym {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Checker) invalidateFactsForSym(sym u32) {
@@ -281,6 +303,35 @@ func (c *Checker) atomFromExpr(en u32) FactAtom decreases(MaxProveDepth - c.x.Se
 			}
 			return FactAtom{Kind: AtomDim, sym: dimID}
 		}
+		if n.Op == syntax.TKAdd {
+			la := c.atomFromExpr(n.A)
+			ra := c.atomFromExpr(n.B)
+			if la.Kind == AtomVar && ra.Kind == AtomConst && ra.Val > 0 && ra.Val < (u64(1)<<62) {
+				return FactAtom{Kind: AtomSum, sym: la.sym, Val: (u64(1) << 63) | ra.Val}
+			}
+			if ra.Kind == AtomVar && la.Kind == AtomConst && la.Val > 0 && la.Val < (u64(1)<<62) {
+				return FactAtom{Kind: AtomSum, sym: ra.sym, Val: (u64(1) << 63) | la.Val}
+			}
+			if la.Kind == AtomVar && ra.Kind == AtomVar {
+				aSym := la.sym
+				bSym := ra.sym
+				if aSym > bSym {
+					aSym = ra.sym
+					bSym = la.sym
+				}
+				return FactAtom{Kind: AtomSum, sym: aSym, Val: u64(bSym)}
+			}
+		}
+		if n.Op == syntax.TKSub {
+			la := c.atomFromExpr(n.A)
+			ra := c.atomFromExpr(n.B)
+			if la.Kind == AtomLen && ra.Kind == AtomVar {
+				return FactAtom{Kind: AtomLenSub, sym: la.sym, Val: u64(ra.sym)}
+			}
+			if la.Kind == AtomLen && ra.Kind == AtomConst && ra.Val < (u64(1)<<62) {
+				return FactAtom{Kind: AtomLenSub, sym: la.sym, Val: (u64(1) << 63) | ra.Val}
+			}
+		}
 	}
 	return FactAtom{}
 }
@@ -368,6 +419,97 @@ func (c *Checker) proveDirect(lhs FactAtom, op u8, rhs FactAtom) bool decreases(
 	// Unsigned non-negativity: 0 <= u
 	if op == syntax.TKLeq && lhs.Kind == AtomConst && lhs.Val == 0 && c.x.isAtomUnsigned(rhs) {
 		return true
+	}
+	// Non-negative sum: 0 <= a && 0 <= b => 0 <= a + b (guarded against overflow when a + b <= bound is checked separately)
+	if op == syntax.TKLeq && lhs.Kind == AtomConst && lhs.Val == 0 && rhs.Kind == AtomSum {
+		if c.x.Sem.proveDepth < MaxProveDepth {
+			c.x.Sem.proveDepth++
+			aOk := c.proveDirect(lhs, syntax.TKLeq, FactAtom{Kind: AtomVar, sym: rhs.sym})
+			bOk := (rhs.Val >> 63) != 0
+			if !bOk && u32(rhs.Val) != 0 {
+				bOk = c.proveDirect(lhs, syntax.TKLeq, FactAtom{Kind: AtomVar, sym: u32(rhs.Val)})
+			}
+			c.x.Sem.proveDepth--
+			if aOk && bOk {
+				return true
+			}
+		}
+	}
+	// Linear arithmetic bridge:
+	//   (1) b <= len(s) - a && 0 <= a <= len(s) && 0 <= b  ==>  a + b <= len(s) (zero overflow!)
+	//   (2) a <= len(s) - K && 0 <= a && K <= len(s)        ==>  a + K <= len(s) (zero overflow!)
+	if (op == syntax.TKLeq || op == syntax.TKLss) && lhs.Kind == AtomSum && rhs.Kind == AtomLen && c.x.Sem.proveDepth < MaxProveDepth {
+		c.x.Sem.proveDepth++
+		zeroA := FactAtom{Kind: AtomConst, Val: 0}
+		okBridge := false
+		if (lhs.Val >> 63) != 0 {
+			kVal := lhs.Val & 0x7FFFFFFFFFFFFFFF
+			aAtom := FactAtom{Kind: AtomVar, sym: lhs.sym}
+			subAtom := FactAtom{Kind: AtomLenSub, sym: rhs.sym, Val: lhs.Val}
+			if c.proveDirect(zeroA, syntax.TKLeq, aAtom) && c.proveDirect(FactAtom{Kind: AtomConst, Val: kVal}, syntax.TKLeq, rhs) && c.proveDirect(aAtom, op, subAtom) {
+				okBridge = true
+			}
+		} else {
+			aAtom := FactAtom{Kind: AtomVar, sym: lhs.sym}
+			bAtom := FactAtom{Kind: AtomVar, sym: u32(lhs.Val)}
+			subA := FactAtom{Kind: AtomLenSub, sym: rhs.sym, Val: u64(lhs.sym)}
+			subB := FactAtom{Kind: AtomLenSub, sym: rhs.sym, Val: u64(u32(lhs.Val))}
+			if c.proveDirect(zeroA, syntax.TKLeq, aAtom) && c.proveDirect(zeroA, syntax.TKLeq, bAtom) {
+				if c.proveDirect(aAtom, syntax.TKLeq, rhs) && c.proveDirect(bAtom, op, subA) {
+					okBridge = true
+				} else if c.proveDirect(bAtom, syntax.TKLeq, rhs) && c.proveDirect(aAtom, op, subB) {
+					okBridge = true
+				}
+			}
+		}
+		c.x.Sem.proveDepth--
+		if okBridge {
+			return true
+		}
+	}
+	// Overflow-safe monotonicity: a <= a + b when 0 <= a, 0 <= b, and a + b is bounded by some len(s) or a + b <= len(s) without wraparound!
+	if op == syntax.TKLeq && lhs.Kind == AtomVar && rhs.Kind == AtomSum && c.x.Sem.proveDepth < MaxProveDepth {
+		isMember := lhs.sym == rhs.sym || ((rhs.Val>>63) == 0 && u32(rhs.Val) == lhs.sym)
+		if isMember {
+			c.x.Sem.proveDepth++
+			zeroA := FactAtom{Kind: AtomConst, Val: 0}
+			otherOk := false
+			var otherAtom FactAtom
+			if (rhs.Val >> 63) != 0 {
+				otherOk = true
+			} else {
+				oSym := u32(rhs.Val)
+				if oSym == lhs.sym {
+					oSym = rhs.sym
+				}
+				otherAtom = FactAtom{Kind: AtomVar, sym: oSym}
+				otherOk = c.proveDirect(zeroA, syntax.TKLeq, otherAtom)
+			}
+			noWrap := false
+			if otherOk && c.proveDirect(zeroA, syntax.TKLeq, lhs) {
+				// Check if `other <= len(s) - lhs` (guaranteed zero wraparound!) OR both `lhs <= len(s)` & `other <= len(s)`!
+				nf0 := c.nFacts
+				for fi := u32(0); fi < nf0; fi++ {
+					f := c.facts[fi]
+					if (rhs.Val>>63) == 0 && f.rhs.Kind == AtomLenSub && (f.rhs.Val>>63) == 0 && u32(f.rhs.Val) == lhs.sym && (f.Op == syntax.TKLeq || f.Op == syntax.TKLss || f.Op == syntax.TKEql) && c.x.atomEq(f.lhs, otherAtom) {
+						if c.proveDirect(lhs, syntax.TKLeq, FactAtom{Kind: AtomLen, sym: f.rhs.sym}) {
+							noWrap = true
+							break
+						}
+					}
+					if f.rhs.Kind == AtomLen && (f.Op == syntax.TKLeq || f.Op == syntax.TKLss) && c.x.atomEq(f.lhs, rhs) {
+						if c.proveDirect(lhs, syntax.TKLeq, f.rhs) && ((rhs.Val>>63) != 0 || c.proveDirect(otherAtom, syntax.TKLeq, f.rhs)) {
+							noWrap = true
+							break
+						}
+					}
+				}
+			}
+			c.x.Sem.proveDepth--
+			if noWrap {
+				return true
+			}
+		}
 	}
 	// Direct match in active fact set (with weakening: < implies <= and !=; == implies <= in both directions)
 	nf := c.nFacts
@@ -1152,13 +1294,25 @@ func (c *Checker) lenAtomOfExpr(en u32) FactAtom decreases(MaxProveDepth - c.x.S
 			return FactAtom{Kind: AtomLen, sym: c.x.T.NodeSym[en]}
 		}
 		if c.x.T.Types[u].Kind == types.TKindSlice && c.x.S.Nodes[en].Kind == syntax.NKSlice {
-			// `a[:]` has length `len(a)`, `a[:k]` has length `k`
+			// `a[:]` has length `len(a)`, `a[:k]` has length `k`, `a[pos:]` has length `len(a) - pos`
 			sn := c.x.S.Nodes[en]
 			if sn.B == 0 && sn.C == 0 {
 				return c.lenAtomOfExpr(sn.A)
 			}
 			if sn.B == 0 && sn.C != 0 {
 				return c.atomFromExpr(sn.C)
+			}
+			if sn.B != 0 && sn.C == 0 && c.x.S.Nodes[sn.A].Kind == syntax.NKIdent && c.x.T.NodeSym[sn.A] != 0 {
+				bu := c.x.T.Under(c.x.T.NodeType[sn.A])
+				if c.x.T.Types[bu].Kind == types.TKindSlice || bu == types.TYString {
+					loA := c.atomFromExpr(sn.B)
+					if loA.Kind == AtomVar {
+						return FactAtom{Kind: AtomLenSub, sym: c.x.T.NodeSym[sn.A], Val: u64(loA.sym)}
+					}
+					if loA.Kind == AtomConst && loA.Val < (u64(1)<<62) {
+						return FactAtom{Kind: AtomLenSub, sym: c.x.T.NodeSym[sn.A], Val: (u64(1) << 63) | loA.Val}
+					}
+				}
 			}
 		}
 	}
@@ -1434,7 +1588,7 @@ func (c *Checker) pushLocalTypeRefinementFacts(sym u32, ty u32) decreases(MaxPro
 }
 
 func (c *Checker) pushCallRetWhereClause(whNode u32, retName u32, lhsSym u32, callNode u32, fnDecl u32) decreases(MaxProveDepth - c.x.Sem.proveDepth) {
-	if whNode == 0 || lhsSym == 0 || c.x.Sem.proveDepth >= MaxProveDepth {
+	if whNode == 0 || c.x.Sem.proveDepth >= MaxProveDepth {
 		return
 	}
 	c.x.Sem.proveDepth++
@@ -1448,19 +1602,31 @@ func (c *Checker) pushCallRetWhereClause(whNode u32, retName u32, lhsSym u32, ca
 		var ra FactAtom
 		na := c.x.S.Nodes[n.A]
 		nb := c.x.S.Nodes[n.B]
-		if na.Kind == syntax.NKIdent && (pool.SliceEq(c.x.P.StrSlice(na.A), const []byte("self")) || (retName != 0 && na.A == retName)) {
+		isLaSelf := na.Kind == syntax.NKIdent && (pool.SliceEq(c.x.P.StrSlice(na.A), const []byte("self")) || (retName != 0 && na.A == retName))
+		isRaSelf := nb.Kind == syntax.NKIdent && (pool.SliceEq(c.x.P.StrSlice(nb.A), const []byte("self")) || (retName != 0 && nb.A == retName))
+		// When lhsSym == 0 (pushCallOutWhereFacts), only push clauses NOT mentioning return value (e.g. `*got <= len(buf)`).
+		// When lhsSym != 0 (pushCallReturnWhereFacts), only push clauses mentioning return value (avoiding duplicate out-param facts).
+		if lhsSym == 0 && (isLaSelf || isRaSelf) {
+			c.x.Sem.proveDepth--
+			return
+		}
+		if lhsSym != 0 && !isLaSelf && !isRaSelf {
+			c.x.Sem.proveDepth--
+			return
+		}
+		if isLaSelf {
 			la = FactAtom{Kind: AtomVar, sym: lhsSym}
 		} else {
 			la = c.substWhereAtom(n.A, callNode, fnDecl, emptyU32[:], emptyU32[:])
-			if factMentionsSym(la, lhsSym) {
+			if lhsSym != 0 && factMentionsSym(la, lhsSym) {
 				la = FactAtom{}
 			}
 		}
-		if nb.Kind == syntax.NKIdent && (pool.SliceEq(c.x.P.StrSlice(nb.A), const []byte("self")) || (retName != 0 && nb.A == retName)) {
+		if isRaSelf {
 			ra = FactAtom{Kind: AtomVar, sym: lhsSym}
 		} else {
 			ra = c.substWhereAtom(n.B, callNode, fnDecl, emptyU32[:], emptyU32[:])
-			if factMentionsSym(ra, lhsSym) {
+			if lhsSym != 0 && factMentionsSym(ra, lhsSym) {
 				ra = FactAtom{}
 			}
 		}
@@ -1469,6 +1635,48 @@ func (c *Checker) pushCallRetWhereClause(whNode u32, retName u32, lhsSym u32, ca
 		}
 	}
 	c.x.Sem.proveDepth--
+}
+
+// invalidateMutPtrCallArgs invalidates stale facts on any local variable passed as mutable `&x` to a `*T` parameter.
+func (c *Checker) invalidateMutPtrCallArgs(callNode u32, sig types.Type) {
+	if callNode == 0 {
+		return
+	}
+	cn := c.x.S.Nodes[callNode]
+	nP := sig.B
+	if cn.C < nP {
+		nP = cn.C
+	}
+	for i := u32(0); i < nP; i++ {
+		pu := c.x.T.Under(c.x.T.TypeList[sig.A+i])
+		if c.x.T.Types[pu].Kind == types.TKindPtr && (c.x.T.Types[pu].Flags&1) == 0 {
+			arg := c.x.S.ListPool[cn.B+i]
+			if arg != 0 && c.x.S.Nodes[arg].Kind == syntax.NKUnary && c.x.S.Nodes[arg].Op == syntax.TKAnd {
+				inner := c.x.S.Nodes[arg].A
+				if inner != 0 && c.x.S.Nodes[inner].Kind == syntax.NKIdent && c.x.T.NodeSym[inner] != 0 {
+					c.invalidateFactsForSym(c.x.T.NodeSym[inner])
+				}
+			}
+		}
+	}
+}
+
+// pushCallOutWhereFacts pushes postcondition facts on pointer out-parameters (e.g. `where *got <= u32(len(buf))`).
+func (c *Checker) pushCallOutWhereFacts(callNode u32, fnDecl u32) decreases(MaxProveDepth - c.x.Sem.proveDepth) {
+	if callNode == 0 || fnDecl == 0 || c.x.S.Nodes[fnDecl].C == 0 {
+		return
+	}
+	rlNode := c.x.S.Nodes[c.x.S.Nodes[fnDecl].C].E
+	if rlNode == 0 {
+		return
+	}
+	rl := c.x.S.Nodes[rlNode]
+	for i := u32(0); i < rl.B; i++ {
+		rn := c.x.S.ListPool[rl.A+i]
+		if c.x.S.Nodes[rn].Kind == syntax.NKParam && c.x.S.ParamWhere[rn] != 0 {
+			c.pushCallRetWhereClause(c.x.S.ParamWhere[rn], c.x.S.Nodes[rn].A, 0, callNode, fnDecl)
+		}
+	}
 }
 
 func (c *Checker) pushCallReturnWhereFacts(callNode u32, lhsNodes u32, lhsCount u32) decreases(MaxProveDepth - c.x.Sem.proveDepth) {

@@ -1,0 +1,583 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+func (sCtx *Ctx) recordPkgCapUsed(pkgID u32, name string) {
+	if pkgID >= types.MaxPkgs || len(name) == 0 {
+		return
+	}
+	sid := sCtx.P.InternStr(name)
+	cnt := sCtx.Sem.pkgUsedCapCount[pkgID]
+	for i := u32(0); i < cnt; i++ {
+		if sCtx.Sem.pkgUsedCapStr[pkgID][i] == sid {
+			return
+		}
+	}
+	if cnt < 32 {
+		sCtx.Sem.pkgUsedCapStr[pkgID][cnt] = sid
+		sCtx.Sem.pkgUsedCapCount[pkgID] = cnt + 1
+	}
+}
+
+func (sCtx *Ctx) pkgUsedCapHas(pkgID u32, sid u32) bool {
+	if pkgID >= types.MaxPkgs {
+		return false
+	}
+	cnt := sCtx.Sem.pkgUsedCapCount[pkgID]
+	for i := u32(0); i < cnt; i++ {
+		if sCtx.Sem.pkgUsedCapStr[pkgID][i] == sid {
+			return true
+		}
+	}
+	return false
+}
+
+func (sCtx *Ctx) pkgAllowListHas(fid u32, name const []byte) bool {
+	if fid >= pool.MaxFiles {
+		return false
+	}
+	s := sCtx.S.FilePkgAllowStart[fid]
+	cnt := sCtx.S.FilePkgAllowCount[fid]
+	for i := u32(0); i < cnt; i++ {
+		av := sCtx.P.StrSlice(sCtx.S.ListPool[s+i])
+		if len(av) == len(name) {
+			eq := true
+			for k := usize(0); k < len(av); k++ {
+				if av[k] != name[k] {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (sCtx *Ctx) findPkgCeiling(pkgID u32, fileID u32) (u32, u8) {
+	if fileID >= sCtx.P.FileCount || fileID >= pool.MaxFiles {
+		return 0, 0
+	}
+	fp := sCtx.P.StrSlice(sCtx.P.Files[fileID].PathID)
+	if isTestSourceName(string(fp)) || pool.SliceEq(fp, const []byte("_finc_testmain.fc")) {
+		if sCtx.S.FilePkgCeilMode[fileID] == 0 {
+			return 0, 0
+		}
+	}
+	var ceilFid u32 = fileID
+	mode := sCtx.S.FilePkgCeilMode[fileID]
+	if mode == 3 {
+		mode = 0
+	}
+	if mode == 0 && pkgID < sCtx.T.PkgCount {
+		p := sCtx.T.Pkgs[pkgID]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			other := sCtx.T.PkgFiles[p.FileStart+fi]
+			if other < pool.MaxFiles && (sCtx.S.FilePkgCeilMode[other] == 1 || sCtx.S.FilePkgCeilMode[other] == 2) {
+				ceilFid = other
+				mode = sCtx.S.FilePkgCeilMode[other]
+				break
+			}
+		}
+	}
+	return ceilFid, mode
+}
+
+func (sCtx *Ctx) checkPkgVarCeiling(pkgID u32, dn u32, enforce bool) {
+	d := sCtx.S.Nodes[dn]
+	sCtx.recordPkgCapUsed(pkgID, "Globals")
+	if !enforce {
+		return
+	}
+	ceilFid, mode := sCtx.findPkgCeiling(pkgID, d.FileID)
+	if mode == 1 {
+		sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "package-level mutable 'var' is forbidden in 'pure' package")
+	} else if mode == 2 && !sCtx.pkgAllowListHas(ceilFid, const []byte("Globals")) {
+		sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "package-level mutable 'var' requires 'Globals' in package capability ceiling")
+	}
+}
+
+func (sCtx *Ctx) checkGlobalsCallGraph(enforce bool) {
+	// Transitive closure over the call graph: if callee accesses mutable globals, caller does too.
+	for pass := u32(0); pass < 256; pass++ {
+		changed := false
+		for e := u32(0); e < sCtx.Sem.cgCount; e++ {
+			u := sCtx.Sem.cgCaller[e]
+			v := sCtx.Sem.cgCallee[e]
+			if u < types.MaxSyms && v < types.MaxSyms && sCtx.Sem.symUsesGlobals[v] && !sCtx.Sem.symUsesGlobals[u] {
+				sCtx.Sem.symUsesGlobals[u] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	poc := sCtx.T.PkgOrderCount
+	for i := u32(0); i < poc; i++ {
+		pid := sCtx.T.PkgOrder[i]
+		p := sCtx.T.Pkgs[pid]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			fid := sCtx.T.PkgFiles[p.FileStart+fi]
+			if fid >= sCtx.P.FileCount || fid >= pool.MaxFiles {
+				continue
+			}
+			fnode := sCtx.P.Files[fid].AstNode
+			if fnode == 0 || sCtx.S.Nodes[fnode].Kind != syntax.NKFile {
+				continue
+			}
+			fn := sCtx.S.Nodes[fnode]
+			for di := u32(0); di < fn.E; di++ {
+				dn := sCtx.S.ListPool[fn.D+di]
+				if dn == 0 || sCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl {
+					continue
+				}
+				d := sCtx.S.Nodes[dn]
+				if (d.Flags & syntax.FnFlagExtern) != 0 {
+					continue
+				}
+				sym := sCtx.T.NodeSym[dn]
+				if sym == 0 || sym >= types.MaxSyms || !sCtx.Sem.symUsesGlobals[sym] {
+					continue
+				}
+				sCtx.recordPkgCapUsed(pid, "Globals")
+				if !enforce {
+					continue
+				}
+				ceilFid, mode := sCtx.findPkgCeiling(pid, d.FileID)
+				if mode == 1 {
+					sCtx.emitGlobalsViolation(d.FileID, d.Off, sym, true, sCtx.Sem.symDirectGlobals[sym])
+				} else if mode == 2 && !sCtx.pkgAllowListHas(ceilFid, const []byte("Globals")) {
+					sCtx.emitGlobalsViolation(d.FileID, d.Off, sym, false, sCtx.Sem.symDirectGlobals[sym])
+				}
+			}
+		}
+	}
+}
+
+// Exported query helpers for CLI reports (`finc check --ceilings/--unused`) and LSP hover.
+func (sCtx *Ctx) PkgUsedCapCount(pkgID u32) u32 {
+	if pkgID >= types.MaxPkgs {
+		return 0
+	}
+	return sCtx.Sem.pkgUsedCapCount[pkgID]
+}
+
+func (sCtx *Ctx) PkgUsedCapStr(pkgID u32, idx u32) u32 {
+	if pkgID >= types.MaxPkgs || idx >= sCtx.Sem.pkgUsedCapCount[pkgID] {
+		return 0
+	}
+	return sCtx.Sem.pkgUsedCapStr[pkgID][idx]
+}
+
+func (sCtx *Ctx) PkgCeilingInfo(pkgID u32) (u32, u8) {
+	if pkgID >= sCtx.T.PkgCount {
+		return 0, 0
+	}
+	p := sCtx.T.Pkgs[pkgID]
+	if p.FileCount == 0 {
+		return 0, 0
+	}
+	return sCtx.findPkgCeiling(pkgID, sCtx.T.PkgFiles[p.FileStart])
+}
+
+func (sCtx *Ctx) SymUsesGlobals(sym u32) bool {
+	if sym >= types.MaxSyms {
+		return false
+	}
+	return sCtx.Sem.symUsesGlobals[sym]
+}
+
+func (sCtx *Ctx) checkExternDecl(dn u32, sym u32, sigTy u32) {
+	_ = sym
+	d := sCtx.S.Nodes[dn]
+	if d.E == 0 {
+		return
+	}
+	cSym := sCtx.P.StrSlice(d.E)
+	if !pool.BytesStartsWith(cSym, "syscall:") {
+		return
+	}
+	// 1. Validate decimal syscall number 0..1023
+	if len(cSym) <= 8 {
+		sCtx.P.AddDiagStr(pool.E2002, d.FileID, d.Off, "invalid extern syscall number (expected syscall:0..1023)")
+	} else {
+		var nr u64 = 0
+		valid := true
+		for i := usize(8); i < len(cSym); i++ {
+			ch := cSym[i]
+			if ch < '0' || ch > '9' {
+				valid = false
+				break
+			}
+			nr = nr*10 + u64(ch-'0')
+			if nr > 1023 {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			sCtx.P.AddDiagStr(pool.E2002, d.FileID, d.Off, "invalid extern syscall number (expected syscall:0..1023)")
+		}
+	}
+	// 2. Require explicit Syscall capability (parameter or `with Syscall`) — `with FFI` cannot bypass Syscall
+	sig := sCtx.T.Types[sigTy]
+	hasSyscallCap := false
+	for i := u32(0); i < sig.B; i++ {
+		if sCtx.T.Under(sCtx.T.TypeList[sig.A+i]) == types.TYSyscall {
+			hasSyscallCap = true
+			break
+		}
+	}
+	if !hasSyscallCap {
+		ec := sCtx.T.SigTypeEffCount[sigTy]
+		es := sCtx.T.SigTypeEffStart[sigTy]
+		for ei := u32(0); ei < ec; ei++ {
+			if sCtx.T.Under(sCtx.T.TypeList[es+ei]) == types.TYSyscall {
+				hasSyscallCap = true
+				break
+			}
+		}
+	}
+	if !hasSyscallCap {
+		sCtx.P.AddDiagStr(pool.E5001, d.FileID, d.Off, "extern syscall requires Syscall capability parameter or 'with Syscall'")
+	}
+	// 3. Enforce 6-register Linux kernel syscall ABI limit (skipping zero-sized effects, expanding slices/strings to 2 regs)
+	var nFlat u32 = 0
+	for i := u32(0); i < sig.B; i++ {
+		pu := sCtx.T.Under(sCtx.T.TypeList[sig.A+i])
+		pk := sCtx.T.Types[pu].Kind
+		if pk == types.TKindEffect {
+			continue
+		}
+		if pk == types.TKindSlice || pu == types.TYString {
+			nFlat += 2
+		} else {
+			nFlat += 1
+		}
+	}
+	if nFlat > 6 {
+		sCtx.P.AddDiagStr(pool.E2002, d.FileID, d.Off, "extern syscall exceeds 6-register kernel ABI limit")
+	}
+}
+
+// checkPkgCeiling enforces language-level package capability ceilings:
+//   - `package foo pure`          (no Guarded, no FFI, no Globals, no OS caps, no effects)
+//   - `package foo with C1, C2`   (only listed capabilities/effects permitted)
+func (sCtx *Ctx) checkPkgCeiling(pkgID u32, dn u32, sym u32, sigTy u32) {
+	d := sCtx.S.Nodes[dn]
+	ceilFid, mode := sCtx.findPkgCeiling(pkgID, d.FileID)
+	sig := sCtx.T.Types[sigTy]
+	if mode == 0 {
+		// Still record actual used capabilities for `--ceilings` / `pure_candidate` reports.
+		if (d.Flags & syntax.FnFlagExtern) != 0 {
+			if d.Op == syntax.EffGuarded {
+				sCtx.recordPkgCapUsed(pkgID, "Guarded")
+			}
+			if (sCtx.T.Syms[sym].Flags&types.SymFlagFFI) != 0 || (!sCtx.isTypedExternSig(sigTy) && !sCtx.isInternalRtExtern(dn)) {
+				sCtx.recordPkgCapUsed(pkgID, "FFI")
+			}
+			for i := u32(0); i < sig.B; i++ {
+				pty := sCtx.T.TypeList[sig.A+i]
+				cn := sCtx.T.CapParamName(sCtx.P, pty)
+				if len(cn) > 0 {
+					sCtx.recordPkgCapUsed(pkgID, string(cn))
+				}
+			}
+			return
+		}
+		if d.Op == syntax.EffGuarded {
+			sCtx.recordPkgCapUsed(pkgID, "Guarded")
+		}
+		if (sCtx.T.Syms[sym].Flags & types.SymFlagFFI) != 0 {
+			sCtx.recordPkgCapUsed(pkgID, "FFI")
+		}
+		for i := u32(0); i < sig.B; i++ {
+			pty := sCtx.T.TypeList[sig.A+i]
+			if capPkg, isUser := sCtx.T.UserCapDeclPkg(pty); isUser && capPkg == pkgID {
+				continue
+			}
+			cn := sCtx.T.CapParamName(sCtx.P, pty)
+			if len(cn) > 0 {
+				sCtx.recordPkgCapUsed(pkgID, string(cn))
+			}
+		}
+		ec := sCtx.T.SigTypeEffCount[sigTy]
+		es := sCtx.T.SigTypeEffStart[sigTy]
+		var eb [128]byte
+		for ei := u32(0); ei < ec; ei++ {
+			et := sCtx.T.TypeList[es+ei]
+			if et == types.TYEffPure {
+				continue
+			}
+			el := sCtx.T.GraphEffectName(sCtx.P, eb[:], et)
+			sCtx.recordPkgCapUsed(pkgID, string(eb[:el]))
+		}
+		return
+	}
+	if mode == 1 {
+		if (d.Flags & syntax.FnFlagExtern) != 0 {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern C FFI is forbidden in 'pure' package")
+		}
+		if d.Op == syntax.EffGuarded {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "Guarded function is forbidden in 'pure' package")
+		}
+		if (sCtx.T.Syms[sym].Flags & types.SymFlagFFI) != 0 {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "FFI effect is forbidden in 'pure' package")
+		}
+		for i := u32(0); i < sig.B; i++ {
+			pty := sCtx.T.TypeList[sig.A+i]
+			if capPkg, isUser := sCtx.T.UserCapDeclPkg(pty); isUser && capPkg == pkgID {
+				continue
+			}
+			cn := sCtx.T.CapParamName(sCtx.P, pty)
+			if len(cn) > 0 {
+				sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "capability parameter is forbidden in 'pure' package")
+				break
+			}
+		}
+		ec := sCtx.T.SigTypeEffCount[sigTy]
+		es := sCtx.T.SigTypeEffStart[sigTy]
+		for ei := u32(0); ei < ec; ei++ {
+			et := sCtx.T.TypeList[es+ei]
+			if et != types.TYEffPure {
+				sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "effect is forbidden in 'pure' package")
+				break
+			}
+		}
+		return
+	}
+	// mode == 2: explicit `package foo with C1, C2, ...` ceiling
+	if (d.Flags & syntax.FnFlagExtern) != 0 {
+		if d.Op == syntax.EffGuarded {
+			if sCtx.pkgAllowListHas(ceilFid, const []byte("Guarded")) {
+				sCtx.recordPkgCapUsed(pkgID, "Guarded")
+			} else {
+				sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern Guarded function exceeds package capability ceiling")
+			}
+		}
+		if sCtx.isTypedExternSig(sigTy) || sCtx.isInternalRtExtern(dn) {
+			// Typed ABI extern gated by Syscall / FFI effect (no Unsafe required!)
+			for i := u32(0); i < sig.B; i++ {
+				pty := sCtx.T.TypeList[sig.A+i]
+				cn := sCtx.T.CapParamName(sCtx.P, pty)
+				if len(cn) > 0 {
+					sCtx.recordPkgCapUsed(pkgID, string(cn))
+					if !sCtx.pkgAllowListHas(ceilFid, cn) {
+						sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern capability parameter exceeds package capability ceiling")
+					}
+				}
+			}
+			if (sCtx.T.Syms[sym].Flags & types.SymFlagFFI) != 0 {
+				sCtx.recordPkgCapUsed(pkgID, "FFI")
+				if !sCtx.pkgAllowListHas(ceilFid, const []byte("FFI")) {
+					sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern C FFI requires FFI in package capability ceiling")
+				}
+			}
+			ec := sCtx.T.SigTypeEffCount[sigTy]
+			es := sCtx.T.SigTypeEffStart[sigTy]
+			for ei := u32(0); ei < ec; ei++ {
+				et := sCtx.T.TypeList[es+ei]
+				cn := sCtx.T.CapParamName(sCtx.P, et)
+				if len(cn) > 0 {
+					sCtx.recordPkgCapUsed(pkgID, string(cn))
+					if !sCtx.pkgAllowListHas(ceilFid, cn) {
+						sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern effect exceeds package capability ceiling")
+					}
+				}
+			}
+			return
+		}
+		if sCtx.pkgAllowListHas(ceilFid, const []byte("FFI")) {
+			sCtx.recordPkgCapUsed(pkgID, "FFI")
+		} else {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "extern C FFI requires FFI in package capability ceiling")
+		}
+		return
+	}
+	if d.Op == syntax.EffGuarded {
+		if sCtx.pkgAllowListHas(ceilFid, const []byte("Guarded")) {
+			sCtx.recordPkgCapUsed(pkgID, "Guarded")
+		} else {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "Guarded function exceeds package capability ceiling")
+		}
+	}
+	if (sCtx.T.Syms[sym].Flags & types.SymFlagFFI) != 0 {
+		sCtx.recordPkgCapUsed(pkgID, "FFI")
+		if !sCtx.pkgAllowListHas(ceilFid, const []byte("FFI")) {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "FFI effect exceeds package capability ceiling")
+		}
+	}
+	for i := u32(0); i < sig.B; i++ {
+		pty := sCtx.T.TypeList[sig.A+i]
+		if capPkg, isUser := sCtx.T.UserCapDeclPkg(pty); isUser && capPkg == pkgID {
+			continue
+		}
+		cn := sCtx.T.CapParamName(sCtx.P, pty)
+		if len(cn) > 0 {
+			sCtx.recordPkgCapUsed(pkgID, string(cn))
+			if !sCtx.pkgAllowListHas(ceilFid, cn) {
+				sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "capability parameter exceeds package capability ceiling")
+			}
+		}
+	}
+	ec := sCtx.T.SigTypeEffCount[sigTy]
+	es := sCtx.T.SigTypeEffStart[sigTy]
+	var eb [128]byte
+	for ei := u32(0); ei < ec; ei++ {
+		et := sCtx.T.TypeList[es+ei]
+		if et == types.TYEffPure {
+			continue
+		}
+		el := sCtx.T.GraphEffectName(sCtx.P, eb[:], et)
+		sCtx.recordPkgCapUsed(pkgID, string(eb[:el]))
+		if !sCtx.pkgAllowListHas(ceilFid, eb[:el]) {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "effect exceeds package capability ceiling")
+		}
+	}
+}
+
+// checkUnusedPkgCeilings enforces E5005 for unused capabilities/effects declared
+// in an explicit `package foo with C1, C2` ceiling.
+func (sCtx *Ctx) checkUnusedPkgCeilings() {
+	poc := sCtx.T.PkgOrderCount
+	for pi := u32(0); pi < poc; pi++ {
+		pid := sCtx.T.PkgOrder[pi]
+		if pid >= types.MaxPkgs {
+			continue
+		}
+		p := sCtx.T.Pkgs[pid]
+		var reported [32]u32
+		var nRep u32 = 0
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			fid := sCtx.T.PkgFiles[p.FileStart+fi]
+			if fid >= sCtx.P.FileCount || fid >= pool.MaxFiles {
+				continue
+			}
+			fp := sCtx.P.StrSlice(sCtx.P.Files[fid].PathID)
+			if isTestSourceName(string(fp)) || pool.SliceEq(fp, const []byte("_finc_testmain.fc")) {
+				continue
+			}
+			if sCtx.S.FilePkgCeilMode[fid] != 2 {
+				continue
+			}
+			st := sCtx.S.FilePkgAllowStart[fid]
+			cnt := sCtx.S.FilePkgAllowCount[fid]
+			for ci := u32(0); ci < cnt; ci++ {
+				capStrID := sCtx.S.ListPool[st+ci]
+				if sCtx.pkgUsedCapHas(pid, capStrID) {
+					continue
+				}
+				seen := false
+				for ri := u32(0); ri < nRep; ri++ {
+					if reported[ri] == capStrID {
+						seen = true
+						break
+					}
+				}
+				if seen {
+					continue
+				}
+				if nRep < 32 {
+					reported[nRep] = capStrID
+					nRep++
+				}
+				var mb [192]byte
+				var ml usize = 0
+				p1 := const []byte("unused capability/effect '")
+				copy(mb[ml:ml+len(p1)], p1)
+				ml += len(p1)
+				cn := sCtx.P.StrSlice(capStrID)
+				if ml+len(cn) < 120 {
+					copy(mb[ml:ml+len(cn)], cn)
+					ml += len(cn)
+				}
+				p2 := const []byte("' in package 'with' ceiling (remove it or use 'pure')")
+				if ml+len(p2) <= len(mb) {
+					copy(mb[ml:ml+len(p2)], p2)
+					ml += len(p2)
+				}
+				var diagOff u32 = 0
+				if sCtx.P.Files[fid].AstNode != 0 {
+					diagOff = sCtx.S.Nodes[sCtx.P.Files[fid].AstNode].Off
+				}
+				sCtx.P.AddDiagStr(pool.E5005, fid, diagOff, string(mb[:ml]))
+			}
+		}
+	}
+}
+
+// checkUnusedDivAndPrivateFns enforces:
+//   - E5005: explicit `with Div` on a function/method whose body is provably total
+//   - E5005: unused OS capability parameters and unused package `with` ceiling entries
+//   - E2016: unreferenced private (lowercase) top-level function in the root package
+func (sCtx *Ctx) checkUnusedDivAndPrivateFns() {
+	// 0. E5005: unused OS capability parameters
+	for ui := u32(0); ui < sCtx.Sem.unusedCapCount; ui++ {
+		ps := sCtx.T.Syms[sCtx.Sem.unusedCapSyms[ui]]
+		sCtx.P.AddDiagStr(pool.E5005, ps.FileID, ps.Off, "unused OS capability parameter (remove it or discard with '_')")
+	}
+	// 0b. E5005: unused capabilities/effects in explicit `package foo with ...` ceilings
+	sCtx.checkUnusedPkgCeilings()
+	if sCtx.T.RootPkgID >= sCtx.T.PkgCount {
+		return
+	}
+	p := sCtx.T.Pkgs[sCtx.T.RootPkgID]
+	for fi := u32(0); fi < p.FileCount; fi++ {
+		fid := sCtx.T.PkgFiles[p.FileStart+fi]
+		if fid >= sCtx.P.FileCount {
+			continue
+		}
+		fp := sCtx.P.StrSlice(sCtx.P.Files[fid].PathID)
+		if isTestSourceName(string(fp)) || pool.SliceEq(fp, const []byte("_finc_testmain.fc")) {
+			continue
+		}
+		fnode := sCtx.P.Files[fid].AstNode
+		if fnode == 0 || sCtx.S.Nodes[fnode].Kind != syntax.NKFile {
+			continue
+		}
+		fn := sCtx.S.Nodes[fnode]
+		for di := u32(0); di < fn.E; di++ {
+			dn := sCtx.S.ListPool[fn.D+di]
+			if dn == 0 || sCtx.S.Nodes[dn].Kind != syntax.NKFuncDecl {
+				continue
+			}
+			d := sCtx.S.Nodes[dn]
+			// Skip extern C FFI, exportc, shader, and bodyless declarations
+			if (d.Flags&syntax.FnFlagExtern) != 0 || (d.Flags&syntax.FnFlagTest) != 0 || sCtx.S.FnShaderStage[dn] != syntax.ShaderNone || d.D == 0 {
+				continue
+			}
+			sym := sCtx.T.NodeSym[dn]
+			if sym == 0 || sym >= types.MaxSyms {
+				continue
+			}
+			nm := sCtx.P.StrSlice(sCtx.T.Syms[sym].NameStr)
+			if len(nm) == 0 {
+				continue
+			}
+			// 1. E5005: unnecessary explicit `with Div` or `with Guarded`
+			if ((d.Flags&syntax.FnFlagExplicitGuarded) != 0 || (d.Flags&syntax.FnFlagDriverAlias) != 0) && !sCtx.Sem.symUsedDiv[sym] && !sCtx.Sem.symFnTakenAsVal[sym] {
+				isEntryHook := pool.SliceEq(nm, const []byte("WebInit")) || pool.SliceEq(nm, const []byte("WebFrame")) || pool.SliceEq(nm, const []byte("Drop")) || (len(nm) >= 4 && pool.SliceEq(nm[:4], const []byte("Test")))
+				if !isEntryHook {
+					if (d.Flags & syntax.FnFlagExplicitGuarded) != 0 {
+						sCtx.P.AddDiagStr(pool.E5005, d.FileID, d.Off, "unnecessary 'with Guarded' — function is provably total (remove 'with Guarded')")
+					} else {
+						sCtx.P.AddDiagStr(pool.E5005, d.FileID, d.Off, "unnecessary 'with Guarded' — function is provably total (remove 'with Guarded')")
+					}
+				}
+			}
+			// 2. E2016: unused private (lowercase) top-level function
+			if d.B == 0 && !sCtx.Sem.symFnRef[sym] && nm[0] >= 'a' && nm[0] <= 'z' {
+				if sym != sCtx.T.MainFuncSym && !pool.SliceEq(nm, const []byte("init")) && !pool.SliceEq(nm, const []byte("main")) {
+					sCtx.P.AddDiagStr(pool.E2016, d.FileID, d.Off, "unused private function")
+				}
+			}
+		}
+	}
+}

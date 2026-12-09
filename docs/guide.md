@@ -1,4 +1,4 @@
-# FinCore v0.7 Language & Standard Library Guide
+# FinCore v0.49 Language & Standard Library Guide
 
 FinCore compiles directly to **standalone static Linux x86_64 ELF64 machine code** — **zero `libc`, zero garbage collector, zero runtime VM**.
 
@@ -33,10 +33,11 @@ Imports under `myapp/...` resolve relative to the `finc.mod` root, and `require`
 
 ## 2. Core Language Features
 
-### Three Layers (Totality Without Ceremony)
+### Two-Tier Totality + Comptime (Zero `unsafe`)
 - **Layer 1 (`comptime func`):** fuel-bounded compile-time evaluation and `Code n` / `El(...)` intensional type constructors.
 - **Layer 2 (`func`, default):** provably terminating total functions (counting loops T1, slice-shrink loops T2, structural/measured recursion `decreases(...)`).
-- **Layer 3 (`driver func` / `driver for`):** explicit OS/event-loop boundary receiving OS capabilities (`Net`, `Signals`, `Clock`, `FS`, `Env`, `Stdio`, `Exec`).
+- **Guarded Productivity (`with Guarded`):** explicit coinductive/event-loop boundary (`E4006`) where every non-total loop and recursive cycle must cross a productive step (I/O, `Clock.Sleep`, `FiberPark`/`FiberYield`, blocking `select`, or algebraic effect op).
+- **Scoped OS & Hardware Capabilities:** `Syscall`, `FS`, `Net`, `Exec`, `Stdio`, `Clock`, `Env`, `Signals`, `Mem`, `MMIO`, plus `opaque type` encapsulation and package-level ceilings (`package foo pure` / `package foo with ...`).
 
 ### Sum Types & Exhaustive Pattern Matching
 ```go
@@ -93,22 +94,27 @@ func at[n usize, T any](a *[n]T, i usize where i < n) T {
 ### M:N `epoll` Fiber Concurrency (`NewFiberScope`)
 ```go
 scope conns := NewFiberScope(4, 4096) {
-	driver for {
+	for {
 		if err := conns.Ready(drainCtx); err != nil { break }
 		conn, err := ln.Accept(drainCtx)
 		if err != nil { continue }
-		_ = conns.Spawn(drainCtx, driver func() { handleConn(conn) })
+		_ = conns.Spawn(drainCtx, func() with Guarded { handleConn(conn) })
 	}
 }
 ```
 
-### C FFI & Dynamic Linking (Opt-In — Static Zero-Libc Remains Default!)
-Programs without `extern` or `link` compile to 100% static zero-libc ELF64 binaries. To call C/GPU libraries (e.g. Vulkan, SDL3, SQLite), declare `link <lib>` in `finc.mod` (or `-l<lib>` on `finc build`) and use `extern driver func` (Layer 3):
+### Typed Kernel Syscalls (`extern "syscall:NR"`) & Scoped C FFI (`with FFI`)
+Programs without C `extern` or `link` compile to 100% static zero-libc ELF64 binaries. Linux kernel syscalls are declared with typed pointers/slices, linear `FD` handles, and dependent `where` contracts (gated by `Syscall`, zero `unsafe`):
 ```go
-extern driver func vkCreateInstance(info const *VkInstanceCreateInfo, alloc u64, out *u64) i32
-extern "SDL_CreateWindow" driver func CreateWindow(title u64, w i32, h i32, flags u64) u64
+extern "syscall:0" func sysRead(sys Syscall, fd const *FD, buf []byte) (n i64 where n <= i64(len(buf)))
+extern "syscall:3" func sysClose(sys Syscall, fd FD) i64
 ```
-Builtins `cstr(s string) u64`, `ptrAddr(p *T) u64`, and `slicePtr(s []T) u64` pass zero-copy pointers directly using the System V AMD64 C ABI.
+To call external C/GPU/Win32 libraries (e.g. Vulkan, X11, WinMM), declare `link <lib>` in `finc.mod` (or `-l<lib>` on `finc build`) and gate declarations with `with FFI` (`E3011`):
+```go
+extern func vkCreateInstance(info const *VkInstanceCreateInfo, alloc u64, out *u64) i32 with FFI
+extern "read" func cRead(fd i32, ev *jsEvent, count usize where count == 8) i64 with FFI
+```
+Slices (`[]T`, `const []T`) flatten atomically to `(ptr, len)` ABI registers; for C structs embedding raw pointers, `cstr(s string) u64`, `ffiPtr(p *T) u64`, and `ffiSlicePtr(s []T) u64` are available inside `with FFI` functions.
 
 ## 3. Standard Library (`std/`)
 

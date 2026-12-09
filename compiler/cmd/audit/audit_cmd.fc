@@ -16,10 +16,10 @@ import (
 // 100% Globals-free, zero-GC interprocedural security & capability taint analyzer.
 // Evaluates stratified reachability over the program's call graph + capability matrix:
 //   - Source capabilities (external/untrusted surface): `Net`, `Env`, `FS`
-//   - Sink capabilities (high-impact authority): `Exec`, `Unsafe`
+//   - Sink capabilities (high-impact authority): `Exec`, `FFI`
 //   - Reports:
-//       1. `TAINT_PATH` (HIGH): function with source capability can transitively reach Exec/Unsafe
-//       2. `TRANSITIVE_UNSAFE` (MEDIUM): non-unsafe function transitively invokes an Unsafe callee
+//       1. `TAINT_PATH` (HIGH): function with source capability can transitively reach Exec/FFI
+//       2. `TRANSITIVE_FFI` (MEDIUM): non-FFI function transitively invokes an FFI callee
 //       3. `UNSEALED_PURE` (INFO): package uses 0 capabilities and can be sealed `package <name> pure`
 
 const (
@@ -27,8 +27,8 @@ const (
 	CapSrcEnv    u8 = 2
 	CapSrcFS     u8 = 4
 	CapSinkExec  u8 = 8
-	CapSinkUns   u8 = 16
-	CapHasDiv    u8 = 32
+	CapSinkFFI   u8 = 16
+	CapHasGuard  u8 = 32
 	CapHasGlob   u8 = 64
 	CapAnyNonPur u8 = 128
 
@@ -36,7 +36,7 @@ const (
 )
 
 type AuditFinding struct {
-	Kind      u8  // 1=TAINT_PATH, 2=TRANSITIVE_UNSAFE, 3=UNSEALED_PURE
+	Kind      u8  // 1=TAINT_PATH, 2=TRANSITIVE_FFI, 3=UNSEALED_PURE
 	SrcSym    u32 // caller/source function sym (or pkg id for UNSEALED_PURE)
 	SinkSym   u32 // callee/sink function sym
 	Hops      u32
@@ -68,15 +68,15 @@ type AuditCliOpts struct {
 func auditClassifyFn(ps *pool.State, ts *types.State, sym u32) u8 {
 	var m u8 = 0
 	s := ts.Syms[sym]
-	if (s.Flags & 32) != 0 {
-		m |= CapSinkUns | CapAnyNonPur
+	if (s.Flags & types.SymFlagFFI) != 0 {
+		m |= CapSinkFFI | CapAnyNonPur
 	}
 	if s.TypeID == 0 || s.TypeID >= ts.TypeCount || ts.Types[s.TypeID].Kind != types.TKindSig {
 		return m
 	}
 	sig := ts.Types[s.TypeID]
 	if sig.Op == syntax.EffGuarded {
-		m |= CapHasDiv | CapAnyNonPur
+		m |= CapHasGuard | CapAnyNonPur
 	}
 	for pi := u32(0); pi < sig.B; pi++ {
 		cn := types.GraphCapParamName(ts.TypeList[sig.A+pi])
@@ -110,10 +110,10 @@ func auditClassifyFn(ps *pool.State, ts *types.State, sym u32) u8 {
 				m |= CapSrcFS
 			} else if pool.SliceEq(eb, const []byte("Exec")) {
 				m |= CapSinkExec
-			} else if pool.SliceEq(eb, const []byte("Unsafe")) {
-				m |= CapSinkUns
+			} else if pool.SliceEq(eb, const []byte("FFI")) {
+				m |= CapSinkFFI
 			} else if pool.SliceEq(eb, const []byte("Guarded")) {
-				m |= CapHasDiv
+				m |= CapHasGuard
 			} else if pool.SliceEq(eb, const []byte("Globals")) {
 				m |= CapHasGlob
 			}
@@ -150,13 +150,13 @@ func RunAudit(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State
 		}
 	}
 
-	// Stratified interprocedural reachability BFS from every function carrying a source or calling unsafe
+	// Stratified interprocedural reachability BFS from every function carrying a source or calling FFI
 	var epoch u32 = 1
 	for i := u32(0); i < g.GraphFnCount; i++ {
 		srcSym := g.GraphFnSyms[i]
 		srcM := as.FnMask[i]
 		isSrc := (srcM & (CapSrcNet | CapSrcEnv | CapSrcFS)) != 0
-		isDirectUns := (srcM & CapSinkUns) != 0
+		isDirectFFI := (srcM & CapSinkFFI) != 0
 
 		// Skip std/* internal functions as audit roots so reports stay focused on user code
 		spid := ts.Syms[srcSym].PkgID
@@ -166,7 +166,7 @@ func RunAudit(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State
 				continue
 			}
 		}
-		if !isSrc && isDirectUns {
+		if !isSrc && isDirectFFI {
 			continue
 		}
 
@@ -200,7 +200,7 @@ func RunAudit(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State
 					qTail++
 				}
 				cm := as.FnMask[cIdx]
-				if isSrc && (cm&(CapSinkExec|CapSinkUns)) != 0 {
+				if isSrc && (cm&(CapSinkExec|CapSinkFFI)) != 0 {
 					if as.NFindings < MaxAuditFindings {
 						as.Findings[as.NFindings] = AuditFinding{
 								Kind:     1,
@@ -208,19 +208,19 @@ func RunAudit(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State
 								SinkSym:  calleeSym,
 								Hops:     curDist + 1,
 								SrcMask:  srcM & (CapSrcNet | CapSrcEnv | CapSrcFS),
-								SinkMask: cm & (CapSinkExec | CapSinkUns),
+								SinkMask: cm & (CapSinkExec | CapSinkFFI),
 						}
 						as.NFindings++
 						as.HighCnt++
 					}
-				} else if !isSrc && !isDirectUns && (cm&CapSinkUns) != 0 && curDist == 0 {
+				} else if !isSrc && !isDirectFFI && (cm&CapSinkFFI) != 0 && curDist == 0 {
 					if as.NFindings < MaxAuditFindings {
 						as.Findings[as.NFindings] = AuditFinding{
 								Kind:     2,
 								SrcSym:   srcSym,
 								SinkSym:  calleeSym,
 								Hops:     1,
-								SinkMask: CapSinkUns,
+								SinkMask: CapSinkFFI,
 						}
 						as.NFindings++
 						as.MedCnt++
@@ -270,11 +270,11 @@ func auditMaskName(m u8, dst []byte) usize {
 		}
 		pos = pool.BufAppendStr(dst, pos, "Exec")
 	}
-	if (m & CapSinkUns) != 0 {
+	if (m & CapSinkFFI) != 0 {
 		if pos > 0 {
 			pos = pool.BufAppendByte(dst, pos, '+')
 		}
-		pos = pool.BufAppendStr(dst, pos, "Unsafe")
+		pos = pool.BufAppendStr(dst, pos, "FFI")
 	}
 	return pos
 }
@@ -318,9 +318,9 @@ func emitAuditReport(ps *pool.State, ts *types.State, as *State, io Stdio, jsonM
 				w.PutU64(io, u64(f.Hops))
 			} else if f.Kind == 2 {
 				w.PutJSONStr(io, const []byte("MEDIUM"))
-				w.PutStr(io, ",\"kind\":\"TRANSITIVE_UNSAFE\",\"caller\":")
+				w.PutStr(io, ",\"kind\":\"TRANSITIVE_FFI\",\"caller\":")
 				w.PutJSONStr(io, ps.StrSlice(ts.Syms[f.SrcSym].NameStr))
-				w.PutStr(io, ",\"unsafe_callee\":")
+				w.PutStr(io, ",\"ffi_callee\":")
 				w.PutJSONStr(io, ps.StrSlice(ts.Syms[f.SinkSym].NameStr))
 			} else {
 				w.PutJSONStr(io, const []byte("INFO"))
@@ -365,7 +365,7 @@ func emitAuditReport(ps *pool.State, ts *types.State, as *State, io Stdio, jsonM
 			w.PutU64(io, u64(f.Hops))
 			w.PutStr(io, "]\n")
 		} else if f.Kind == 2 {
-			w.PutStr(io, "  [MEDIUM] TRANSITIVE_UNSAFE: ")
+			w.PutStr(io, "  [MEDIUM] TRANSITIVE_FFI: ")
 			w.PutBytes(io, ps.StrSlice(ts.Syms[f.SrcSym].NameStr))
 			w.PutStr(io, " -> ")
 			w.PutBytes(io, ps.StrSlice(ts.Syms[f.SinkSym].NameStr))

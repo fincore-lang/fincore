@@ -1,0 +1,878 @@
+package sema with FS, Env
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+)
+
+// ---------------------------------------------------------------------------
+// Totality checks (T1 counting loops, T2 slice-shrink, T3/T4 decreases/recursion)
+
+func (c *Checker) isForProvablyTotal(fn u32) bool decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	s := c.x.S.Nodes[fn]
+	// Explicit decreases(...) clause
+	if s.E != 0 {
+		return true
+	}
+	// T1: counting loop with strict comparison `<` / `>` (including `i < n && cond`) and `++` / `--` / `+=` / `-=` post
+	if s.B != 0 && s.C != 0 {
+		cond := c.x.S.Nodes[s.B]
+		post := c.x.S.Nodes[s.C]
+		hasBoundCmp := cond.Kind == syntax.NKBinary && (cond.Op == syntax.TKLss || cond.Op == syntax.TKGtr || cond.Op == syntax.TKLeq || cond.Op == syntax.TKGeq)
+		if !hasBoundCmp && cond.Kind == syntax.NKBinary && cond.Op == syntax.TKLAnd {
+			la := c.x.S.Nodes[cond.A]
+			lb := c.x.S.Nodes[cond.B]
+			hasBoundCmp = (la.Kind == syntax.NKBinary && (la.Op == syntax.TKLss || la.Op == syntax.TKGtr || la.Op == syntax.TKLeq || la.Op == syntax.TKGeq)) ||
+				(lb.Kind == syntax.NKBinary && (lb.Op == syntax.TKLss || lb.Op == syntax.TKGtr || lb.Op == syntax.TKLeq || lb.Op == syntax.TKGeq))
+		}
+		if hasBoundCmp {
+			if post.Kind == syntax.NKIncDec || (post.Kind == syntax.NKAssign && (post.Op == syntax.TKAddAssign || post.Op == syntax.TKSubAssign || post.Op == syntax.TKAssign)) {
+				return true
+			}
+		}
+	}
+	// T2: slice-shrink loop `for ...; len(rem) > 0; ...` with proven positive shrink
+	if s.B != 0 {
+		cond := c.x.S.Nodes[s.B]
+		if cond.Kind == syntax.NKBinary && cond.Op == syntax.TKGtr && c.x.S.Nodes[cond.A].Kind == syntax.NKCall {
+			if c.x.T.NodeCall[cond.A] != 0 && c.x.T.Calls[c.x.T.NodeCall[cond.A]].BuiltinID == types.BFLen {
+				if c.x.bodyHasPositiveShrink(s.D) {
+					return true
+				}
+			}
+		}
+	}
+	// T3: monotonic counter loop `for i < n && ... { ... }` without a post-clause,
+	// where `i` is a local/param integer, `n` is loop-invariant, `i` is never mutated
+	// backwards or address-taken, and every non-exiting path (including `continue`)
+	// strictly advances `i` toward `n`.
+	if s.B != 0 && s.C == 0 && s.D != 0 {
+		if c.x.isForMonotonicTotal(s.B, s.D) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	monoBadContinue u8 = 0
+	monoFallthrough u8 = 1
+	monoAdvanced    u8 = 2
+	monoExited      u8 = 3
+)
+
+func (sCtx *Ctx) monoConstPosInt(en u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if en == 0 {
+		return false
+	}
+	n := sCtx.S.Nodes[en]
+	if n.Kind == syntax.NKIntLit {
+		return sCtx.S.U64Pool[n.B] > 0
+	}
+	if n.Kind == syntax.NKCall && n.C == 1 && sCtx.T.NodeCall[en] != 0 && sCtx.T.Calls[sCtx.T.NodeCall[en]].Kind == types.CKConv {
+		return sCtx.monoConstPosInt(sCtx.S.ListPool[n.B])
+	}
+	return false
+}
+
+func (sCtx *Ctx) monoIsAdvanceStmt(sn u32, vSym u32, dir i8) bool {
+	if sn == 0 {
+		return false
+	}
+	s := sCtx.S.Nodes[sn]
+	if s.Kind == syntax.NKIncDec {
+		if s.A != 0 && sCtx.S.Nodes[s.A].Kind == syntax.NKIdent && sCtx.T.NodeSym[s.A] == vSym {
+			return (dir > 0 && s.Op == syntax.TKInc) || (dir < 0 && s.Op == syntax.TKDec)
+		}
+		return false
+	}
+	if s.Kind == syntax.NKAssign && s.B == 1 && s.D == 1 {
+		lhs := sCtx.S.ListPool[s.A]
+		rhs := sCtx.S.ListPool[s.C]
+		if lhs == 0 || sCtx.S.Nodes[lhs].Kind != syntax.NKIdent || sCtx.T.NodeSym[lhs] != vSym {
+			return false
+		}
+		if dir > 0 && s.Op == syntax.TKAddAssign && sCtx.monoConstPosInt(rhs) {
+			return true
+		}
+		if dir < 0 && s.Op == syntax.TKSubAssign && sCtx.monoConstPosInt(rhs) {
+			return true
+		}
+		if s.Op == syntax.TKAssign && rhs != 0 {
+			rn := sCtx.S.Nodes[rhs]
+			if rn.Kind == syntax.NKBinary && ((dir > 0 && rn.Op == syntax.TKAdd) || (dir < 0 && rn.Op == syntax.TKSub)) {
+				if rn.A != 0 && sCtx.S.Nodes[rn.A].Kind == syntax.NKIdent && sCtx.T.NodeSym[rn.A] == vSym && sCtx.monoConstPosInt(rn.B) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (sCtx *Ctx) astMutatesOrAddrsName(n u32, nameStr u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if n == 0 || nameStr == 0 || sCtx.Sem.checkRecDepth >= MaxCheckDepth {
+		return false
+	}
+	sCtx.Sem.checkRecDepth++
+	res := sCtx.astMutatesOrAddrsNameInner(n, nameStr)
+	sCtx.Sem.checkRecDepth--
+	return res
+}
+
+func (sCtx *Ctx) astMutatesOrAddrsNameInner(n u32, nameStr u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	nd := sCtx.S.Nodes[n]
+	if nd.Kind == syntax.NKBlock {
+		for i := u32(0); i < nd.B; i++ {
+			if sCtx.astMutatesOrAddrsName(sCtx.S.ListPool[nd.A+i], nameStr) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKIncDec {
+		if nd.A != 0 && sCtx.S.Nodes[nd.A].Kind == syntax.NKIdent && sCtx.S.Nodes[nd.A].A == nameStr {
+			return true
+		}
+		return sCtx.astMutatesOrAddrsName(nd.A, nameStr)
+	}
+	if nd.Kind == syntax.NKAssign {
+		for i := u32(0); i < nd.B; i++ {
+			lhs := sCtx.S.ListPool[nd.A+i]
+			if lhs != 0 && sCtx.S.Nodes[lhs].Kind == syntax.NKIdent && sCtx.S.Nodes[lhs].A == nameStr {
+				return true
+			}
+			if sCtx.astMutatesOrAddrsName(lhs, nameStr) {
+				return true
+			}
+		}
+		for i := u32(0); i < nd.D; i++ {
+			if sCtx.astMutatesOrAddrsName(sCtx.S.ListPool[nd.C+i], nameStr) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKUnary && nd.Op == syntax.TKAnd {
+		if nd.A != 0 && sCtx.S.Nodes[nd.A].Kind == syntax.NKIdent && sCtx.S.Nodes[nd.A].A == nameStr {
+			return true
+		}
+		return sCtx.astMutatesOrAddrsName(nd.A, nameStr)
+	}
+	if nd.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < nd.D; i++ {
+			if sCtx.astMutatesOrAddrsName(sCtx.S.ListPool[nd.C+i], nameStr) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKDeclStmt {
+		d := sCtx.S.Nodes[nd.A]
+		return sCtx.astMutatesOrAddrsName(d.C, nameStr)
+	}
+	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKDefer || nd.Kind == syntax.NKUnary || nd.Kind == syntax.NKTry {
+		return sCtx.astMutatesOrAddrsName(nd.A, nameStr)
+	}
+	if nd.Kind == syntax.NKReturn {
+		for i := u32(0); i < nd.B; i++ {
+			if sCtx.astMutatesOrAddrsName(sCtx.S.ListPool[nd.A+i], nameStr) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKIf || nd.Kind == syntax.NKFor || nd.Kind == syntax.NKForRange {
+		return sCtx.astMutatesOrAddrsName(nd.A, nameStr) ||
+			sCtx.astMutatesOrAddrsName(nd.B, nameStr) ||
+			sCtx.astMutatesOrAddrsName(nd.C, nameStr) ||
+			sCtx.astMutatesOrAddrsName(nd.D, nameStr)
+	}
+	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
+		if sCtx.astMutatesOrAddrsName(nd.A, nameStr) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			arm := sCtx.S.Nodes[sCtx.S.ListPool[nd.B+i]]
+			if sCtx.astMutatesOrAddrsName(arm.B, nameStr) || sCtx.astMutatesOrAddrsName(arm.C, nameStr) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKScope {
+		return sCtx.astMutatesOrAddrsName(nd.B, nameStr) || sCtx.astMutatesOrAddrsName(nd.C, nameStr)
+	}
+	if nd.Kind == syntax.NKCancelScope {
+		return sCtx.astMutatesOrAddrsName(nd.A, nameStr) || sCtx.astMutatesOrAddrsName(nd.B, nameStr)
+	}
+	if nd.Kind == syntax.NKHandleStmt || nd.Kind == syntax.NKHandleExpr {
+		if sCtx.astMutatesOrAddrsName(nd.A, nameStr) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			arm := sCtx.S.Nodes[sCtx.S.ListPool[nd.B+i]]
+			if sCtx.astMutatesOrAddrsName(arm.D, nameStr) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKCall {
+		if sCtx.astMutatesOrAddrsName(nd.A, nameStr) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			if sCtx.astMutatesOrAddrsName(sCtx.S.ListPool[nd.B+i], nameStr) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKBinary || nd.Kind == syntax.NKIndex {
+		return sCtx.astMutatesOrAddrsName(nd.A, nameStr) || sCtx.astMutatesOrAddrsName(nd.B, nameStr)
+	}
+	if nd.Kind == syntax.NKFuncLit {
+		return sCtx.astMutatesOrAddrsName(nd.B, nameStr)
+	}
+	return false
+}
+
+func (sCtx *Ctx) monoSymMutatedOrAddr(n u32, sym u32, allowDir i8) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if n == 0 {
+		return false
+	}
+	nd := sCtx.S.Nodes[n]
+	if nd.Kind == syntax.NKBlock {
+		for i := u32(0); i < nd.B; i++ {
+			if sCtx.monoSymMutatedOrAddr(sCtx.S.ListPool[nd.A+i], sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKIncDec {
+		if allowDir != 0 && sCtx.monoIsAdvanceStmt(n, sym, allowDir) {
+			return false
+		}
+		if nd.A != 0 && sCtx.S.Nodes[nd.A].Kind == syntax.NKIdent && sCtx.T.NodeSym[nd.A] == sym {
+			return true
+		}
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKAssign {
+		isAllowedAdv := allowDir != 0 && sCtx.monoIsAdvanceStmt(n, sym, allowDir)
+		if !isAllowedAdv {
+			for i := u32(0); i < nd.B; i++ {
+				lhs := sCtx.S.ListPool[nd.A+i]
+				if lhs != 0 && sCtx.S.Nodes[lhs].Kind == syntax.NKIdent && sCtx.T.NodeSym[lhs] == sym {
+					return true
+				}
+				if sCtx.monoSymMutatedOrAddr(lhs, sym, allowDir) {
+					return true
+				}
+			}
+		}
+		for i := u32(0); i < nd.D; i++ {
+			if sCtx.monoSymMutatedOrAddr(sCtx.S.ListPool[nd.C+i], sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKShortDecl {
+		for i := u32(0); i < nd.D; i++ {
+			if sCtx.monoSymMutatedOrAddr(sCtx.S.ListPool[nd.C+i], sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKDeclStmt {
+		d := sCtx.S.Nodes[nd.A]
+		return sCtx.monoSymMutatedOrAddr(d.C, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKExprStmt || nd.Kind == syntax.NKDefer {
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKReturn {
+		for i := u32(0); i < nd.B; i++ {
+			if sCtx.monoSymMutatedOrAddr(sCtx.S.ListPool[nd.A+i], sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKIf {
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.B, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.C, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.D, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKFor || nd.Kind == syntax.NKForRange {
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.B, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.C, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.D, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKMatchStmt || nd.Kind == syntax.NKMatchExpr {
+		if sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			arm := sCtx.S.Nodes[sCtx.S.ListPool[nd.B+i]]
+			if sCtx.monoSymMutatedOrAddr(arm.C, sym, allowDir) || sCtx.monoSymMutatedOrAddr(arm.B, sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKScope {
+		return sCtx.monoSymMutatedOrAddr(nd.B, sym, allowDir) || sCtx.monoSymMutatedOrAddr(nd.C, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKCancelScope {
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) || sCtx.monoSymMutatedOrAddr(nd.B, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKHandleStmt || nd.Kind == syntax.NKHandleExpr {
+		if sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			arm := sCtx.S.Nodes[sCtx.S.ListPool[nd.B+i]]
+			if sCtx.monoSymMutatedOrAddr(arm.D, sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKSelect {
+		for i := u32(0); i < nd.B; i++ {
+			arm := sCtx.S.Nodes[sCtx.S.ListPool[nd.A+i]]
+			if sCtx.monoSymMutatedOrAddr(arm.A, sym, allowDir) || sCtx.monoSymMutatedOrAddr(arm.D, sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKUnary {
+		if nd.Op == syntax.TKAnd && nd.A != 0 && sCtx.S.Nodes[nd.A].Kind == syntax.NKIdent && sCtx.T.NodeSym[nd.A] == sym {
+			return true
+		}
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKBinary {
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) || sCtx.monoSymMutatedOrAddr(nd.B, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKCall {
+		if sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			if sCtx.monoSymMutatedOrAddr(sCtx.S.ListPool[nd.B+i], sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKIndex {
+		if sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) {
+			return true
+		}
+		for i := u32(0); i < nd.C; i++ {
+			if sCtx.monoSymMutatedOrAddr(sCtx.S.ListPool[nd.B+i], sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKSlice {
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.B, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.C, sym, allowDir) ||
+			sCtx.monoSymMutatedOrAddr(nd.D, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKSelector || nd.Kind == syntax.NKTry {
+		return sCtx.monoSymMutatedOrAddr(nd.A, sym, allowDir)
+	}
+	if nd.Kind == syntax.NKStructLit {
+		for i := u32(0); i < nd.C; i++ {
+			fi := sCtx.S.Nodes[sCtx.S.ListPool[nd.B+i]]
+			if sCtx.monoSymMutatedOrAddr(fi.B, sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKArrayLit {
+		for i := u32(0); i < nd.C; i++ {
+			if sCtx.monoSymMutatedOrAddr(sCtx.S.ListPool[nd.B+i], sym, allowDir) {
+				return true
+			}
+		}
+		return false
+	}
+	if nd.Kind == syntax.NKFuncLit {
+		return sCtx.monoSymMutatedOrAddr(nd.B, sym, allowDir)
+	}
+	return false
+}
+
+func (sCtx *Ctx) monoBoundInvariant(bn u32, body u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if bn == 0 {
+		return false
+	}
+	n := sCtx.S.Nodes[bn]
+	if n.Kind == syntax.NKIntLit {
+		return true
+	}
+	if n.Kind == syntax.NKIdent {
+		sym := sCtx.T.NodeSym[bn]
+		if sym == 0 || sym >= types.MaxSyms {
+			return false
+		}
+		sk := sCtx.T.Syms[sym].Kind
+		if sk == types.SymConst {
+			return true
+		}
+		if sk == types.SymLocal || sk == types.SymParam {
+			return !sCtx.monoSymMutatedOrAddr(body, sym, 0)
+		}
+		return false
+	}
+	if n.Kind == syntax.NKCall && n.C == 1 && sCtx.T.NodeCall[bn] != 0 {
+		ci := sCtx.T.Calls[sCtx.T.NodeCall[bn]]
+		if ci.Kind == types.CKConv || (ci.Kind == types.CKBuiltin && ci.BuiltinID == types.BFLen) {
+			return sCtx.monoBoundInvariant(sCtx.S.ListPool[n.B], body)
+		}
+	}
+	if n.Kind == syntax.NKBinary && (n.Op == syntax.TKAdd || n.Op == syntax.TKSub) {
+		return sCtx.monoBoundInvariant(n.A, body) && sCtx.monoBoundInvariant(n.B, body)
+	}
+	return false
+}
+
+func (sCtx *Ctx) monoStmtProgress(sn u32, vSym u32, dir i8, adv bool) u8 decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if sn == 0 {
+		if adv {
+			return monoAdvanced
+		}
+		return monoFallthrough
+	}
+	s := sCtx.S.Nodes[sn]
+	if s.Kind == syntax.NKReturn || s.Kind == syntax.NKBreak {
+		return monoExited
+	}
+	if s.Kind == syntax.NKContinue {
+		if adv {
+			return monoExited
+		}
+		return monoBadContinue
+	}
+	if s.Kind == syntax.NKIncDec || s.Kind == syntax.NKAssign {
+		if adv || sCtx.monoIsAdvanceStmt(sn, vSym, dir) {
+			return monoAdvanced
+		}
+		return monoFallthrough
+	}
+	if s.Kind == syntax.NKBlock {
+		curAdv := adv
+		for i := u32(0); i < s.B; i++ {
+			r := sCtx.monoStmtProgress(sCtx.S.ListPool[s.A+i], vSym, dir, curAdv)
+			if r == monoBadContinue {
+				return monoBadContinue
+			}
+			if r == monoExited {
+				return monoExited
+			}
+			if r == monoAdvanced {
+				curAdv = true
+			}
+		}
+		if curAdv {
+			return monoAdvanced
+		}
+		return monoFallthrough
+	}
+	if s.Kind == syntax.NKIf {
+		rThen := sCtx.monoStmtProgress(s.C, vSym, dir, adv)
+		if rThen == monoBadContinue {
+			return monoBadContinue
+		}
+		if s.D == 0 {
+			if adv {
+				return monoAdvanced
+			}
+			return monoFallthrough
+		}
+		rElse := sCtx.monoStmtProgress(s.D, vSym, dir, adv)
+		if rElse == monoBadContinue {
+			return monoBadContinue
+		}
+		if rThen == monoExited && rElse == monoExited {
+			return monoExited
+		}
+		if (rThen == monoExited || rThen == monoAdvanced) && (rElse == monoExited || rElse == monoAdvanced) {
+			return monoAdvanced
+		}
+		return monoFallthrough
+	}
+	if s.Kind == syntax.NKMatchStmt {
+		if s.C == 0 {
+			if adv {
+				return monoAdvanced
+			}
+			return monoFallthrough
+		}
+		allExited := true
+		allAdvOrExit := true
+		for i := u32(0); i < s.C; i++ {
+			arm := sCtx.S.Nodes[sCtx.S.ListPool[s.B+i]]
+			r := sCtx.monoStmtProgress(arm.B, vSym, dir, adv)
+			if r == monoBadContinue {
+				return monoBadContinue
+			}
+			if r != monoExited {
+				allExited = false
+			}
+			if r != monoExited && r != monoAdvanced {
+				allAdvOrExit = false
+			}
+		}
+		if allExited {
+			return monoExited
+		}
+		if allAdvOrExit {
+			return monoAdvanced
+		}
+		return monoFallthrough
+	}
+	// Inner `for` / `select` owns its own `break`/`continue`, so conservatively treat as no guaranteed progress
+	if adv {
+		return monoAdvanced
+	}
+	return monoFallthrough
+}
+
+func (sCtx *Ctx) monoCheckCandidate(vNode u32, bNode u32, dir i8, body u32) bool {
+	if vNode == 0 || sCtx.S.Nodes[vNode].Kind != syntax.NKIdent {
+		return false
+	}
+	vSym := sCtx.T.NodeSym[vNode]
+	if vSym == 0 || vSym >= types.MaxSyms {
+		return false
+	}
+	sk := sCtx.T.Syms[vSym].Kind
+	if sk != types.SymLocal && sk != types.SymParam {
+		return false
+	}
+	if !sCtx.T.IsIntType(sCtx.T.Syms[vSym].TypeID) {
+		return false
+	}
+	if !sCtx.monoBoundInvariant(bNode, body) {
+		return false
+	}
+	if sCtx.monoSymMutatedOrAddr(body, vSym, dir) {
+		return false
+	}
+	r := sCtx.monoStmtProgress(body, vSym, dir, false)
+	return r == monoAdvanced || r == monoExited
+}
+
+func (sCtx *Ctx) isForMonotonicTotal(condNode u32, body u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if condNode == 0 {
+		return false
+	}
+	c := sCtx.S.Nodes[condNode]
+	if c.Kind != syntax.NKBinary {
+		return false
+	}
+	if c.Op == syntax.TKLAnd {
+		return sCtx.isForMonotonicTotal(c.A, body) || sCtx.isForMonotonicTotal(c.B, body)
+	}
+	if c.Op == syntax.TKLss || c.Op == syntax.TKLeq {
+		if sCtx.monoCheckCandidate(c.A, c.B, 1, body) {
+			return true
+		}
+		if sCtx.monoCheckCandidate(c.B, c.A, -1, body) {
+			return true
+		}
+	}
+	if c.Op == syntax.TKGtr || c.Op == syntax.TKGeq {
+		if sCtx.monoCheckCandidate(c.A, c.B, -1, body) {
+			return true
+		}
+		if sCtx.monoCheckCandidate(c.B, c.A, 1, body) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Checker) checkForTotality(fn u32) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	if c.isForProvablyTotal(fn) {
+		return
+	}
+	c.x.emitForTotalityDiag(fn)
+}
+
+func (sCtx *Ctx) bodyHasPositiveShrink(blkNode u32) bool decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	if blkNode == 0 || sCtx.S.Nodes[blkNode].Kind != syntax.NKBlock {
+		return false
+	}
+	b := sCtx.S.Nodes[blkNode]
+	hasZeroCheck := false
+	hasConstPosSlice := false
+	for i := u32(0); i < b.B; i++ {
+		st := sCtx.S.Nodes[sCtx.S.ListPool[b.A+i]]
+		if st.Kind == syntax.NKIf && st.B != 0 {
+			cb := sCtx.S.Nodes[st.B]
+			if cb.Kind == syntax.NKBinary && (cb.Op == syntax.TKEql || cb.Op == syntax.TKLeq || cb.Op == syntax.TKLss) {
+				if sCtx.stmtTerminates(st.C) {
+					hasZeroCheck = true
+				}
+			}
+		}
+		if st.Kind == syntax.NKAssign && st.D == 1 {
+			rhs := sCtx.S.Nodes[sCtx.S.ListPool[st.C]]
+			if rhs.Kind == syntax.NKSlice && rhs.B != 0 {
+				lo := sCtx.S.Nodes[rhs.B]
+				if lo.Kind == syntax.NKIntLit && sCtx.S.U64Pool[lo.B] > 0 {
+					hasConstPosSlice = true
+				}
+				if lo.Kind == syntax.NKBinary && lo.Op == syntax.TKAdd {
+					hasConstPosSlice = true
+				}
+			}
+		}
+	}
+	return hasZeroCheck || hasConstPosSlice
+}
+
+func (sCtx *Ctx) cgIsGuarded(sym u32) bool {
+	if sym == 0 || sym >= types.MaxSyms {
+		return true
+	}
+	dn := sCtx.T.Syms[sym].DeclNode
+	return dn == 0 || sCtx.S.Nodes[dn].E != 0
+}
+
+// checkTotalityCallGraph verifies in O(V+E) via Kosaraju's SCC algorithm that
+// removing functions with a verified `decreases(...)` measure leaves a DAG:
+//   - Any unguarded direct self-loop emits E4002.
+//   - Any unguarded mutual-recursion SCC (size >= 2) emits E4004 at its first member in source order.
+func (sCtx *Ctx) checkTotalityCallGraph() {
+	cgc := sCtx.Sem.cgCount
+	if cgc == 0 {
+		return
+	}
+	nV := u32(0)
+	// Build forward + reverse adjacency lists restricted to G \ D (unguarded total functions)
+	for e := u32(0); e < cgc; e++ {
+		u := sCtx.Sem.cgCaller[e]
+		v := sCtx.Sem.cgCallee[e]
+		if sCtx.cgIsGuarded(u) || sCtx.cgIsGuarded(v) {
+			continue
+		}
+		if !sCtx.Sem.cgInVerts[u] && nV < 4096 {
+			sCtx.Sem.cgInVerts[u] = true
+			sCtx.Sem.cgHead[u] = 0
+			sCtx.Sem.cgRHead[u] = 0
+			sCtx.Sem.cgHasSelf[u] = false
+			sCtx.Sem.cgVis1[u] = false
+			sCtx.Sem.cgVis2[u] = false
+			sCtx.Sem.cgVerts[nV] = u
+			nV++
+		}
+		if !sCtx.Sem.cgInVerts[v] && nV < 4096 {
+			sCtx.Sem.cgInVerts[v] = true
+			sCtx.Sem.cgHead[v] = 0
+			sCtx.Sem.cgRHead[v] = 0
+			sCtx.Sem.cgHasSelf[v] = false
+			sCtx.Sem.cgVis1[v] = false
+			sCtx.Sem.cgVis2[v] = false
+			sCtx.Sem.cgVerts[nV] = v
+			nV++
+		}
+		if u == v {
+			sCtx.Sem.cgHasSelf[u] = true
+		} else {
+			sCtx.Sem.cgNext[e] = sCtx.Sem.cgHead[u]
+			sCtx.Sem.cgHead[u] = e + 1
+			sCtx.Sem.cgRNext[e] = sCtx.Sem.cgRHead[v]
+			sCtx.Sem.cgRHead[v] = e + 1
+		}
+	}
+
+	// Pass 1: iterative forward DFS to compute post-order finishing list
+	ordLen := u32(0)
+	maxSteps := cgc*2 + nV*2 + 16
+	for vi := u32(0); vi < nV; vi++ {
+		start := sCtx.Sem.cgVerts[vi]
+		if sCtx.Sem.cgVis1[start] {
+			continue
+		}
+		sCtx.Sem.cgVis1[start] = true
+		sp := u32(1)
+		sCtx.Sem.cgStkSym[0] = start
+		sCtx.Sem.cgStkEdge[0] = sCtx.Sem.cgHead[start]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := sCtx.Sem.cgStkEdge[top]
+			if e1 == 0 {
+				if ordLen < 4096 {
+					sCtx.Sem.cgOrder[ordLen] = sCtx.Sem.cgStkSym[top]
+					ordLen++
+				}
+				sp--
+				continue
+			}
+			e := e1 - 1
+			sCtx.Sem.cgStkEdge[top] = sCtx.Sem.cgNext[e]
+			nxt := sCtx.Sem.cgCallee[e]
+			if !sCtx.Sem.cgVis1[nxt] && sp < 4096 {
+				sCtx.Sem.cgVis1[nxt] = true
+				sCtx.Sem.cgStkSym[sp] = nxt
+				sCtx.Sem.cgStkEdge[sp] = sCtx.Sem.cgHead[nxt]
+				sp++
+			}
+		}
+	}
+
+	// Pass 2: iterative reverse DFS in reverse post-order to extract SCCs
+	for oi := ordLen; oi > 0; oi-- {
+		root := sCtx.Sem.cgOrder[oi-1]
+		if sCtx.Sem.cgVis2[root] {
+			continue
+		}
+		sCtx.Sem.cgVis2[root] = true
+		var sccMembers [16]u32
+		sccMembers[0] = root
+		sccMemCnt := usize(1)
+		sccSize := u32(1)
+		firstSym := root
+		sp := u32(1)
+		sCtx.Sem.cgStkSym[0] = root
+		sCtx.Sem.cgStkEdge[0] = sCtx.Sem.cgRHead[root]
+		for step := u32(0); step < maxSteps; step++ {
+			if sp == 0 {
+				break
+			}
+			top := sp - 1
+			e1 := sCtx.Sem.cgStkEdge[top]
+			if e1 == 0 {
+				sp--
+				continue
+			}
+			e := e1 - 1
+			sCtx.Sem.cgStkEdge[top] = sCtx.Sem.cgRNext[e]
+			prev := sCtx.Sem.cgCaller[e]
+			if !sCtx.Sem.cgVis2[prev] && sp < 4096 {
+				sCtx.Sem.cgVis2[prev] = true
+				if sccMemCnt < len(sccMembers) {
+					sccMembers[sccMemCnt] = prev
+					sccMemCnt++
+				}
+				sccSize++
+				if sCtx.T.Syms[prev].FileID < sCtx.T.Syms[firstSym].FileID || (sCtx.T.Syms[prev].FileID == sCtx.T.Syms[firstSym].FileID && sCtx.T.Syms[prev].Off < sCtx.T.Syms[firstSym].Off) {
+					firstSym = prev
+				}
+				sCtx.Sem.cgStkSym[sp] = prev
+				sCtx.Sem.cgStkEdge[sp] = sCtx.Sem.cgRHead[prev]
+				sp++
+			}
+		}
+		if sccSize == 1 && sCtx.Sem.cgHasSelf[root] {
+			sCtx.emitSelfRecursionDiag(root)
+		} else if sccSize >= 2 {
+			sCtx.emitMutualRecursionDiag(firstSym, sccMembers[:sccMemCnt])
+		}
+	}
+
+	// Clean vertex flags for any subsequent checkProgram() run (e.g., `finc studio` / `finc test`)
+	for vi := u32(0); vi < nV; vi++ {
+		u := sCtx.Sem.cgVerts[vi]
+		sCtx.Sem.cgInVerts[u] = false
+		sCtx.Sem.cgHead[u] = 0
+		sCtx.Sem.cgRHead[u] = 0
+		sCtx.Sem.cgHasSelf[u] = false
+		sCtx.Sem.cgVis1[u] = false
+		sCtx.Sem.cgVis2[u] = false
+	}
+}
+
+func (sCtx *Ctx) cgReaches(fromSym u32, targetSym u32) bool {
+	var stack [256]u32
+	var vis [256]u32
+	nVis := u32(0)
+	sp := u32(0)
+	cgc := sCtx.Sem.cgCount
+	for e := u32(0); e < cgc; e++ {
+		if sCtx.Sem.cgCaller[e] == fromSym && sp < 256 {
+			stack[sp] = sCtx.Sem.cgCallee[e]
+			sp++
+		}
+	}
+	for step := u32(0); step < 512; step++ {
+		if sp == 0 {
+			break
+		}
+		sp--
+		cur := stack[sp]
+		if cur == targetSym {
+			return true
+		}
+		seen := false
+		for k := u32(0); k < nVis; k++ {
+			if vis[k] == cur {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		if nVis < 256 {
+			vis[nVis] = cur
+			nVis++
+		}
+		for e := u32(0); e < cgc; e++ {
+			if sCtx.Sem.cgCaller[e] == cur && sp < 256 {
+				stack[sp] = sCtx.Sem.cgCallee[e]
+				sp++
+			}
+		}
+	}
+	return false
+}
+
+func (sCtx *Ctx) checkParDeterminismCallGraph() {
+	if sCtx.Sem.parCallCount == 0 {
+		return
+	}
+	for i := u32(0); i < sCtx.Sem.parCallCount; i++ {
+		callee := sCtx.Sem.parCallCallee[i]
+		if callee == 0 || callee >= types.MaxSyms {
+			continue
+		}
+		observes := sCtx.Sem.symParObserves[callee]
+		if !observes {
+			lim := sCtx.T.SymCount
+			if lim > types.MaxSyms {
+				lim = types.MaxSyms
+			}
+			for s := u32(1); s < lim; s++ {
+				if sCtx.Sem.symParObserves[s] && sCtx.cgReaches(callee, s) {
+					observes = true
+					break
+				}
+			}
+		}
+		if observes {
+			sCtx.P.AddDiagStr(pool.E3012, sCtx.Sem.parCallFile[i], sCtx.Sem.parCallOff[i], "cannot call function that observes Atomic or Reducer/LVar inside deterministic ParScope")
+		}
+	}
+}

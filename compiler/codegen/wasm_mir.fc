@@ -21,6 +21,15 @@ func (cCtx *Ctx) wasmMirFindFunc(sym u32) (usize, bool) {
 	return 0, false
 }
 
+func (cCtx *Ctx) wasmMirFindImport(sym u32) (usize, bool) {
+	for i := usize(0); i < cCtx.Cg.Wasm.wasmImportCount; i++ {
+		if cCtx.Cg.Wasm.wasmImports[i].symID == sym {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 func (cCtx *Ctx) wasmMirFindGlobal(sym u32) (u32, bool) {
 	for i := usize(0); i < cCtx.Cg.Wasm.wasmGlobCount; i++ {
 		if cCtx.Cg.Wasm.wasmGlobSym[i] == sym {
@@ -436,15 +445,20 @@ func (cCtx *Ctx) wasmTryCompileFromMIR(feIdx usize) bool decreases(MaxCodegenDep
 	if ok, _ := mir.VerifyFuncTyped(cCtx.T, &cCtx.Cg.Asm.mirCurFunc); !ok {
 		return false
 	}
-	if !cCtx.mirCheckSupport(&cCtx.Cg.Asm.mirCurFunc, 8, true, true, true, true, true, true) {
+	if !cCtx.mirCheckSupportTarget(&cCtx.Cg.Asm.mirCurFunc, 8, true, true, true, true, true, true, false, true, true) {
 		return false
 	}
-	// Verify every direct callee exists in wasmFuncs and every global exists in wasmGlobals
+	// Verify every direct callee exists in wasmFuncs or wasmImports and every global exists in wasmGlobals
 	for i := u32(0); i < cCtx.Cg.Asm.mirCurFunc.NumInsts; i++ {
 		ins := cCtx.Cg.Asm.mirCurFunc.Insts[i]
 		if ins.Op == mir.Opcode.Call {
+			if ins.SubOp == mir.CallBuiltin {
+				continue
+			}
 			if _, ok := cCtx.wasmMirFindFunc(ins.Aux); !ok {
-				return false
+				if _, okImp := cCtx.wasmMirFindImport(ins.Aux); !okImp {
+					return false
+				}
 			}
 		} else if ins.Op == mir.Opcode.AddrGlobal {
 			if _, ok := cCtx.wasmMirFindGlobal(ins.Aux); !ok {
@@ -800,15 +814,22 @@ func (cCtx *Ctx) wasmTryCompileFromMIR(feIdx usize) bool decreases(MaxCodegenDep
 			cCtx.wEmitB(WOpI32Store)
 			cCtx.wEmitUleb(2)
 			cCtx.wEmitUleb(u64(dloc.Offset) + 4)
-			// cap = len -> +8 (for 12-byte []T slices)
+			// cap -> +8 (for 12-byte []T slices)
 			if dloc.Size >= 12 {
 				cCtx.wEmitB(WOpLocalGet)
 				cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
-				cCtx.wEmitB(WOpLocalGet)
-				cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
-				cCtx.wEmitB(WOpI32Load)
-				cCtx.wEmitUleb(2)
-				cCtx.wEmitUleb(u64(dloc.Offset) + 4)
+				if ins.Aux != 0 && ins.Aux < u32(cCtx.Cg.Asm.mirCurFunc.NumLocals) {
+					cCtx.wasmMirLoadScalar(&cCtx.Cg.Asm.mirCurFunc, u16(ins.Aux))
+					if cCtx.wasmValType(cCtx.Cg.Asm.mirCurFunc.Locals[u16(ins.Aux)].TypeID) == WasmValI64 {
+						cCtx.wEmitB(WOpI32WrapI64)
+					}
+				} else {
+					cCtx.wEmitB(WOpLocalGet)
+					cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+					cCtx.wEmitB(WOpI32Load)
+					cCtx.wEmitUleb(2)
+					cCtx.wEmitUleb(u64(dloc.Offset) + 4)
+				}
 				cCtx.wEmitB(WOpI32Store)
 				cCtx.wEmitUleb(2)
 				cCtx.wEmitUleb(u64(dloc.Offset) + 8)
@@ -828,7 +849,11 @@ func (cCtx *Ctx) wasmTryCompileFromMIR(feIdx usize) bool decreases(MaxCodegenDep
 				cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
 				cCtx.wEmitB(WOpI32Load)
 				cCtx.wEmitUleb(2)
-				cCtx.wEmitUleb(u64(aloc.Offset) + 4)
+				if ins.SubOp == 2 && aloc.Size >= 12 {
+					cCtx.wEmitUleb(u64(aloc.Offset) + 8)
+				} else {
+					cCtx.wEmitUleb(u64(aloc.Offset) + 4)
+				}
 			}
 			cCtx.wasmEmitStoreScalarAt(dloc.TypeID, u32(dloc.Offset))
 			continue
@@ -958,6 +983,127 @@ func (cCtx *Ctx) wasmTryCompileFromMIR(feIdx usize) bool decreases(MaxCodegenDep
 			continue
 		}
 		if op == mir.Opcode.Call {
+			if ins.SubOp == mir.CallBuiltin {
+				bid := u16(ins.Aux)
+				if bid == types.BFPanic {
+					cCtx.wEmitB(WOpUnreachable)
+					continue
+				}
+				if bid == types.BFCopy && ins.B >= 2 {
+					argBase := usize(ins.A)
+					dstLoc := cCtx.Cg.Asm.mirCurFunc.Args[argBase]
+					srcLoc := cCtx.Cg.Asm.mirCurFunc.Args[argBase+1]
+					dloc := cCtx.Cg.Asm.mirCurFunc.Locals[dstLoc]
+					sloc := cCtx.Cg.Asm.mirCurFunc.Locals[srcLoc]
+					du := cCtx.T.Under(dloc.TypeID)
+					var elemSz u64 = 1
+					if cCtx.T.Types[du].Kind == types.TKindSlice {
+						esz, eal := cCtx.T.LayoutOf(cCtx.T.Types[du].A)
+						esz = types.AlignUp64Safe(esz, eal)
+						if esz > 0 {
+							elemSz = esz
+						}
+					}
+					// tmpA = dst.len, tmpB = src.len, tmpC = min(tmpA, tmpB)
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+					cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, u32(dloc.Offset)+4)
+					cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32A))
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+					cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, u32(sloc.Offset)+4)
+					cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32B))
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32A))
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32B))
+					cCtx.wEmitB(WOpI32LtU)
+					cCtx.wEmitB(WOpIf); cCtx.wEmitB(WasmValI32)
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32A))
+					cCtx.wEmitB(WOpElse)
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32B))
+					cCtx.wEmitB(WOpEnd)
+					cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32C))
+					// memory.copy(dst.ptr, src.ptr, tmpC * elemSz)
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+					cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, u32(dloc.Offset))
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+					cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, u32(sloc.Offset))
+					cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32C))
+					if elemSz > 1 {
+						cCtx.wEmitB(WOpI32Const); cCtx.wEmitSleb(i64(elemSz))
+						cCtx.wEmitB(WOpI32Mul)
+					}
+					cCtx.wEmitB(WOpMiscPrefix); cCtx.wEmitUleb(10); cCtx.wEmitUleb(0); cCtx.wEmitUleb(0)
+					if ins.Dst != 0 {
+						rdloc := cCtx.Cg.Asm.mirCurFunc.Locals[ins.Dst]
+						if rdloc.Size > 0 && rdloc.TypeID != 0 && (rdloc.Flags&mir.LocDead) == 0 {
+							cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+							cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32C))
+							cCtx.wasmEmitStoreScalarAt(rdloc.TypeID, u32(rdloc.Offset))
+						}
+					}
+					continue
+				}
+			}
+			if impIdx, isImp := cCtx.wasmMirFindImport(ins.Aux); isImp {
+				csigTy := cCtx.T.Syms[ins.Aux].TypeID
+				csig := cCtx.T.Types[csigTy]
+				argBase := usize(ins.A)
+				for k := u16(0); k < ins.B; k++ {
+					aloc := cCtx.Cg.Asm.mirCurFunc.Args[argBase+usize(k)]
+					loc := cCtx.Cg.Asm.mirCurFunc.Locals[aloc]
+					pu := cCtx.T.Under(loc.TypeID)
+					pk := cCtx.T.Types[pu].Kind
+					if pk == types.TKindEffect {
+						continue
+					}
+					if pk == types.TKindSlice || pu == types.TYString || pk == types.TKindSig {
+						cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+						cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, u32(loc.Offset))
+						cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+						cCtx.wEmitB(WOpI32Load); cCtx.wEmitMemArg(2, u32(loc.Offset)+4)
+					} else if cCtx.wasmIsScalar(loc.TypeID) {
+						cCtx.wasmMirLoadScalar(&cCtx.Cg.Asm.mirCurFunc, aloc)
+					} else {
+						cCtx.wasmMirPushLocAddr(&cCtx.Cg.Asm.mirCurFunc, aloc)
+					}
+				}
+				cCtx.wEmitB(WOpCall)
+				cCtx.wEmitUleb(u64(1 + impIdx))
+				if csig.D >= 1 {
+					rt := cCtx.T.TypeList[csig.C]
+					if cCtx.wasmIsScalar(rt) {
+						if ins.Dst != 0 {
+							dloc := cCtx.Cg.Asm.mirCurFunc.Locals[ins.Dst]
+							if dloc.Size > 0 && dloc.TypeID != 0 && (dloc.Flags&mir.LocDead) == 0 {
+								if cCtx.wasmValType(rt) == WasmValI64 {
+									tmp64 := cCtx.wasmNewTemp(WasmValI64)
+									cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(tmp64))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(tmp64))
+								} else if cCtx.wasmValType(rt) == WasmValF32 {
+									tmpF := cCtx.wasmNewTemp(WasmValF32)
+									cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(tmpF))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(tmpF))
+								} else if cCtx.wasmValType(rt) == WasmValF64 {
+									tmpF := cCtx.wasmNewTemp(WasmValF64)
+									cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(tmpF))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(tmpF))
+								} else {
+									cCtx.wEmitB(WOpLocalSet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32A))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmFpLocal))
+									cCtx.wEmitB(WOpLocalGet); cCtx.wEmitUleb(u64(cCtx.Cg.Wasm.wasmTmpI32A))
+								}
+								cCtx.wasmEmitStoreScalarAt(dloc.TypeID, u32(dloc.Offset))
+							} else {
+								cCtx.wEmitB(WOpDrop)
+							}
+						} else {
+							cCtx.wEmitB(WOpDrop)
+						}
+					}
+				}
+				continue
+			}
 			cfeIdx, _ := cCtx.wasmMirFindFunc(ins.Aux)
 			cfe := cCtx.Cg.Wasm.wasmFuncs[cfeIdx]
 			csigTy := cCtx.T.Syms[ins.Aux].TypeID
