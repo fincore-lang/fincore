@@ -13,6 +13,7 @@ import (
 	"finc/codegen"
 	"finc/analysis"
 	"finc/cli"
+	"finc/version"
 )
 
 // Native static ELF64 / PE32+ build & run driver for FinCore Self-Hosted Compiler.
@@ -827,6 +828,11 @@ func BuildNativeBinary(io Stdio, env Env, fs FS, target []byte, outPath []byte, 
 		}
 		return ErrIO
 	}
+	store.Cg.Asm.DebugCompDirLen = 0
+	store.Cg.Asm.DebugStdDirLen = 0
+	if store.Cg.Asm.EmitDebugInfo {
+		prepareDebugSourceDirs(env, fs)
+	}
 	if useDynLink {
 		elfPrepareDynamicLibs(fs)
 		if !cCtx.ElfLinkDynamic() {
@@ -1302,6 +1308,127 @@ func elfResolveAndAddLib(fs FS, lib []byte) {
 	p = pool.BufAppend(soBuf[:], p, lib)
 	p = pool.BufAppendStr(soBuf[:], p, ".so")
 	cCtx.ElfAddNeeded(soBuf[:p])
+}
+
+func dbgParentDir(path const []byte) const []byte {
+	for i := len(path); i > 0; i-- {
+		if path[i-1] == '/' {
+			if i == 1 {
+				return path[:1]
+			}
+			return path[:i-1]
+		}
+	}
+	return path[:0]
+}
+
+func dbgHasStdOnDisk(fs FS, root const []byte) bool {
+	if len(root) == 0 || len(root) > 480 {
+		return false
+	}
+	var probe [512]byte
+	n := pool.BufAppend(probe[:], 0, root)
+	if n > 0 && probe[n-1] != '/' {
+		n = pool.BufAppendByte(probe[:], n, '/')
+	}
+	n = pool.BufAppendStr(probe[:], n, "std/core/core.fc")
+	_, err := fs.FileSize(string(probe[:n]))
+	return err == nil
+}
+
+func dbgMaterializeLoadedStdFiles(fs FS, base const []byte) bool {
+	if len(base) == 0 || len(base) > 400 {
+		return false
+	}
+	var dirBuf [512]byte
+	var pathBuf [560]byte
+	fc := store.P.FileCount
+	for fi := u32(0); fi < fc; fi++ {
+		f := store.P.Files[fi]
+		pb := store.P.StrSlice(f.PathID)
+		if !(len(pb) > 4 && pb[0] == 's' && pb[1] == 't' && pb[2] == 'd' && pb[3] == '/') {
+			continue
+		}
+		fl := pool.BufAppend(pathBuf[:], 0, base)
+		fl = pool.BufAppendByte(pathBuf[:], fl, '/')
+		fl = pool.BufAppend(pathBuf[:], fl, pb)
+		if curSz, err := fs.FileSize(string(pathBuf[:fl])); err == nil && curSz == u64(f.SrcLen) {
+			continue
+		}
+		relDir := dbgParentDir(pb)
+		dl := pool.BufAppend(dirBuf[:], 0, base)
+		dl = pool.BufAppendByte(dirBuf[:], dl, '/')
+		dl = pool.BufAppend(dirBuf[:], dl, relDir)
+		if mkErr := fs.MkdirAll(string(dirBuf[:dl])); mkErr != nil {
+			return false
+		}
+		src := store.P.SrcBuf[usize(f.SrcOff) : usize(f.SrcOff)+usize(f.SrcLen)]
+		if wErr := fs.WriteFile(string(pathBuf[:fl]), src); wErr != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func prepareDebugSourceDirs(env Env, fs FS) {
+	store.Cg.Asm.DebugCompDirLen = 0
+	store.Cg.Asm.DebugStdDirLen = 0
+	if pwd, ok := env.GetEnv("PWD"); ok && len(pwd) > 0 && pwd[0] == '/' && len(pwd) <= len(store.Cg.Asm.DebugCompDirBuf) {
+		store.Cg.Asm.DebugCompDirLen = copy(store.Cg.Asm.DebugCompDirBuf[:], const []byte(pwd))
+	}
+	hasStdFile := false
+	for fi := u32(0); fi < store.P.FileCount; fi++ {
+		pb := store.P.StrSlice(store.P.Files[fi].PathID)
+		if len(pb) > 4 && pb[0] == 's' && pb[1] == 't' && pb[2] == 'd' && pb[3] == '/' {
+			hasStdFile = true
+			break
+		}
+	}
+	if !hasStdFile {
+		return
+	}
+	if dr, ok := env.GetEnv("FINC_DEV_ROOT"); ok && dbgHasStdOnDisk(fs, const []byte(dr)) {
+		store.Cg.Asm.DebugStdDirLen = copy(store.Cg.Asm.DebugStdDirBuf[:], const []byte(dr))
+		return
+	}
+	if fr, ok := env.GetEnv("FINCROOT"); ok && dbgHasStdOnDisk(fs, const []byte(fr)) {
+		store.Cg.Asm.DebugStdDirLen = copy(store.Cg.Asm.DebugStdDirBuf[:], const []byte(fr))
+		return
+	}
+	if fr2, ok := env.GetEnv("FINCORE_ROOT"); ok && dbgHasStdOnDisk(fs, const []byte(fr2)) {
+		store.Cg.Asm.DebugStdDirLen = copy(store.Cg.Asm.DebugStdDirBuf[:], const []byte(fr2))
+		return
+	}
+	if store.Cg.Asm.DebugCompDirLen > 0 && dbgHasStdOnDisk(fs, store.Cg.Asm.DebugCompDirBuf[:store.Cg.Asm.DebugCompDirLen]) {
+		store.Cg.Asm.DebugStdDirLen = copy(store.Cg.Asm.DebugStdDirBuf[:], store.Cg.Asm.DebugCompDirBuf[:store.Cg.Asm.DebugCompDirLen])
+		return
+	}
+	// Standalone binary with embedded stdlib: materialize only the loaded std/*.fc files
+	// into the deterministic versioned cache directory so GDB TUI (Ctrl-x a) can open them!
+	var base [384]byte
+	bl := usize(0)
+	if xdg, ok := env.GetEnv("XDG_CACHE_HOME"); ok && len(xdg) > 0 {
+		bl = pool.BufAppendStr(base[:], 0, xdg)
+		bl = pool.BufAppendStr(base[:], bl, "/finc/std/")
+	} else if home, ok2 := env.GetEnv("HOME"); ok2 && len(home) > 0 {
+		bl = pool.BufAppendStr(base[:], 0, home)
+		bl = pool.BufAppendStr(base[:], bl, "/.cache/finc/std/")
+	} else if lad, ok3 := env.GetEnv("LOCALAPPDATA"); ok3 && len(lad) > 0 {
+		bl = pool.BufAppendStr(base[:], 0, lad)
+		bl = pool.BufAppendStr(base[:], bl, "/finc/std/")
+	}
+	if bl > 0 {
+		bl = pool.BufAppendStr(base[:], bl, version.Current)
+		if dbgMaterializeLoadedStdFiles(fs, base[:bl]) {
+			store.Cg.Asm.DebugStdDirLen = copy(store.Cg.Asm.DebugStdDirBuf[:], base[:bl])
+			return
+		}
+	}
+	tl := pool.BufAppendStr(base[:], 0, "/tmp/finc-std-")
+	tl = pool.BufAppendStr(base[:], tl, version.Current)
+	if dbgMaterializeLoadedStdFiles(fs, base[:tl]) {
+		store.Cg.Asm.DebugStdDirLen = copy(store.Cg.Asm.DebugStdDirBuf[:], base[:tl])
+	}
 }
 
 func elfPrepareDynamicLibs(fs FS) {
