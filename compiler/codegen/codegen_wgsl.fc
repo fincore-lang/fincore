@@ -14,12 +14,24 @@ import (
 // (via SPIR-V) and WebGPU browsers (via WGSL).
 
 const (
-	WgslBindDrawRead    u8 = 0
-	WgslBindStorageRead u8 = 1
-	WgslBindStorageRW   u8 = 2
-	WgslBindTexture2D   u8 = 3
-	WgslBindSampler     u8 = 4
+	WgslBindDrawRead         u8 = 0
+	WgslBindStorageRead      u8 = 1
+	WgslBindStorageRW        u8 = 2
+	WgslBindTexture2D        u8 = 3
+	WgslBindSampler          u8 = 4
+	WgslBindStorageAtomicU32 u8 = 5
 )
+
+func (cCtx *Ctx) wgslIsAtomicBufExpr(en u32) bool {
+	if en == 0 || cCtx.S.Nodes[en].Kind != syntax.NKIdent {
+		return false
+	}
+	sym := cCtx.T.NodeSym[en]
+	if bIdx, ok := cCtx.wgslFindParamBind(sym); ok {
+		return cCtx.Cg.Wgsl.wgslBindKinds[bIdx] == WgslBindStorageAtomicU32
+	}
+	return false
+}
 
 
 func (cCtx *Ctx) wgslIsIntType(ty u32) bool {
@@ -362,20 +374,46 @@ func (cCtx *Ctx) wgslCollectAST(nid u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm
 		}
 		return
 	}
+	if n.Kind == syntax.NKDatalogExpr {
+		for ci := u32(0); ci < n.D; ci++ {
+			cl := cCtx.S.Nodes[cCtx.S.ListPool[n.C+ci]]
+			if cl.Kind == syntax.NKDLFact && cl.D != 0 {
+				cCtx.wgslCollectAST(cl.D)
+			}
+		}
+		return
+	}
 	if n.Kind == syntax.NKCall {
 		for i := u32(0); i < n.C; i++ {
 			cCtx.wgslCollectAST(cCtx.S.ListPool[n.B+i])
 		}
 		cid := cCtx.T.NodeCall[nid]
-		if cid != 0 && cCtx.T.Calls[cid].Kind == types.CKFunc {
+		if cid != 0 && (cCtx.T.Calls[cid].Kind == types.CKFunc || cCtx.T.Calls[cid].Kind == types.CKMethod) {
+			if cCtx.T.Calls[cid].Kind == types.CKMethod && cCtx.T.Calls[cid].RecvExpr != 0 {
+				cCtx.wgslCollectAST(cCtx.T.Calls[cid].RecvExpr)
+			}
 			csym := cCtx.T.Calls[cid].CalleeSym
-			if cCtx.gpuIntrinsicKind(csym) != GpuIntrNone {
+			ik := cCtx.gpuIntrinsicKind(csym)
+			if ik != GpuIntrNone {
+				if (ik == GpuIntrAtomicOr || ik == GpuIntrAtomicMin || ik == GpuIntrAtomicMax || ik == GpuIntrAtomicAdd || ik == GpuIntrAtomicLoad) && n.C >= 1 {
+					bufArg := cCtx.S.ListPool[n.B]
+					if cCtx.S.Nodes[bufArg].Kind == syntax.NKIdent {
+						if bIdx, ok := cCtx.wgslFindParamBind(cCtx.T.NodeSym[bufArg]); ok {
+							if cCtx.Cg.Wgsl.wgslBindKinds[bIdx] == WgslBindStorageRW {
+								cCtx.Cg.Wgsl.wgslBindKinds[bIdx] = WgslBindStorageAtomicU32
+							}
+						}
+					}
+				}
 				return
 			}
 			if csym != 0 && cCtx.T.Syms[csym].DeclNode != 0 {
 				if _, exists := cCtx.wgslFindHelper(csym); !exists && cCtx.Cg.Wgsl.wgslHelperCount < len(cCtx.Cg.Wgsl.wgslHelperSyms) {
 					cdn := cCtx.T.Syms[csym].DeclNode
 					cd := cCtx.S.Nodes[cdn]
+					if cd.B != 0 {
+						cCtx.wgslRegisterStruct(cCtx.T.NodeType[cd.B], false)
+					}
 					csig := cCtx.T.Types[cCtx.T.Syms[csym].TypeID]
 					for pi := u32(0); pi < csig.B; pi++ {
 						cCtx.wgslRegisterStruct(cCtx.T.TypeList[csig.A+pi], false)
@@ -635,6 +673,18 @@ func (cCtx *Ctx) wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - cC
 		return
 	}
 	if n.Kind == syntax.NKIndex {
+		if cCtx.wgslIsAtomicBufExpr(n.A) {
+			cCtx.wgslPutStr("atomicLoad(&")
+			cCtx.wgslEmitExpr(n.A, 0)
+			cCtx.wgslPutB('[')
+			if n.C > 0 {
+				cCtx.wgslEmitExpr(cCtx.S.ListPool[n.B], types.TYU32)
+			} else {
+				cCtx.wgslPutStr("0u")
+			}
+			cCtx.wgslPutStr("])")
+			return
+		}
 		cCtx.wgslEmitExpr(n.A, 0)
 		cCtx.wgslPutB('[')
 		if n.C > 0 {
@@ -704,6 +754,10 @@ func (cCtx *Ctx) wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - cC
 		cCtx.wgslPutB(')')
 		return
 	}
+	if n.Kind == syntax.NKDatalogExpr {
+		cCtx.wgslEmitDatalogExpr(en)
+		return
+	}
 	if n.Kind == syntax.NKCall {
 		cid := cCtx.T.NodeCall[en]
 		if cid != 0 && cCtx.T.Calls[cid].Kind == types.CKBuiltin {
@@ -738,10 +792,50 @@ func (cCtx *Ctx) wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - cC
 			cCtx.wgslPutB(')')
 			return
 		}
-		if cid != 0 && cCtx.T.Calls[cid].Kind == types.CKFunc {
-			csym := cCtx.T.Calls[cid].CalleeSym
+		if cid != 0 && (cCtx.T.Calls[cid].Kind == types.CKFunc || cCtx.T.Calls[cid].Kind == types.CKMethod) {
+			ci := cCtx.T.Calls[cid]
+			csym := ci.CalleeSym
 			ik := cCtx.gpuIntrinsicKind(csym)
 			if ik != GpuIntrNone {
+				if ik == GpuIntrWgBarrier {
+					cCtx.wgslPutStr("workgroupBarrier()")
+					return
+				}
+				if ik == GpuIntrF32Bits && n.C == 1 {
+					cCtx.wgslPutStr("bitcast<u32>(")
+					cCtx.wgslEmitExpr(cCtx.S.ListPool[n.B], types.TYF32)
+					cCtx.wgslPutB(')')
+					return
+				}
+				if ik == GpuIntrBitsToF32 && n.C == 1 {
+					cCtx.wgslPutStr("bitcast<f32>(")
+					cCtx.wgslEmitExpr(cCtx.S.ListPool[n.B], types.TYU32)
+					cCtx.wgslPutB(')')
+					return
+				}
+				if (ik == GpuIntrAtomicOr || ik == GpuIntrAtomicMin || ik == GpuIntrAtomicMax || ik == GpuIntrAtomicAdd || ik == GpuIntrAtomicLoad) && n.C >= 2 {
+					if ik == GpuIntrAtomicOr {
+						cCtx.wgslPutStr("atomicOr(&")
+					} else if ik == GpuIntrAtomicMin {
+						cCtx.wgslPutStr("atomicMin(&")
+					} else if ik == GpuIntrAtomicMax {
+						cCtx.wgslPutStr("atomicMax(&")
+					} else if ik == GpuIntrAtomicAdd {
+						cCtx.wgslPutStr("atomicAdd(&")
+					} else {
+						cCtx.wgslPutStr("atomicLoad(&")
+					}
+					cCtx.wgslEmitExpr(cCtx.S.ListPool[n.B], 0)
+					cCtx.wgslPutB('[')
+					cCtx.wgslEmitExpr(cCtx.S.ListPool[n.B+1], types.TYU32)
+					cCtx.wgslPutB(']')
+					if ik != GpuIntrAtomicLoad && n.C >= 3 {
+						cCtx.wgslPutStr(", ")
+						cCtx.wgslEmitExpr(cCtx.S.ListPool[n.B+2], types.TYU32)
+					}
+					cCtx.wgslPutB(')')
+					return
+				}
 				if ik == GpuIntrSin {
 					cCtx.wgslPutStr("sin")
 				} else if ik == GpuIntrCos {
@@ -789,8 +883,22 @@ func (cCtx *Ctx) wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - cC
 			cCtx.wgslPutStr("_fc_h_")
 			cCtx.wgslPutU64(u64(csym))
 			cCtx.wgslPutB('(')
+			argEmitted := u32(0)
+			if ci.Kind == types.CKMethod {
+				cdn := cCtx.T.Syms[csym].DeclNode
+				recvNode := cCtx.S.Nodes[cdn].B
+				if recvNode != 0 {
+					rty := cCtx.T.NodeType[recvNode]
+					if ci.RecvExpr != 0 {
+						cCtx.wgslEmitExpr(ci.RecvExpr, rty)
+					} else {
+						cCtx.wgslEmitZeroExpr(rty)
+					}
+					argEmitted++
+				}
+			}
 			for i := u32(0); i < n.C; i++ {
-				if i > 0 {
+				if argEmitted > 0 {
 					cCtx.wgslPutStr(", ")
 				}
 				var pty u32 = 0
@@ -798,6 +906,7 @@ func (cCtx *Ctx) wgslEmitExpr(en u32, hintTy u32) decreases(MaxCodegenDepth - cC
 					pty = cCtx.T.TypeList[csig.A+i]
 				}
 				cCtx.wgslEmitExpr(cCtx.S.ListPool[n.B+i], pty)
+				argEmitted++
 			}
 			cCtx.wgslPutB(')')
 			return
@@ -913,6 +1022,19 @@ func (cCtx *Ctx) wgslEmitStmt(sn u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.co
 			if cCtx.S.Nodes[ln].Kind == syntax.NKIdent && cCtx.S.Nodes[ln].A == cCtx.S.KwBlank {
 				cCtx.wgslPutStr("_ = ")
 				cCtx.wgslEmitExpr(rn, 0)
+			} else if cCtx.S.Nodes[ln].Kind == syntax.NKIndex && cCtx.wgslIsAtomicBufExpr(cCtx.S.Nodes[ln].A) {
+				idxNode := cCtx.S.Nodes[ln]
+				cCtx.wgslPutStr("atomicStore(&")
+				cCtx.wgslEmitExpr(idxNode.A, 0)
+				cCtx.wgslPutB('[')
+				if idxNode.C > 0 {
+					cCtx.wgslEmitExpr(cCtx.S.ListPool[idxNode.B], types.TYU32)
+				} else {
+					cCtx.wgslPutStr("0u")
+				}
+				cCtx.wgslPutStr("], ")
+				cCtx.wgslEmitExpr(rn, types.TYU32)
+				cCtx.wgslPutB(')')
 			} else {
 				cCtx.wgslEmitExpr(ln, 0)
 				cCtx.wgslPutStr(" = ")
@@ -1098,8 +1220,14 @@ func (cCtx *Ctx) wgslEmitHelperFunc(hIdx usize) decreases(MaxCodegenDepth - cCtx
 	cCtx.wgslPutStr("fn _fc_h_")
 	cCtx.wgslPutU64(u64(sym))
 	cCtx.wgslPutB('(')
+	pEmit := u32(0)
+	if d.B != 0 {
+		cCtx.wgslPutStr("_p_recv: ")
+		cCtx.wgslEmitType(cCtx.T.NodeType[d.B])
+		pEmit++
+	}
 	for i := u32(0); i < sn.D; i++ {
-		if i > 0 {
+		if pEmit > 0 {
 			cCtx.wgslPutStr(", ")
 		}
 		pn := cCtx.S.ListPool[sn.C+i]
@@ -1107,6 +1235,7 @@ func (cCtx *Ctx) wgslEmitHelperFunc(hIdx usize) decreases(MaxCodegenDepth - cCtx
 		cCtx.wgslPutU64(u64(i))
 		cCtx.wgslPutStr(": ")
 		cCtx.wgslEmitType(cCtx.T.NodeType[pn])
+		pEmit++
 	}
 	cCtx.wgslPutB(')')
 	cCtx.Cg.Wgsl.wgslCurRetTy = 0
@@ -1117,6 +1246,15 @@ func (cCtx *Ctx) wgslEmitHelperFunc(hIdx usize) decreases(MaxCodegenDepth - cCtx
 	}
 	cCtx.wgslPutStr(" {\n")
 	cCtx.Cg.Wgsl.wgslCurIndent = 1
+	if d.B != 0 {
+		rsym := cCtx.T.NodeSym[d.B]
+		cCtx.wgslPutIndent()
+		cCtx.wgslPutStr("var ")
+		cCtx.wgslEmitVarName(rsym, cCtx.S.Nodes[d.B].A)
+		cCtx.wgslPutStr(": ")
+		cCtx.wgslEmitType(cCtx.T.NodeType[d.B])
+		cCtx.wgslPutStr(" = _p_recv;\n")
+	}
 	// Copy parameters into mutable `var` locals so FinCore mutations/indexing work seamlessly
 	for i := u32(0); i < sn.D; i++ {
 		pn := cCtx.S.ListPool[sn.C+i]
@@ -1168,7 +1306,7 @@ func (cCtx *Ctx) wgslCollectShaderMeta(fnSym u32) decreases(MaxCodegenDepth - cC
 		} else if stage == syntax.ShaderVertex && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
 			cCtx.wgslRegisterStruct(pty, false)
 			_ = cCtx.wgslRegisterBindType(pty)
-		} else if stage == syntax.ShaderFragment && i > 0 && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
+		} else if (stage == syntax.ShaderFragment && i > 0 || stage == syntax.ShaderCompute) && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
 			cCtx.wgslRegisterStruct(pty, false)
 			_ = cCtx.wgslRegisterBindType(pty)
 		} else if stage == syntax.ShaderFragment && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
@@ -1203,7 +1341,13 @@ func (cCtx *Ctx) wgslEmitEntryFunc(fnSym u32, useMainName bool) decreases(MaxCod
 	} else if stage == syntax.ShaderFragment {
 		cCtx.wgslPutStr("@fragment\n")
 	} else if stage == syntax.ShaderCompute {
-		cCtx.wgslPutStr("@compute @workgroup_size(64, 1, 1)\n")
+		var wgX u64 = u64(cCtx.S.FnWorkgroupSize[dn])
+		if wgX == 0 {
+			wgX = 64
+		}
+		cCtx.wgslPutStr("@compute @workgroup_size(")
+		cCtx.wgslPutU64(wgX)
+		cCtx.wgslPutStr(", 1, 1)\n")
 	}
 	cCtx.wgslPutStr("fn ")
 	if useMainName {
@@ -1257,7 +1401,7 @@ func (cCtx *Ctx) wgslEmitEntryFunc(fnSym u32, useMainName bool) decreases(MaxCod
 			paramEmitted++
 			hasGidParam = true
 			gidParamIdx = i
-		} else if stage == syntax.ShaderFragment && i > 0 && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
+		} else if (stage == syntax.ShaderFragment && i > 0 || stage == syntax.ShaderCompute) && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
 			hasPCParam = true
 			pcParamIdx = i
 			pcBindIdx = cCtx.wgslRegisterBindType(pty)
@@ -1331,7 +1475,7 @@ func (cCtx *Ctx) wgslEmitEntryFunc(fnSym u32, useMainName bool) decreases(MaxCod
 			}
 		} else if hasPCParam && i == pcParamIdx {
 			cCtx.wgslEmitBindVarName(pcBindIdx)
-			if stage == syntax.ShaderFragment {
+			if stage == syntax.ShaderFragment || stage == syntax.ShaderCompute {
 				cCtx.wgslPutStr("[0u]")
 			} else {
 				cCtx.wgslPutStr("[_fc_inst]")
@@ -1385,6 +1529,10 @@ func (cCtx *Ctx) wgslCompileModule(shaderSyms []u32, useMainName bool) ([]byte, 
 			cCtx.wgslPutStr(") var ")
 			cCtx.wgslEmitBindVarName(i)
 			cCtx.wgslPutStr(": sampler;\n")
+		} else if bk == WgslBindStorageAtomicU32 {
+			cCtx.wgslPutStr(") var<storage, read_write> ")
+			cCtx.wgslEmitBindVarName(i)
+			cCtx.wgslPutStr(": array<atomic<u32>>;\n")
 		} else if bk == WgslBindStorageRW {
 			cCtx.wgslPutStr(") var<storage, read_write> ")
 			cCtx.wgslEmitBindVarName(i)

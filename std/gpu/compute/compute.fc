@@ -1,0 +1,330 @@
+// Package compute provides FinCore's platform-independent GPU Compute
+// algebraic effect (`Compute`), opaque device handles (`BufferHandle`,
+// `PipelineHandle`), kernel specifications (`KernelSpec`), and a deterministic
+// zero-GC CPU handler (`WithCPU`) for unit testing and `finc test --sim`.
+//
+// The exact same Datalog or scientific compute code runs unmodified across:
+//   - Vulkan 1.0/1.3 (`vulkan.WithCompute`)
+//   - WebGPU 1.0 (`webgpu.WithCompute`)
+//   - Deterministic CPU (`compute.WithCPU`)
+package compute
+
+const (
+	MaxCPUBuffers   usize = 32
+	MaxCPUPipelines usize = 16
+	MaxBindings     usize = 12
+)
+
+// BufferHandle identifies an allocated device storage buffer (0 = invalid).
+type BufferHandle struct {
+	ID       u32
+	ByteSize u64
+}
+
+func (b BufferHandle) IsValid() bool {
+	return b.ID != 0
+}
+
+// PipelineHandle identifies a compiled compute pipeline (0 = invalid).
+type PipelineHandle struct {
+	ID          u32
+	WorkgroupX  u32
+	NumBindings u32
+	PushBytes   u32
+}
+
+func (p PipelineHandle) IsValid() bool {
+	return p.ID != 0
+}
+
+// KernelSpec describes a compiled FinCore `shader(compute)` across all targets:
+//   - Spirv: embedded SPIR-V 1.3 bytes (`spirvBytes(MyCS)`) for Vulkan
+//   - Wgsl:  embedded WebGPU 1.0 source (`wgslSource(MyCS)`) for browsers
+//   - Tag:   CPU fallback kernel identifier for `WithCPU`
+type KernelSpec struct {
+	Spirv       const []byte
+	Wgsl        const []byte
+	WorkgroupX  u32
+	NumBindings u32
+	PushBytes   u32
+	Tag         u32
+}
+
+// Compute is FinCore's unified GPU compute capability/effect (zero `unsafe`, zero GC).
+type Compute effect {
+	CreateBuffer(byteSize u64) BufferHandle
+	DestroyBuffer(buf BufferHandle)
+	UploadU32(buf BufferHandle, src const []u32) bool
+	DownloadU32(buf BufferHandle, dst []u32) bool
+	UploadF32(buf BufferHandle, src const []f32) bool
+	DownloadF32(buf BufferHandle, dst []f32) bool
+	CreatePipeline(spec KernelSpec) PipelineHandle
+	DestroyPipeline(pipe PipelineHandle)
+	Dispatch(
+		pipe PipelineHandle,
+		bindings const []BufferHandle,
+		pushU32 const []u32,
+		groupsX u32,
+		groupsY u32,
+		groupsZ u32,
+	) bool
+}
+
+// Dispatch1D computes ceil(totalInvocations / wgX) and dispatches a 1D grid.
+func Dispatch1D(
+	c Compute,
+	pipe PipelineHandle,
+	bindings const []BufferHandle,
+	pushU32 const []u32,
+	totalInvocations u32,
+) bool {
+	if totalInvocations == 0 {
+		return true
+	}
+	wg := pipe.WorkgroupX
+	if wg == 0 {
+		wg = 64
+	}
+	groups := (totalInvocations + wg - 1) / wg
+	return c.Dispatch(pipe, bindings, pushU32, groups, 1, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-GC Deterministic CPU Compute Backend (`WithCPU`)
+//
+// Stores all virtual device buffers inside a caller-provided flat `[]u32` slab
+// so GPU algorithms and Datalog engines can be tested identically without GPU hardware!
+
+type CPUBufEntry struct {
+	Active bool
+	Offset usize // in u32 words inside slab
+	Words  usize
+}
+
+type CPUPipeEntry struct {
+	Active      bool
+	Tag         u32
+	WorkgroupX  u32
+	NumBindings u32
+	PushBytes   u32
+}
+
+type CPUState struct {
+	Slab     []u32
+	Used     usize
+	Bufs     [MaxCPUBuffers]CPUBufEntry
+	Pipes    [MaxCPUPipelines]CPUPipeEntry
+	DispatchCount u32
+}
+
+func NewCPUState(slab []u32) CPUState {
+	return CPUState{Slab: slab, Used: 0}
+}
+
+func (st *CPUState) BufSliceU32(h BufferHandle) []u32 {
+	if h.ID == 0 || usize(h.ID-1) >= MaxCPUBuffers {
+		return st.Slab[:0]
+	}
+	e := st.Bufs[usize(h.ID-1)]
+	if !e.Active || e.Offset+e.Words > len(st.Slab) {
+		return st.Slab[:0]
+	}
+	return st.Slab[e.Offset : e.Offset+e.Words]
+}
+
+// WithCPU handles `Compute` deterministically on CPU using `st.Slab` and the
+// provided kernel dispatcher callback `runKernel(st, tag, bindings, pushU32, groupsX, wgX)`.
+func WithCPU(
+	st *CPUState,
+	runKernel func(*CPUState, u32, const []BufferHandle, const []u32, u32, u32) bool,
+	body func(Compute) error,
+) error {
+	var outErr error = nil
+	handle (c Compute) {
+		outErr = body(c)
+	} with c {
+		CreateBuffer(byteSize) -> {
+			words := usize((byteSize + 3) / 4)
+			if words == 0 {
+				words = 1
+			}
+			var found u32 = 0
+			for i := usize(0); i < MaxCPUBuffers; i++ {
+				if !st.Bufs[i].Active {
+					if st.Used+words <= len(st.Slab) {
+						st.Bufs[i] = CPUBufEntry{Active: true, Offset: st.Used, Words: words}
+						for k := usize(0); k < words; k++ {
+							st.Slab[st.Used+k] = 0
+						}
+						st.Used += words
+						found = u32(i + 1)
+					}
+					break
+				}
+			}
+			resume(BufferHandle{ID: found, ByteSize: byteSize})
+		}
+		DestroyBuffer(buf) -> {
+			if buf.ID != 0 && usize(buf.ID-1) < MaxCPUBuffers {
+				st.Bufs[usize(buf.ID-1)].Active = false
+			}
+			resume()
+		}
+		UploadU32(buf, src) -> {
+			dst := st.BufSliceU32(buf)
+			if len(dst) < len(src) {
+				resume(false)
+			} else {
+				for i := usize(0); i < len(src); i++ {
+					dst[i] = src[i]
+				}
+				resume(true)
+			}
+		}
+		DownloadU32(buf, dst) -> {
+			src := st.BufSliceU32(buf)
+			if len(src) < len(dst) {
+				resume(false)
+			} else {
+				for i := usize(0); i < len(dst); i++ {
+					dst[i] = src[i]
+				}
+				resume(true)
+			}
+		}
+		UploadF32(buf, src) -> {
+			// Store IEEE-754 f32 bits in u32 slab via pure helper
+			dst := st.BufSliceU32(buf)
+			if len(dst) < len(src) {
+				resume(false)
+			} else {
+				for i := usize(0); i < len(src); i++ {
+					dst[i] = cpuF32Bits(src[i])
+				}
+				resume(true)
+			}
+		}
+		DownloadF32(buf, dst) -> {
+			src := st.BufSliceU32(buf)
+			if len(src) < len(dst) {
+				resume(false)
+			} else {
+				for i := usize(0); i < len(dst); i++ {
+					dst[i] = cpuBitsToF32(src[i])
+				}
+				resume(true)
+			}
+		}
+		CreatePipeline(spec) -> {
+			var found u32 = 0
+			wg := spec.WorkgroupX
+			if wg == 0 {
+				wg = 64
+			}
+			for i := usize(0); i < MaxCPUPipelines; i++ {
+				if !st.Pipes[i].Active {
+					st.Pipes[i] = CPUPipeEntry{
+						Active:      true,
+						Tag:         spec.Tag,
+						WorkgroupX:  wg,
+						NumBindings: spec.NumBindings,
+						PushBytes:   spec.PushBytes,
+					}
+					found = u32(i + 1)
+					break
+				}
+			}
+			resume(PipelineHandle{
+				ID:          found,
+				WorkgroupX:  wg,
+				NumBindings: spec.NumBindings,
+				PushBytes:   spec.PushBytes,
+			})
+		}
+		DestroyPipeline(pipe) -> {
+			if pipe.ID != 0 && usize(pipe.ID-1) < MaxCPUPipelines {
+				st.Pipes[usize(pipe.ID-1)].Active = false
+			}
+			resume()
+		}
+		Dispatch(pipe, bindings, pushU32, groupsX, groupsY, groupsZ) -> {
+			_ = groupsY
+			_ = groupsZ
+			if pipe.ID == 0 || usize(pipe.ID-1) >= MaxCPUPipelines || !st.Pipes[usize(pipe.ID-1)].Active {
+				resume(false)
+			} else {
+				pe := st.Pipes[usize(pipe.ID-1)]
+				st.DispatchCount++
+				ok := runKernel(st, pe.Tag, bindings, pushU32, groupsX, pe.WorkgroupX)
+				resume(ok)
+			}
+		}
+	}
+	return outErr
+}
+
+func cpuF32Bits(x f32) u32 {
+	if x == f32(0.0) {
+		return 0
+	}
+	var sign u32 = 0
+	v := x
+	if v < f32(0.0) {
+		sign = 0x80000000
+		v = -v
+	}
+	var exp i32 = 127
+	for step := u32(0); step < 150; step++ {
+		if v >= f32(2.0) {
+			v = v * f32(0.5)
+			exp++
+			if exp >= 255 {
+				return sign | 0x7f800000
+			}
+		} else if v < f32(1.0) {
+			if exp <= 1 {
+				mantSub := u32(v * f32(8388608.0))
+				return sign | (mantSub & 0x7fffff)
+			}
+			v = v * f32(2.0)
+			exp--
+		} else {
+			break
+		}
+	}
+	mant := u32((v - f32(1.0)) * f32(8388608.0))
+	return sign | (u32(exp) << 23) | (mant & 0x7fffff)
+}
+
+func cpuBitsToF32(u u32) f32 {
+	if (u & 0x7fffffff) == 0 {
+		return f32(0.0)
+	}
+	neg := (u & 0x80000000) != 0
+	exp := i32((u >> 23) & 0xff)
+	mant := u & 0x7fffff
+	var val f32 = f32(0.0)
+	if exp == 0 {
+		val = f32(mant) / f32(8388608.0)
+		for step := u32(0); step < 126; step++ {
+			val = val * f32(0.5)
+		}
+	} else {
+		val = f32(1.0) + f32(mant)/f32(8388608.0)
+		e := exp - 127
+		if e > 0 {
+			for step := i32(0); step < e && step < 128; step++ {
+				val = val * f32(2.0)
+			}
+		} else if e < 0 {
+			ne := -e
+			for step := i32(0); step < ne && step < 128; step++ {
+				val = val * f32(0.5)
+			}
+		}
+	}
+	if neg {
+		return -val
+	}
+	return val
+}

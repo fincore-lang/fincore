@@ -1138,11 +1138,11 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 			// Immutable parameter — never modified anywhere
 			canAlias = true
 		} else if writeCount[src] == 1 && defIdx[src] < pc {
-			if defLoop[src] == 0 && defLoop[dst] == 0 {
-				// Both written once at top level, src defined before copy -> src never overwritten
+			if defLoop[src] == 0 {
+				// src is written once outside all loops before pc -> src is immutable after defIdx[src]
 				canAlias = true
-			} else if defReg[src] == defReg[dst] && !multiUseReg[dst] && (firstUse[dst] == 0 || useReg[dst] == defReg[dst]) {
-				// Same straight-line region inside control flow/loop, all uses of dst in same region
+			} else if !multiUseReg[dst] && (firstUse[dst] == 0 || useReg[dst] == defReg[dst]) {
+				// All uses of dst lie in the same straight-line region after pc -> defIdx[src] cannot re-execute before any use of dst
 				canAlias = true
 			}
 		}
@@ -1285,14 +1285,49 @@ func mirBinOpCommutative(bop BinOp) bool {
 	return bop == BinOp.Add || bop == BinOp.Mul || bop == BinOp.And || bop == BinOp.Or || bop == BinOp.Xor || bop == BinOp.Eq || bop == BinOp.Neq
 }
 
-// optLocalCSE eliminates redundant pure expressions within straight-line blocks
-// (Binary without Div/Rem, Unary, Cast, AddrLocal, AddrGlobal, FieldAddr, SliceLen,
-// and repeated IndexAddr with identical base/index). Replaced instructions become
-// `Copy`, which the subsequent `optCopyPropAndDSE` collapses completely.
+type cseIfSnap struct {
+	savedN      u32
+	savedActive u64
+	surviveBit  u64
+}
+
+func cseMaskBelow(n u32) u64 {
+	if n >= 64 {
+		return ^u64(0)
+	}
+	return (u64(1) << n) - 1
+}
+
+func cseInvalidateLocal(tbl const []cseEntry, nEnt u32, activeMask *u64, ifStack []cseIfSnap, ifDepth u32, d u16) {
+	var e u32 = 0
+	for e = 0; e < nEnt; e++ {
+		if (*activeMask&(u64(1)<<e)) != 0 && (tbl[e].dst == d || tbl[e].a == d || tbl[e].b == d) {
+			*activeMask = *activeMask & ^(u64(1) << e)
+		}
+	}
+	kLim := ifDepth
+	if kLim > 8 {
+		kLim = 8
+	}
+	for k := u32(0); k < kLim; k++ {
+		for e = 0; e < ifStack[k].savedN; e++ {
+			if (ifStack[k].surviveBit&(u64(1)<<e)) != 0 && (tbl[e].dst == d || tbl[e].a == d || tbl[e].b == d) {
+				ifStack[k].surviveBit = ifStack[k].surviveBit & ^(u64(1) << e)
+			}
+		}
+	}
+}
+
+// optLocalCSE eliminates redundant pure expressions (ConstInt, Binary without Div/Rem,
+// Unary, Cast, AddrLocal, AddrGlobal, FieldAddr, SliceLen, and repeated IndexAddr with
+// identical base/index) across structured If/Else/EndIf and Loop scopes. Replaced
+// instructions become `Copy`, which the subsequent `optCopyPropAndDSE` collapses completely.
 func optLocalCSE(f *Func, sc *OptScratch) {
 	addrTaken := sc.addrTaken[:]
+	writeCount := sc.writeCount[:]
 	for l := u16(0); l < f.NumLocals; l++ {
 		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+		writeCount[l] = 0
 	}
 	for i := u32(0); i < f.NumInsts; i++ {
 		ins := f.Insts[i]
@@ -1301,10 +1336,18 @@ func optLocalCSE(f *Func, sc *OptScratch) {
 				addrTaken[ins.A] = true
 			}
 		}
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			writeCount[ins.Dst]++
+		}
 	}
 
 	var tbl [64]cseEntry
 	nEnt := u32(0)
+	activeMask := u64(0)
+	var ifStack [8]cseIfSnap
+	ifDepth := u32(0)
+	var loopStack [8]u32
+	loopDepth := u32(0)
 
 	for i := u32(0); i < f.NumInsts; i++ {
 		ins := f.Insts[i]
@@ -1312,11 +1355,108 @@ func optLocalCSE(f *Func, sc *OptScratch) {
 		if op == Opcode.Nop || op == Opcode.Loc {
 			continue
 		}
-		if op == Opcode.If || op == Opcode.Else || op == Opcode.EndIf ||
-			op == Opcode.Loop || op == Opcode.LoopCont || op == Opcode.EndLoop ||
-			op == Opcode.Break || op == Opcode.Continue || op == Opcode.Return ||
-			op == Opcode.HandleBegin || op == Opcode.HandleEnd {
-			nEnt = 0
+		if op == Opcode.If {
+			if ifDepth < 8 {
+				ifStack[ifDepth] = cseIfSnap{
+					savedN:      nEnt,
+					savedActive: activeMask,
+					surviveBit:  activeMask,
+				}
+			} else {
+				activeMask = 0
+			}
+			ifDepth++
+			continue
+		}
+		if op == Opcode.Else {
+			if ifDepth > 0 && ifDepth <= 8 {
+				top := ifStack[ifDepth-1]
+				nEnt = top.savedN
+				activeMask = top.savedActive
+			} else {
+				activeMask = 0
+			}
+			continue
+		}
+		if op == Opcode.EndIf {
+			if ifDepth > 0 {
+				ifDepth--
+				if ifDepth < 8 {
+					top := ifStack[ifDepth]
+					nEnt = top.savedN
+					activeMask = top.surviveBit
+				} else {
+					activeMask = 0
+				}
+			} else {
+				nEnt = 0
+				activeMask = 0
+			}
+			continue
+		}
+		if op == Opcode.Loop {
+			endIdx := mirFindMatchEndLoop(f, i)
+			if endIdx > 0 && loopDepth < 8 {
+				// Invalidate any pre-loop CSE entry whose dst or operand is modified inside the loop.
+				for j := i + 1; j < endIdx; j++ {
+					ji := f.Insts[j]
+					d := ji.Dst
+					if ji.Op == Opcode.ZeroInit && ji.A != 0 && ji.A < f.NumLocals {
+						d = ji.A
+					}
+					if d != 0 && d < f.NumLocals {
+						cseInvalidateLocal(tbl[:], nEnt, &activeMask, ifStack[:], ifDepth, d)
+					}
+					if ji.Op == Opcode.HandleBegin || ji.Op == Opcode.HandleEnd || ji.Op == Opcode.Resume {
+						activeMask = 0
+					}
+				}
+				loopStack[loopDepth] = nEnt
+			} else {
+				activeMask = 0
+			}
+			loopDepth++
+			continue
+		}
+		if op == Opcode.LoopCont {
+			if loopDepth > 0 && loopDepth <= 8 {
+				sn := loopStack[loopDepth-1]
+				nEnt = sn
+				activeMask = activeMask & cseMaskBelow(sn)
+			} else {
+				activeMask = 0
+			}
+			continue
+		}
+		if op == Opcode.EndLoop {
+			if loopDepth > 0 {
+				loopDepth--
+				if loopDepth < 8 {
+					sn := loopStack[loopDepth]
+					nEnt = sn
+					activeMask = activeMask & cseMaskBelow(sn)
+				} else {
+					activeMask = 0
+				}
+			} else {
+				nEnt = 0
+				activeMask = 0
+			}
+			continue
+		}
+		if op == Opcode.Break || op == Opcode.Continue || op == Opcode.Return {
+			activeMask = 0
+			continue
+		}
+		if op == Opcode.HandleBegin || op == Opcode.HandleEnd || op == Opcode.Resume {
+			activeMask = 0
+			kLim := ifDepth
+			if kLim > 8 {
+				kLim = 8
+			}
+			for k := u32(0); k < kLim; k++ {
+				ifStack[k].surviveBit = 0
+			}
 			continue
 		}
 
@@ -1329,7 +1469,15 @@ func optLocalCSE(f *Func, sc *OptScratch) {
 		kAux := ins.Aux
 
 		if ins.Dst != 0 && ins.Dst < f.NumLocals && !addrTaken[ins.Dst] && (f.Locals[ins.Dst].Flags&(LocParam|LocRet)) == 0 {
-			if op == Opcode.Binary {
+			if op == Opcode.ConstInt {
+				if writeCount[ins.Dst] == 1 {
+					kSub = 0
+					kA = 0
+					kB = 0
+					kAux = 0
+					eligible = true
+				}
+			} else if op == Opcode.Binary {
 				bop := BinOp(ins.SubOp)
 				if bop != BinOp.Div && bop != BinOp.Rem && kA < f.NumLocals && kB < f.NumLocals && !addrTaken[kA] && !addrTaken[kB] {
 					if mirBinOpCommutative(bop) && kA > kB {
@@ -1375,6 +1523,9 @@ func optLocalCSE(f *Func, sc *OptScratch) {
 		if eligible {
 			hit := u16(0)
 			for e := u32(0); e < nEnt; e++ {
+				if (activeMask & (u64(1) << e)) == 0 {
+					continue
+				}
 				ent := tbl[e]
 				if ent.op == op && ent.subOp == kSub && ent.a == kA && ent.b == kB &&
 					ent.imm == kImm && ent.aux == kAux && ent.typeID == ins.TypeID {
@@ -1388,39 +1539,39 @@ func optLocalCSE(f *Func, sc *OptScratch) {
 				} else {
 					f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: hit, TypeID: ins.TypeID}
 				}
-				// Invalidate entries using ins.Dst as operand or dst (since ins.Dst was overwritten)
-				d := ins.Dst
-				if hit != d {
-					w := u32(0)
-					for e := u32(0); e < nEnt; e++ {
-						ent := tbl[e]
-						if ent.dst != d && ent.a != d && ent.b != d {
-							tbl[w] = ent
-							w++
-						}
-					}
-					nEnt = w
+				if hit != ins.Dst {
+					cseInvalidateLocal(tbl[:], nEnt, &activeMask, ifStack[:], ifDepth, ins.Dst)
 				}
 				continue
 			}
 		}
 
-		// Invalidate entries whose dst or read operands are overwritten by ins.Dst
-		if ins.Dst != 0 && ins.Dst < f.NumLocals {
-			d := ins.Dst
+		// Invalidate entries whose dst or read operands are overwritten by ins.Dst (or ZeroInit ins.A)
+		invLoc := ins.Dst
+		if op == Opcode.ZeroInit && ins.A != 0 && ins.A < f.NumLocals {
+			invLoc = ins.A
+		}
+		if invLoc != 0 && invLoc < f.NumLocals {
+			cseInvalidateLocal(tbl[:], nEnt, &activeMask, ifStack[:], ifDepth, invLoc)
+		}
+
+		// Compact table at top-level if full so long functions stay fresh
+		if nEnt >= 64 && ifDepth == 0 && loopDepth == 0 {
 			w := u32(0)
+			newMask := u64(0)
 			for e := u32(0); e < nEnt; e++ {
-				ent := tbl[e]
-				if ent.dst != d && ent.a != d && ent.b != d {
-					tbl[w] = ent
+				if (activeMask & (u64(1) << e)) != 0 {
+					tbl[w] = tbl[e]
+					newMask = newMask | (u64(1) << w)
 					w++
 				}
 			}
 			nEnt = w
+			activeMask = newMask
 		}
 
 		// Insert newly computed pure expression into table (if ins.Dst doesn't clobber its own inputs)
-		if eligible && ins.Dst != kA && ins.Dst != kB {
+		if eligible && ins.Dst != kA && ins.Dst != kB && ifDepth <= 8 && loopDepth <= 8 {
 			if nEnt < 64 {
 				tbl[nEnt] = cseEntry{
 					op:     op,
@@ -1432,6 +1583,7 @@ func optLocalCSE(f *Func, sc *OptScratch) {
 					aux:    kAux,
 					imm:    kImm,
 				}
+				activeMask = activeMask | (u64(1) << nEnt)
 				nEnt++
 			}
 		}
@@ -1459,7 +1611,7 @@ func mirInstIsLICMSafe(ins Inst) bool {
 // stack/field addresses, slice lengths, invariant arithmetic) out of structured
 // `Opcode.Loop .. Opcode.EndLoop` regions, inner-most first, in-place with zero
 // growth in `f.NumInsts`.
-func optLICM(f *Func, sc *OptScratch) {
+func optLICM(f *Func, cfg TargetConfig, sc *OptScratch) {
 	writeCount := sc.writeCount[:]
 	firstDef := sc.defIdx[:]
 	addrTaken := sc.addrTaken[:]
@@ -1516,6 +1668,12 @@ func optLICM(f *Func, sc *OptScratch) {
 		for j := loopIdx + 1; j < loopEnd && nH < 64; j++ {
 			ins := f.Insts[j]
 			if !mirInstIsLICMSafe(ins) {
+				continue
+			}
+			// On 8-bit AVR (2-byte pointers, 63-byte LDD/STD Y+q displacement, 2.5 KiB SRAM),
+			// hoisting immediate ConstInt out of loops wastes permanent stack SRAM and pushes
+			// frames past Y+63; rematerializing `ldi` in-place is smaller and faster.
+			if cfg.PtrSize == 2 && ins.Op == Opcode.ConstInt {
 				continue
 			}
 			d := ins.Dst
@@ -2571,13 +2729,27 @@ func OptimizeFuncWithScratch(ts const *types.State, f *Func, cfg TargetConfig, s
 	optCopyPropAndDSE(f, sc)
 	compactMirNops(f)
 	optDevirt(ts, f, sc)
-	optLICM(f, sc)
+	optLICM(f, cfg, sc)
+	compactMirNops(f)
+	optAliasLICM(ts, f, sc)
+	compactMirNops(f)
+	optLICM(f, cfg, sc)
 	compactMirNops(f)
 	optLocalCSE(f, sc)
 	compactMirNops(f)
 	optCopyPropAndDSE(f, sc)
 	compactMirNops(f)
+	optLocalCSE(f, sc)
+	compactMirNops(f)
+	optCopyPropAndDSE(f, sc)
+	compactMirNops(f)
+	optAliasLoadForwardAndDSE(ts, f, sc)
+	compactMirNops(f)
+	optCopyPropAndDSE(f, sc)
+	compactMirNops(f)
 	optConstFoldAndBranch(ts, f, sc)
+	compactMirNops(f)
+	optAliasLoadForwardAndDSE(ts, f, sc)
 	compactMirNops(f)
 	optCopyPropAndDSE(f, sc)
 	compactMirNops(f)

@@ -1,0 +1,764 @@
+// Package gpu — Word-Packed 32-Bit Bit-Matrix Relational Algebra Engine (`bitmatrix.fc`).
+//
+// Executes arbitrary stratified Relational Algebra plans (RA-IR) compiled from
+// multi-rule Datalog programs — including:
+//   - Binary relations `R(x, y)` over finite domain `0..N-1` packed as `[N][W]u32` (W = ceil(N/32))
+//   - 2-way & 3-way equi-joins (auto-binarized to Boolean Bit-Matrix Multiplication `A ⊗ B`)
+//   - Transposed joins (`A^T ⊗ B`) via `BitTransposeCS`
+//   - Mutually recursive SCCs (e.g. Andersen's Points-To `pts ↔ heap_pts`) with
+//     semi-naive delta tracking (`BitDeltaUnionCS`: `delta = new & ~old`, `old |= new`)
+//   - Diagonal masking (`x != y` for `alias(x, y)`) and unary mask filtering (`escapes(v, o)`)
+//
+// Runs unmodified on:
+//   - Real Vulkan 1.0/1.3 GPUs (`vulkan.WithCompute`) via embedded SPIR-V 1.3
+//   - WebGPU 1.0 browsers via embedded WGSL 1.0
+//   - Deterministic CPU (`WithBitMatrixCPU`) for zero-GPU CI & unit testing!
+package gpu
+
+import (
+	"std/gpu"
+	"std/gpu/compute"
+)
+
+const (
+	TagBitMatMul      u32 = 101
+	TagBitTranspose   u32 = 102
+	TagBitDeltaUnion  u32 = 103
+	TagBitUnion       u32 = 104
+	TagBitMaskDiag    u32 = 105
+	TagBitFilterUnary u32 = 106
+	TagBitZero        u32 = 107
+
+	// RA-IR opcodes for compiled multi-rule Datalog programs
+	RAOpUnion       u8 = 1 // dst |= srcA
+	RAOpTranspose   u8 = 2 // dst = srcA^T
+	RAOpMatMul      u8 = 3 // dst = srcA ⊗ srcB (Boolean bit-matrix multiply)
+	RAOpMatMulOr    u8 = 4 // dst |= srcA ⊗ srcB (accumulate join into dst)
+	RAOpDeltaUnion  u8 = 5 // delta(dst2) = srcA & ~dst; dst |= srcA; if delta != 0 -> changed=1
+	RAOpMaskDiag    u8 = 6 // dst(x, y) &= (x != y)
+	RAOpFilterUnary u8 = 7 // dst(x, y) = srcA(x, y) & maskRow(x) & maskCol(y)
+	RAOpZero        u8 = 8 // dst = 0
+)
+
+type BitMatParams struct {
+	N      u32 // domain size (rows == cols == N)
+	Words  u32 // u32 words per row: (N + 31) / 32
+	Accum  u32 // 0 = overwrite dst, 1 = OR into dst
+	Flags  u32 // BitFilterUnary: bit0 = use rowMask, bit1 = use colMask
+}
+
+// ---------------------------------------------------------------------------
+// Word-Packed 32-Bit Bit-Matrix Compute Shaders (SPIR-V 1.3 + WGSL 1.0)
+
+// 1. BitMatMulCS: C[row, w..w+3] = (Accum ? C : 0) | OR_{k: A[row, k]==1} B[k, w..w+3]
+// Each GPU thread computes up to 4 consecutive u32 words (128 output columns!) per row,
+// amortizing A-row scans & 16-bit half-word bit-skipping 4x across registers.
+shader(compute, 256) func BitMatMulCS(
+	gid gpu.UVec3,
+	pc BitMatParams,
+	matA const []u32,
+	matB const []u32,
+	matC []u32,
+) {
+	idx := gid.X
+	w := pc.Words
+	if w == 0 {
+		return
+	}
+	w4 := (w + 3) / 4
+	if w4 == 0 {
+		return
+	}
+	total := pc.N * w4
+	if idx >= total {
+		return
+	}
+	row := idx / w4
+	c0 := (idx % w4) * 4
+	has1 := c0+1 < w
+	has2 := c0+2 < w
+	has3 := c0+3 < w
+	rowBase := row * w
+	outIdx := rowBase + c0
+	if usize(outIdx) >= len(matC) {
+		return
+	}
+	var a0 u32 = 0
+	var a1 u32 = 0
+	var a2 u32 = 0
+	var a3 u32 = 0
+	if pc.Accum != 0 {
+		a0 = matC[outIdx]
+		if has1 {
+			a1 = matC[outIdx+1]
+		}
+		if has2 {
+			a2 = matC[outIdx+2]
+		}
+		if has3 {
+			a3 = matC[outIdx+3]
+		}
+	}
+	for kw := u32(0); kw < w; kw++ {
+		word := matA[rowBase+kw]
+		if word == 0 {
+			continue
+		}
+		kBase := kw * 32
+		if (word & 0xFFFF) != 0 {
+			for bit := u32(0); bit < 16; bit++ {
+				if (word & (u32(1) << bit)) != 0 {
+					k := kBase + bit
+					if k < pc.N {
+						bBase := k*w + c0
+						a0 = a0 | matB[bBase]
+						if has1 {
+							a1 = a1 | matB[bBase+1]
+						}
+						if has2 {
+							a2 = a2 | matB[bBase+2]
+						}
+						if has3 {
+							a3 = a3 | matB[bBase+3]
+						}
+					}
+				}
+			}
+		}
+		if (word & 0xFFFF0000) != 0 {
+			for bit := u32(16); bit < 32; bit++ {
+				if (word & (u32(1) << bit)) != 0 {
+					k := kBase + bit
+					if k < pc.N {
+						bBase := k*w + c0
+						a0 = a0 | matB[bBase]
+						if has1 {
+							a1 = a1 | matB[bBase+1]
+						}
+						if has2 {
+							a2 = a2 | matB[bBase+2]
+						}
+						if has3 {
+							a3 = a3 | matB[bBase+3]
+						}
+					}
+				}
+			}
+		}
+	}
+	matC[outIdx] = a0
+	if has1 {
+		matC[outIdx+1] = a1
+	}
+	if has2 {
+		matC[outIdx+2] = a2
+	}
+	if has3 {
+		matC[outIdx+3] = a3
+	}
+}
+
+// 2. BitTransposeCS: B[row, w] = transpose(A)[row, w] (32 bits packed per thread)
+shader(compute, 256) func BitTransposeCS(
+	gid gpu.UVec3,
+	pc BitMatParams,
+	matA const []u32,
+	matB []u32,
+) {
+	idx := gid.X
+	w := pc.Words
+	if w == 0 {
+		return
+	}
+	total := pc.N * w
+	if idx >= total || usize(idx) >= len(matB) {
+		return
+	}
+	dstRow := idx / w
+	dstW := idx % w
+	srcW := dstRow / 32
+	srcBit := u32(1) << (dstRow & 31)
+	colBase := dstW * 32
+	var out u32 = 0
+	for bit := u32(0); bit < 32; bit++ {
+		srcRow := colBase + bit
+		if srcRow < pc.N {
+			if (matA[srcRow*pc.Words+srcW] & srcBit) != 0 {
+				out = out | (u32(1) << bit)
+			}
+		}
+	}
+	matB[idx] = out
+}
+
+// 3. BitDeltaUnionCS: semi-naive fixpoint step!
+//   delta[i] = cand[i] & ^cur[i]
+//   cur[i]   = cur[i] | delta[i]
+//   if delta[i] != 0 -> gpu.AtomicOr(changed, 0, 1)
+shader(compute, 256) func BitDeltaUnionCS(
+	gid gpu.UVec3,
+	pc BitMatParams,
+	cand const []u32,
+	cur []u32,
+	delta []u32,
+	changed []u32,
+) {
+	i := gid.X
+	total := pc.N * pc.Words
+	if i >= total || usize(i) >= len(cur) {
+		return
+	}
+	oldV := cur[i]
+	d := cand[i] & ^oldV
+	delta[i] = d
+	if d != 0 {
+		cur[i] = oldV | d
+		_ = gpu.AtomicOr(changed, 0, 1)
+	}
+}
+
+// 4. BitUnionCS: dst[i] |= src[i]
+shader(compute, 256) func BitUnionCS(
+	gid gpu.UVec3,
+	pc BitMatParams,
+	src const []u32,
+	dst []u32,
+) {
+	i := gid.X
+	total := pc.N * pc.Words
+	if i >= total || usize(i) >= len(dst) {
+		return
+	}
+	dst[i] = dst[i] | src[i]
+}
+
+// 5. BitMaskDiagCS: clears diagonal bits (x == y) to enforce `x != y` (e.g. `alias(x, y)`)
+shader(compute, 256) func BitMaskDiagCS(
+	gid gpu.UVec3,
+	pc BitMatParams,
+	mat []u32,
+) {
+	row := gid.X
+	if row >= pc.N {
+		return
+	}
+	w := row / 32
+	bit := u32(1) << (row & 31)
+	idx := row*pc.Words + w
+	if usize(idx) < len(mat) {
+		mat[idx] = mat[idx] & ^bit
+	}
+}
+
+// 6. BitFilterUnaryCS: out(x, y) = src(x, y) & rowMask(x) & colMask(y) (e.g. `escapes(v, o)`)
+shader(compute, 256) func BitFilterUnaryCS(
+	gid gpu.UVec3,
+	pc BitMatParams,
+	src const []u32,
+	rowMask const []u32,
+	colMask const []u32,
+	out []u32,
+) {
+	idx := gid.X
+	w := pc.Words
+	if w == 0 {
+		return
+	}
+	total := pc.N * w
+	if idx >= total || usize(idx) >= len(out) {
+		return
+	}
+	row := idx / w
+	colW := idx % w
+	v := src[idx]
+	if (pc.Flags & 1) != 0 {
+		if (rowMask[row/32] & (u32(1) << (row & 31))) == 0 {
+			v = 0
+		}
+	}
+	if (pc.Flags & 2) != 0 {
+		v = v & colMask[colW]
+	}
+	out[idx] = v
+}
+
+// 7. BitZeroCS: zeroes a bit-matrix buffer on GPU in 1 dispatch (zero CPU upload!)
+shader(compute, 256) func BitZeroCS(
+	gid gpu.UVec3,
+	pc BitMatParams,
+	mat []u32,
+) {
+	i := gid.X
+	total := pc.N * pc.Words
+	if i >= total || usize(i) >= len(mat) {
+		return
+	}
+	mat[i] = 0
+}
+
+// ---------------------------------------------------------------------------
+// CPU Fallback Dispatcher for `compute.WithCPU` (Zero-GPU Tests & Verification)
+
+func dispatchBitMatrixCPU(
+	st *compute.CPUState,
+	tag u32,
+	bindings const []compute.BufferHandle,
+	pushU32 const []u32,
+	groupsX u32,
+	wgX u32,
+) bool {
+	_ = groupsX
+	_ = wgX
+	if len(pushU32) < 4 {
+		return false
+	}
+	n := pushU32[0]
+	words := pushU32[1]
+	accum := pushU32[2]
+	flags := pushU32[3]
+	total := usize(n * words)
+
+	if tag == TagBitMatMul && len(bindings) >= 3 {
+		matA := st.BufSliceU32(bindings[0])
+		matB := st.BufSliceU32(bindings[1])
+		matC := st.BufSliceU32(bindings[2])
+		for row := u32(0); row < n; row++ {
+			rowBase := usize(row * words)
+			if accum == 0 {
+				for cw := usize(0); cw < usize(words); cw++ {
+					matC[rowBase+cw] = 0
+				}
+			}
+			for kw := u32(0); kw < words; kw++ {
+				word := matA[rowBase+usize(kw)]
+				if word == 0 {
+					continue
+				}
+				kBase := kw * 32
+				for bit := u32(0); bit < 32; bit++ {
+					if (word & (u32(1) << bit)) != 0 {
+						k := kBase + bit
+						if k < n {
+							bBase := usize(k * words)
+							for cw := usize(0); cw < usize(words); cw++ {
+								matC[rowBase+cw] |= matB[bBase+cw]
+							}
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	if tag == TagBitTranspose && len(bindings) >= 2 {
+		matA := st.BufSliceU32(bindings[0])
+		matB := st.BufSliceU32(bindings[1])
+		for i := usize(0); i < total && i < len(matB); i++ {
+			matB[i] = 0
+		}
+		for r := u32(0); r < n; r++ {
+			rBase := usize(r * words)
+			dw := usize(r / 32)
+			dbit := u32(1) << (r & 31)
+			for kw := u32(0); kw < words; kw++ {
+				word := matA[rBase+usize(kw)]
+				if word == 0 {
+					continue
+				}
+				cBase := kw * 32
+				for bit := u32(0); bit < 32; bit++ {
+					if (word & (u32(1) << bit)) != 0 {
+						col := cBase + bit
+						if col < n {
+							matB[usize(col*words)+dw] |= dbit
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	if tag == TagBitDeltaUnion && len(bindings) >= 4 {
+		cand := st.BufSliceU32(bindings[0])
+		cur := st.BufSliceU32(bindings[1])
+		delta := st.BufSliceU32(bindings[2])
+		chg := st.BufSliceU32(bindings[3])
+		for i := usize(0); i < total && i < len(cur); i++ {
+			oldV := cur[i]
+			d := cand[i] & ^oldV
+			delta[i] = d
+			if d != 0 {
+				cur[i] = oldV | d
+				chg[0] = 1
+			}
+		}
+		return true
+	}
+
+	if tag == TagBitUnion && len(bindings) >= 2 {
+		src := st.BufSliceU32(bindings[0])
+		dst := st.BufSliceU32(bindings[1])
+		for i := usize(0); i < total && i < len(dst); i++ {
+			dst[i] |= src[i]
+		}
+		return true
+	}
+
+	if tag == TagBitMaskDiag && len(bindings) >= 1 {
+		mat := st.BufSliceU32(bindings[0])
+		for row := u32(0); row < n; row++ {
+			idx := usize(row*words + row/32)
+			if idx < len(mat) {
+				mat[idx] &= ^(u32(1) << (row & 31))
+			}
+		}
+		return true
+	}
+
+	if tag == TagBitFilterUnary && len(bindings) >= 4 {
+		src := st.BufSliceU32(bindings[0])
+		rMask := st.BufSliceU32(bindings[1])
+		cMask := st.BufSliceU32(bindings[2])
+		out := st.BufSliceU32(bindings[3])
+		for row := u32(0); row < n; row++ {
+			rowKeep := (flags&1) == 0 || (rMask[usize(row/32)]&(u32(1)<<(row&31))) != 0
+			rBase := usize(row * words)
+			for cw := usize(0); cw < usize(words); cw++ {
+				if !rowKeep {
+					out[rBase+cw] = 0
+				} else if (flags & 2) != 0 {
+					out[rBase+cw] = src[rBase+cw] & cMask[cw]
+				} else {
+					out[rBase+cw] = src[rBase+cw]
+				}
+			}
+		}
+		return true
+	}
+
+	if tag == TagBitZero && len(bindings) >= 1 {
+		mat := st.BufSliceU32(bindings[0])
+		for i := usize(0); i < total && i < len(mat); i++ {
+			mat[i] = 0
+		}
+		return true
+	}
+
+	return false
+}
+
+// WithBitMatrixCPU handles `compute.Compute` on CPU for all Bit-Matrix RA-IR kernels.
+func WithBitMatrixCPU(slab []u32, body func(compute.Compute) error) error {
+	st := compute.NewCPUState(slab)
+	return compute.WithCPU(&st, dispatchBitMatrixCPU, body)
+}
+
+// ---------------------------------------------------------------------------
+// Host Helpers for Packing / Unpacking Binary Relations into `[N][W]u32`
+
+type BitPair struct {
+	A u32
+	B u32
+}
+
+func BitMatWords(n u32) u32 {
+	return (n + 31) / 32
+}
+
+func BitMatSet(mat []u32, words u32, r u32, c u32) {
+	idx := usize(r*words + c/32)
+	if idx < len(mat) {
+		mat[idx] |= u32(1) << (c & 31)
+	}
+}
+
+func BitMatHas(mat const []u32, words u32, r u32, c u32) bool {
+	idx := usize(r*words + c/32)
+	if idx >= len(mat) {
+		return false
+	}
+	return (mat[idx] & (u32(1) << (c & 31))) != 0
+}
+
+func BitMatPopCount(mat const []u32) u64 {
+	var total u64 = 0
+	for i := usize(0); i < len(mat); i++ {
+		v := mat[i]
+		if v == 0 {
+			continue
+		}
+		// SWAR 32-bit popcount (Layer-2 Total, zero loops!)
+		v = v - ((v >> 1) & 0x55555555)
+		v = (v & 0x33333333) + ((v >> 2) & 0x33333333)
+		v = (v + (v >> 4)) & 0x0f0f0f0f
+		total += u64((v * 0x01010101) >> 24)
+	}
+	return total
+}
+
+// ---------------------------------------------------------------------------
+// Andersen's Points-To + Alias + Stack-Escape 6-Rule Datalog Solver on GPU!
+//
+// Evaluates the EXACT 6-rule mutually-recursive binary Datalog program:
+//   pts(v, o)      :- alloc(v, o).
+//   pts(v, o)      :- assign(v, u), pts(u, o).
+//   pts(v, o)      :- load(v, p), pts(p, q), heap_pts(q, o).
+//   heap_pts(q, o) :- store(p, u), pts(p, q), pts(u, o).
+//   alias(x, y)    :- pts(x, o), pts(y, o), x != y.
+//   escapes(v, o)  :- returned(v), pts(v, o), stack(o).
+//
+// Semi-naive bit-matrix plan over `compute.Compute` (Vulkan / WebGPU / CPU)!
+
+type AndersenStats struct {
+	Rounds     u32
+	Dispatches u32
+	PtsFacts   u64
+	AliasFacts u64
+	EscapeFacts u64
+}
+
+func SolveAndersenGPU(
+	c compute.Compute,
+	n u32,
+	allocMat const []u32,
+	assignMat const []u32,
+	loadMat const []u32,
+	storeMat const []u32,
+	stackMask const []u32,
+	retMask const []u32,
+	maxRounds u32,
+	outPts []u32,
+	outAlias []u32,
+	outEscapes []u32,
+) (AndersenStats, bool) {
+	var stats AndersenStats
+	if n == 0 {
+		return stats, false
+	}
+	words := BitMatWords(n)
+	totalWords := u32(n * words)
+	mulThreads := u32(n * ((words + 3) / 4))
+	matBytes := u64(totalWords) * 4
+	maskBytes := u64(words) * 4
+
+	// Allocate GPU storage buffers (all released via LIFO `defer`)
+	bAssign := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bAssign)
+	bLoad := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bLoad)
+	bStore := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bStore)
+	bPts := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bPts)
+	bHeapPts := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bHeapPts)
+	bDeltaPts := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bDeltaPts)
+	bDeltaHeap := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bDeltaHeap)
+	bCandPts := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bCandPts)
+	bCandHeap := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bCandHeap)
+	bLoadPts := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bLoadPts)
+	bPtsTStore := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bPtsTStore)
+	bTmp1 := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bTmp1)
+	bTmp2 := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bTmp2)
+	bPtsT := c.CreateBuffer(matBytes)
+	defer c.DestroyBuffer(bPtsT)
+	bStack := c.CreateBuffer(maskBytes)
+	defer c.DestroyBuffer(bStack)
+	bRet := c.CreateBuffer(maskBytes)
+	defer c.DestroyBuffer(bRet)
+	bChg := c.CreateBuffer(4)
+	defer c.DestroyBuffer(bChg)
+
+	if !bAssign.IsValid() || !bPts.IsValid() || !bHeapPts.IsValid() || !bLoadPts.IsValid() || !bPtsTStore.IsValid() || !bTmp2.IsValid() || !bPtsT.IsValid() || !bChg.IsValid() {
+		return stats, false
+	}
+
+	// Upload EDB bit-matrices & unary masks (initial pts = deltaPts = alloc!)
+	_ = c.UploadU32(bAssign, assignMat[:usize(totalWords)])
+	_ = c.UploadU32(bLoad, loadMat[:usize(totalWords)])
+	_ = c.UploadU32(bStore, storeMat[:usize(totalWords)])
+	_ = c.UploadU32(bPts, allocMat[:usize(totalWords)])
+	_ = c.UploadU32(bDeltaPts, allocMat[:usize(totalWords)])
+	_ = c.UploadU32(bStack, stackMask[:usize(words)])
+	_ = c.UploadU32(bRet, retMask[:usize(words)])
+
+	// Create compiled SPIR-V / WGSL pipelines for all Bit-Matrix RA-IR operators
+	pMul := c.CreatePipeline(compute.KernelSpec{
+		Spirv: spirvBytes(BitMatMulCS), Wgsl: wgslSource(BitMatMulCS),
+		WorkgroupX: 256, NumBindings: 3, PushBytes: 16, Tag: TagBitMatMul,
+	})
+	defer c.DestroyPipeline(pMul)
+	pTrans := c.CreatePipeline(compute.KernelSpec{
+		Spirv: spirvBytes(BitTransposeCS), Wgsl: wgslSource(BitTransposeCS),
+		WorkgroupX: 256, NumBindings: 2, PushBytes: 16, Tag: TagBitTranspose,
+	})
+	defer c.DestroyPipeline(pTrans)
+	pUnion := c.CreatePipeline(compute.KernelSpec{
+		Spirv: spirvBytes(BitUnionCS), Wgsl: wgslSource(BitUnionCS),
+		WorkgroupX: 256, NumBindings: 2, PushBytes: 16, Tag: TagBitUnion,
+	})
+	defer c.DestroyPipeline(pUnion)
+	pDelta := c.CreatePipeline(compute.KernelSpec{
+		Spirv: spirvBytes(BitDeltaUnionCS), Wgsl: wgslSource(BitDeltaUnionCS),
+		WorkgroupX: 256, NumBindings: 4, PushBytes: 16, Tag: TagBitDeltaUnion,
+	})
+	defer c.DestroyPipeline(pDelta)
+	pDiag := c.CreatePipeline(compute.KernelSpec{
+		Spirv: spirvBytes(BitMaskDiagCS), Wgsl: wgslSource(BitMaskDiagCS),
+		WorkgroupX: 256, NumBindings: 1, PushBytes: 16, Tag: TagBitMaskDiag,
+	})
+	defer c.DestroyPipeline(pDiag)
+	pFilter := c.CreatePipeline(compute.KernelSpec{
+		Spirv: spirvBytes(BitFilterUnaryCS), Wgsl: wgslSource(BitFilterUnaryCS),
+		WorkgroupX: 256, NumBindings: 4, PushBytes: 16, Tag: TagBitFilterUnary,
+	})
+	defer c.DestroyPipeline(pFilter)
+
+	if !pMul.IsValid() || !pTrans.IsValid() || !pUnion.IsValid() || !pDelta.IsValid() || !pDiag.IsValid() || !pFilter.IsValid() {
+		return stats, false
+	}
+
+	var zeroArr [1]u32 = [1]u32{0}
+	var chgOut [1]u32
+	pushOverwrite := [4]u32{n, words, 0, 0}
+	pushAccum := [4]u32{n, words, 1, 0}
+	pushBothMasks := [4]u32{n, words, 0, 3}
+
+	// Stratum 0: True Semi-Naive Mutually-Recursive SCC Fixpoint (`pts ↔ heap_pts`)!
+	// Incrementally maintains `loadPts = load ⊗ pts` and `ptsTStore = pts^T ⊗ store`
+	// so every round multiplies ONLY sparse delta matrices (`deltaPts`, `deltaHeap`).
+	for step := u32(0); step < maxRounds; step++ {
+		_ = c.UploadU32(bChg, zeroArr[:])
+
+		// Rule 2: candPts = assign ⊗ deltaPts
+		b2 := [3]compute.BufferHandle{bAssign, bDeltaPts, bCandPts}
+		if !compute.Dispatch1D(c, pMul, b2[:], pushOverwrite[:], mulThreads) {
+			return stats, false
+		}
+		stats.Dispatches++
+
+		// Rule 3 (true semi-naive 3-way join):
+		//   tmp1 = load ⊗ deltaPts; loadPts |= tmp1
+		//   candPts |= tmp1 ⊗ heap_pts | loadPts ⊗ deltaHeap
+		b3a := [3]compute.BufferHandle{bLoad, bDeltaPts, bTmp1}
+		if !compute.Dispatch1D(c, pMul, b3a[:], pushOverwrite[:], mulThreads) {
+			return stats, false
+		}
+		stats.Dispatches++
+		bu1 := [2]compute.BufferHandle{bTmp1, bLoadPts}
+		if !compute.Dispatch1D(c, pUnion, bu1[:], pushOverwrite[:], totalWords) {
+			return stats, false
+		}
+		stats.Dispatches++
+		if step > 0 {
+			b3b := [3]compute.BufferHandle{bTmp1, bHeapPts, bCandPts}
+			if !compute.Dispatch1D(c, pMul, b3b[:], pushAccum[:], mulThreads) {
+				return stats, false
+			}
+			stats.Dispatches++
+			b3c := [3]compute.BufferHandle{bLoadPts, bDeltaHeap, bCandPts}
+			if !compute.Dispatch1D(c, pMul, b3c[:], pushAccum[:], mulThreads) {
+				return stats, false
+			}
+			stats.Dispatches++
+		}
+
+		// Rule 4 (true semi-naive transposed 3-way join):
+		//   ptsT = deltaPts^T; tmp2 = ptsT ⊗ store; ptsTStore |= tmp2
+		//   candHeap = tmp2 ⊗ pts | ptsTStore ⊗ deltaPts
+		bt := [2]compute.BufferHandle{bDeltaPts, bPtsT}
+		if !compute.Dispatch1D(c, pTrans, bt[:], pushOverwrite[:], totalWords) {
+			return stats, false
+		}
+		stats.Dispatches++
+		b4a := [3]compute.BufferHandle{bPtsT, bStore, bTmp2}
+		if !compute.Dispatch1D(c, pMul, b4a[:], pushOverwrite[:], mulThreads) {
+			return stats, false
+		}
+		stats.Dispatches++
+		bu2 := [2]compute.BufferHandle{bTmp2, bPtsTStore}
+		if !compute.Dispatch1D(c, pUnion, bu2[:], pushOverwrite[:], totalWords) {
+			return stats, false
+		}
+		stats.Dispatches++
+		b4b := [3]compute.BufferHandle{bTmp2, bPts, bCandHeap}
+		if !compute.Dispatch1D(c, pMul, b4b[:], pushOverwrite[:], mulThreads) {
+			return stats, false
+		}
+		stats.Dispatches++
+		if step > 0 {
+			b4c := [3]compute.BufferHandle{bPtsTStore, bDeltaPts, bCandHeap}
+			if !compute.Dispatch1D(c, pMul, b4c[:], pushAccum[:], mulThreads) {
+				return stats, false
+			}
+			stats.Dispatches++
+		}
+
+		// Semi-naive delta merge for both `pts` and `heap_pts`
+		bd1 := [4]compute.BufferHandle{bCandPts, bPts, bDeltaPts, bChg}
+		if !compute.Dispatch1D(c, pDelta, bd1[:], pushOverwrite[:], totalWords) {
+			return stats, false
+		}
+		stats.Dispatches++
+		bd2 := [4]compute.BufferHandle{bCandHeap, bHeapPts, bDeltaHeap, bChg}
+		if !compute.Dispatch1D(c, pDelta, bd2[:], pushOverwrite[:], totalWords) {
+			return stats, false
+		}
+		stats.Dispatches++
+
+		stats.Rounds++
+		_ = c.DownloadU32(bChg, chgOut[:])
+		if chgOut[0] == 0 {
+			break
+		}
+	}
+
+	// Stratum 1:
+	//   Rule 5: alias(x, y)   :- pts(x, o), pts(y, o), x != y  ==> (pts ⊗ pts^T) & diag_mask
+	btFinal := [2]compute.BufferHandle{bPts, bPtsT}
+	if !compute.Dispatch1D(c, pTrans, btFinal[:], pushOverwrite[:], totalWords) {
+		return stats, false
+	}
+	stats.Dispatches++
+	bAliasMul := [3]compute.BufferHandle{bPts, bPtsT, bTmp1}
+	if !compute.Dispatch1D(c, pMul, bAliasMul[:], pushOverwrite[:], mulThreads) {
+		return stats, false
+	}
+	stats.Dispatches++
+	bDiag := [1]compute.BufferHandle{bTmp1}
+	if !compute.Dispatch1D(c, pDiag, bDiag[:], pushOverwrite[:], n) {
+		return stats, false
+	}
+	stats.Dispatches++
+
+	//   Rule 6: escapes(v, o) :- returned(v), pts(v, o), stack(o)
+	bEsc := [4]compute.BufferHandle{bPts, bRet, bStack, bTmp2}
+	if !compute.Dispatch1D(c, pFilter, bEsc[:], pushBothMasks[:], totalWords) {
+		return stats, false
+	}
+	stats.Dispatches++
+
+	if len(outPts) >= usize(totalWords) {
+		_ = c.DownloadU32(bPts, outPts[:usize(totalWords)])
+		stats.PtsFacts = BitMatPopCount(outPts[:usize(totalWords)])
+	}
+	if len(outAlias) >= usize(totalWords) {
+		_ = c.DownloadU32(bTmp1, outAlias[:usize(totalWords)])
+		stats.AliasFacts = BitMatPopCount(outAlias[:usize(totalWords)])
+	}
+	if len(outEscapes) >= usize(totalWords) {
+		_ = c.DownloadU32(bTmp2, outEscapes[:usize(totalWords)])
+		stats.EscapeFacts = BitMatPopCount(outEscapes[:usize(totalWords)])
+	}
+	return stats, true
+}

@@ -1,0 +1,256 @@
+package mir
+
+import (
+	"finc/types"
+	"std/testing"
+)
+
+func TestAndersenRAPlannerAutoBinarizes3WayJoinsAndSCC(t *testing.T) {
+	// Relations: 0=alloc, 1=assign, 2=load, 3=store, 4=pts, 5=heap_pts, 6=alias, 7=escapes
+	// Vars: 0=v, 1=o, 2=u, 3=p, 4=q, 5=x, 6=y
+	rules := [6]RARule{
+		// pts(v, o) :- alloc(v, o)
+		RARule{Head: RARuleAtom{RelID: 4, Var0: 0, Var1: 1}, Body: [4]RARuleAtom{RARuleAtom{RelID: 0, Var0: 0, Var1: 1}}, BodyLen: 1},
+		// pts(v, o) :- assign(v, u), pts(u, o)
+		RARule{Head: RARuleAtom{RelID: 4, Var0: 0, Var1: 1}, Body: [4]RARuleAtom{RARuleAtom{RelID: 1, Var0: 0, Var1: 2}, RARuleAtom{RelID: 4, Var0: 2, Var1: 1}}, BodyLen: 2},
+		// pts(v, o) :- load(v, p), pts(p, q), heap_pts(q, o)   (3-way join!)
+		RARule{Head: RARuleAtom{RelID: 4, Var0: 0, Var1: 1}, Body: [4]RARuleAtom{RARuleAtom{RelID: 2, Var0: 0, Var1: 3}, RARuleAtom{RelID: 4, Var0: 3, Var1: 4}, RARuleAtom{RelID: 5, Var0: 4, Var1: 1}}, BodyLen: 3},
+		// heap_pts(q, o) :- store(p, u), pts(p, q), pts(u, o)  (transposed 3-way join!)
+		RARule{Head: RARuleAtom{RelID: 5, Var0: 4, Var1: 1}, Body: [4]RARuleAtom{RARuleAtom{RelID: 4, Var0: 3, Var1: 4}, RARuleAtom{RelID: 3, Var0: 3, Var1: 2}, RARuleAtom{RelID: 4, Var0: 2, Var1: 1}}, BodyLen: 3},
+		// alias(x, y) :- pts(x, o), pts(y, o), x != y          (col-1 join -> transpose + diag mask!)
+		RARule{Head: RARuleAtom{RelID: 6, Var0: 5, Var1: 6}, Body: [4]RARuleAtom{RARuleAtom{RelID: 4, Var0: 5, Var1: 1}, RARuleAtom{RelID: 4, Var0: 6, Var1: 1}}, BodyLen: 2, NeqDiag: true},
+		// escapes(v, o) :- returned(v), pts(v, o), stack(o)
+		RARule{Head: RARuleAtom{RelID: 7, Var0: 0, Var1: 1}, Body: [4]RARuleAtom{RARuleAtom{RelID: 4, Var0: 0, Var1: 1}}, BodyLen: 1, RowMaskRel: 1, ColMaskRel: 2},
+	}
+
+	pl := PlanBinaryDatalog(8, rules[:])
+	t.Assert(pl.RelInSCC[4] && pl.RelInSCC[5], "pts and heap_pts form a mutually-recursive SCC")
+	t.Assert(pl.RelStratum[4] == pl.RelStratum[5], "pts and heap_pts share the same stratum")
+	t.Assert(pl.RelStratum[6] > pl.RelStratum[4] && pl.RelStratum[7] > pl.RelStratum[4], "alias and escapes live in upper stratum")
+	t.Assert(pl.SCCCount == 1, "exactly 1 recursive SCC")
+
+	hasTranspose := false
+	hasMatMul := false
+	hasDelta := false
+	hasDiag := false
+	hasFilter := false
+	for i := usize(0); i < pl.NumOps; i++ {
+		k := pl.Ops[i].Kind
+		if k == RAOpTranspose {
+			hasTranspose = true
+		} else if k == RAOpMatMul || k == RAOpMatMulOr {
+			hasMatMul = true
+		} else if k == RAOpDeltaUnion {
+			hasDelta = true
+		} else if k == RAOpMaskDiag {
+			hasDiag = true
+		} else if k == RAOpFilterUnary {
+			hasFilter = true
+		}
+	}
+	t.Assert(hasTranspose && hasMatMul && hasDelta && hasDiag && hasFilter, "RA plan emits Transpose, MatMul, DeltaUnion, MaskDiag, and FilterUnary")
+}
+
+func TestAndersenAliasLoadForwardLICMAndSoundness(t *testing.T, env Env) {
+	src := `package main
+
+type Pair struct {
+	A i64
+	B i64
+}
+
+// 1. Disjoint field writes (p.B = ...) must NOT invalidate cached load of p.A!
+func disjointFieldForward(p *Pair) i64 {
+	x := p.A
+	p.B = x + 10
+	y := p.A
+	return x + y + p.B
+}
+
+// 2. Non-escaping local struct survives call and forwards store->load!
+func nonEscapingLocalForward(n i64) i64 {
+	var box Pair
+	box.A = n * 3
+	box.B = n * 5
+	p := &box
+	return p.A + p.B
+}
+
+// 3. True aliasing MUST be preserved (p and q point to the same Pair -> MUST reload!)
+func trueAliasReload(p *Pair, q *Pair) i64 {
+	x := p.A
+	q.A = x + 7
+	return x + p.A
+}
+
+// 4. Loop-invariant load from guaranteed non-null local struct with disjoint store inside loop
+func loopInvariantLoadHoist(out []i64) i64 {
+	var cfg Pair
+	cfg.A = 42
+	cfg.B = 0
+	p := &cfg
+	var sum i64 = 0
+	for i := usize(0); i < len(out); i++ {
+		out[i] = p.A
+		sum += p.A
+	}
+	return sum
+}
+
+func testAll() i64 {
+	var p Pair
+	p.A = 5
+	r1 := disjointFieldForward(&p) // x=5, p.B=15, y=5 -> 25
+	r2 := nonEscapingLocalForward(4) // 12 + 20 = 32
+	var a Pair
+	a.A = 10
+	r3 := trueAliasReload(&a, &a) // x=10, a.A=17 -> 27 (NOT 20!)
+	var buf [4]i64
+	r4 := loopInvariantLoadHoist(buf[:]) // 4 * 42 = 168
+	return r1 + r2 + r3 + r4 // 25 + 32 + 27 + 168 = 252
+}
+
+func main() { _ = testAll() }
+`
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "alias test source typechecks")
+	if !ok {
+		return
+	}
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+	mirTestMod.Reset()
+
+	// Lower all functions into mirTestMod and verify BOTH instruction reduction AND exact EvalVM semantics!
+	fnNames := [5]string{"disjointFieldForward", "nonEscapingLocalForward", "trueAliasReload", "loopInvariantLoadHoist", "testAll"}
+	var testAllIdx u32 = 0
+	for fi := usize(0); fi < len(fnNames); fi++ {
+		sym := mirTestFindFn(fnNames[fi])
+		t.Assert(sym != 0, "found test function symbol")
+		t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, sym, empty[:], empty[:], cfg, &mirTestFn), "lowered test function")
+		OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+		vok, _ := VerifyFunc(&mirTestFn)
+		t.Assert(vok, "optimized function verifies")
+		if fi == 0 {
+			// Count Loads in disjointFieldForward: p.A loaded ONCE, p.B forwarded from Store -> total <= 1 Load!
+			var loadCnt u32 = 0
+			for ii := u32(0); ii < mirTestFn.NumInsts; ii++ {
+				if mirTestFn.Insts[ii].Op == Opcode.Load {
+					loadCnt++
+				}
+			}
+			t.Assert(loadCnt <= 1, "Andersen disjoint-field Load CSE + Store-to-Load forwarding reduced disjointFieldForward to <= 1 Load!")
+		}
+		idx, aok := mirTestMod.AddFunc(&mirTestFn)
+		t.Assert(aok, "appended optimized MIR func")
+		if fi == 4 {
+			testAllIdx = idx
+		}
+	}
+
+	mirTestVM.Reset()
+	var noArgs [0]u64
+	got, eok := mirTestVM.EvalFunc(&mirTestT, &mirTestMod, testAllIdx, noArgs[:])
+	t.Assert(eok, "EvalVM runs optimized alias test")
+	t.AssertEqUint(got, 252, "Andersen alias optimizations preserve exact semantics including true aliasing (252)")
+}
+
+func TestAndersenDisjointArraysAndIfInheritance(t *testing.T, env Env) {
+	src := `package main
+
+type Board struct {
+	cx  [4]i8
+	cy  [4]i8
+	sim [4]i64
+}
+
+// 1. Repeated indexed loads across If branches + disjoint array field write (b.sim[i] does NOT alias b.cx[i]!)
+func scanPiece(b *Board) i64 {
+	var minX i8 = 100
+	var maxX i8 = -100
+	var sum i64 = 0
+	for i := usize(0); i < 4; i++ {
+		if b.cx[i] < minX {
+			minX = b.cx[i]
+		}
+		if b.cx[i] > maxX {
+			maxX = b.cx[i]
+		}
+		b.sim[i] = i64(b.cx[i]) + i64(b.cy[i])
+		sum += i64(b.cx[i]) + b.sim[i]
+	}
+	return sum + i64(minX) + i64(maxX)
+}
+
+// 2. Branch write invalidation soundness: if a branch mutates b.cx[i], post-If load MUST reload!
+func branchWriteSound(b *Board, flag bool) i64 {
+	x := b.cx[0]
+	if flag {
+		b.cx[0] = x + 10
+	}
+	return i64(x) + i64(b.cx[0])
+}
+
+func runDisjointTest() i64 {
+	var b Board
+	b.cx[0] = 1
+	b.cx[1] = 4
+	b.cx[2] = 2
+	b.cx[3] = 3
+	b.cy[0] = 10
+	b.cy[1] = 20
+	b.cy[2] = 30
+	b.cy[3] = 40
+	// sum(cx)=10, sum(cy)=100 -> sum(sim)=110 -> sum = 10 + 110 = 120; minX=1, maxX=4 -> 125
+	r1 := scanPiece(&b)
+	// flag=true: x=1, b.cx[0]=11 -> 12; flag=false: x=11, b.cx[0]=11 -> 22
+	r2 := branchWriteSound(&b, true)
+	r3 := branchWriteSound(&b, false)
+	return r1 + r2 + r3 // 125 + 12 + 22 = 159
+}
+
+func main() { _ = runDisjointTest() }
+`
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "disjoint array + if-inheritance source typechecks")
+	if !ok {
+		return
+	}
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+	mirTestMod.Reset()
+
+	fnNames := [3]string{"scanPiece", "branchWriteSound", "runDisjointTest"}
+	var runIdx u32 = 0
+	for fi := usize(0); fi < len(fnNames); fi++ {
+		sym := mirTestFindFn(fnNames[fi])
+		t.Assert(sym != 0, "found disjoint test fn")
+		t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, sym, empty[:], empty[:], cfg, &mirTestFn), "lowered disjoint test fn")
+		OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+		vok, _ := VerifyFunc(&mirTestFn)
+		t.Assert(vok, "optimized disjoint test fn verifies")
+		if fi == 0 {
+			// scanPiece reads b.cx[i] 6 times + b.cy[i] 1 time + b.sim[i] 1 time (forwarded from Store!).
+			// With structured CSE + Andersen disjoint-array Load CSE + Store-to-Load forwarding:
+			// ONLY 2 Loads remain (1 for b.cx[i] + 1 for b.cy[i])!
+			var loadCnt u32 = 0
+			for ii := u32(0); ii < mirTestFn.NumInsts; ii++ {
+				if mirTestFn.Insts[ii].Op == Opcode.Load {
+					loadCnt++
+				}
+			}
+			t.Assert(loadCnt <= 2, "Andersen disjoint-array + If-inheritance collapsed 8 indexed loads in scanPiece down to <= 2!")
+		}
+		idx, aok := mirTestMod.AddFunc(&mirTestFn)
+		t.Assert(aok, "added disjoint test fn")
+		if fi == 2 {
+			runIdx = idx
+		}
+	}
+
+	mirTestVM.Reset()
+	var noArgs [0]u64
+	got, eok := mirTestVM.EvalFunc(&mirTestT, &mirTestMod, runIdx, noArgs[:])
+	t.Assert(eok, "EvalVM runs disjoint array test")
+	t.AssertEqUint(got, 159, "disjoint array + branch-write invalidation preserves exact semantics (159)")
+}

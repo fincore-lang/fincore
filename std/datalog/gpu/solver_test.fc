@@ -1,0 +1,172 @@
+package gpu
+
+import (
+	"std/algebra"
+	"std/datalog"
+	"std/datalog/csr"
+	"std/gpu/compute"
+	"std/testing"
+)
+
+const testContagionPlan = datalog.Compile(
+	"input seed(u)\n" +
+		"input transfer(u, v)\n" +
+		"input whitelisted(u)\n" +
+		"output alert(u)\n" +
+		"exposed(x) :- seed(x).\n" +
+		"exposed(y) :- exposed(x), transfer(x, y).\n" +
+		"alert(x)   :- exposed(x), !whitelisted(x).\n",
+)
+
+func TestStratifiedGPUDatalogMinPlusMaxMinReach(t *testing.T) {
+	// 6-node financial transfer network (edge(Src, Dst, HopWeight, Amount)):
+	//   0 -> 1 (w=2, amt=900)
+	//   0 -> 2 (w=1, amt=100)  <-- filtered out by guard `amt >= 500`!
+	//   1 -> 2 (w=3, amt=700)
+	//   2 -> 3 (w=1, amt=650)
+	//   1 -> 3 (w=10, amt=800)
+	//   3 -> 4 (w=2, amt=600)  <-- node 4 is whitelisted (`!whitelisted`)
+	//   3 -> 5 (w=4, amt=550)
+	edges := [7]csr.Edge{
+		csr.Edge{Src: 0, Dst: 1, Weight: 2, Attr: f32(900.0)},
+		csr.Edge{Src: 0, Dst: 2, Weight: 1, Attr: f32(100.0)},
+		csr.Edge{Src: 1, Dst: 2, Weight: 3, Attr: f32(700.0)},
+		csr.Edge{Src: 2, Dst: 3, Weight: 1, Attr: f32(650.0)},
+		csr.Edge{Src: 1, Dst: 3, Weight: 10, Attr: f32(800.0)},
+		csr.Edge{Src: 3, Dst: 4, Weight: 2, Attr: f32(600.0)},
+		csr.Edge{Src: 3, Dst: 5, Weight: 4, Attr: f32(550.0)},
+	}
+	var outOff [7]u32
+	var outTgt [7]u32
+	var outW [7]u32
+	var outA [7]f32
+	var inOff [7]u32
+	var inSrc [7]u32
+	var inW [7]u32
+	var inA [7]f32
+	var outCur [6]u32
+	var inCur [6]u32
+
+	g := csr.BuildBiGraph(
+		6, edges[:],
+		outOff[:], outTgt[:], outW[:], outA[:],
+		inOff[:], inSrc[:], inW[:], inA[:],
+		outCur[:], inCur[:],
+	)
+
+	white := [6]u32{0, 0, 0, 0, 1, 0} // node 4 whitelisted!
+	initFront := [1]u32{0}
+
+	// 1. MinPlus32 shortest path from node 0 with guard `amt >= 500` + `!whitelisted`
+	var slab [2048]u32
+	var distOut [6]u32
+	var mpStats SolveStats
+	seedsMP := [6]u32{0, algebra.TropicalInf32, algebra.TropicalInf32, algebra.TropicalInf32, algebra.TropicalInf32, algebra.TropicalInf32}
+	err1 := WithDatalogCPU(slab[:], func(c compute.Compute) error {
+		st, ok := SolveMinPlus(c, &g, seedsMP[:], white[:], initFront[:], f32(500.0), 16, distOut[:])
+		t.Assert(ok, "SolveMinPlus succeeded")
+		mpStats = st
+		return nil
+	})
+	t.Assert(err1 == nil, "WithDatalogCPU MinPlus nil error")
+	t.Assert(mpStats.Rounds >= 3, "MinPlus ran multi-hop fixpoint")
+	// Expected: 0->0, 1->2, 2->5 (via 0->1->2, NOT 0->2!), 3->6 (via 0->1->2->3), 4->Inf (whitelisted!), 5->10
+	t.Assert(distOut[0] == 0 && distOut[1] == 2 && distOut[2] == 5 && distOut[3] == 6, "MinPlus32 exact shortest paths")
+	t.Assert(distOut[4] == algebra.TropicalInf32, "Stratum 1 AntiJoin excluded whitelisted node 4")
+	t.Assert(distOut[5] == 10, "node 5 shortest path == 10")
+
+	// 2. MaxMin32 widest bottleneck capacity (using edge Attr amounts as capacities!)
+	var capOut [6]f32
+	seedsCap := [6]f32{f32(1000.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)}
+	err2 := WithDatalogCPU(slab[:], func(c compute.Compute) error {
+		_, ok := SolveMaxMin(c, &g, g.InAttrs[:], seedsCap[:], white[:], f32(500.0), 16, capOut[:])
+		t.Assert(ok, "SolveMaxMin succeeded")
+		return nil
+	})
+	t.Assert(err2 == nil, "WithDatalogCPU MaxMin nil error")
+	// Expected bottleneck capacity:
+	//   0->1: min(1000,900)=900
+	//   1->3: min(900,800)=800 (wider than 1->2->3 = 650!)
+	//   3->4: whitelisted -> 0.0
+	//   3->5: min(800,550)=550
+	t.Assert(capOut[1] > f32(899.0) && capOut[3] > f32(799.0) && capOut[3] < f32(801.0), "MaxMin32 widest corridor to node 3 == 800")
+	t.Assert(capOut[4] == f32(0.0), "MaxMin32 AntiJoin zeroed whitelisted node 4")
+	t.Assert(capOut[5] > f32(549.0) && capOut[5] < f32(551.0), "MaxMin32 node 5 bottleneck == 550")
+
+	// 3. Boolean Reachability
+	var reachOut [6]u32
+	seedsR := [6]u32{1, 0, 0, 0, 0, 0}
+	err3 := WithDatalogCPU(slab[:], func(c compute.Compute) error {
+		_, ok := SolveReach(c, &g, seedsR[:], white[:], initFront[:], f32(500.0), 16, reachOut[:])
+		t.Assert(ok, "SolveReach succeeded")
+		return nil
+	})
+	t.Assert(err3 == nil, "WithDatalogCPU Reach nil error")
+	t.Assert(reachOut[0] == 1 && reachOut[1] == 1 && reachOut[2] == 1 && reachOut[3] == 1 && reachOut[4] == 0 && reachOut[5] == 1, "Reach + AntiJoin exact")
+
+	// 4. Verify compile-time verified `.dl` Plan execution on GPU Compute
+	var planDist [6]u32
+	err4 := WithDatalogCPU(slab[:], func(c compute.Compute) error {
+		_, ok := ExecutePlanMinPlus(c, testContagionPlan, &g, seedsMP[:], white[:], initFront[:], f32(500.0), 16, planDist[:])
+		t.Assert(ok, "ExecutePlanMinPlus succeeded")
+		return nil
+	})
+	t.Assert(err4 == nil && planDist[3] == 6 && planDist[4] == algebra.TropicalInf32 && planDist[5] == 10, "compile-time verified .dl plan matches direct GPU solver")
+
+	// 5. Verify every embedded SPIR-V & WGSL shader blob was generated non-empty!
+	t.Assert(len(spirvBytes(MinPlusPushCS)) > 100 && len(wgslSource(MinPlusPushCS)) > 100, "MinPlusPushCS SPIR-V + WGSL embedded")
+	t.Assert(len(spirvBytes(MinPlusPullCS)) > 100 && len(wgslSource(MinPlusPullCS)) > 100, "MinPlusPullCS SPIR-V + WGSL embedded")
+	t.Assert(len(spirvBytes(MaxMinPullCS)) > 100 && len(wgslSource(MaxMinPullCS)) > 100, "MaxMinPullCS SPIR-V + WGSL embedded")
+	t.Assert(len(spirvBytes(ReachPushCS)) > 100 && len(wgslSource(ReachPushCS)) > 100, "ReachPushCS SPIR-V + WGSL embedded")
+	t.Assert(len(spirvBytes(AntiJoinU32CS)) > 100 && len(wgslSource(AntiJoinU32CS)) > 100, "AntiJoinU32CS SPIR-V + WGSL embedded")
+}
+
+func TestBitMatrixAndersenPointsToAliasEscape(t *testing.T) {
+	// 8-entity program graph testing ALL 6 Andersen rules (3-way load, transposed 3-way store,
+	// mutual recursion `pts <-> heap_pts`, `alias(x, y)` with `x != y`, `escapes(v, o)`):
+	//   alloc(0, 4)   : p := &boxA     (boxA=4 is heap)
+	//   alloc(1, 5)   : s := &localObj (localObj=5 is STACK!)
+	//   assign(2, 0)  : q = p          (q=2 now points to boxA=4)
+	//   store(0, 1)   : *p = s         (heap_pts(4, 5) derived via pts(0,4) & pts(1,5)!)
+	//   load(3, 2)    : r = *q         (pts(3, 5) derived via load(3,2), pts(2,4), heap_pts(4,5)!)
+	//   returned(3)   : return r       -> ESCAPE! r=3 points to STACK localObj=5!
+	const n u32 = 8
+	const w u32 = 1
+	var allocM [8]u32
+	var assignM [8]u32
+	var loadM [8]u32
+	var storeM [8]u32
+	var stackMask [1]u32
+	var retMask [1]u32
+
+	BitMatSet(allocM[:], w, 0, 4)
+	BitMatSet(allocM[:], w, 1, 5)
+	BitMatSet(assignM[:], w, 2, 0)
+	BitMatSet(storeM[:], w, 0, 1)
+	BitMatSet(loadM[:], w, 3, 2)
+	stackMask[0] = u32(1) << 5 // object 5 is stack-allocated
+	retMask[0] = u32(1) << 3   // var 3 is returned
+
+	var slab [4096]u32
+	var outPts [8]u32
+	var outAlias [8]u32
+	var outEsc [8]u32
+	var stats AndersenStats
+
+	err := WithBitMatrixCPU(slab[:], func(c compute.Compute) error {
+		st, ok := SolveAndersenGPU(c, n, allocM[:], assignM[:], loadM[:], storeM[:], stackMask[:], retMask[:], 16, outPts[:], outAlias[:], outEsc[:])
+		t.Assert(ok, "SolveAndersenGPU succeeded")
+		stats = st
+		return nil
+	})
+	t.Assert(err == nil, "WithBitMatrixCPU nil error")
+	t.Assert(BitMatHas(outPts[:], w, 2, 4), "pts(q=2, boxA=4) via assign")
+	t.Assert(BitMatHas(outPts[:], w, 3, 5), "pts(r=3, localObj=5) via store -> heap_pts -> load!")
+	t.Assert(BitMatHas(outAlias[:], w, 0, 2) && BitMatHas(outAlias[:], w, 2, 0), "alias(p=0, q=2) derived")
+	t.Assert(BitMatHas(outAlias[:], w, 1, 3) && BitMatHas(outAlias[:], w, 3, 1), "alias(s=1, r=3) derived through heap!")
+	t.Assert(!BitMatHas(outAlias[:], w, 0, 0) && !BitMatHas(outAlias[:], w, 3, 3), "x != y diagonal masked out")
+	t.Assert(BitMatHas(outEsc[:], w, 3, 5) && stats.EscapeFacts == 1, "escapes(r=3, localObj=5) detected exactly!")
+	t.Assert(len(spirvBytes(BitMatMulCS)) > 100 && len(wgslSource(BitMatMulCS)) > 100, "BitMatMulCS SPIR-V + WGSL embedded")
+	t.Assert(len(spirvBytes(BitTransposeCS)) > 100 && len(wgslSource(BitTransposeCS)) > 100, "BitTransposeCS SPIR-V + WGSL embedded")
+	t.Assert(len(spirvBytes(BitDeltaUnionCS)) > 100 && len(wgslSource(BitDeltaUnionCS)) > 100, "BitDeltaUnionCS SPIR-V + WGSL embedded")
+}

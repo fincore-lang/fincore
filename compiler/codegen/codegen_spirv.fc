@@ -95,6 +95,12 @@ const (
 	SpvOpFOrdGreaterThan     u32 = 186
 	SpvOpFOrdLessThanEqual   u32 = 188
 	SpvOpFOrdGreaterThanEqual u32 = 190
+	SpvOpControlBarrier      u32 = 224
+	SpvOpAtomicLoad          u32 = 227
+	SpvOpAtomicIAdd          u32 = 234
+	SpvOpAtomicUMin          u32 = 237
+	SpvOpAtomicUMax          u32 = 239
+	SpvOpAtomicOr            u32 = 241
 	SpvOpLoopMerge           u32 = 246
 	SpvOpSelectionMerge      u32 = 247
 	SpvOpLabel               u32 = 248
@@ -164,6 +170,14 @@ const (
 	GpuIntrAtan2      u8 = 12
 	GpuIntrSample2D   u8 = 13
 	GpuIntrExp        u8 = 14
+	GpuIntrAtomicOr   u8 = 15
+	GpuIntrAtomicMin  u8 = 16
+	GpuIntrAtomicMax  u8 = 17
+	GpuIntrAtomicAdd  u8 = 18
+	GpuIntrAtomicLoad u8 = 19
+	GpuIntrWgBarrier  u8 = 20
+	GpuIntrF32Bits    u8 = 21
+	GpuIntrBitsToF32  u8 = 22
 )
 
 // Static SPIR-V assembly buffers (zero heap allocation).
@@ -427,6 +441,30 @@ func (cCtx *Ctx) gpuIntrinsicKind(fnSym u32) u8 {
 	if pool.SliceEq(nm, const []byte("Exp")) {
 		return GpuIntrExp
 	}
+	if pool.SliceEq(nm, const []byte("AtomicOr")) {
+		return GpuIntrAtomicOr
+	}
+	if pool.SliceEq(nm, const []byte("AtomicMin")) {
+		return GpuIntrAtomicMin
+	}
+	if pool.SliceEq(nm, const []byte("AtomicMax")) {
+		return GpuIntrAtomicMax
+	}
+	if pool.SliceEq(nm, const []byte("AtomicAdd")) {
+		return GpuIntrAtomicAdd
+	}
+	if pool.SliceEq(nm, const []byte("AtomicLoad")) {
+		return GpuIntrAtomicLoad
+	}
+	if pool.SliceEq(nm, const []byte("WorkgroupBarrier")) {
+		return GpuIntrWgBarrier
+	}
+	if pool.SliceEq(nm, const []byte("F32Bits")) {
+		return GpuIntrF32Bits
+	}
+	if pool.SliceEq(nm, const []byte("BitsToF32")) {
+		return GpuIntrBitsToF32
+	}
 	return GpuIntrNone
 }
 
@@ -582,6 +620,9 @@ func (cCtx *Ctx) spvGetFuncType(retID u32, parIDs []u32) u32 {
 
 // spvVectorKind classifies a FinCore struct type as a native GPU vector:
 // returns (isVec, isFloat, elemCount).
+// Only structs whose field names are standard vector components (X/Y[/Z[/W]]
+// or R/G[/B[/A]]) map to native vecN/uvec3 so custom 2..4-field structs keep
+// their real struct layout and field names.
 func (cCtx *Ctx) spvVectorKind(fcTy u32) (bool, bool, u32) {
 	u := cCtx.T.Under(fcTy)
 	if u == 0 || cCtx.T.Types[u].Kind != types.TKindStruct {
@@ -593,14 +634,51 @@ func (cCtx *Ctx) spvVectorKind(fcTy u32) (bool, bool, u32) {
 	}
 	allF32 := true
 	allU32 := true
+	isXYZW := true
+	isRGBA := true
 	for i := u32(0); i < t.B; i++ {
-		fu := cCtx.T.Under(cCtx.T.Fields[t.A+i].TypeID)
+		fld := cCtx.T.Fields[t.A+i]
+		fu := cCtx.T.Under(fld.TypeID)
 		if fu != types.TYF32 {
 			allF32 = false
 		}
 		if fu != types.TYU32 {
 			allU32 = false
 		}
+		fnm := cCtx.P.StrSlice(fld.NameStr)
+		if len(fnm) != 1 {
+			isXYZW = false
+			isRGBA = false
+		} else {
+			ch := fnm[0]
+			if i == 0 && ch != 'X' && ch != 'x' {
+				isXYZW = false
+			}
+			if i == 1 && ch != 'Y' && ch != 'y' {
+				isXYZW = false
+			}
+			if i == 2 && ch != 'Z' && ch != 'z' {
+				isXYZW = false
+			}
+			if i == 3 && ch != 'W' && ch != 'w' {
+				isXYZW = false
+			}
+			if i == 0 && ch != 'R' && ch != 'r' {
+				isRGBA = false
+			}
+			if i == 1 && ch != 'G' && ch != 'g' {
+				isRGBA = false
+			}
+			if i == 2 && ch != 'B' && ch != 'b' {
+				isRGBA = false
+			}
+			if i == 3 && ch != 'A' && ch != 'a' {
+				isRGBA = false
+			}
+		}
+	}
+	if !isXYZW && !isRGBA {
+		return false, false, 0
 	}
 	if allF32 {
 		return true, true, t.B
@@ -900,12 +978,24 @@ func (cCtx *Ctx) spvCollectHelpers(nid u32) decreases(MaxCodegenDepth - cCtx.Cg.
 		}
 		return
 	}
+	if n.Kind == syntax.NKDatalogExpr {
+		for ci := u32(0); ci < n.D; ci++ {
+			cl := cCtx.S.Nodes[cCtx.S.ListPool[n.C+ci]]
+			if cl.Kind == syntax.NKDLFact && cl.D != 0 {
+				cCtx.spvCollectHelpers(cl.D)
+			}
+		}
+		return
+	}
 	if n.Kind == syntax.NKCall {
 		for i := u32(0); i < n.C; i++ {
 			cCtx.spvCollectHelpers(cCtx.S.ListPool[n.B+i])
 		}
 		cid := cCtx.T.NodeCall[nid]
-		if cid != 0 && cCtx.T.Calls[cid].Kind == types.CKFunc {
+		if cid != 0 && (cCtx.T.Calls[cid].Kind == types.CKFunc || cCtx.T.Calls[cid].Kind == types.CKMethod) {
+			if cCtx.T.Calls[cid].Kind == types.CKMethod && cCtx.T.Calls[cid].RecvExpr != 0 {
+				cCtx.spvCollectHelpers(cCtx.T.Calls[cid].RecvExpr)
+			}
 			csym := cCtx.T.Calls[cid].CalleeSym
 			if cCtx.gpuIntrinsicKind(csym) != GpuIntrNone {
 				return
@@ -1067,6 +1157,11 @@ func (cCtx *Ctx) spvEmitExpr(en u32, hintFcTy u32) (u32, u32) decreases(MaxCodeg
 			spvEmit4(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpLogicalNot, cCtx.spvGetBool(), res, valID)
 			return res, cCtx.spvGetBool()
 		}
+		if n.Op == syntax.TKXor {
+			res := cCtx.spvAllocID()
+			spvEmit4(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpNot, sty, res, valID)
+			return res, sty
+		}
 		return valID, sty
 	}
 	if n.Kind == syntax.NKBinary {
@@ -1137,6 +1232,30 @@ func (cCtx *Ctx) spvEmitExpr(en u32, hintFcTy u32) (u32, u32) decreases(MaxCodeg
 				spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpUMod, lTy, res, lID, rID)
 			} else {
 				spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpSMod, lTy, res, lID, rID)
+			}
+			return res, lTy
+		}
+		if n.Op == syntax.TKAnd {
+			spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpBitwiseAnd, lTy, res, lID, rID)
+			return res, lTy
+		}
+		if n.Op == syntax.TKOr {
+			spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpBitwiseOr, lTy, res, lID, rID)
+			return res, lTy
+		}
+		if n.Op == syntax.TKXor {
+			spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpBitwiseXor, lTy, res, lID, rID)
+			return res, lTy
+		}
+		if n.Op == syntax.TKShl {
+			spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpShiftLeftLogical, lTy, res, lID, rID)
+			return res, lTy
+		}
+		if n.Op == syntax.TKShr {
+			if isU {
+				spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpShiftRightLogical, lTy, res, lID, rID)
+			} else {
+				spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpShiftRightArithmetic, lTy, res, lID, rID)
 			}
 			return res, lTy
 		}
@@ -1287,6 +1406,9 @@ func (cCtx *Ctx) spvEmitExpr(en u32, hintFcTy u32) (u32, u32) decreases(MaxCodeg
 		}
 		return res, arrSpv
 	}
+	if n.Kind == syntax.NKDatalogExpr {
+		return cCtx.spvEmitDatalogExpr(en)
+	}
 	if n.Kind == syntax.NKCall {
 		cid := cCtx.T.NodeCall[en]
 		if cid == 0 {
@@ -1331,9 +1453,65 @@ func (cCtx *Ctx) spvEmitExpr(en u32, hintFcTy u32) (u32, u32) decreases(MaxCodeg
 			}
 			return res, dstSpv
 		}
-		if ci.Kind == types.CKFunc {
+		if ci.Kind == types.CKFunc || ci.Kind == types.CKMethod {
 			ik := cCtx.gpuIntrinsicKind(ci.CalleeSym)
 			if ik != GpuIntrNone {
+				if ik == GpuIntrWgBarrier {
+					wgScope := cCtx.spvGetConstU32(2)
+					sem := cCtx.spvGetConstU32(0x108)
+					spvEmit4(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpControlBarrier, wgScope, wgScope, sem)
+					return cCtx.spvGetConstU32(0), cCtx.spvGetU32()
+				}
+				if ik == GpuIntrF32Bits && n.C == 1 {
+					fv, _ := cCtx.spvEmitExpr(cCtx.S.ListPool[n.B], types.TYF32)
+					u32Ty := cCtx.spvGetU32()
+					res := cCtx.spvAllocID()
+					spvEmit4(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpBitcast, u32Ty, res, fv)
+					return res, u32Ty
+				}
+				if ik == GpuIntrBitsToF32 && n.C == 1 {
+					uv, _ := cCtx.spvEmitExpr(cCtx.S.ListPool[n.B], types.TYU32)
+					f32Ty := cCtx.spvGetF32()
+					res := cCtx.spvAllocID()
+					spvEmit4(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpBitcast, f32Ty, res, uv)
+					return res, f32Ty
+				}
+				if (ik == GpuIntrAtomicOr || ik == GpuIntrAtomicMin || ik == GpuIntrAtomicMax || ik == GpuIntrAtomicAdd || ik == GpuIntrAtomicLoad) && n.C >= 2 {
+					u32Ty := cCtx.spvGetU32()
+					if sbVar, _, _, sc, ok := cCtx.spvEmitAddrSC(cCtx.S.ListPool[n.B]); ok && sc == SpvSCStorageBuffer {
+						idxVal, _ := cCtx.spvEmitExpr(cCtx.S.ListPool[n.B+1], types.TYI32)
+						ptrTy := cCtx.spvGetPtr(SpvSCStorageBuffer, u32Ty)
+						elemPtr := cCtx.spvAllocID()
+						spvEmit6(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpAccessChain, ptrTy, elemPtr, sbVar, cCtx.spvGetConstI32(0), idxVal)
+						devScope := cCtx.spvGetConstU32(1)
+						semRel := cCtx.spvGetConstU32(0)
+						res := cCtx.spvAllocID()
+						if ik == GpuIntrAtomicLoad {
+							spvEmit6(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpAtomicLoad, u32Ty, res, elemPtr, devScope, semRel)
+							return res, u32Ty
+						}
+						if n.C >= 3 {
+							valID, _ := cCtx.spvEmitExpr(cCtx.S.ListPool[n.B+2], types.TYU32)
+							var aOp u32 = SpvOpAtomicOr
+							if ik == GpuIntrAtomicMin {
+								aOp = SpvOpAtomicUMin
+							} else if ik == GpuIntrAtomicMax {
+								aOp = SpvOpAtomicUMax
+							} else if ik == GpuIntrAtomicAdd {
+								aOp = SpvOpAtomicIAdd
+							}
+							spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, (7<<16)|aOp)
+							spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, u32Ty)
+							spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, res)
+							spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, elemPtr)
+							spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, devScope)
+							spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, semRel)
+							spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, valID)
+							return res, u32Ty
+						}
+					}
+					return cCtx.spvGetConstU32(0), u32Ty
+				}
 				if ik == GpuIntrSample2D && n.C == 3 {
 					texVar, _, _, _, tok := cCtx.spvEmitAddrSC(cCtx.S.ListPool[n.B])
 					sampVar, _, _, _, sok := cCtx.spvEmitAddrSC(cCtx.S.ListPool[n.B+1])
@@ -1412,9 +1590,24 @@ func (cCtx *Ctx) spvEmitExpr(en u32, hintFcTy u32) (u32, u32) decreases(MaxCodeg
 			if ok {
 				sig := cCtx.T.Types[ci.SigType]
 				var aIDs [16]u32
+				totalArgs := usize(0)
+				if ci.Kind == types.CKMethod {
+					cdn := cCtx.T.Syms[ci.CalleeSym].DeclNode
+					recvNode := cCtx.S.Nodes[cdn].B
+					if recvNode != 0 {
+						rty := cCtx.T.NodeType[recvNode]
+						if ci.RecvExpr != 0 {
+							rid, _ := cCtx.spvEmitExpr(ci.RecvExpr, rty)
+							aIDs[0] = rid
+						} else {
+							aIDs[0] = cCtx.spvZeroConst(cCtx.spvMapType(rty, false))
+						}
+						totalArgs = 1
+					}
+				}
 				na := usize(n.C)
-				if na > 16 {
-					na = 16
+				if totalArgs+na > 16 {
+					na = 16 - totalArgs
 				}
 				for i := usize(0); i < na; i++ {
 					var pt u32 = 0
@@ -1422,15 +1615,16 @@ func (cCtx *Ctx) spvEmitExpr(en u32, hintFcTy u32) (u32, u32) decreases(MaxCodeg
 						pt = cCtx.T.TypeList[sig.A+u32(i)]
 					}
 					aid, _ := cCtx.spvEmitExpr(cCtx.S.ListPool[n.B+u32(i)], pt)
-					aIDs[i] = aid
+					aIDs[totalArgs+i] = aid
 				}
+				totalArgs += na
 				res := cCtx.spvAllocID()
-				wc := u32(4 + na)
+				wc := u32(4 + totalArgs)
 				spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, (wc<<16)|SpvOpFunctionCall)
 				spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, retSpv)
 				spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, res)
 				spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, fnID)
-				for i := usize(0); i < na; i++ {
+				for i := usize(0); i < totalArgs; i++ {
 					spvPushW(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, aIDs[i])
 				}
 				return res, retSpv
@@ -1770,13 +1964,18 @@ func (cCtx *Ctx) spvEmitHelperFunc(hIdx usize) decreases(MaxCodegenDepth - cCtx.
 	sn := cCtx.S.Nodes[d.C]
 
 	var parSpv [16]u32
-	np := usize(sn.D)
-	if np > 16 {
-		np = 16
+	var parNodes [16]u32
+	np := usize(0)
+	if d.B != 0 {
+		parNodes[0] = d.B
+		parSpv[0] = cCtx.spvMapType(cCtx.T.NodeType[d.B], false)
+		np = 1
 	}
-	for i := usize(0); i < np; i++ {
+	for i := usize(0); i < usize(sn.D) && np < 16; i++ {
 		pn := cCtx.S.ListPool[sn.C+u32(i)]
-		parSpv[i] = cCtx.spvMapType(cCtx.T.NodeType[pn], false)
+		parNodes[np] = pn
+		parSpv[np] = cCtx.spvMapType(cCtx.T.NodeType[pn], false)
+		np++
 	}
 	fnTy := cCtx.spvGetFuncType(retSpv, parSpv[:np])
 
@@ -1795,7 +1994,7 @@ func (cCtx *Ctx) spvEmitHelperFunc(hIdx usize) decreases(MaxCodegenDepth - cCtx.
 
 	// Copy parameters into Function-scope local variables so they can be mutated/addressed
 	for i := usize(0); i < np; i++ {
-		pn := cCtx.S.ListPool[sn.C+u32(i)]
+		pn := parNodes[i]
 		psym := cCtx.T.NodeSym[pn]
 		if psym != 0 {
 			vid := cCtx.spvAllocLocalVar(psym, cCtx.T.NodeType[pn], parSpv[i])
@@ -2005,7 +2204,7 @@ func (cCtx *Ctx) SpirvCompileFunc(fnSym u32) ([]byte, bool) decreases(MaxCodegen
 				lvar := cCtx.spvAllocLocalVar(psym, pty, uv3)
 				spvEmit3(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpStore, lvar, loaded)
 			}
-		} else if (stage == syntax.ShaderVertex || (stage == syntax.ShaderFragment && i > 0)) && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
+		} else if (stage == syntax.ShaderVertex || stage == syntax.ShaderCompute || (stage == syntax.ShaderFragment && i > 0)) && cCtx.T.Types[pu].Kind == types.TKindStruct && !isVec {
 			// Vertex PushConstant struct parameter -> Block-decorated PushConstant variable,
 			// unpacked field-by-field into normal Function local struct!
 			blkTy := cCtx.spvMapType(pty, true)
@@ -2250,10 +2449,14 @@ func (cCtx *Ctx) SpirvCompileFunc(fnSym u32) ([]byte, bool) decreases(MaxCodegen
 		cCtx.spvAppendU32LE(mainFnID)
 		cCtx.spvAppendU32LE(SpvModeOriginUL)
 	} else if stage == syntax.ShaderCompute {
+		var wgX u32 = u32(cCtx.S.FnWorkgroupSize[dn])
+		if wgX == 0 {
+			wgX = 64
+		}
 		cCtx.spvAppendU32LE((6 << 16) | SpvOpExecutionMode)
 		cCtx.spvAppendU32LE(mainFnID)
 		cCtx.spvAppendU32LE(SpvModeLocalSize)
-		cCtx.spvAppendU32LE(64)
+		cCtx.spvAppendU32LE(wgX)
 		cCtx.spvAppendU32LE(1)
 		cCtx.spvAppendU32LE(1)
 	}

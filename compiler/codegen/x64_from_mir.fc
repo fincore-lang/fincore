@@ -1235,7 +1235,7 @@ func (cCtx *Ctx) x64EmitFromLoweredMIR(monoIdx u32, mf const *mir.Func) bool dec
 	if mf.HasHandle {
 		f.hasHandle = true
 	}
-	var promoCands [32]i64
+	var promoCands [64]i64
 	var floatCands [32]i64
 	nPromoCands := usize(0)
 	nFloatCands := usize(0)
@@ -1490,36 +1490,56 @@ func (cCtx *Ctx) x64CollectMIRPromoteCands(mf const *mir.Func, locOff const []i6
 
 	minFrameOff := -i64(mf.FrameSize) - 16
 	maxOut := len(out)
-	if maxOut > 32 {
-		maxOut = 32
+	if maxOut > 64 {
+		maxOut = 64
 	}
-	var candOff [32]i64
-	var candScore [32]u32
+	var candOff [64]i64
+	var candSz [64]i64
+	var candIsParam [64]bool
+	var candScore [64]u32
 	nCand := usize(0)
 
 	for id := u16(1); id < mf.NumLocals && id < mir.MaxLocals; id++ {
 		loc := mf.Locals[id]
-		if loc.Size != 8 || (loc.Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken|mir.LocDead)) != 0 {
+		if (loc.Flags & (mir.LocRet | mir.LocAddrTaken | mir.LocDead)) != 0 {
 			continue
 		}
+		isParam := (loc.Flags & mir.LocParam) != 0
 		if wantFloat {
-			if cCtx.T.Under(loc.TypeID) != types.TYF64 {
+			if isParam || loc.Size != 8 || cCtx.T.Under(loc.TypeID) != types.TYF64 {
 				continue
 			}
 		} else {
+			if loc.Size != 1 && loc.Size != 2 && loc.Size != 4 && loc.Size != 8 {
+				continue
+			}
 			if cCtx.T.IsFloatType(loc.TypeID) {
+				continue
+			}
+			u := cCtx.T.Under(loc.TypeID)
+			k := cCtx.T.Types[u].Kind
+			if k != types.TKindBasic && k != types.TKindPtr && !(k == types.TKindEnum && cCtx.T.Types[u].LenVal != 0) {
+				continue
+			}
+			if u == types.TYString {
 				continue
 			}
 		}
 		off := locOff[id]
-		if off >= 0 || off < minFrameOff || (envSaveOff != 0 && off == envSaveOff) {
-			continue
+		if isParam {
+			if off < 16 {
+				continue
+			}
+		} else {
+			if off >= 0 || off < minFrameOff || (envSaveOff != 0 && off == envSaveOff) {
+				continue
+			}
 		}
 		sc := score[id]
 		if sc < 2 {
 			continue
 		}
-		// Deduplicate shared 8-byte offsets (summing their hotness scores)
+		// Deduplicate shared frame offsets (summing their hotness scores)
 		found := false
 		for c := usize(0); c < nCand; c++ {
 			if candOff[c] == off {
@@ -1533,6 +1553,8 @@ func (cCtx *Ctx) x64CollectMIRPromoteCands(mf const *mir.Func, locOff const []i6
 		}
 		if nCand < maxOut {
 			candOff[nCand] = off
+			candSz[nCand] = i64(loc.Size)
+			candIsParam[nCand] = isParam
 			candScore[nCand] = sc
 			nCand++
 		} else {
@@ -1545,17 +1567,22 @@ func (cCtx *Ctx) x64CollectMIRPromoteCands(mf const *mir.Func, locOff const []i6
 			}
 			if sc > candScore[minIdx] {
 				candOff[minIdx] = off
+				candSz[minIdx] = i64(loc.Size)
+				candIsParam[minIdx] = isParam
 				candScore[minIdx] = sc
 			}
 		}
 	}
 
-	// Strictly verify every candidate offset against ALL non-dead locals in mf:
-	// allow overlap ONLY with another 8-byte non-param/ret/addrTaken/float local
-	// at the exact same offset (safe disjoint-lifetime reuse by LayoutFrame).
+	// Strictly verify every candidate offset against ALL non-dead locals/params in mf:
+	//   - Local slot (`off < 0`): allow overlap ONLY with another non-param/ret/addrTaken/float
+	//     local at the exact same `(off, sz)` (safe disjoint-lifetime reuse by LayoutFrame).
+	//   - Param slot (`off >= 16`): must not overlap any other local/param slot.
 	nSafe := usize(0)
 	for c := usize(0); c < nCand; c++ {
 		off := candOff[c]
+		sz := candSz[c]
+		isP := candIsParam[c]
 		safe := true
 		for other := u16(1); other < mf.NumLocals && other < mir.MaxLocals; other++ {
 			ol := mf.Locals[other]
@@ -1564,14 +1591,21 @@ func (cCtx *Ctx) x64CollectMIRPromoteCands(mf const *mir.Func, locOff const []i6
 			}
 			oOff := locOff[other]
 			oSz := i64(ol.Size)
-			if oOff < off+8 && off < oOff+oSz {
+			if oOff < off+sz && off < oOff+oSz {
 				badKind := cCtx.T.IsFloatType(ol.TypeID)
 				if wantFloat {
 					badKind = cCtx.T.Under(ol.TypeID) != types.TYF64
 				}
-				if oOff != off || oSz != 8 || (ol.Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken)) != 0 || badKind {
-					safe = false
-					break
+				if isP {
+					if oOff != off || oSz != sz || (ol.Flags&mir.LocParam) == 0 || (ol.Flags&(mir.LocRet|mir.LocAddrTaken)) != 0 || badKind {
+						safe = false
+						break
+					}
+				} else {
+					if oOff != off || oSz != sz || (ol.Flags&(mir.LocParam|mir.LocRet|mir.LocAddrTaken)) != 0 || badKind {
+						safe = false
+						break
+					}
 				}
 			}
 		}

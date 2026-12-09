@@ -202,38 +202,119 @@ func (cCtx *Ctx) mParQueueJob(isMain bool, isFiber bool, hasHandle bool, symKind
 // ---------------------------------------------------------------------------
 // Pure Total Per-Function Optimizer (runs concurrently across CPU cores!)
 
-func mOptPromoteSlotsRange(x64 *X64State, start u32, count u32, candStart u32, candLen u32) u32 {
-	if candLen == 0 || count == 0 {
-		return 0
+type RegPromoPlan struct {
+	nCalleePush u32
+	nInits      u32
+	initReg     [9]u8
+	initOff     [9]i64
+	initSz      [9]u8
+}
+
+// mOptRegAllocLinearScan performs Linear-Scan live-interval register allocation
+// across up to 64 hot non-address-taken scalar/pointer locals & incoming parameters
+// of all sizes (1, 2, 4, 8 bytes), targeting:
+//   - Free callee-saved %rbx and %r12 (already saved/restored in every prologue/epilogue!)
+//   - Free caller-saved %r8..%r11 in leaf functions (zero push/pop overhead!)
+//   - On-demand callee-saved %r13, %r14, %r15 (pushed/popped only when assigned)
+// with sound backward-edge loop interval extension and safe non-overlapping reuse.
+func mOptRegAllocLinearScan(insts []MInst, start u32, count u32, candOffs const []i64, envSaveOff i64) RegPromoPlan {
+	var plan RegPromoPlan
+	if len(candOffs) == 0 || count == 0 {
+		return plan
 	}
-	nCand := usize(candLen)
-	if nCand > 32 {
-		nCand = 32
+	nCand := len(candOffs)
+	if nCand > 64 {
+		nCand = 64
 	}
-	var disqualified [32]bool
-	var uses [32]u32
-	var loopDepth u32 = 0
+	var disqualified [64]bool
+	var candSz [64]u8
+	var uses [64]u32
+	var firstUse [64]u32
+	var lastUse [64]u32
+	var firstIsDef [64]bool
+	var hasReg [16]bool
+	hasCall := false
+
+	var lblID [256]u32
+	var lblPos [256]u32
+	nLbls := usize(0)
+	lblOverflow := false
+
 	end := start + count
-	for i := start; i < end; i++ {
-		in := x64.mProgInsts[i]
-		if in.Op == MOpLabel {
+	var loopDepth u32 = 0
+	var i u32 = 0
+	var c usize = 0
+	var k usize = 0
+
+	for i = start; i < end; i++ {
+		in := insts[i]
+		op := in.Op
+		if op == MOpNop || op == MOpLoc {
+			continue
+		}
+		if op == MOpLabel {
 			if in.Flags == 1 {
 				loopDepth++
 			} else if in.Flags == 2 && loopDepth > 0 {
 				loopDepth--
 			}
+			if nLbls < 256 {
+				lblID[nLbls] = u32(in.imm)
+				lblPos[nLbls] = i
+				nLbls++
+			} else {
+				lblOverflow = true
+			}
 			continue
 		}
-		var w u32 = 1
-		if loopDepth > 0 {
-			w = 10
+		if op == MOpCall {
+			hasCall = true
 		}
+		if in.srcK == MKReg || in.srcK == MKMem {
+			hasReg[in.srcR&15] = true
+		}
+		if in.dstK == MKReg || in.dstK == MKMem {
+			hasReg[in.dstR&15] = true
+		}
+		if op == MOpImul && in.srcK == MKImm && in.Flags == 1 {
+			hasReg[in.srcR&15] = true
+		}
+
+		var w u32 = 1
+		if loopDepth == 1 {
+			w = 10
+		} else if loopDepth >= 2 {
+			w = 40
+		}
+
 		if in.srcK == MKFrame {
-			for c := usize(0); c < nCand; c++ {
-				if in.imm == x64.mCandPool[usize(candStart)+c] {
-					if in.Op == MOpLea || in.sz != 8 || (in.Op != MOpMov && in.Op != MOpALU) {
+			for c = 0; c < nCand; c++ {
+				if in.imm == candOffs[c] {
+					var opSz u8 = 0
+					if op == MOpMov || op == MOpALU {
+						opSz = in.sz
+					} else if op == MOpMovZX {
+						if in.sz == 1 || in.sz == 3 {
+							opSz = 1
+						} else if in.sz == 2 || in.sz == 4 {
+							opSz = 2
+						}
+					} else if op == MOpMovSX {
+						if in.sz == 1 || in.sz == 2 || in.sz == 4 {
+							opSz = in.sz
+						}
+					} else if (op == MOpImul || op == MOpCmov) && in.sz == 8 {
+						opSz = 8
+					}
+					if (opSz != 1 && opSz != 2 && opSz != 4 && opSz != 8) || (candSz[c] != 0 && candSz[c] != opSz) {
 						disqualified[c] = true
 					} else {
+						candSz[c] = opSz
+						if uses[c] == 0 {
+							firstUse[c] = i
+							firstIsDef[c] = false
+						}
+						lastUse[c] = i
 						uses[c] += w
 					}
 					break
@@ -241,11 +322,23 @@ func mOptPromoteSlotsRange(x64 *X64State, start u32, count u32, candStart u32, c
 			}
 		}
 		if in.dstK == MKFrame {
-			for c := usize(0); c < nCand; c++ {
-				if in.imm2 == x64.mCandPool[usize(candStart)+c] {
-					if in.sz != 8 || (in.Op != MOpMov && in.Op != MOpALU && in.Op != MOpUnary) {
+			for c = 0; c < nCand; c++ {
+				if in.imm2 == candOffs[c] {
+					var opSz u8 = 0
+					if op == MOpMov || op == MOpALU || op == MOpUnary || op == MOpTest || op == MOpShift {
+						opSz = in.sz
+					} else if op == MOpSetcc {
+						opSz = 1
+					}
+					if (opSz != 1 && opSz != 2 && opSz != 4 && opSz != 8) || (candSz[c] != 0 && candSz[c] != opSz) {
 						disqualified[c] = true
 					} else {
+						candSz[c] = opSz
+						if uses[c] == 0 {
+							firstUse[c] = i
+							firstIsDef[c] = op == MOpMov && !(in.srcK == MKFrame && in.imm == candOffs[c])
+						}
+						lastUse[c] = i
 						uses[c] += w
 					}
 					break
@@ -254,55 +347,213 @@ func mOptPromoteSlotsRange(x64 *X64State, start u32, count u32, candStart u32, c
 		}
 	}
 
-	var promoOff [3]i64
-	var promoReg [3]u8
-	promoReg[0] = MR13
-	promoReg[1] = MR14
-	promoReg[2] = MR15
-	var nPromo u32 = 0
-	var picked [32]bool
-	for slot := u32(0); slot < 3; slot++ {
-		var bestIdx usize = 999
-		var bestUses u32 = 5
-		for c := usize(0); c < nCand; c++ {
-			if !picked[c] && !disqualified[c] && uses[c] > bestUses {
-				bestUses = uses[c]
-				bestIdx = c
+	// Sound backward-edge loop interval extension
+	if !lblOverflow {
+		for pass := u32(0); pass < 2; pass++ {
+			for i = start; i < end; i++ {
+				in := insts[i]
+				if (in.Op != MOpJmp && in.Op != MOpJcc) || in.dstK != MKLbl || (in.Flags&MFlagIndirect) != 0 {
+					continue
+				}
+				target := end
+				for k = 0; k < nLbls; k++ {
+					if lblID[k] == u32(in.imm) {
+						target = lblPos[k]
+						break
+					}
+				}
+				if target < i {
+					for c = 0; c < nCand; c++ {
+						if uses[c] == 0 || disqualified[c] {
+							continue
+						}
+						if firstUse[c] <= i && lastUse[c] >= target {
+							if target < firstUse[c] {
+								firstUse[c] = target
+								firstIsDef[c] = false
+							}
+							if i > lastUse[c] {
+								lastUse[c] = i
+							}
+						}
+					}
+				}
 			}
 		}
-		if bestIdx == 999 {
+	}
+
+	var canShare [64]bool
+	for c = 0; c < nCand; c++ {
+		if uses[c] == 0 || disqualified[c] {
+			continue
+		}
+		if candOffs[c] >= 16 {
+			firstUse[c] = start
+			canShare[c] = false
+			continue
+		}
+		if !lblOverflow && firstIsDef[c] {
+			noLbl := true
+			for k = 0; k < nLbls; k++ {
+				if lblPos[k] >= firstUse[c] && lblPos[k] <= lastUse[c] {
+					noLbl = false
+					break
+				}
+			}
+			canShare[c] = noLbl
+		}
+		if !canShare[c] {
+			firstUse[c] = start
+		}
+	}
+
+	var poolReg [9]u8
+	var poolCalleeIdx [9]u32 // 1=R13, 2=R14, 3=R15, 0=free (RBX, R12, leaf R8..R11)
+	nPool := usize(0)
+	if !hasReg[MRbx] {
+		poolReg[nPool] = MRbx; poolCalleeIdx[nPool] = 0; nPool++
+	}
+	if envSaveOff == 0 && !hasReg[MR12] {
+		poolReg[nPool] = MR12; poolCalleeIdx[nPool] = 0; nPool++
+	}
+	if !hasCall {
+		leafRegs := [4]u8{MR8, MR9, MR10, MR11}
+		for k = 0; k < 4; k++ {
+			if !hasReg[leafRegs[k]] && nPool < 9 {
+				poolReg[nPool] = leafRegs[k]; poolCalleeIdx[nPool] = 0; nPool++
+			}
+		}
+	}
+	calleeRegs := [3]u8{MR13, MR14, MR15}
+	for k = 0; k < 3; k++ {
+		if !hasReg[calleeRegs[k]] && nPool < 9 {
+			poolReg[nPool] = calleeRegs[k]; poolCalleeIdx[nPool] = u32(k + 1); nPool++
+		}
+	}
+	if nPool == 0 {
+		return plan
+	}
+
+	var regAssigned [64]u8
+	var regUsedSlot [9]bool
+	var regIntCnt [9]usize
+	var regIntStart [9][16]u32
+	var regIntEnd [9][16]u32
+	var picked [64]bool
+	nAssigned := usize(0)
+
+	for step := usize(0); step < nCand; step++ {
+		bestC := usize(999)
+		bestU := u32(1)
+		for c = 0; c < nCand; c++ {
+			if !picked[c] && !disqualified[c] && uses[c] > bestU {
+				bestU = uses[c]
+				bestC = c
+			}
+		}
+		if bestC == 999 {
 			break
 		}
-		picked[bestIdx] = true
-		promoOff[nPromo] = x64.mCandPool[usize(candStart)+bestIdx]
-		nPromo++
-	}
-	if nPromo == 0 {
-		return 0
-	}
-	for i := start; i < end; i++ {
-		if x64.mProgInsts[i].srcK == MKFrame {
-			for p := u32(0); p < nPromo; p++ {
-				if x64.mProgInsts[i].imm == promoOff[p] {
-					x64.mProgInsts[i].srcK = MKReg
-					x64.mProgInsts[i].srcR = promoReg[p]
-					x64.mProgInsts[i].imm = 0
+		picked[bestC] = true
+
+		chosenP := usize(999)
+		if canShare[bestC] {
+			for k = 0; k < nPool; k++ {
+				if !regUsedSlot[k] || regIntCnt[k] >= 16 {
+					continue
+				}
+				overlaps := false
+				for c = 0; c < regIntCnt[k]; c++ {
+					if firstUse[bestC] <= regIntEnd[k][c] && regIntStart[k][c] <= lastUse[bestC] {
+						overlaps = true
+						break
+					}
+				}
+				if !overlaps {
+					chosenP = k
 					break
 				}
 			}
 		}
-		if x64.mProgInsts[i].dstK == MKFrame {
-			for p := u32(0); p < nPromo; p++ {
-				if x64.mProgInsts[i].imm2 == promoOff[p] {
-					x64.mProgInsts[i].dstK = MKReg
-					x64.mProgInsts[i].dstR = promoReg[p]
-					x64.mProgInsts[i].imm2 = 0
+		if chosenP == 999 {
+			for k = 0; k < nPool; k++ {
+				if regUsedSlot[k] {
+					continue
+				}
+				minUses := u32(2)
+				if poolCalleeIdx[k] != 0 {
+					minUses = 4
+				}
+				if uses[bestC] >= minUses {
+					chosenP = k
+					break
+				}
+			}
+		}
+		if chosenP == 999 {
+			continue
+		}
+
+		reg := poolReg[chosenP]
+		regAssigned[bestC] = reg + 1
+		nAssigned++
+		regIntStart[chosenP][regIntCnt[chosenP]] = firstUse[bestC]
+		regIntEnd[chosenP][regIntCnt[chosenP]] = lastUse[bestC]
+		regIntCnt[chosenP]++
+
+		if !regUsedSlot[chosenP] {
+			regUsedSlot[chosenP] = true
+			if poolCalleeIdx[chosenP] > plan.nCalleePush {
+				plan.nCalleePush = poolCalleeIdx[chosenP]
+			}
+			if candOffs[bestC] >= 16 {
+				plan.initReg[plan.nInits] = reg
+				plan.initOff[plan.nInits] = candOffs[bestC]
+				plan.initSz[plan.nInits] = candSz[bestC]
+				plan.nInits++
+			} else if !canShare[bestC] {
+				plan.initReg[plan.nInits] = reg
+				plan.initOff[plan.nInits] = 0
+				plan.initSz[plan.nInits] = 4
+				plan.nInits++
+			}
+		}
+	}
+
+	if nAssigned == 0 {
+		return plan
+	}
+
+	for i = start; i < end; i++ {
+		if insts[i].srcK == MKFrame {
+			for c = 0; c < nCand; c++ {
+				if regAssigned[c] != 0 && candOffs[c] == insts[i].imm {
+					insts[i].srcK = MKReg
+					insts[i].srcR = regAssigned[c] - 1
+					insts[i].imm = 0
+					break
+				}
+			}
+		}
+		if insts[i].dstK == MKFrame {
+			for c = 0; c < nCand; c++ {
+				if regAssigned[c] != 0 && candOffs[c] == insts[i].imm2 {
+					insts[i].dstK = MKReg
+					insts[i].dstR = regAssigned[c] - 1
+					insts[i].imm2 = 0
 					break
 				}
 			}
 		}
 	}
-	return nPromo
+	return plan
+}
+
+func mOptPromoteSlotsRange(x64 *X64State, start u32, count u32, candStart u32, candLen u32, envSaveOff i64) RegPromoPlan {
+	if candLen == 0 || count == 0 {
+		return RegPromoPlan{}
+	}
+	return mOptRegAllocLinearScan(x64.mProgInsts[:], start, count, x64.mCandPool[usize(candStart):usize(candStart+candLen)], envSaveOff)
 }
 
 func mOptPromoteFloatSlotsRange(x64 *X64State, arch u8, start u32, count u32, candStart u32, candLen u32) u32 {
@@ -426,8 +677,8 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 		if a.Op == MOpNop {
 			continue
 		}
-		// 1. Identity ops: mov %r, %r; movsd %xmm, %xmm; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
-		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && a.srcR == a.dstR && a.sz == 8 {
+		// 1. Identity ops: mov %r, %r (sz 1/2/8); movsd %xmm, %xmm; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
+		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && a.srcR == a.dstR && (a.sz == 8 || a.sz == 1 || a.sz == 2) {
 			x64.mProgInsts[i].Op = MOpNop
 			continue
 		}
@@ -441,9 +692,9 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 				continue
 			}
 		}
-		// 1b. cmpq $0, %r -> testq %r, %r (3B vs 4B; identical SF/ZF/CF=0/OF=0)
-		if a.Op == MOpALU && a.Flags == 7 && a.sz == 8 && a.srcK == MKImm && a.imm == 0 && a.dstK == MKReg {
-			x64.mProgInsts[i] = MInst{Op: MOpTest, sz: 8, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
+		// 1b. cmp $0, %r -> test %r, %r (smaller encoding; identical SF/ZF/CF=0/OF=0)
+		if a.Op == MOpALU && a.Flags == 7 && a.srcK == MKImm && a.imm == 0 && a.dstK == MKReg {
+			x64.mProgInsts[i] = MInst{Op: MOpTest, sz: a.sz, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
 			continue
 		}
 		if a.Op == MOpImul && a.Flags == 0 && a.srcK == MKImm && a.dstK == MKReg {
@@ -535,11 +786,12 @@ func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
 				continue
 			}
 		}
-		// 5c. Reg-to-reg store (from slot promotion) followed by reload from promoted reg
+		// 5c. Reg-to-reg store (from slot promotion) followed by reload from promoted reg.
+		// Note: 32-bit `movl %rA, %rA` MUST NOT be dropped because it zero-extends bits 32..63!
 		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && i+1 < end {
 			b := x64.mProgInsts[i+1]
 			if b.Op == MOpMov && b.srcK == MKReg && b.dstK == MKReg && b.sz == a.sz && b.srcR == a.dstR {
-				if b.dstR == a.srcR {
+				if b.dstR == a.srcR && a.sz != 4 {
 					x64.mProgInsts[i+1].Op = MOpNop
 				} else {
 					x64.mProgInsts[i+1].srcR = a.srcR
@@ -1384,12 +1636,13 @@ func (cb *MCodeBuf) emitInst(inst MInst) {
 // Per-Function Worker Entry Point (runs in parallel via ParScope.ForEachMut!)
 
 func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
-	// 1. Register promotion (`%r13/%r14/%r15` + leaf `%xmm2..%xmm7`) on function body
-	var nPromoted u32 = 0
+	// 1. Linear-Scan register allocation (%rbx, %r12, leaf %r8..%r11, %r13..%r15 + leaf %xmm2..%xmm7)
+	var promoPlan RegPromoPlan
 	var nFloatPromoted u32 = 0
 	if !job.hasHandle && job.candLen > 0 {
-		nPromoted = mOptPromoteSlotsRange(x64, job.instStart, job.bodyInstLen, job.candStart, job.candLen)
+		promoPlan = mOptPromoteSlotsRange(x64, job.instStart, job.bodyInstLen, job.candStart, job.candLen, job.envSaveOff)
 	}
+	nPromoted := promoPlan.nCalleePush
 	if !job.hasHandle && job.fCandLen > 0 {
 		nFloatPromoted = mOptPromoteFloatSlotsRange(x64, arch, job.instStart, job.bodyInstLen, job.fCandStart, job.fCandLen)
 	}
@@ -1450,15 +1703,12 @@ func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
 	}
 	if nPromoted >= 1 {
 		cb.emitInst(MInst{Op: MOpPush, sz: 8, dstK: MKReg, dstR: MR13})
-		cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MR13, dstK: MKReg, dstR: MR13})
 	}
 	if nPromoted >= 2 {
 		cb.emitInst(MInst{Op: MOpPush, sz: 8, dstK: MKReg, dstR: MR14})
-		cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MR14, dstK: MKReg, dstR: MR14})
 	}
 	if nPromoted >= 3 {
 		cb.emitInst(MInst{Op: MOpPush, sz: 8, dstK: MKReg, dstR: MR15})
-		cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MR15, dstK: MKReg, dstR: MR15})
 	}
 	if (nPromoted & 1) == 1 {
 		cb.emitInst(MInst{Op: MOpALU, sz: 8, Flags: 5, srcK: MKImm, imm: 8, dstK: MKReg, dstR: MRsp})
@@ -1471,6 +1721,22 @@ func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
 	}
 	if job.envSaveOff != 0 {
 		cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR12, dstK: MKFrame, imm2: job.envSaveOff})
+	}
+	for k := u32(0); k < promoPlan.nInits; k++ {
+		reg := promoPlan.initReg[k]
+		off := promoPlan.initOff[k]
+		sz := promoPlan.initSz[k]
+		if off >= 16 {
+			if sz == 1 {
+				cb.emitInst(MInst{Op: MOpMovZX, sz: 3, srcK: MKFrame, imm: off, dstK: MKReg, dstR: reg})
+			} else if sz == 2 {
+				cb.emitInst(MInst{Op: MOpMovZX, sz: 4, srcK: MKFrame, imm: off, dstK: MKReg, dstR: reg})
+			} else {
+				cb.emitInst(MInst{Op: MOpMov, sz: sz, srcK: MKFrame, imm: off, dstK: MKReg, dstR: reg})
+			}
+		} else {
+			cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: reg, dstK: MKReg, dstR: reg})
+		}
 	}
 
 	// Body + epilogue cleanup instructions

@@ -1,0 +1,615 @@
+package codegen pure
+
+import (
+	"finc/syntax"
+	"finc/types"
+)
+
+// Direct Inline Static-Key Datalog -> GPU Compute Shader Lowerer (`gpu_datalog.fc`).
+//
+// Allows writing first-class weighted `datalog[f32, hops] { ... }` directly inside
+// `shader(compute|vertex|fragment)` (even with storage-buffer / struct weight
+// expressions like `w.X`, `edges[idx].Risk`!) and lowers the stratified semi-naive
+// Herbrand derivation graph into straight-line, zero-loop GPU ALU ops for BOTH
+// Khronos SPIR-V 1.3 and WebGPU 1.0 WGSL!
+
+const (
+	GpuDLMaxRels   usize = 16
+	GpuDLMaxArity  usize = 4
+	GpuDLMaxGround usize = 32
+	GpuDLMaxOps    usize = 128
+
+	GpuDLOpConst1 u8 = 1 // 1.0f
+	GpuDLOpExpr   u8 = 2 // evaluate AST expr node `Expr` as f32
+	GpuDLOpAdd    u8 = 3 // val[A] + val[B]
+	GpuDLOpMul    u8 = 4 // val[A] * val[B]
+)
+
+type gpuDLOp struct {
+	Kind u8
+	Expr u32
+	A    u16
+	B    u16
+}
+
+type gpuDLRow struct {
+	keys  [GpuDLMaxArity]u64
+	opIdx u16 // 1-based index into ops[]
+}
+
+type gpuDLRel struct {
+	arity u32
+	rows  [GpuDLMaxGround]gpuDLRow
+	count usize
+}
+
+type gpuDLRelMeta struct {
+	nameStr u32
+	arity   u32
+	stratum u32
+	isRec   bool
+}
+
+type gpuDLGraph struct {
+	ops    [GpuDLMaxOps]gpuDLOp
+	numOps usize
+	resOp  u16 // 1-based result op (0 = 0.0f)
+}
+
+func (g *gpuDLGraph) addOp(op gpuDLOp) u16 {
+	if g.numOps >= GpuDLMaxOps {
+		return u16(g.numOps)
+	}
+	g.ops[g.numOps] = op
+	g.numOps++
+	return u16(g.numOps)
+}
+
+func gpuDLFindRel(rels []gpuDLRelMeta, nameStr u32) (usize, bool) {
+	for i := usize(0); i < len(rels); i++ {
+		if rels[i].nameStr == nameStr {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func gpuDLFindRow(r const *gpuDLRel, arity u32, keys []u64) (usize, bool) {
+	for i := usize(0); i < r.count; i++ {
+		same := true
+		for c := u32(0); c < arity && usize(c) < GpuDLMaxArity; c++ {
+			if r.rows[i].keys[c] != keys[c] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (g *gpuDLGraph) relAdd(r *gpuDLRel, arity u32, keys []u64, opIdx u16) {
+	if idx, ok := gpuDLFindRow(r, arity, keys); ok {
+		r.rows[idx].opIdx = g.addOp(gpuDLOp{Kind: GpuDLOpAdd, A: r.rows[idx].opIdx, B: opIdx})
+		return
+	}
+	if r.count >= GpuDLMaxGround {
+		return
+	}
+	var row gpuDLRow
+	for c := u32(0); c < arity && usize(c) < GpuDLMaxArity; c++ {
+		row.keys[c] = keys[c]
+	}
+	row.opIdx = opIdx
+	r.rows[r.count] = row
+	r.count++
+}
+
+func (cCtx *Ctx) gpuDLConstKey(en u32) (u64, bool) {
+	if en == 0 {
+		return 0, false
+	}
+	nd := cCtx.S.Nodes[en]
+	if nd.Kind == syntax.NKIntLit {
+		return cCtx.S.U64Pool[nd.B], true
+	}
+	return 0, false
+}
+
+func (cCtx *Ctx) gpuDLEvalRule(
+	g *gpuDLGraph,
+	cl syntax.Node,
+	rels []gpuDLRelMeta,
+	srcTables []gpuDLRel,
+	dstTable *gpuDLRel,
+) {
+	var posRel [4]usize
+	var posCall [4]u32
+	nPos := usize(0)
+	for bi := u32(0); bi < cl.C && nPos < 4; bi++ {
+		item := cCtx.S.ListPool[cl.B+bi]
+		sel := cCtx.T.NodeSelIdx[item]
+		if sel != 0 && (sel&0x80000000) == 0 {
+			posRel[nPos] = usize(sel - 1)
+			posCall[nPos] = item
+			nPos++
+		}
+	}
+	if nPos == 0 {
+		return
+	}
+	hn := cCtx.S.Nodes[cl.A]
+	hIdx := usize(cCtx.T.NodeSelIdx[cl.A] - 1)
+
+	if nPos == 1 {
+		r0 := posRel[0]
+		c0 := cCtx.S.Nodes[posCall[0]]
+		t0 := &srcTables[r0]
+		for i := usize(0); i < t0.count; i++ {
+			var varSyms [8]u32
+			var varVals [8]u64
+			nVar := usize(0)
+			okMatch := true
+			for ai := u32(0); ai < c0.C && usize(ai) < GpuDLMaxArity; ai++ {
+				ae := cCtx.S.ListPool[c0.B+ai]
+				if kv, isK := cCtx.gpuDLConstKey(ae); isK {
+					if t0.rows[i].keys[ai] != kv {
+						okMatch = false
+						break
+					}
+				} else if sym := cCtx.T.NodeSym[ae]; sym != 0 {
+					found := false
+					for vi := usize(0); vi < nVar; vi++ {
+						if varSyms[vi] == sym {
+							if varVals[vi] != t0.rows[i].keys[ai] {
+								okMatch = false
+							}
+							found = true
+							break
+						}
+					}
+					if !found && nVar < 8 {
+						varSyms[nVar] = sym
+						varVals[nVar] = t0.rows[i].keys[ai]
+						nVar++
+					}
+				}
+			}
+			if !okMatch {
+				continue
+			}
+			var hKeys [GpuDLMaxArity]u64
+			for ai := u32(0); ai < hn.C && usize(ai) < GpuDLMaxArity; ai++ {
+				ae := cCtx.S.ListPool[hn.B+ai]
+				if kv, isK := cCtx.gpuDLConstKey(ae); isK {
+					hKeys[ai] = kv
+				} else if sym := cCtx.T.NodeSym[ae]; sym != 0 {
+					for vi := usize(0); vi < nVar; vi++ {
+						if varSyms[vi] == sym {
+							hKeys[ai] = varVals[vi]
+							break
+						}
+					}
+				}
+			}
+			g.relAdd(dstTable, rels[hIdx].arity, hKeys[:], t0.rows[i].opIdx)
+		}
+		return
+	}
+
+	if nPos == 2 {
+		r0 := posRel[0]
+		r1 := posRel[1]
+		c0 := cCtx.S.Nodes[posCall[0]]
+		c1 := cCtx.S.Nodes[posCall[1]]
+		t0 := &srcTables[r0]
+		t1 := &srcTables[r1]
+		for i := usize(0); i < t0.count; i++ {
+			var varSyms0 [8]u32
+			var varVals0 [8]u64
+			nVar0 := usize(0)
+			ok0 := true
+			for ai := u32(0); ai < c0.C && usize(ai) < GpuDLMaxArity; ai++ {
+				ae := cCtx.S.ListPool[c0.B+ai]
+				if kv, isK := cCtx.gpuDLConstKey(ae); isK {
+					if t0.rows[i].keys[ai] != kv {
+						ok0 = false
+						break
+					}
+				} else if sym := cCtx.T.NodeSym[ae]; sym != 0 {
+					found := false
+					for vi := usize(0); vi < nVar0; vi++ {
+						if varSyms0[vi] == sym {
+							if varVals0[vi] != t0.rows[i].keys[ai] {
+								ok0 = false
+							}
+							found = true
+							break
+						}
+					}
+					if !found && nVar0 < 8 {
+						varSyms0[nVar0] = sym
+						varVals0[nVar0] = t0.rows[i].keys[ai]
+						nVar0++
+					}
+				}
+			}
+			if !ok0 {
+				continue
+			}
+			for j := usize(0); j < t1.count; j++ {
+				var varSyms [8]u32
+				var varVals [8]u64
+				nVar := nVar0
+				for vi := usize(0); vi < nVar0; vi++ {
+					varSyms[vi] = varSyms0[vi]
+					varVals[vi] = varVals0[vi]
+				}
+				ok1 := true
+				for ai := u32(0); ai < c1.C && usize(ai) < GpuDLMaxArity; ai++ {
+					ae := cCtx.S.ListPool[c1.B+ai]
+					if kv, isK := cCtx.gpuDLConstKey(ae); isK {
+						if t1.rows[j].keys[ai] != kv {
+							ok1 = false
+							break
+						}
+					} else if sym := cCtx.T.NodeSym[ae]; sym != 0 {
+						found := false
+						for vi := usize(0); vi < nVar; vi++ {
+							if varSyms[vi] == sym {
+								if varVals[vi] != t1.rows[j].keys[ai] {
+									ok1 = false
+								}
+								found = true
+								break
+							}
+						}
+						if !found && nVar < 8 {
+							varSyms[nVar] = sym
+							varVals[nVar] = t1.rows[j].keys[ai]
+							nVar++
+						}
+					}
+				}
+				if !ok1 {
+					continue
+				}
+				var hKeys [GpuDLMaxArity]u64
+				for ai := u32(0); ai < hn.C && usize(ai) < GpuDLMaxArity; ai++ {
+					ae := cCtx.S.ListPool[hn.B+ai]
+					if kv, isK := cCtx.gpuDLConstKey(ae); isK {
+						hKeys[ai] = kv
+					} else if sym := cCtx.T.NodeSym[ae]; sym != 0 {
+						for vi := usize(0); vi < nVar; vi++ {
+							if varSyms[vi] == sym {
+								hKeys[ai] = varVals[vi]
+								break
+							}
+						}
+					}
+				}
+				prod := g.addOp(gpuDLOp{Kind: GpuDLOpMul, A: t0.rows[i].opIdx, B: t1.rows[j].opIdx})
+				g.relAdd(dstTable, rels[hIdx].arity, hKeys[:], prod)
+			}
+		}
+	}
+}
+
+// gpuDLBuildGraph unrolls a static-key weighted `NKDatalogExpr` into a straight-line
+// GPU expression DAG (used identically by both SPIR-V and WGSL backends).
+func (cCtx *Ctx) gpuDLBuildGraph(nid u32) (gpuDLGraph, bool) {
+	var g gpuDLGraph
+	n := cCtx.S.Nodes[nid]
+	weightTy := types.TYBool
+	if n.A != 0 && cCtx.T.NodeType[n.A] != 0 {
+		weightTy = cCtx.T.NodeType[n.A]
+	}
+	wu := cCtx.T.Under(weightTy)
+	if wu != types.TYF32 && wu != types.TYF64 {
+		return g, false
+	}
+
+	var rels [GpuDLMaxRels]gpuDLRelMeta
+	nRels := usize(0)
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := cCtx.S.ListPool[n.C+ci]
+		cl := cCtx.S.Nodes[cn]
+		if cl.Kind == syntax.NKDLEmit {
+			return g, false
+		}
+		if cl.Kind == syntax.NKDLFact {
+			if (cl.Flags & 3) != 0 {
+				return g, false
+			}
+			for ai := u32(0); ai < cl.C; ai++ {
+				if _, ok := cCtx.gpuDLConstKey(cCtx.S.ListPool[cl.B+ai]); !ok {
+					return g, false
+				}
+			}
+			if _, ok := gpuDLFindRel(rels[:nRels], cl.A); !ok && nRels < GpuDLMaxRels {
+				rels[nRels] = gpuDLRelMeta{nameStr: cl.A, arity: cl.C}
+				nRels++
+			}
+		} else if cl.Kind == syntax.NKDLRule {
+			hn := cCtx.S.Nodes[cl.A]
+			if _, ok := gpuDLFindRel(rels[:nRels], hn.A); !ok && nRels < GpuDLMaxRels {
+				rels[nRels] = gpuDLRelMeta{nameStr: hn.A, arity: hn.C}
+				nRels++
+			}
+			for bi := u32(0); bi < cl.C; bi++ {
+				if cCtx.T.NodeSelIdx[cCtx.S.ListPool[cl.B+bi]] == 0 {
+					return g, false
+				}
+			}
+		} else if cl.Kind == syntax.NKDLQuery {
+			for ai := u32(0); ai < cl.C; ai++ {
+				if _, ok := cCtx.gpuDLConstKey(cCtx.S.ListPool[cl.B+ai]); !ok {
+					return g, false
+				}
+			}
+		}
+	}
+
+	// Stratify & mark recursive relations
+	for round := usize(0); round < nRels+2; round++ {
+		changed := false
+		for ci := u32(0); ci < n.D; ci++ {
+			cl := cCtx.S.Nodes[cCtx.S.ListPool[n.C+ci]]
+			if cl.Kind != syntax.NKDLRule {
+				continue
+			}
+			hIdx := usize(cCtx.T.NodeSelIdx[cl.A] - 1)
+			if hIdx >= nRels {
+				continue
+			}
+			for bi := u32(0); bi < cl.C; bi++ {
+				sel := cCtx.T.NodeSelIdx[cCtx.S.ListPool[cl.B+bi]]
+				if sel == 0 {
+					continue
+				}
+				isNeg := (sel & 0x80000000) != 0
+				bIdx := usize((sel & 0x7FFFFFFF) - 1)
+				if bIdx >= nRels {
+					continue
+				}
+				if bIdx == hIdx {
+					rels[hIdx].isRec = true
+				}
+				req := rels[bIdx].stratum
+				if isNeg {
+					req++
+				}
+				if req > rels[hIdx].stratum {
+					rels[hIdx].stratum = req
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	var maxStratum u32 = 0
+	for ri := usize(0); ri < nRels; ri++ {
+		if rels[ri].stratum > maxStratum {
+			maxStratum = rels[ri].stratum
+		}
+	}
+	hops := u32(8)
+	if n.B != 0 {
+		bn := cCtx.S.Nodes[n.B]
+		if bn.Kind == syntax.NKIntLit {
+			hv := cCtx.S.U64Pool[bn.B]
+			if hv >= 1 && hv <= 64 {
+				hops = u32(hv)
+			}
+		}
+	}
+
+	var tables [GpuDLMaxRels]gpuDLRel
+	var frontier [GpuDLMaxRels]gpuDLRel
+	var nextFront [GpuDLMaxRels]gpuDLRel
+	for ri := usize(0); ri < nRels; ri++ {
+		tables[ri].arity = rels[ri].arity
+		frontier[ri].arity = rels[ri].arity
+		nextFront[ri].arity = rels[ri].arity
+	}
+
+	// 1. Ingest ground facts
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := cCtx.S.ListPool[n.C+ci]
+		cl := cCtx.S.Nodes[cn]
+		if cl.Kind != syntax.NKDLFact {
+			continue
+		}
+		ridx := usize(cCtx.T.NodeSelIdx[cn] - 1)
+		var keys [GpuDLMaxArity]u64
+		for ai := u32(0); ai < cl.C && usize(ai) < GpuDLMaxArity; ai++ {
+			keys[ai], _ = cCtx.gpuDLConstKey(cCtx.S.ListPool[cl.B+ai])
+		}
+		var opIdx u16 = 0
+		if cl.D != 0 {
+			opIdx = g.addOp(gpuDLOp{Kind: GpuDLOpExpr, Expr: cl.D})
+		} else {
+			opIdx = g.addOp(gpuDLOp{Kind: GpuDLOpConst1})
+		}
+		g.relAdd(&tables[ridx], rels[ridx].arity, keys[:], opIdx)
+	}
+
+	// 2. Stratified semi-naive unrolling
+	for strat := u32(0); strat <= maxStratum; strat++ {
+		hasRec := false
+		for ri := usize(0); ri < nRels; ri++ {
+			if rels[ri].stratum == strat && rels[ri].isRec {
+				hasRec = true
+			}
+			frontier[ri].count = 0
+		}
+		for ci := u32(0); ci < n.D; ci++ {
+			cl := cCtx.S.Nodes[cCtx.S.ListPool[n.C+ci]]
+			if cl.Kind != syntax.NKDLRule {
+				continue
+			}
+			hIdx := usize(cCtx.T.NodeSelIdx[cl.A] - 1)
+			if rels[hIdx].stratum != strat {
+				continue
+			}
+			usesRec := false
+			for bi := u32(0); bi < cl.C; bi++ {
+				sel := cCtx.T.NodeSelIdx[cCtx.S.ListPool[cl.B+bi]]
+				if sel != 0 && (sel&0x80000000) == 0 && rels[usize(sel-1)].stratum == strat && rels[usize(sel-1)].isRec {
+					usesRec = true
+				}
+			}
+			if !usesRec {
+				cCtx.gpuDLEvalRule(&g, cl, rels[:nRels], tables[:nRels], &frontier[hIdx])
+			}
+		}
+		for ri := usize(0); ri < nRels; ri++ {
+			if rels[ri].stratum == strat {
+				for k := usize(0); k < frontier[ri].count; k++ {
+					g.relAdd(&tables[ri], rels[ri].arity, frontier[ri].rows[k].keys[:], frontier[ri].rows[k].opIdx)
+				}
+			}
+		}
+		if hasRec {
+			for step := u32(0); step < hops; step++ {
+				for ri := usize(0); ri < nRels; ri++ {
+					nextFront[ri].count = 0
+				}
+				var evalTables [GpuDLMaxRels]gpuDLRel
+				for ri := usize(0); ri < nRels; ri++ {
+					if rels[ri].stratum == strat && rels[ri].isRec {
+						evalTables[ri] = frontier[ri]
+					} else {
+						evalTables[ri] = tables[ri]
+					}
+				}
+				for ci := u32(0); ci < n.D; ci++ {
+					cl := cCtx.S.Nodes[cCtx.S.ListPool[n.C+ci]]
+					if cl.Kind != syntax.NKDLRule {
+						continue
+					}
+					hIdx := usize(cCtx.T.NodeSelIdx[cl.A] - 1)
+					if rels[hIdx].stratum != strat {
+						continue
+					}
+					usesRec := false
+					for bi := u32(0); bi < cl.C; bi++ {
+						sel := cCtx.T.NodeSelIdx[cCtx.S.ListPool[cl.B+bi]]
+						if sel != 0 && (sel&0x80000000) == 0 && rels[usize(sel-1)].stratum == strat && rels[usize(sel-1)].isRec {
+							usesRec = true
+						}
+					}
+					if usesRec {
+						cCtx.gpuDLEvalRule(&g, cl, rels[:nRels], evalTables[:nRels], &nextFront[hIdx])
+					}
+				}
+				anyNew := false
+				for ri := usize(0); ri < nRels; ri++ {
+					if rels[ri].stratum == strat && rels[ri].isRec {
+						if nextFront[ri].count > 0 {
+							anyNew = true
+							for k := usize(0); k < nextFront[ri].count; k++ {
+								g.relAdd(&tables[ri], rels[ri].arity, nextFront[ri].rows[k].keys[:], nextFront[ri].rows[k].opIdx)
+							}
+						}
+						frontier[ri] = nextFront[ri]
+					}
+				}
+				if !anyNew {
+					break
+				}
+			}
+		}
+	}
+
+	// 3. Resolve `query pred(k1, ...)`
+	for ci := u32(0); ci < n.D; ci++ {
+		cn := cCtx.S.ListPool[n.C+ci]
+		cl := cCtx.S.Nodes[cn]
+		if cl.Kind != syntax.NKDLQuery {
+			continue
+		}
+		ridx := usize(cCtx.T.NodeSelIdx[cn] - 1)
+		var keys [GpuDLMaxArity]u64
+		for ai := u32(0); ai < cl.C && usize(ai) < GpuDLMaxArity; ai++ {
+			keys[ai], _ = cCtx.gpuDLConstKey(cCtx.S.ListPool[cl.B+ai])
+		}
+		if idx, ok := gpuDLFindRow(&tables[ridx], rels[ridx].arity, keys[:]); ok {
+			g.resOp = tables[ridx].rows[idx].opIdx
+		}
+		return g, true
+	}
+	return g, true
+}
+
+func (cCtx *Ctx) spvEmitDatalogExpr(en u32) (u32, u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	f32Ty := cCtx.spvGetF32()
+	g, ok := cCtx.gpuDLBuildGraph(en)
+	if !ok || g.resOp == 0 {
+		return cCtx.spvZeroConst(f32Ty), f32Ty
+	}
+	var vals [GpuDLMaxOps + 1]u32
+	for i := usize(0); i < g.numOps; i++ {
+		op := g.ops[i]
+		var vid u32 = 0
+		if op.Kind == GpuDLOpConst1 {
+			vid = cCtx.spvGetConstF32Bits(0x3f800000)
+		} else if op.Kind == GpuDLOpExpr {
+			vid, _ = cCtx.spvEmitExpr(op.Expr, types.TYF32)
+		} else if op.Kind == GpuDLOpAdd {
+			vid = cCtx.spvAllocID()
+			spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpFAdd, f32Ty, vid, vals[op.A], vals[op.B])
+		} else if op.Kind == GpuDLOpMul {
+			vid = cCtx.spvAllocID()
+			spvEmit5(cCtx.Cg.Spv.spvCurBody[:], &cCtx.Cg.Spv.spvCurBodyLen, SpvOpFMul, f32Ty, vid, vals[op.A], vals[op.B])
+		}
+		vals[i+1] = vid
+	}
+	return vals[g.resOp], f32Ty
+}
+
+func (cCtx *Ctx) wgslEmitDLOp(g const *gpuDLGraph, idx u16) decreases(idx) {
+	if idx == 0 || usize(idx) > g.numOps {
+		cCtx.wgslPutStr("0.0")
+		return
+	}
+	op := g.ops[usize(idx-1)]
+	if op.Kind == GpuDLOpConst1 {
+		cCtx.wgslPutStr("1.0")
+		return
+	}
+	if op.Kind == GpuDLOpExpr {
+		cCtx.wgslEmitExpr(op.Expr, types.TYF32)
+		return
+	}
+	cCtx.wgslPutB('(')
+	if op.A < idx {
+		cCtx.wgslEmitDLOp(g, op.A)
+	} else {
+		cCtx.wgslPutStr("0.0")
+	}
+	if op.Kind == GpuDLOpAdd {
+		cCtx.wgslPutStr(" + ")
+	} else {
+		cCtx.wgslPutStr(" * ")
+	}
+	if op.B < idx {
+		cCtx.wgslEmitDLOp(g, op.B)
+	} else {
+		cCtx.wgslPutStr("0.0")
+	}
+	cCtx.wgslPutB(')')
+}
+
+func (cCtx *Ctx) wgslEmitDatalogExpr(en u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
+	g, ok := cCtx.gpuDLBuildGraph(en)
+	if !ok || g.resOp == 0 {
+		cCtx.wgslPutStr("0.0")
+		return
+	}
+	cCtx.wgslEmitDLOp(&g, g.resOp)
+}

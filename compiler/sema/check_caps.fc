@@ -581,3 +581,352 @@ func (sCtx *Ctx) checkUnusedDivAndPrivateFns() {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Inter-Procedural Mod/Ref Analysis (`types.SymFlagReadOnly`)
+//
+// Proves which functions & methods cannot mutate ANY caller-visible memory
+// (neither globals, nor caller pointer/slice arguments, nor external I/O/FFI):
+//   - Fast Path A (Type+Effect System): no globals/FFI/mutating effects AND
+//     receiver/params contain no mutable `*T`/`[]T` -> sound by FinCore's type system!
+//   - Path B (Body + Whole-Program Call-Graph Fixpoint): even for `*T` receivers
+//     like `func (ai *BotAI) pieceFitsAt(px, py) bool`, verifies zero writes through
+//     pointers/slices/globals and transitively propagates over `cgCaller -> cgCallee`.
+
+func (sCtx *Ctx) modRefTypeHasMutPtrOrCap(ty u32, depth u32) bool decreases(16 - depth) {
+	if ty == 0 || ty >= sCtx.T.TypeCount || depth >= 16 {
+		return true
+	}
+	u := sCtx.T.Under(ty)
+	if u == 0 || u >= sCtx.T.TypeCount {
+		return true
+	}
+	t := sCtx.T.Types[u]
+	if t.Kind == types.TKindBasic {
+		return false
+	}
+	if t.Kind == types.TKindEffect || t.Kind == types.TKindBuiltin || t.Kind == types.TKindSig || t.Kind == types.TKindTypeParam {
+		return true
+	}
+	if t.Kind == types.TKindPtr || t.Kind == types.TKindSlice {
+		if t.Flags == 0 {
+			return true // mutable *T or []T
+		}
+		return sCtx.modRefTypeHasMutPtrOrCap(t.A, depth+1)
+	}
+	if t.Kind == types.TKindArray {
+		return sCtx.modRefTypeHasMutPtrOrCap(t.A, depth+1)
+	}
+	if t.Kind == types.TKindStruct {
+		for fi := u32(0); fi < t.B; fi++ {
+			if sCtx.modRefTypeHasMutPtrOrCap(sCtx.T.Fields[t.A+fi].TypeID, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	if t.Kind == types.TKindEnum {
+		for vi := u32(0); vi < t.B; vi++ {
+			v := sCtx.T.Variants[t.A+vi]
+			for pi := u32(0); pi < v.PayCount; pi++ {
+				if sCtx.modRefTypeHasMutPtrOrCap(sCtx.T.TypeList[v.PayStart+pi], depth+1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func (sCtx *Ctx) modRefTypeIsCap(ty u32) bool {
+	if ty == 0 || ty >= sCtx.T.TypeCount {
+		return true
+	}
+	u := sCtx.T.Under(ty)
+	if u == 0 || u >= sCtx.T.TypeCount {
+		return true
+	}
+	k := sCtx.T.Types[u].Kind
+	return k == types.TKindEffect || k == types.TKindBuiltin
+}
+
+func (sCtx *Ctx) modRefLhsIsLocalOnly(lhs u32) bool {
+	cur := lhs
+	for step := u32(0); step < 32; step++ {
+		if cur == 0 || cur >= sCtx.S.NodeCount {
+			return false
+		}
+		n := sCtx.S.Nodes[cur]
+		if n.Kind == syntax.NKIdent {
+			sym := sCtx.T.NodeSym[cur]
+			if sym == 0 || sym >= sCtx.T.SymCount {
+				return false
+			}
+			sk := sCtx.T.Syms[sym].Kind
+			if sk != types.SymLocal && sk != types.SymParam {
+				return false // global SymVar or unknown
+			}
+			if cur != lhs {
+				// Selector/Index through a pointer or slice parameter/local mutates target memory!
+				ty := sCtx.T.NodeType[cur]
+				if ty == 0 || ty >= sCtx.T.TypeCount {
+					return false
+				}
+				u := sCtx.T.Under(ty)
+				if u == 0 || u >= sCtx.T.TypeCount {
+					return false
+				}
+				tk := sCtx.T.Types[u].Kind
+				if tk == types.TKindPtr || tk == types.TKindSlice {
+					return false
+				}
+			}
+			return true
+		}
+		if n.Kind == syntax.NKSelector || n.Kind == syntax.NKIndex {
+			// Check the base expression is NOT a pointer or slice!
+			base := n.A
+			if base == 0 || base >= sCtx.S.NodeCount {
+				return false
+			}
+			bty := sCtx.T.NodeType[base]
+			if bty == 0 || bty >= sCtx.T.TypeCount {
+				return false
+			}
+			bu := sCtx.T.Under(bty)
+			if bu == 0 || bu >= sCtx.T.TypeCount {
+				return false
+			}
+			bk := sCtx.T.Types[bu].Kind
+			if bk == types.TKindPtr || bk == types.TKindSlice {
+				return false
+			}
+			cur = base
+			continue
+		}
+		return false // NKUnary(*p), etc. -> may write caller memory!
+	}
+	return false
+}
+
+func modRefIsPureBuiltin(bid u16) bool {
+	return bid == types.BFLen || bid == types.BFCap || bid == types.BFBytesEqual ||
+		bid == types.BFFieldCount || bid == types.BFFieldOffset || bid == types.BFFieldKind ||
+		bid == types.BFFieldLen || bid == types.BFFieldElemKind || bid == types.BFFieldElemLen ||
+		bid == types.BFTypeKind || bid == types.BFHasMethod || bid == types.BFVariantCount ||
+		bid == types.BFVariantPayCount || bid == types.BFStackSizeOf || bid == types.BFEnvSizeOf
+}
+
+func (sCtx *Ctx) modRefBodyIsLocallyReadOnly(bodyNode u32) bool {
+	if bodyNode == 0 || bodyNode >= sCtx.S.NodeCount {
+		return false
+	}
+	var stk [512]u32
+	sp := usize(0)
+	stk[0] = bodyNode
+	sp = 1
+	var j u32 = 0
+
+	for iter := u32(0); iter < 8192 && sp > 0; iter++ {
+		sp--
+		nid := stk[sp]
+		if nid == 0 || nid >= sCtx.S.NodeCount {
+			continue
+		}
+		n := sCtx.S.Nodes[nid]
+		k := n.Kind
+
+		if k == syntax.NKDefer || k == syntax.NKHandleStmt || k == syntax.NKHandleExpr ||
+			k == syntax.NKSelect || k == syntax.NKScope || k == syntax.NKFuncLit ||
+			k == syntax.NKDatalogStmt || k == syntax.NKDatalogExpr || k == syntax.NKCancelScope ||
+			k == syntax.NKWithInst {
+			return false
+		}
+
+		var c0 u32 = 0
+		var c1 u32 = 0
+		var c2 u32 = 0
+		var c3 u32 = 0
+		var lStart u32 = 0
+		var lCnt u32 = 0
+
+		if k == syntax.NKAssign {
+			for j = 0; j < n.B; j++ {
+				lhs := sCtx.S.ListPool[n.A+j]
+				if lhs != 0 && sCtx.S.Nodes[lhs].Kind == syntax.NKIdent && sCtx.T.NodeSym[lhs] == 0 {
+					continue
+				}
+				if !sCtx.modRefLhsIsLocalOnly(lhs) {
+					return false
+				}
+			}
+			lStart = n.C
+			lCnt = n.D
+		} else if k == syntax.NKIncDec {
+			if !sCtx.modRefLhsIsLocalOnly(n.A) {
+				return false
+			}
+		} else if k == syntax.NKCall {
+			cid := sCtx.T.NodeCall[nid]
+			if cid == 0 || cid >= sCtx.T.CallCount {
+				return false
+			}
+			ck := sCtx.T.Calls[cid].Kind
+			if ck == types.CKBuiltin {
+				if !modRefIsPureBuiltin(sCtx.T.Calls[cid].BuiltinID) {
+					return false
+				}
+			} else if ck != types.CKConv && ck != types.CKVariant && ck != types.CKFunc && ck != types.CKMethod {
+				return false
+			}
+			c0 = n.A
+			lStart = n.B
+			lCnt = n.C
+		} else if k == syntax.NKBlock || k == syntax.NKReturn {
+			lStart = n.A
+			lCnt = n.B
+		} else if k == syntax.NKShortDecl {
+			lStart = n.C
+			lCnt = n.D
+		} else if k == syntax.NKIf || k == syntax.NKFor || k == syntax.NKSlice {
+			c0 = n.A
+			c1 = n.B
+			c2 = n.C
+			c3 = n.D
+		} else if k == syntax.NKForRange {
+			c0 = n.C
+			c1 = n.D
+		} else if k == syntax.NKMatchStmt || k == syntax.NKMatchExpr || k == syntax.NKIndex {
+			c0 = n.A
+			lStart = n.B
+			lCnt = n.C
+		} else if k == syntax.NKMatchArm {
+			c0 = n.B
+			c1 = n.C
+		} else if k == syntax.NKDeclStmt || k == syntax.NKExprStmt || k == syntax.NKUnary || k == syntax.NKSelector || k == syntax.NKTry {
+			c0 = n.A
+		} else if k == syntax.NKVarDecl || k == syntax.NKConstDecl {
+			c0 = n.C
+		} else if k == syntax.NKBinary {
+			c0 = n.A
+			c1 = n.B
+		} else if k == syntax.NKStructLit || k == syntax.NKArrayLit {
+			lStart = n.B
+			lCnt = n.C
+		} else if k == syntax.NKFieldInit {
+			c0 = n.B
+		}
+
+		if c0 != 0 {
+			if sp >= len(stk) { return false }
+			stk[sp] = c0; sp++
+		}
+		if c1 != 0 {
+			if sp >= len(stk) { return false }
+			stk[sp] = c1; sp++
+		}
+		if c2 != 0 {
+			if sp >= len(stk) { return false }
+			stk[sp] = c2; sp++
+		}
+		if c3 != 0 {
+			if sp >= len(stk) { return false }
+			stk[sp] = c3; sp++
+		}
+		for j = 0; j < lCnt; j++ {
+			if sp >= len(stk) { return false }
+			stk[sp] = sCtx.S.ListPool[lStart+j]
+			sp++
+		}
+	}
+	return sp == 0
+}
+
+func (sCtx *Ctx) computeInterprocReadOnlyModRef() {
+	lim := sCtx.T.SymCount
+	if lim > types.MaxSyms {
+		lim = types.MaxSyms
+	}
+	// roState: 0 = not RO, 1 = body-RO (needs callee fixpoint), 2 = type-system guaranteed RO
+	var roState [types.MaxSyms]u8
+
+	for sym := u32(1); sym < lim; sym++ {
+		sCtx.T.Syms[sym].Flags = sCtx.T.Syms[sym].Flags & ^types.SymFlagReadOnly
+		sy := sCtx.T.Syms[sym]
+		if (sy.Kind != types.SymFunc && sy.Kind != types.SymMethod) || (sy.Flags&types.SymFlagFFI) != 0 || sCtx.Sem.symUsesGlobals[sym] {
+			continue
+		}
+		dn := sy.DeclNode
+		if dn == 0 || dn >= sCtx.S.NodeCount {
+			continue
+		}
+		d := sCtx.S.Nodes[dn]
+		if d.Kind != syntax.NKFuncDecl || (d.Flags&syntax.FnFlagExtern) != 0 || d.D == 0 || sCtx.T.FnEvCount[dn] > 0 {
+			continue
+		}
+		sigTy := sy.TypeID
+		if sigTy == 0 || sigTy >= sCtx.T.TypeCount || sCtx.T.Types[sigTy].Kind != types.TKindSig {
+			continue
+		}
+		sig := sCtx.T.Types[sigTy]
+
+		effOK := true
+		es := sCtx.T.SigTypeEffStart[sigTy]
+		for ei := u32(0); ei < sCtx.T.SigTypeEffCount[sigTy]; ei++ {
+			et := sCtx.T.TypeList[es+ei]
+			if et != types.TYEffPure && et != types.TYEffGuarded {
+				effOK = false
+				break
+			}
+		}
+		if !effOK {
+			continue
+		}
+		hasCap := false
+		hasMut := false
+		if d.B != 0 {
+			rty := sCtx.T.NodeType[d.B]
+			hasCap = sCtx.modRefTypeIsCap(rty)
+			hasMut = ((sy.Flags&types.SymFlagPtrRecv) != 0 && (sy.Flags&types.SymFlagConstRecv) == 0) || sCtx.modRefTypeHasMutPtrOrCap(rty, 0)
+		}
+		for pi := u32(0); pi < sig.B && !hasCap; pi++ {
+			pty := sCtx.T.TypeList[sig.A+pi]
+			if sCtx.modRefTypeIsCap(pty) {
+				hasCap = true
+			} else if !hasMut && sCtx.modRefTypeHasMutPtrOrCap(pty, 0) {
+				hasMut = true
+			}
+		}
+		if hasCap {
+			continue
+		}
+		if !hasMut {
+			roState[sym] = 2
+		} else if !sCtx.Sem.cgOverflow && sCtx.modRefBodyIsLocallyReadOnly(d.D) {
+			roState[sym] = 1
+		}
+	}
+
+	// Whole-program call-graph fixpoint for body-RO functions
+	for pass := u32(0); pass < 64; pass++ {
+		changed := false
+		for e := u32(0); e < sCtx.Sem.cgCount; e++ {
+			u := sCtx.Sem.cgCaller[e]
+			v := sCtx.Sem.cgCallee[e]
+			if u < lim && v < lim && roState[u] == 1 && roState[v] == 0 {
+				roState[u] = 0
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	for sym := u32(1); sym < lim; sym++ {
+		if roState[sym] != 0 {
+			sCtx.T.Syms[sym].Flags |= types.SymFlagReadOnly
+		}
+	}
+}

@@ -579,3 +579,157 @@ func QuatToMat4(q Quat) Mat4 {
 		C3: Vec4{X: f32(0.0), Y: f32(0.0), Z: f32(0.0), W: f32(1.0)},
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Compute Shader Intrinsics (pure CPU fallback + 1:1 SPIR-V / WGSL lowering)
+//
+// Storage-buffer atomics operate on `[]u32` elements:
+//   - SPIR-V 1.3: OpAtomicOr / OpAtomicUMin / OpAtomicUMax / OpAtomicIAdd / OpAtomicLoad
+//   - WebGPU WGSL: automatically promotes targeted buffers to `array<atomic<u32>>`
+//   - CPU fallback: pure Layer-2 Total bounds-checked updates
+
+func AtomicOr(buf []u32, idx u32, val u32) u32 {
+	i := usize(idx)
+	if i >= len(buf) {
+		return 0
+	}
+	old := buf[i]
+	buf[i] = old | val
+	return old
+}
+
+func AtomicMin(buf []u32, idx u32, val u32) u32 {
+	i := usize(idx)
+	if i >= len(buf) {
+		return 0
+	}
+	old := buf[i]
+	if val < old {
+		buf[i] = val
+	}
+	return old
+}
+
+func AtomicMax(buf []u32, idx u32, val u32) u32 {
+	i := usize(idx)
+	if i >= len(buf) {
+		return 0
+	}
+	old := buf[i]
+	if val > old {
+		buf[i] = val
+	}
+	return old
+}
+
+func AtomicAdd(buf []u32, idx u32, val u32) u32 {
+	i := usize(idx)
+	if i >= len(buf) {
+		return 0
+	}
+	old := buf[i]
+	buf[i] = old + val
+	return old
+}
+
+func AtomicLoad(buf []u32, idx u32) u32 {
+	i := usize(idx)
+	if i >= len(buf) {
+		return 0
+	}
+	return buf[i]
+}
+
+// WorkgroupBarrier synchronizes all threads in a compute workgroup
+// (`OpControlBarrier Workgroup` in SPIR-V, `workgroupBarrier()` in WGSL, no-op on single CPU thread).
+func WorkgroupBarrier() {
+}
+
+// F32Bits reinterprets an IEEE-754 f32 as its raw u32 bit pattern
+// (`OpBitcast` in SPIR-V, `bitcast<u32>(x)` in WGSL, pure IEEE-754 encoder on CPU).
+func F32Bits(x f32) u32 {
+	if x == f32(0.0) {
+		return 0
+	}
+	var sign u32 = 0
+	v := x
+	if v < f32(0.0) {
+		sign = 0x80000000
+		v = -v
+	}
+	var exp i32 = 127
+	for step := u32(0); step < 150; step++ {
+		if v >= f32(2.0) {
+			v = v * f32(0.5)
+			exp++
+			if exp >= 255 {
+				return sign | 0x7f800000
+			}
+		} else if v < f32(1.0) {
+			if exp <= 1 {
+				// Subnormal
+				mantSub := u32(v * f32(8388608.0))
+				return sign | (mantSub & 0x7fffff)
+			}
+			v = v * f32(2.0)
+			exp--
+		} else {
+			break
+		}
+	}
+	mant := u32((v - f32(1.0)) * f32(8388608.0))
+	return sign | (u32(exp) << 23) | (mant & 0x7fffff)
+}
+
+// BitsToF32 reinterprets raw IEEE-754 u32 bits as f32
+// (`OpBitcast` in SPIR-V, `bitcast<f32>(u)` in WGSL, pure IEEE-754 decoder on CPU).
+func BitsToF32(u u32) f32 {
+	if (u & 0x7fffffff) == 0 {
+		return f32(0.0)
+	}
+	neg := (u & 0x80000000) != 0
+	exp := i32((u >> 23) & 0xff)
+	mant := u & 0x7fffff
+	var val f32 = f32(0.0)
+	if exp == 0 {
+		val = f32(mant) / f32(8388608.0)
+		for step := u32(0); step < 126; step++ {
+			val = val * f32(0.5)
+		}
+	} else {
+		val = f32(1.0) + f32(mant)/f32(8388608.0)
+		e := exp - 127
+		if e > 0 {
+			for step := i32(0); step < e && step < 128; step++ {
+				val = val * f32(2.0)
+			}
+		} else if e < 0 {
+			ne := -e
+			for step := i32(0); step < ne && step < 128; step++ {
+				val = val * f32(0.5)
+			}
+		}
+	}
+	if neg {
+		return -val
+	}
+	return val
+}
+
+// F32ToSortableU32 maps IEEE-754 f32 to an order-preserving u32 so hardware
+// `AtomicMin` / `AtomicMax` work on floats in both Vulkan 1.0 and WebGPU 1.0!
+func F32ToSortableU32(x f32) u32 {
+	b := F32Bits(x)
+	if (b & 0x80000000) != 0 {
+		return ^b
+	}
+	return b ^ 0x80000000
+}
+
+// SortableU32ToF32 is the exact inverse of F32ToSortableU32.
+func SortableU32ToF32(u u32) f32 {
+	if (u & 0x80000000) != 0 {
+		return BitsToF32(u ^ 0x80000000)
+	}
+	return BitsToF32(^u)
+}

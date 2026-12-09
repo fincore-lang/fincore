@@ -1,0 +1,948 @@
+// Package gpu provides FinCore's stratified, direction-optimizing (Hybrid Push/Pull),
+// semi-naive GPU Datalog solver built directly on:
+//   - `std/gpu/compute.Compute` (runs unmodified on Vulkan, WebGPU, and CPU!)
+//   - `std/datalog/csr.BiGraph` (dependent Σ-struct CSR + CSC relational storage)
+//   - `std/algebra` 32-bit GPU semirings (`BoolBit`, `MinPlus32`, `MaxMin32`)
+//
+// Zero external shader compilers, zero GC, zero `unsafe`, 100% Layer-2 Total!
+package gpu
+
+import (
+	"std/algebra"
+	"std/datalog/csr"
+	"std/gpu"
+	"std/gpu/compute"
+)
+
+const (
+	TagReachPull   u32 = 1
+	TagReachPush   u32 = 2
+	TagMinPlusPull u32 = 3
+	TagMinPlusPush u32 = 4
+	TagMaxMinPull  u32 = 5
+	TagAntiJoinU32 u32 = 6
+	TagAntiJoinF32 u32 = 7
+)
+
+type SolveStats struct {
+	Rounds     u32
+	PushRounds u32
+	PullRounds u32
+	Dispatches u32
+}
+
+// Push-constant block shared by all Datalog compute kernels (16 bytes, std430).
+type StepParams struct {
+	Count   u32 // NumNodes (Pull / AntiJoin) or FrontierLen (Push)
+	MaxN    u32 // NumNodes capacity bound
+	MinAttr f32 // pure FinCore guard threshold (`e.Attr >= minAttr`)
+	ZeroVal u32 // semiring Zero bit-pattern for AntiJoin (`0`, `TropicalInf32`, or `0.0`)
+}
+
+// ---------------------------------------------------------------------------
+// Compiled FinCore Compute Shaders (SPIR-V 1.3 + WebGPU WGSL 1.0, workgroup 256)
+
+// 1. Boolean Reachability — Pull Pass (CSC, zero atomics on state buffer)
+shader(compute, 256) func ReachPullCS(
+	gid gpu.UVec3,
+	pc StepParams,
+	inOffsets const []u32,
+	inSources const []u32,
+	inAttrs const []f32,
+	curState const []u32,
+	nextState []u32,
+	changed []u32,
+) {
+	v := gid.X
+	if v >= pc.Count || usize(v) >= len(curState) {
+		return
+	}
+	cur := curState[v]
+	if cur != 0 {
+		nextState[v] = 1
+		return
+	}
+	start := inOffsets[v]
+	end := inOffsets[v+1]
+	var hit u32 = 0
+	for e := start; e < end; e++ {
+		if inAttrs[e] >= pc.MinAttr {
+			if curState[inSources[e]] != 0 {
+				hit = 1
+				break
+			}
+		}
+	}
+	nextState[v] = hit
+	if hit != 0 {
+		_ = gpu.AtomicOr(changed, 0, 1)
+	}
+}
+
+// 2. Boolean Reachability — Semi-Naive Push Pass (CSR sparse active frontier + atomics)
+shader(compute, 256) func ReachPushCS(
+	gid gpu.UVec3,
+	pc StepParams,
+	outOffsets const []u32,
+	outTargets const []u32,
+	outAttrs const []f32,
+	frontier const []u32,
+	state []u32,
+	nextFrontier []u32,
+	nextCount []u32,
+) {
+	fi := gid.X
+	if fi >= pc.Count || usize(fi) >= len(frontier) {
+		return
+	}
+	u := frontier[fi]
+	start := outOffsets[u]
+	end := outOffsets[u+1]
+	for e := start; e < end; e++ {
+		if outAttrs[e] >= pc.MinAttr {
+			dst := outTargets[e]
+			prev := gpu.AtomicOr(state, dst, 1)
+			if prev == 0 {
+				slot := gpu.AtomicAdd(nextCount, 0, 1)
+				if slot < pc.MaxN {
+					nextFrontier[slot] = dst
+				}
+			}
+		}
+	}
+}
+
+// 3. MinPlus32 Shortest Path — Pull Pass (CSC, monomorphized `algebra.MinPlus32`)
+shader(compute, 256) func MinPlusPullCS(
+	gid gpu.UVec3,
+	pc StepParams,
+	inOffsets const []u32,
+	inSources const []u32,
+	inWeights const []u32,
+	inAttrs const []f32,
+	curDist const []u32,
+	nextDist []u32,
+	changed []u32,
+) {
+	v := gid.X
+	if v >= pc.Count || usize(v) >= len(curDist) {
+		return
+	}
+	best := algebra.MinPlus32{V: curDist[v]}
+	start := inOffsets[v]
+	end := inOffsets[v+1]
+	for e := start; e < end; e++ {
+		if inAttrs[e] >= pc.MinAttr {
+			srcD := algebra.MinPlus32{V: curDist[inSources[e]]}
+			cand := srcD.Mul(algebra.MinPlus32{V: inWeights[e]})
+			best = best.Add(cand)
+		}
+	}
+	nextDist[v] = best.V
+	if best.V != curDist[v] {
+		_ = gpu.AtomicOr(changed, 0, 1)
+	}
+}
+
+// 4. MinPlus32 Shortest Path — Semi-Naive Push Pass (CSR frontier + hardware AtomicMin)
+shader(compute, 256) func MinPlusPushCS(
+	gid gpu.UVec3,
+	pc StepParams,
+	outOffsets const []u32,
+	outTargets const []u32,
+	outWeights const []u32,
+	outAttrs const []f32,
+	frontier const []u32,
+	dist []u32,
+	nextFrontier []u32,
+	nextCount []u32,
+) {
+	fi := gid.X
+	if fi >= pc.Count || usize(fi) >= len(frontier) {
+		return
+	}
+	u := frontier[fi]
+	du := algebra.MinPlus32{V: gpu.AtomicLoad(dist, u)}
+	if du.IsZero() {
+		return
+	}
+	start := outOffsets[u]
+	end := outOffsets[u+1]
+	for e := start; e < end; e++ {
+		if outAttrs[e] >= pc.MinAttr {
+			cand := du.Mul(algebra.MinPlus32{V: outWeights[e]})
+			dst := outTargets[e]
+			prev := gpu.AtomicMin(dist, dst, cand.V)
+			if cand.V < prev {
+				slot := gpu.AtomicAdd(nextCount, 0, 1)
+				if slot < pc.MaxN {
+					nextFrontier[slot] = dst
+				}
+			}
+		}
+	}
+}
+
+// 5. MaxMin32 Widest-Path / Bottleneck Capacity — Pull Pass (CSC, `algebra.MaxMin32`)
+shader(compute, 256) func MaxMinPullCS(
+	gid gpu.UVec3,
+	pc StepParams,
+	inOffsets const []u32,
+	inSources const []u32,
+	inWeights const []f32,
+	inAttrs const []f32,
+	curCap const []f32,
+	nextCap []f32,
+	changed []u32,
+) {
+	v := gid.X
+	if v >= pc.Count || usize(v) >= len(curCap) {
+		return
+	}
+	best := algebra.MaxMin32{V: curCap[v]}
+	start := inOffsets[v]
+	end := inOffsets[v+1]
+	for e := start; e < end; e++ {
+		if inAttrs[e] >= pc.MinAttr {
+			srcC := algebra.MaxMin32{V: curCap[inSources[e]]}
+			cand := srcC.Mul(algebra.MaxMin32{V: inWeights[e]})
+			best = best.Add(cand)
+		}
+	}
+	nextCap[v] = best.V
+	if best.V > curCap[v] {
+		_ = gpu.AtomicOr(changed, 0, 1)
+	}
+}
+
+// 6. Stratum 1 Stratified Negation — AntiJoin (`out(v) :- exposed(v), !exclude(v)`)
+shader(compute, 256) func AntiJoinU32CS(
+	gid gpu.UVec3,
+	pc StepParams,
+	exposed const []u32,
+	exclude const []u32,
+	out []u32,
+) {
+	v := gid.X
+	if v >= pc.Count || usize(v) >= len(exposed) {
+		return
+	}
+	if exclude[v] != 0 {
+		out[v] = pc.ZeroVal
+	} else {
+		out[v] = exposed[v]
+	}
+}
+
+shader(compute, 256) func AntiJoinF32CS(
+	gid gpu.UVec3,
+	pc StepParams,
+	exposed const []f32,
+	exclude const []u32,
+	out []f32,
+) {
+	v := gid.X
+	if v >= pc.Count || usize(v) >= len(exposed) {
+		return
+	}
+	if exclude[v] != 0 {
+		out[v] = gpu.BitsToF32(pc.ZeroVal)
+	} else {
+		out[v] = exposed[v]
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU Compute ZLayer for `std/datalog/gpu` (`WithDatalogCPU`)
+
+func dispatchDatalogCPU(
+	st *compute.CPUState,
+	tag u32,
+	bindings const []compute.BufferHandle,
+	pushU32 const []u32,
+	groupsX u32,
+	wgX u32,
+) bool {
+	if len(pushU32) < 4 {
+		return false
+	}
+	pc := StepParams{
+		Count:   pushU32[0],
+		MaxN:    pushU32[1],
+		MinAttr: gpu.BitsToF32(pushU32[2]),
+		ZeroVal: pushU32[3],
+	}
+	total := groupsX * wgX
+	if pc.Count < total {
+		total = pc.Count
+	}
+
+	if tag == TagReachPull && len(bindings) >= 6 {
+		inOff := st.BufSliceU32(bindings[0])
+		inSrc := st.BufSliceU32(bindings[1])
+		inAttr := st.BufSliceU32(bindings[2])
+		cur := st.BufSliceU32(bindings[3])
+		nxt := st.BufSliceU32(bindings[4])
+		chg := st.BufSliceU32(bindings[5])
+		for v := u32(0); v < total && usize(v) < len(cur); v++ {
+			if cur[usize(v)] != 0 {
+				nxt[usize(v)] = 1
+				continue
+			}
+			s := inOff[usize(v)]
+			e := inOff[usize(v)+1]
+			var hit u32 = 0
+			for ei := s; ei < e; ei++ {
+				if gpu.BitsToF32(inAttr[usize(ei)]) >= pc.MinAttr && cur[usize(inSrc[usize(ei)])] != 0 {
+					hit = 1
+					break
+				}
+			}
+			nxt[usize(v)] = hit
+			if hit != 0 {
+				chg[0] = 1
+			}
+		}
+		return true
+	}
+
+	if tag == TagReachPush && len(bindings) >= 7 {
+		outOff := st.BufSliceU32(bindings[0])
+		outTgt := st.BufSliceU32(bindings[1])
+		outAttr := st.BufSliceU32(bindings[2])
+		front := st.BufSliceU32(bindings[3])
+		state := st.BufSliceU32(bindings[4])
+		nFront := st.BufSliceU32(bindings[5])
+		nCnt := st.BufSliceU32(bindings[6])
+		for fi := u32(0); fi < total && usize(fi) < len(front); fi++ {
+			u := front[usize(fi)]
+			s := outOff[usize(u)]
+			e := outOff[usize(u)+1]
+			for ei := s; ei < e; ei++ {
+				if gpu.BitsToF32(outAttr[usize(ei)]) >= pc.MinAttr {
+					dst := outTgt[usize(ei)]
+					if state[usize(dst)] == 0 {
+						state[usize(dst)] = 1
+						slot := nCnt[0]
+						nCnt[0] = slot + 1
+						if slot < pc.MaxN {
+							nFront[usize(slot)] = dst
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	if tag == TagMinPlusPull && len(bindings) >= 7 {
+		inOff := st.BufSliceU32(bindings[0])
+		inSrc := st.BufSliceU32(bindings[1])
+		inW := st.BufSliceU32(bindings[2])
+		inAttr := st.BufSliceU32(bindings[3])
+		cur := st.BufSliceU32(bindings[4])
+		nxt := st.BufSliceU32(bindings[5])
+		chg := st.BufSliceU32(bindings[6])
+		for v := u32(0); v < total && usize(v) < len(cur); v++ {
+			best := algebra.MinPlus32{V: cur[usize(v)]}
+			s := inOff[usize(v)]
+			e := inOff[usize(v)+1]
+			for ei := s; ei < e; ei++ {
+				if gpu.BitsToF32(inAttr[usize(ei)]) >= pc.MinAttr {
+					srcD := algebra.MinPlus32{V: cur[usize(inSrc[usize(ei)])]}
+					cand := srcD.Mul(algebra.MinPlus32{V: inW[usize(ei)]})
+					best = best.Add(cand)
+				}
+			}
+			nxt[usize(v)] = best.V
+			if best.V != cur[usize(v)] {
+				chg[0] = 1
+			}
+		}
+		return true
+	}
+
+	if tag == TagMinPlusPush && len(bindings) >= 8 {
+		outOff := st.BufSliceU32(bindings[0])
+		outTgt := st.BufSliceU32(bindings[1])
+		outW := st.BufSliceU32(bindings[2])
+		outAttr := st.BufSliceU32(bindings[3])
+		front := st.BufSliceU32(bindings[4])
+		dist := st.BufSliceU32(bindings[5])
+		nFront := st.BufSliceU32(bindings[6])
+		nCnt := st.BufSliceU32(bindings[7])
+		for fi := u32(0); fi < total && usize(fi) < len(front); fi++ {
+			u := front[usize(fi)]
+			du := algebra.MinPlus32{V: dist[usize(u)]}
+			if du.IsZero() {
+				continue
+			}
+			s := outOff[usize(u)]
+			e := outOff[usize(u)+1]
+			for ei := s; ei < e; ei++ {
+				if gpu.BitsToF32(outAttr[usize(ei)]) >= pc.MinAttr {
+					cand := du.Mul(algebra.MinPlus32{V: outW[usize(ei)]})
+					dst := outTgt[usize(ei)]
+					if cand.V < dist[usize(dst)] {
+						dist[usize(dst)] = cand.V
+						slot := nCnt[0]
+						nCnt[0] = slot + 1
+						if slot < pc.MaxN {
+							nFront[usize(slot)] = dst
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	if tag == TagMaxMinPull && len(bindings) >= 7 {
+		inOff := st.BufSliceU32(bindings[0])
+		inSrc := st.BufSliceU32(bindings[1])
+		inW := st.BufSliceU32(bindings[2])
+		inAttr := st.BufSliceU32(bindings[3])
+		cur := st.BufSliceU32(bindings[4])
+		nxt := st.BufSliceU32(bindings[5])
+		chg := st.BufSliceU32(bindings[6])
+		for v := u32(0); v < total && usize(v) < len(cur); v++ {
+			curV := gpu.BitsToF32(cur[usize(v)])
+			best := algebra.MaxMin32{V: curV}
+			s := inOff[usize(v)]
+			e := inOff[usize(v)+1]
+			for ei := s; ei < e; ei++ {
+				if gpu.BitsToF32(inAttr[usize(ei)]) >= pc.MinAttr {
+					srcC := algebra.MaxMin32{V: gpu.BitsToF32(cur[usize(inSrc[usize(ei)])])}
+					cand := srcC.Mul(algebra.MaxMin32{V: gpu.BitsToF32(inW[usize(ei)])})
+					best = best.Add(cand)
+				}
+			}
+			nxt[usize(v)] = gpu.F32Bits(best.V)
+			if best.V > curV {
+				chg[0] = 1
+			}
+		}
+		return true
+	}
+
+	if (tag == TagAntiJoinU32 || tag == TagAntiJoinF32) && len(bindings) >= 3 {
+		exp := st.BufSliceU32(bindings[0])
+		exc := st.BufSliceU32(bindings[1])
+		out := st.BufSliceU32(bindings[2])
+		for v := u32(0); v < total && usize(v) < len(exp); v++ {
+			if exc[usize(v)] != 0 {
+				out[usize(v)] = pc.ZeroVal
+			} else {
+				out[usize(v)] = exp[usize(v)]
+			}
+		}
+		return true
+	}
+
+	return false
+}
+
+// WithDatalogCPU handles `compute.Compute` deterministically on CPU for all
+// `std/datalog/gpu` kernels (zero GPU required in tests & CI!).
+func WithDatalogCPU(slab []u32, body func(compute.Compute) error) error {
+	st := compute.NewCPUState(slab)
+	return compute.WithCPU(&st, dispatchDatalogCPU, body)
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Direction-Optimizing Stratified GPU Solvers
+
+// SolveMinPlus computes stratified shortest paths over `algebra.MinPlus32`:
+//   Stratum 0: dist(s) = seeds[s]; dist(v) = min(dist(v), dist(u) + w) :- edge(u,v,w,a), a >= minAttr
+//   Stratum 1: out(v)  = dist(v) if whitelisted[v] == 0 else TropicalInf32
+// Automatically switches between sparse Push (CSR frontier + AtomicMin) and
+// dense Pull (CSC, zero atomics) per round!
+func SolveMinPlus(
+	c compute.Compute,
+	g const *csr.BiGraph,
+	seeds const []u32,
+	whitelisted const []u32,
+	initFrontier const []u32,
+	minAttr f32,
+	maxHops u32,
+	out []u32,
+) (SolveStats, bool) {
+	var stats SolveStats
+	nv := u32(g.NumNodes)
+	ne := u32(g.NumEdges)
+	if nv == 0 || len(seeds) < usize(nv) || len(out) < usize(nv) {
+		return stats, false
+	}
+
+	vBytes := u64(nv) * 4
+	offBytes := u64(nv+1) * 4
+	eBytes := u64(ne) * 4
+	if eBytes < 4 {
+		eBytes = 4
+	}
+
+	// Allocate GPU storage buffers (all released via LIFO `defer`)
+	bOutOff := c.CreateBuffer(offBytes)
+	defer c.DestroyBuffer(bOutOff)
+	bOutTgt := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bOutTgt)
+	bOutW := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bOutW)
+	bOutA := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bOutA)
+
+	bInOff := c.CreateBuffer(offBytes)
+	defer c.DestroyBuffer(bInOff)
+	bInSrc := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInSrc)
+	bInW := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInW)
+	bInA := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInA)
+
+	bDistA := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bDistA)
+	bDistB := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bDistB)
+	bFrontA := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bFrontA)
+	bFrontB := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bFrontB)
+	bCtrl := c.CreateBuffer(4)
+	defer c.DestroyBuffer(bCtrl)
+
+	if !bOutOff.IsValid() || !bInOff.IsValid() || !bDistA.IsValid() || !bDistB.IsValid() || !bFrontA.IsValid() || !bFrontB.IsValid() || !bCtrl.IsValid() {
+		return stats, false
+	}
+
+	_ = c.UploadU32(bOutOff, g.OutOffsets[:usize(nv)+1])
+	_ = c.UploadU32(bInOff, g.InOffsets[:usize(nv)+1])
+	if ne > 0 {
+		_ = c.UploadU32(bOutTgt, g.OutTargets[:usize(ne)])
+		_ = c.UploadU32(bOutW, g.OutWeights[:usize(ne)])
+		_ = c.UploadF32(bOutA, g.OutAttrs[:usize(ne)])
+		_ = c.UploadU32(bInSrc, g.InSources[:usize(ne)])
+		_ = c.UploadU32(bInW, g.InWeights[:usize(ne)])
+		_ = c.UploadF32(bInA, g.InAttrs[:usize(ne)])
+	}
+	_ = c.UploadU32(bDistA, seeds[:usize(nv)])
+
+	pPush := c.CreatePipeline(compute.KernelSpec{
+		Spirv:       spirvBytes(MinPlusPushCS),
+		Wgsl:        wgslSource(MinPlusPushCS),
+		WorkgroupX:  256,
+		NumBindings: 8,
+		PushBytes:   16,
+		Tag:         TagMinPlusPush,
+	})
+	defer c.DestroyPipeline(pPush)
+
+	pPull := c.CreatePipeline(compute.KernelSpec{
+		Spirv:       spirvBytes(MinPlusPullCS),
+		Wgsl:        wgslSource(MinPlusPullCS),
+		WorkgroupX:  256,
+		NumBindings: 7,
+		PushBytes:   16,
+		Tag:         TagMinPlusPull,
+	})
+	defer c.DestroyPipeline(pPull)
+
+	if !pPush.IsValid() || !pPull.IsValid() {
+		return stats, false
+	}
+
+	curBuf := bDistA
+	nxtBuf := bDistB
+	curFront := bFrontA
+	nxtFront := bFrontB
+	frontLen := u32(len(initFrontier))
+	if frontLen > nv {
+		frontLen = nv
+	}
+	if frontLen > 0 {
+		_ = c.UploadU32(curFront, initFrontier[:usize(frontLen)])
+	}
+	hasValidFrontier := frontLen > 0
+	minAttrBits := gpu.F32Bits(minAttr)
+	var zeroArr [1]u32 = [1]u32{0}
+	var ctrlOut [1]u32
+
+	for step := u32(0); step < maxHops; step++ {
+		_ = c.UploadU32(bCtrl, zeroArr[:])
+		if hasValidFrontier && frontLen > 0 && frontLen*20 < nv {
+			// Sparse frontier (<5% of V): semi-naive Push with hardware AtomicMin!
+			binds := [8]compute.BufferHandle{bOutOff, bOutTgt, bOutW, bOutA, curFront, curBuf, nxtFront, bCtrl}
+			push := [4]u32{frontLen, nv, minAttrBits, algebra.TropicalInf32}
+			if !compute.Dispatch1D(c, pPush, binds[:], push[:], frontLen) {
+				return stats, false
+			}
+			stats.Rounds++
+			stats.PushRounds++
+			stats.Dispatches++
+			_ = c.DownloadU32(bCtrl, ctrlOut[:])
+			nextLen := ctrlOut[0]
+			if nextLen == 0 {
+				break
+			}
+			if nextLen > nv {
+				// Frontier overflowed V -> switch to zero-atomic Pull on next round
+				hasValidFrontier = false
+			} else {
+				frontLen = nextLen
+				tmpF := curFront
+				curFront = nxtFront
+				nxtFront = tmpF
+			}
+		} else {
+			// Dense pass: Pull over CSC (zero atomics, double-buffered ping-pong)
+			binds := [7]compute.BufferHandle{bInOff, bInSrc, bInW, bInA, curBuf, nxtBuf, bCtrl}
+			push := [4]u32{nv, nv, minAttrBits, algebra.TropicalInf32}
+			if !compute.Dispatch1D(c, pPull, binds[:], push[:], nv) {
+				return stats, false
+			}
+			stats.Rounds++
+			stats.PullRounds++
+			stats.Dispatches++
+			tmp := curBuf
+			curBuf = nxtBuf
+			nxtBuf = tmp
+			hasValidFrontier = false
+			_ = c.DownloadU32(bCtrl, ctrlOut[:])
+			if ctrlOut[0] == 0 {
+				break
+			}
+		}
+	}
+
+	// Stratum 1: optional stratified negation `!whitelisted(v)` directly on GPU
+	finalBuf := curBuf
+	if len(whitelisted) >= usize(nv) {
+		bWhite := c.CreateBuffer(vBytes)
+		defer c.DestroyBuffer(bWhite)
+		pAnti := c.CreatePipeline(compute.KernelSpec{
+			Spirv:       spirvBytes(AntiJoinU32CS),
+			Wgsl:        wgslSource(AntiJoinU32CS),
+			WorkgroupX:  256,
+			NumBindings: 3,
+			PushBytes:   16,
+			Tag:         TagAntiJoinU32,
+		})
+		defer c.DestroyPipeline(pAnti)
+		if !bWhite.IsValid() || !pAnti.IsValid() {
+			return stats, false
+		}
+		_ = c.UploadU32(bWhite, whitelisted[:usize(nv)])
+		binds := [3]compute.BufferHandle{curBuf, bWhite, nxtBuf}
+		push := [4]u32{nv, nv, minAttrBits, algebra.TropicalInf32}
+		if !compute.Dispatch1D(c, pAnti, binds[:], push[:], nv) {
+			return stats, false
+		}
+		stats.Dispatches++
+		finalBuf = nxtBuf
+	}
+
+	if !c.DownloadU32(finalBuf, out[:usize(nv)]) {
+		return stats, false
+	}
+	return stats, true
+}
+
+// SolveMaxMin computes stratified widest-path / bottleneck capacity over `algebra.MaxMin32`:
+//   Stratum 0: cap(s) = seeds[s]; cap(v) = max(cap(v), min(cap(u), w)) :- edge(u,v,w,a), a >= minAttr
+//   Stratum 1: out(v) = cap(v) if whitelisted[v] == 0 else 0.0
+func SolveMaxMin(
+	c compute.Compute,
+	g const *csr.BiGraph,
+	inWeightsF32 const []f32,
+	seeds const []f32,
+	whitelisted const []u32,
+	minAttr f32,
+	maxHops u32,
+	out []f32,
+) (SolveStats, bool) {
+	var stats SolveStats
+	nv := u32(g.NumNodes)
+	ne := u32(g.NumEdges)
+	if nv == 0 || len(seeds) < usize(nv) || len(out) < usize(nv) || len(inWeightsF32) < usize(ne) {
+		return stats, false
+	}
+
+	vBytes := u64(nv) * 4
+	offBytes := u64(nv+1) * 4
+	eBytes := u64(ne) * 4
+	if eBytes < 4 {
+		eBytes = 4
+	}
+
+	bInOff := c.CreateBuffer(offBytes)
+	defer c.DestroyBuffer(bInOff)
+	bInSrc := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInSrc)
+	bInW := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInW)
+	bInA := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInA)
+	bCapA := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bCapA)
+	bCapB := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bCapB)
+	bCtrl := c.CreateBuffer(4)
+	defer c.DestroyBuffer(bCtrl)
+
+	if !bInOff.IsValid() || !bCapA.IsValid() || !bCapB.IsValid() || !bCtrl.IsValid() {
+		return stats, false
+	}
+
+	_ = c.UploadU32(bInOff, g.InOffsets[:usize(nv)+1])
+	if ne > 0 {
+		_ = c.UploadU32(bInSrc, g.InSources[:usize(ne)])
+		_ = c.UploadF32(bInW, inWeightsF32[:usize(ne)])
+		_ = c.UploadF32(bInA, g.InAttrs[:usize(ne)])
+	}
+	_ = c.UploadF32(bCapA, seeds[:usize(nv)])
+
+	pPull := c.CreatePipeline(compute.KernelSpec{
+		Spirv:       spirvBytes(MaxMinPullCS),
+		Wgsl:        wgslSource(MaxMinPullCS),
+		WorkgroupX:  256,
+		NumBindings: 7,
+		PushBytes:   16,
+		Tag:         TagMaxMinPull,
+	})
+	defer c.DestroyPipeline(pPull)
+	if !pPull.IsValid() {
+		return stats, false
+	}
+
+	curBuf := bCapA
+	nxtBuf := bCapB
+	minAttrBits := gpu.F32Bits(minAttr)
+	var zeroArr [1]u32 = [1]u32{0}
+	var ctrlOut [1]u32
+
+	for step := u32(0); step < maxHops; step++ {
+		_ = c.UploadU32(bCtrl, zeroArr[:])
+		binds := [7]compute.BufferHandle{bInOff, bInSrc, bInW, bInA, curBuf, nxtBuf, bCtrl}
+		push := [4]u32{nv, nv, minAttrBits, 0}
+		if !compute.Dispatch1D(c, pPull, binds[:], push[:], nv) {
+			return stats, false
+		}
+		stats.Rounds++
+		stats.PullRounds++
+		stats.Dispatches++
+		tmp := curBuf
+		curBuf = nxtBuf
+		nxtBuf = tmp
+		_ = c.DownloadU32(bCtrl, ctrlOut[:])
+		if ctrlOut[0] == 0 {
+			break
+		}
+	}
+
+	finalBuf := curBuf
+	if len(whitelisted) >= usize(nv) {
+		bWhite := c.CreateBuffer(vBytes)
+		defer c.DestroyBuffer(bWhite)
+		pAnti := c.CreatePipeline(compute.KernelSpec{
+			Spirv:       spirvBytes(AntiJoinF32CS),
+			Wgsl:        wgslSource(AntiJoinF32CS),
+			WorkgroupX:  256,
+			NumBindings: 3,
+			PushBytes:   16,
+			Tag:         TagAntiJoinF32,
+		})
+		defer c.DestroyPipeline(pAnti)
+		if !bWhite.IsValid() || !pAnti.IsValid() {
+			return stats, false
+		}
+		_ = c.UploadU32(bWhite, whitelisted[:usize(nv)])
+		binds := [3]compute.BufferHandle{curBuf, bWhite, nxtBuf}
+		push := [4]u32{nv, nv, minAttrBits, 0}
+		if !compute.Dispatch1D(c, pAnti, binds[:], push[:], nv) {
+			return stats, false
+		}
+		stats.Dispatches++
+		finalBuf = nxtBuf
+	}
+
+	if !c.DownloadF32(finalBuf, out[:usize(nv)]) {
+		return stats, false
+	}
+	return stats, true
+}
+
+// SolveReach computes stratified Boolean reachability (`tainted(y) :- tainted(x), edge(x,y), attr >= minAttr`, `!whitelisted`).
+func SolveReach(
+	c compute.Compute,
+	g const *csr.BiGraph,
+	seeds const []u32,
+	whitelisted const []u32,
+	initFrontier const []u32,
+	minAttr f32,
+	maxHops u32,
+	out []u32,
+) (SolveStats, bool) {
+	var stats SolveStats
+	nv := u32(g.NumNodes)
+	ne := u32(g.NumEdges)
+	if nv == 0 || len(seeds) < usize(nv) || len(out) < usize(nv) {
+		return stats, false
+	}
+
+	vBytes := u64(nv) * 4
+	offBytes := u64(nv+1) * 4
+	eBytes := u64(ne) * 4
+	if eBytes < 4 {
+		eBytes = 4
+	}
+
+	bOutOff := c.CreateBuffer(offBytes)
+	defer c.DestroyBuffer(bOutOff)
+	bOutTgt := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bOutTgt)
+	bOutA := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bOutA)
+	bInOff := c.CreateBuffer(offBytes)
+	defer c.DestroyBuffer(bInOff)
+	bInSrc := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInSrc)
+	bInA := c.CreateBuffer(eBytes)
+	defer c.DestroyBuffer(bInA)
+	bStA := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bStA)
+	bStB := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bStB)
+	bFrontA := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bFrontA)
+	bFrontB := c.CreateBuffer(vBytes)
+	defer c.DestroyBuffer(bFrontB)
+	bCtrl := c.CreateBuffer(4)
+	defer c.DestroyBuffer(bCtrl)
+
+	if !bOutOff.IsValid() || !bInOff.IsValid() || !bStA.IsValid() || !bStB.IsValid() || !bFrontA.IsValid() || !bFrontB.IsValid() || !bCtrl.IsValid() {
+		return stats, false
+	}
+
+	_ = c.UploadU32(bOutOff, g.OutOffsets[:usize(nv)+1])
+	_ = c.UploadU32(bInOff, g.InOffsets[:usize(nv)+1])
+	if ne > 0 {
+		_ = c.UploadU32(bOutTgt, g.OutTargets[:usize(ne)])
+		_ = c.UploadF32(bOutA, g.OutAttrs[:usize(ne)])
+		_ = c.UploadU32(bInSrc, g.InSources[:usize(ne)])
+		_ = c.UploadF32(bInA, g.InAttrs[:usize(ne)])
+	}
+	_ = c.UploadU32(bStA, seeds[:usize(nv)])
+
+	pPush := c.CreatePipeline(compute.KernelSpec{
+		Spirv:       spirvBytes(ReachPushCS),
+		Wgsl:        wgslSource(ReachPushCS),
+		WorkgroupX:  256,
+		NumBindings: 7,
+		PushBytes:   16,
+		Tag:         TagReachPush,
+	})
+	defer c.DestroyPipeline(pPush)
+	pPull := c.CreatePipeline(compute.KernelSpec{
+		Spirv:       spirvBytes(ReachPullCS),
+		Wgsl:        wgslSource(ReachPullCS),
+		WorkgroupX:  256,
+		NumBindings: 6,
+		PushBytes:   16,
+		Tag:         TagReachPull,
+	})
+	defer c.DestroyPipeline(pPull)
+	if !pPush.IsValid() || !pPull.IsValid() {
+		return stats, false
+	}
+
+	curBuf := bStA
+	nxtBuf := bStB
+	curFront := bFrontA
+	nxtFront := bFrontB
+	frontLen := u32(len(initFrontier))
+	if frontLen > nv {
+		frontLen = nv
+	}
+	if frontLen > 0 {
+		_ = c.UploadU32(curFront, initFrontier[:usize(frontLen)])
+	}
+	hasValidFrontier := frontLen > 0
+	minAttrBits := gpu.F32Bits(minAttr)
+	var zeroArr [1]u32 = [1]u32{0}
+	var ctrlOut [1]u32
+
+	for step := u32(0); step < maxHops; step++ {
+		_ = c.UploadU32(bCtrl, zeroArr[:])
+		if hasValidFrontier && frontLen > 0 && frontLen*20 < nv {
+			binds := [7]compute.BufferHandle{bOutOff, bOutTgt, bOutA, curFront, curBuf, nxtFront, bCtrl}
+			push := [4]u32{frontLen, nv, minAttrBits, 0}
+			if !compute.Dispatch1D(c, pPush, binds[:], push[:], frontLen) {
+				return stats, false
+			}
+			stats.Rounds++
+			stats.PushRounds++
+			stats.Dispatches++
+			_ = c.DownloadU32(bCtrl, ctrlOut[:])
+			nextLen := ctrlOut[0]
+			if nextLen == 0 {
+				break
+			}
+			if nextLen > nv {
+				hasValidFrontier = false
+			} else {
+				frontLen = nextLen
+				tmpF := curFront
+				curFront = nxtFront
+				nxtFront = tmpF
+			}
+		} else {
+			binds := [6]compute.BufferHandle{bInOff, bInSrc, bInA, curBuf, nxtBuf, bCtrl}
+			push := [4]u32{nv, nv, minAttrBits, 0}
+			if !compute.Dispatch1D(c, pPull, binds[:], push[:], nv) {
+				return stats, false
+			}
+			stats.Rounds++
+			stats.PullRounds++
+			stats.Dispatches++
+			tmp := curBuf
+			curBuf = nxtBuf
+			nxtBuf = tmp
+			hasValidFrontier = false
+			_ = c.DownloadU32(bCtrl, ctrlOut[:])
+			if ctrlOut[0] == 0 {
+				break
+			}
+		}
+	}
+
+	finalBuf := curBuf
+	if len(whitelisted) >= usize(nv) {
+		bWhite := c.CreateBuffer(vBytes)
+		defer c.DestroyBuffer(bWhite)
+		pAnti := c.CreatePipeline(compute.KernelSpec{
+			Spirv:       spirvBytes(AntiJoinU32CS),
+			Wgsl:        wgslSource(AntiJoinU32CS),
+			WorkgroupX:  256,
+			NumBindings: 3,
+			PushBytes:   16,
+			Tag:         TagAntiJoinU32,
+		})
+		defer c.DestroyPipeline(pAnti)
+		if !bWhite.IsValid() || !pAnti.IsValid() {
+			return stats, false
+		}
+		_ = c.UploadU32(bWhite, whitelisted[:usize(nv)])
+		binds := [3]compute.BufferHandle{curBuf, bWhite, nxtBuf}
+		push := [4]u32{nv, nv, minAttrBits, 0}
+		if !compute.Dispatch1D(c, pAnti, binds[:], push[:], nv) {
+			return stats, false
+		}
+		stats.Dispatches++
+		finalBuf = nxtBuf
+	}
+
+	if !c.DownloadU32(finalBuf, out[:usize(nv)]) {
+		return stats, false
+	}
+	return stats, true
+}

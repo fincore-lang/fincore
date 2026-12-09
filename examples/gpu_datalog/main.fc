@@ -1,0 +1,182 @@
+// GPU-Compiled Stratified & Differentiable Datalog Showcase (`examples/gpu_datalog`).
+//
+// Demonstrates all 4 waves of FinCore's GPU Datalog stack in one zero-GC,
+// zero-`unsafe`, zero-external-toolchain program:
+//   1. Compile-time verified stratified `.dl` Datalog (`datalog.Compile`)
+//   2. Dependent `csr.BiGraph` Σ-struct with statically proven `where` invariants
+//   3. Hybrid Push/Pull semi-naive GPU solvers (`MinPlus32` + `MaxMin32` + `AntiJoin`)
+//      driven through the unified `std/gpu/compute.Compute` algebraic effect
+//   4. Inline `datalog[f32, 4]` + reverse-mode `grad(...)` inside `shader(compute, 256)`
+//      compiled directly to embedded SPIR-V 1.3 and WebGPU 1.0 WGSL!
+package main with Stdio
+
+import (
+	"std/algebra"
+	"std/datalog"
+	"std/datalog/csr"
+	dlgpu "std/datalog/gpu"
+	"std/gpu"
+	"std/gpu/compute"
+)
+
+// Compile-time verified stratified Datalog rules (fails compilation on arity
+// errors or unstratified negation cycles via `compileError`!).
+const contagionPlan = datalog.Compile(
+	"input seed(u)\n" +
+		"input transfer(u, v)\n" +
+		"input whitelisted(u)\n" +
+		"output alert(u)\n" +
+		"exposed(x) :- seed(x).\n" +
+		"exposed(y) :- exposed(x), transfer(x, y).\n" +
+		"alert(x)   :- exposed(x), !whitelisted(x).\n",
+)
+
+type RiskWeights struct {
+	HopA   f32
+	HopB   f32
+	Direct f32
+	Scale  f32
+}
+
+// First-class inline `datalog[f32, 4]` compiled directly inside `shader(compute, 256)`
+// to straight-line GPU ALU instructions (SPIR-V 1.3 + WebGPU WGSL 1.0)!
+shader(compute, 256) func BatchContagionRiskCS(
+	gid gpu.UVec3,
+	weights const []RiskWeights,
+	out []f32,
+) {
+	i := gid.X
+	if usize(i) >= len(weights) {
+		return
+	}
+	w := weights[i]
+	out[i] = datalog[f32, 4] {
+		seed(1) = w.Scale.
+		edge(1, 2) = w.HopA.
+		edge(2, 4) = w.HopA.
+		edge(1, 3) = w.HopB.
+		edge(3, 4) = w.HopA.
+		edge(1, 4) = w.Direct.
+		edge(2, 3) = w.HopA.
+
+		risk(x) :- seed(x).
+		risk(y) :- risk(x), edge(x, y).
+
+		query risk(4)
+	}
+}
+
+func contagionModel(wA f32, wB f32) f32 {
+	return datalog[f32, 4] {
+		seed(1) = f32(1.0).
+		edge(1, 2) = wA.
+		edge(2, 4) = wA.
+		edge(1, 3) = wB.
+		edge(3, 4) = wA.
+		edge(1, 4) = wB.
+		edge(2, 3) = wA.
+
+		risk(x) :- seed(x).
+		risk(y) :- risk(x), edge(x, y).
+
+		query risk(4)
+	}
+}
+
+func contagionLoss(wA f32, wB f32, target f32) f32 {
+	diff := contagionModel(wA, wB) - target
+	return diff*diff + f32(0.05)*(wA*wA+wB*wB)
+}
+
+func gradA(wA f32, wB f32, target f32) f32 {
+	ga, _, _ := grad(contagionLoss, wA, wB, target)
+	return ga
+}
+
+func gradB(wA f32, wB f32, target f32) f32 {
+	_, gb, _ := grad(contagionLoss, wA, wB, target)
+	return gb
+}
+
+// Massively parallel inverse-Datalog solver: 1 GPU thread per scenario solves
+// optimal rule weights (wA*, wB*) via reverse-mode MIR `grad` through Datalog!
+shader(compute, 256) func CalibrateDatalogCS(
+	gid gpu.UVec3,
+	scenarios const []gpu.Vec4,
+	solutions []gpu.Vec4,
+) {
+	i := gid.X
+	if usize(i) >= len(scenarios) {
+		return
+	}
+	sc := scenarios[i]
+	wA := sc.X
+	wB := sc.Y
+	for step := u32(0); step < 64; step++ {
+		wA = wA - sc.W*gradA(wA, wB, sc.Z)
+		wB = wB - sc.W*gradB(wA, wB, sc.Z)
+	}
+	solutions[i] = gpu.Vec4{X: wA, Y: wB, Z: contagionModel(wA, wB), W: contagionLoss(wA, wB, sc.Z)}
+}
+
+func main() error with Stdio {
+	edges := [7]csr.Edge{
+		csr.Edge{Src: 0, Dst: 1, Weight: 2, Attr: f32(900.0)},
+		csr.Edge{Src: 0, Dst: 2, Weight: 1, Attr: f32(100.0)},
+		csr.Edge{Src: 1, Dst: 2, Weight: 3, Attr: f32(700.0)},
+		csr.Edge{Src: 2, Dst: 3, Weight: 1, Attr: f32(650.0)},
+		csr.Edge{Src: 1, Dst: 3, Weight: 10, Attr: f32(800.0)},
+		csr.Edge{Src: 3, Dst: 4, Weight: 2, Attr: f32(600.0)},
+		csr.Edge{Src: 3, Dst: 5, Weight: 4, Attr: f32(550.0)},
+	}
+	var outOff [7]u32
+	var outTgt [7]u32
+	var outW [7]u32
+	var outA [7]f32
+	var inOff [7]u32
+	var inSrc [7]u32
+	var inW [7]u32
+	var inA [7]f32
+	var outCur [6]u32
+	var inCur [6]u32
+
+	g := csr.BuildBiGraph(
+		6, edges[:],
+		outOff[:], outTgt[:], outW[:], outA[:],
+		inOff[:], inSrc[:], inW[:], inA[:],
+		outCur[:], inCur[:],
+	)
+
+	white := [6]u32{0, 0, 0, 0, 1, 0}
+	front := [1]u32{0}
+	seedsMP := [6]u32{0, algebra.TropicalInf32, algebra.TropicalInf32, algebra.TropicalInf32, algebra.TropicalInf32, algebra.TropicalInf32}
+	seedsCap := [6]f32{f32(1000.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)}
+
+	var slab [2048]u32
+	var distOut [6]u32
+	var capOut [6]f32
+	var mpStats dlgpu.SolveStats
+
+	// Swap `dlgpu.WithDatalogCPU` with `vulkan.WithCompute` to execute on real Vulkan GPU!
+	_ = dlgpu.WithDatalogCPU(slab[:], func(c compute.Compute) error {
+		st, _ := dlgpu.ExecutePlanMinPlus(c, contagionPlan, &g, seedsMP[:], white[:], front[:], f32(500.0), 16, distOut[:])
+		mpStats = st
+		_, _ = dlgpu.ExecutePlanMaxMin(c, contagionPlan, &g, g.InAttrs[:], seedsCap[:], white[:], f32(500.0), 16, capOut[:])
+		return nil
+	})
+
+	spvInline := spirvBytes(BatchContagionRiskCS)
+	wgslInline := wgslSource(BatchContagionRiskCS)
+	spvCalib := spirvBytes(CalibrateDatalogCS)
+	wgslCalib := wgslSource(CalibrateDatalogCS)
+
+	var out [512]byte
+	n := formatTo(out[:],
+		"gpu_datalog: rounds=%d | dist[3]=%d dist[5]=%d | cap[3]=%d cap[5]=%d | inline(spv=%dB, wgsl=%dB) | grad_calib(spv=%dB, wgsl=%dB)\n",
+		mpStats.Rounds, distOut[3], distOut[5],
+		i64(capOut[3]), i64(capOut[5]),
+		len(spvInline), len(wgslInline),
+		len(spvCalib), len(wgslCalib),
+	)
+	return Stdio.WriteStdout(out[:n])
+}

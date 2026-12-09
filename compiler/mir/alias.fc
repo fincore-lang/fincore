@@ -1,0 +1,973 @@
+package mir pure
+
+import (
+	"finc/types"
+)
+
+// Bit-Matrix Andersen Points-To, Alias & Escape Analysis + MIR Optimizations (`alias.fc`).
+//
+// Solves the 4-rule mutually-recursive Andersen Datalog fixpoint directly on
+// FinCore MIR using 64-bit word-packed bit-matrices (0 heap alloc, Layer-2 Total):
+//   pts(v, o)      :- alloc(v, o).
+//   pts(v, o)      :- assign(v, u), pts(u, o).
+//   pts(v, o)      :- load(v, p), pts(p, q), heap_pts(q, o).
+//   heap_pts(q, o) :- store(p, u), pts(p, q), pts(u, o).
+//
+// Unlocks 3 sound, cross-target (x86-64, AVR, Thumb, Wasm32) optimizations:
+//   1. `optAliasLoadForwardAndDSE`: Store-to-Load forwarding, Redundant Load CSE,
+//      and Dead-Store Elimination across proven non-aliasing stores & non-escaping calls.
+//   2. `optAliasLICM`: Loop-Invariant Load Hoisting for guaranteed non-null loads
+//      whose pointed-to objects are disjoint from every store/call in the loop.
+//   3. Exact per-local escape & alias queries reusable by SROA, Devirt, and Audits.
+
+const (
+	AliasObjExternal u64 = 1 // bit 0: unknown / external / callee memory
+	AliasMaxObjs     u32 = 64
+
+	// Pointer provenance flags stored in sc.constKind[l]
+	PtrFlagExactOff u8 = 1  // exact constant byte offset from baseID
+	PtrFlagNonNull  u8 = 2  // guaranteed valid non-null address (stack local or global)
+	PtrFlagIsLocal  u8 = 4  // points strictly to a single local stack variable
+	PtrFlagIsGlobal u8 = 8  // points strictly to a single package global
+	PtrFlagArrRange u8 = 16 // points inside exact array field range [slotOff, slotOff+slotAlign) of baseID
+	PtrFlagIdxAddr  u8 = 32 // produced by single-def IndexAddr(base=sc.alias[l], idx=sc.readCount[l])
+)
+
+type aliasState struct {
+	nLoc       usize
+	numObjs    u32
+	escaped    u64        // bitmask of objects that escaped via Call/Return/External store
+	globalMask u64        // bitmask of package global objects
+	paramMask  u64        // bitmask of pointer/slice parameter objects
+	heapPts    [64]u64    // Andersen heap_pts(q, o) 64x64 bit-matrix
+	globSyms   [64]u32    // maps objID -> global SymID (for AddrGlobal dedup)
+	locToObj   [64]u16    // maps objID -> localID (for stack/param dedup)
+	nGlobObjs  u32
+}
+
+func (a *aliasState) allocObj(isGlobal bool, isParam bool, symOrLoc u32) u64 {
+	if a.numObjs >= AliasMaxObjs {
+		return AliasObjExternal
+	}
+	id := a.numObjs
+	a.numObjs++
+	bit := u64(1) << u64(id)
+	if isGlobal {
+		a.globalMask |= bit
+		a.globSyms[id] = symOrLoc
+	} else if isParam {
+		a.paramMask |= bit
+		a.locToObj[id] = u16(symOrLoc)
+	} else {
+		a.locToObj[id] = u16(symOrLoc)
+	}
+	return bit
+}
+
+func (a *aliasState) findOrAllocStackObj(loc u16) u64 {
+	for i := u32(1); i < a.numObjs; i++ {
+		bit := u64(1) << u64(i)
+		if (a.globalMask&bit) == 0 && (a.paramMask&bit) == 0 && a.locToObj[i] == loc {
+			return bit
+		}
+	}
+	return a.allocObj(false, false, u32(loc))
+}
+
+func (a *aliasState) findOrAllocGlobalObj(sym u32) u64 {
+	for i := u32(1); i < a.numObjs; i++ {
+		bit := u64(1) << u64(i)
+		if (a.globalMask&bit) != 0 && a.globSyms[i] == sym {
+			return bit
+		}
+	}
+	return a.allocObj(true, false, sym)
+}
+
+func aliasIsScalarLoadType(ts const *types.State, ty u32, sz u32) bool {
+	if sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+		return false
+	}
+	if ty == 0 || ty >= ts.TypeCount {
+		return false
+	}
+	u := ts.Under(ty)
+	if u == 0 || u >= ts.TypeCount {
+		return false
+	}
+	k := ts.Types[u].Kind
+	if k == types.TKindBasic || k == types.TKindPtr {
+		return u != types.TYString
+	}
+	if k == types.TKindEnum && ts.Types[u].LenVal != 0 {
+		return true
+	}
+	return false
+}
+
+// aliasCalleeIsReadOnly checks whether a MIR `Call` targets a function or method
+// inter-procedurally proven read-only by sema's Mod/Ref analysis (`SymFlagReadOnly`).
+func aliasCalleeIsReadOnly(ts const *types.State, ins Inst) bool {
+	if ins.SubOp != CallDirect && ins.SubOp != CallMono {
+		return false
+	}
+	if ins.Aux == 0 || ins.Aux >= ts.SymCount {
+		return false
+	}
+	return (ts.Syms[ins.Aux].Flags & types.SymFlagReadOnly) != 0
+}
+
+func aliasTypeMayContainPtr(ts const *types.State, ty u32) bool {
+	if ty == 0 || ty >= ts.TypeCount {
+		return true
+	}
+	u := ts.Under(ty)
+	if u == 0 || u >= ts.TypeCount {
+		return true
+	}
+	k := ts.Types[u].Kind
+	if k == types.TKindBasic {
+		return u == types.TYString
+	}
+	if k == types.TKindEnum && ts.Types[u].LenVal != 0 {
+		return false
+	}
+	return true
+}
+
+// expandPts expands `AliasObjExternal` (bit 0) to conservatively include all
+// escaped objects, parameters, and globals — while NEVER including non-escaping stack locals!
+func (a const *aliasState) expandPts(mask u64) u64 {
+	if mask == 0 {
+		return AliasObjExternal | a.escaped | a.paramMask | a.globalMask
+	}
+	out := mask
+	if (out & AliasObjExternal) != 0 {
+		out |= a.escaped | a.paramMask | a.globalMask
+	}
+	if (out & a.paramMask) != 0 {
+		// Two pointer params may alias each other, globals, or escaped locals
+		out |= AliasObjExternal | a.escaped | a.paramMask | a.globalMask
+	}
+	return out
+}
+
+// solveAndersenMIR runs the 4-rule Bit-Matrix Andersen Points-To Datalog fixpoint
+// on MIR function `f`, storing:
+//   - sc.constVal[l]:  64-bit `pts(l)` bitmask
+//   - sc.slotSize[l]:  canonical `baseID` (u32: localID for local/param, 0x80000000|symID for global)
+//   - sc.slotOff[l]:   exact byte offset from `baseID` (valid when `PtrFlagExactOff` is set)
+//   - sc.constKind[l]: `PtrFlag*` provenance bitmask
+func solveAndersenMIR(ts const *types.State, f const *Func, sc *OptScratch) aliasState {
+	var st aliasState
+	nLoc := usize(f.NumLocals)
+	if nLoc > MaxLocals {
+		nLoc = MaxLocals
+	}
+	st.nLoc = nLoc
+	st.numObjs = 1 // bit 0 = AliasObjExternal
+	st.escaped = AliasObjExternal
+
+	pts := sc.constVal[:nLoc]
+	baseID := sc.slotSize[:nLoc]
+	fieldOff := sc.slotOff[:nLoc]
+	pFlags := sc.constKind[:nLoc]
+	writeCnt := sc.writeCount[:nLoc]
+	idxBase := sc.alias[:nLoc]
+	idxLoc := sc.readCount[:nLoc]
+	arrSpan := sc.slotAlign[:nLoc]
+
+	for l := usize(0); l < nLoc; l++ {
+		pts[l] = 0
+		baseID[l] = 0
+		fieldOff[l] = 0
+		pFlags[l] = 0
+		writeCnt[l] = 0
+		idxBase[l] = 0
+		idxLoc[l] = 0
+		arrSpan[l] = 0
+	}
+
+	// Count definitions per local so we only trust single-def provenance `(baseID, fieldOff)`
+	for i := u32(0); i < f.NumInsts; i++ {
+		d := f.Insts[i].Dst
+		if d != 0 && usize(d) < nLoc {
+			writeCnt[d]++
+		}
+	}
+
+	// Seed parameter pointer/slice objects
+	for l := u16(1); usize(l) < nLoc; l++ {
+		if (f.Locals[l].Flags & LocParam) != 0 {
+			if aliasTypeMayContainPtr(ts, f.Locals[l].TypeID) {
+				bit := st.allocObj(false, true, u32(l))
+				pts[l] = bit
+				if writeCnt[l] == 0 {
+					baseID[l] = u32(l)
+					fieldOff[l] = 0
+					pFlags[l] = PtrFlagExactOff
+				}
+			}
+		}
+	}
+
+	// Rule 1 (`alloc`) + single-def pointer provenance tracking
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		d := ins.Dst
+		if d == 0 || usize(d) >= nLoc {
+			continue
+		}
+		op := ins.Op
+		if op == Opcode.AddrLocal {
+			bit := st.findOrAllocStackObj(ins.A)
+			pts[d] |= bit
+			if writeCnt[d] == 1 {
+				baseID[d] = u32(ins.A)
+				fieldOff[d] = u32(ins.Imm)
+				pFlags[d] = PtrFlagExactOff | PtrFlagNonNull | PtrFlagIsLocal
+			}
+		} else if op == Opcode.FieldAddr && ins.SubOp == 0 {
+			bit := st.findOrAllocStackObj(ins.A)
+			pts[d] |= bit
+			if writeCnt[d] == 1 {
+				baseID[d] = u32(ins.A)
+				fieldOff[d] = u32(ins.Imm)
+				pFlags[d] = PtrFlagExactOff | PtrFlagNonNull | PtrFlagIsLocal
+			}
+		} else if op == Opcode.AddrGlobal {
+			bit := st.findOrAllocGlobalObj(ins.Aux)
+			pts[d] |= bit
+			if writeCnt[d] == 1 {
+				baseID[d] = 0x80000000 | ins.Aux
+				fieldOff[d] = u32(ins.Imm)
+				pFlags[d] = PtrFlagExactOff | PtrFlagNonNull | PtrFlagIsGlobal
+			}
+		} else if op == Opcode.FieldAddr && ins.SubOp == 1 {
+			if ins.A != 0 && usize(ins.A) < nLoc && writeCnt[d] == 1 && (pFlags[ins.A]&PtrFlagExactOff) != 0 {
+				baseID[d] = baseID[ins.A]
+				fieldOff[d] = fieldOff[ins.A] + u32(ins.Imm)
+				pFlags[d] = pFlags[ins.A]
+			}
+		} else if op == Opcode.Copy || op == Opcode.Cast {
+			if ins.A != 0 && usize(ins.A) < nLoc && writeCnt[d] == 1 && (pFlags[ins.A]&PtrFlagExactOff) != 0 {
+				baseID[d] = baseID[ins.A]
+				fieldOff[d] = fieldOff[ins.A]
+				pFlags[d] = pFlags[ins.A]
+			}
+		} else if op == Opcode.IndexAddr {
+			if ins.A != 0 && usize(ins.A) < nLoc && writeCnt[d] == 1 {
+				// Record exact IndexAddr(base, idx) provenance for Load CSE across branches!
+				idxBase[d] = ins.A
+				idxLoc[d] = ins.B
+				pFlags[d] |= PtrFlagIdxAddr
+				// If indexing into a fixed-size array field at exact offset, record its exact byte span!
+				// In MIR, IndexAddr[IdxArray] carries ArrLen in ins.Aux and ElemSize in ins.Imm.
+				if (ins.SubOp&IdxKindMask) == IdxArray && ins.Aux > 0 && (pFlags[ins.A]&PtrFlagExactOff) != 0 {
+					span := u64(ins.Aux) * ins.Imm
+					if span > 0 && span < 65535 {
+						baseID[d] = baseID[ins.A]
+						fieldOff[d] = fieldOff[ins.A]
+						arrSpan[d] = u16(span)
+						pFlags[d] |= PtrFlagArrRange | (pFlags[ins.A] & (PtrFlagNonNull | PtrFlagIsLocal | PtrFlagIsGlobal))
+					}
+				}
+			}
+		} else if op == Opcode.Call || op == Opcode.Perform || op == Opcode.MultiRetGet {
+			if aliasTypeMayContainPtr(ts, f.Locals[d].TypeID) {
+				pts[d] |= AliasObjExternal
+			}
+		}
+	}
+
+	// Rules 2, 3, 4: Mutually-recursive Bit-Matrix Andersen Fixpoint (`pts ↔ heap_pts` + `escapes`)
+	//   pts(v, o)      :- assign(v, u), pts(u, o).
+	//   pts(v, o)      :- load(v, p), pts(p, q), heap_pts(q, o).
+	//   heap_pts(q, o) :- store(p, u), pts(p, q), pts(u, o).
+	var q u32 = 0
+	for round := u32(0); round < 16; round++ {
+		changed := false
+		for i := u32(0); i < f.NumInsts; i++ {
+			ins := f.Insts[i]
+			if ins.Op == Opcode.Copy || ins.Op == Opcode.Cast || (ins.Op == Opcode.FieldAddr && ins.SubOp == 1) ||
+				ins.Op == Opcode.IndexAddr || ins.Op == Opcode.SliceMake {
+				if ins.Dst != 0 && usize(ins.Dst) < nLoc && ins.A != 0 && usize(ins.A) < nLoc {
+					if (pts[ins.Dst] | pts[ins.A]) != pts[ins.Dst] {
+						pts[ins.Dst] |= pts[ins.A]
+						changed = true
+					}
+				}
+			} else if ins.Op == Opcode.Load {
+				if ins.Dst != 0 && usize(ins.Dst) < nLoc && aliasTypeMayContainPtr(ts, f.Locals[ins.Dst].TypeID) {
+					pm := AliasObjExternal
+					if ins.A != 0 && usize(ins.A) < nLoc && pts[ins.A] != 0 {
+						pm = st.expandPts(pts[ins.A])
+					}
+					acc := pm & AliasObjExternal
+					for q = 0; q < st.numObjs; q++ {
+						if (pm & (u64(1) << u64(q))) != 0 {
+							acc |= st.heapPts[q]
+						}
+					}
+					if (pts[ins.Dst] | acc) != pts[ins.Dst] {
+						pts[ins.Dst] |= acc
+						changed = true
+					}
+				}
+			} else if ins.Op == Opcode.Store {
+				if ins.A != 0 && usize(ins.A) < nLoc && ins.B != 0 && usize(ins.B) < nLoc && pts[ins.B] != 0 {
+					pm := st.expandPts(pts[ins.A])
+					if (pm&(AliasObjExternal|st.escaped|st.paramMask|st.globalMask)) != 0 && (st.escaped|pts[ins.B]) != st.escaped {
+						st.escaped |= pts[ins.B]
+						changed = true
+					}
+					for q = 0; q < st.numObjs; q++ {
+						if (pm&(u64(1)<<u64(q))) != 0 && (st.heapPts[q]|pts[ins.B]) != st.heapPts[q] {
+							st.heapPts[q] |= pts[ins.B]
+							changed = true
+						}
+					}
+				}
+			} else if ins.Op == Opcode.Call || ins.Op == Opcode.Perform {
+				if ins.Op == Opcode.Call && ins.SubOp == CallBuiltin && (ins.Aux == u32(types.BFLen) || ins.Aux == u32(types.BFCap)) {
+					continue
+				}
+				if ins.Op == Opcode.Call && aliasCalleeIsReadOnly(ts, ins) &&
+					(ins.Dst == 0 || usize(ins.Dst) >= nLoc || !aliasTypeMayContainPtr(ts, f.Locals[ins.Dst].TypeID)) {
+					continue
+				}
+				for ai := usize(0); ai < usize(ins.B) && usize(ins.A)+ai < len(f.Args); ai++ {
+					al := f.Args[usize(ins.A)+ai]
+					if al != 0 && usize(al) < nLoc && pts[al] != 0 {
+						if (st.escaped | pts[al]) != st.escaped {
+							st.escaped |= pts[al]
+							changed = true
+						}
+						for q = 1; q < st.numObjs; q++ {
+							if (pts[al]&(u64(1)<<u64(q))) != 0 && (st.heapPts[q]&AliasObjExternal) == 0 {
+								st.heapPts[q] |= AliasObjExternal
+								changed = true
+							}
+						}
+					}
+				}
+			} else if ins.Op == Opcode.Return {
+				if ins.A != 0 && usize(ins.A) < nLoc && (st.escaped|pts[ins.A]) != st.escaped {
+					st.escaped |= pts[ins.A]
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// Transitively close `escaped` through `heapPts`
+	for step := u32(0); step < 8; step++ {
+		changed := false
+		for q := u32(1); q < st.numObjs; q++ {
+			if (st.escaped & (u64(1) << u64(q))) != 0 {
+				hp := st.heapPts[q]
+				if (st.escaped | hp) != st.escaped {
+					st.escaped |= hp
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	return st
+}
+
+// aliasMayOverlap checks whether memory access `(p1 + off1, sz1)` MAY alias `(p2 + off2, sz2)`
+// using the solved Andersen Points-To bitsets + exact field/array-range offset provenance.
+func aliasMayOverlap(st const *aliasState, sc const *OptScratch, p1 u16, off1 u32, sz1 u32, p2 u16, off2 u32, sz2 u32) bool {
+	if usize(p1) >= st.nLoc || usize(p2) >= st.nLoc {
+		return true
+	}
+	// Rule A: Same single-def base pointer with disjoint non-overlapping field or array-field ranges!
+	f1 := sc.constKind[p1]
+	f2 := sc.constKind[p2]
+	if (f1&(PtrFlagExactOff|PtrFlagArrRange)) != 0 && (f2&(PtrFlagExactOff|PtrFlagArrRange)) != 0 {
+		if sc.slotSize[p1] != 0 && sc.slotSize[p1] == sc.slotSize[p2] {
+			o1 := sc.slotOff[p1]
+			e1 := o1 + sz1
+			if (f1 & PtrFlagArrRange) != 0 {
+				e1 = o1 + u32(sc.slotAlign[p1])
+			} else {
+				o1 += off1
+				e1 = o1 + sz1
+			}
+			o2 := sc.slotOff[p2]
+			e2 := o2 + sz2
+			if (f2 & PtrFlagArrRange) != 0 {
+				e2 = o2 + u32(sc.slotAlign[p2])
+			} else {
+				o2 += off2
+				e2 = o2 + sz2
+			}
+			if e1 <= o2 || e2 <= o1 {
+				return false
+			}
+			return true
+		}
+	}
+	// Rule B: Disjoint Andersen `pts` bitsets!
+	m1 := st.expandPts(sc.constVal[p1])
+	m2 := st.expandPts(sc.constVal[p2])
+	return (m1 & m2) != 0
+}
+
+func aliasMustEqualBase(st const *aliasState, sc const *OptScratch, p1 u16, off1 u32, p2 u16, off2 u32) bool {
+	if p1 == 0 || p2 == 0 || usize(p1) >= st.nLoc || usize(p2) >= st.nLoc {
+		return false
+	}
+	if p1 == p2 && off1 == off2 {
+		return true
+	}
+	if (sc.constKind[p1]&PtrFlagExactOff) != 0 && (sc.constKind[p2]&PtrFlagExactOff) != 0 {
+		return sc.slotSize[p1] != 0 && sc.slotSize[p1] == sc.slotSize[p2] && sc.slotOff[p1]+off1 == sc.slotOff[p2]+off2
+	}
+	return false
+}
+
+// aliasMustEqualAddr checks whether `(p1 + off1)` and `(p2 + off2)` provably refer to the EXACT same memory address.
+func aliasMustEqualAddr(st const *aliasState, sc const *OptScratch, p1 u16, off1 u32, p2 u16, off2 u32) bool {
+	if aliasMustEqualBase(st, sc, p1, off1, p2, off2) {
+		return true
+	}
+	// Identical IndexAddr(base, idx) where base addresses are equal and idx is the same local!
+	if off1 == off2 && (sc.constKind[p1]&PtrFlagIdxAddr) != 0 && (sc.constKind[p2]&PtrFlagIdxAddr) != 0 {
+		if sc.readCount[p1] != 0 && sc.readCount[p1] == sc.readCount[p2] {
+			return aliasMustEqualBase(st, sc, sc.alias[p1], 0, sc.alias[p2], 0)
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Optimization 1: Andersen-Verified Load CSE, Store-to-Load Forwarding & Dead-Store Elimination
+//
+// Preserves cached loads across structured `If / Else / EndIf` branches (saving a
+// snapshot on `If`, restoring on `Else`, and intersecting surviving pre-`If` entries
+// at `EndIf`) so real-world branch-heavy code (`compiler`, `edit`, `avr_bot`) eliminates
+// redundant loads across branches with 100% soundness!
+
+type memCacheEnt struct {
+	ptr      u16
+	val      u16
+	idxDep   u16 // if ptr is IndexAddr, local ID of index operand (0 = none)
+	off      u32
+	size     u32
+	typeID   u32
+	storeIdx u32 // 1-based inst index of pending dead-store candidate (0 = from Load or already read)
+	originID u32 // monotonically assigned entry ID for sound branch-join intersection
+}
+
+type ifCacheSnap struct {
+	entries      [32]memCacheEnt
+	count        u32
+	hadElse      bool
+	thenSurvMask u32 // bit k set iff entries[k] survived `then` branch
+}
+
+func aliasCacheEntrySurvivesMask(cache const []memCacheEnt, nCache u32, snap const *ifCacheSnap) u32 {
+	var mask u32 = 0
+	for k := u32(0); k < snap.count && k < 32; k++ {
+		oid := snap.entries[k].originID
+		for e := u32(0); e < nCache; e++ {
+			if cache[e].originID == oid {
+				mask |= u32(1) << k
+				break
+			}
+		}
+	}
+	return mask
+}
+
+func optAliasLoadForwardAndDSE(ts const *types.State, f *Func, sc *OptScratch) {
+	if f.NumInsts < 2 || f.NumLocals <= 1 || f.HasHandle {
+		return
+	}
+	st := solveAndersenMIR(ts, f, sc)
+
+	// Mark locals whose address is taken so we never forward an addr-taken value local
+	addrTaken := sc.addrTaken[:st.nLoc]
+	for l := usize(0); l < st.nLoc; l++ {
+		addrTaken[l] = l > 0 && (f.Locals[l].Flags&LocAddrTaken) != 0
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && usize(ins.A) < st.nLoc {
+				addrTaken[ins.A] = true
+			}
+		}
+	}
+
+	var cache [32]memCacheEnt
+	nCache := u32(0)
+	var nextOrigin u32 = 1
+	var ifStack [6]ifCacheSnap
+	ifDepth := u32(0)
+	var e u32 = 0
+	var w u32 = 0
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+
+		// Structured `If / Else / EndIf`: inherit read-only snapshot into both branches,
+		// then intersect surviving pre-`If` entries at `EndIf`!
+		if op == Opcode.If {
+			// Pre-`If` stores might be observed in either branch -> clear storeIdx!
+			for e = 0; e < nCache; e++ {
+				cache[e].storeIdx = 0
+			}
+			if ifDepth < 6 {
+				var sn ifCacheSnap
+				sn.count = nCache
+				for e = 0; e < nCache && e < 32; e++ {
+					sn.entries[e] = cache[e]
+				}
+				ifStack[ifDepth] = sn
+			} else {
+				nCache = 0
+			}
+			ifDepth++
+			continue
+		}
+		if op == Opcode.Else {
+			if ifDepth > 0 && ifDepth <= 6 {
+				sp := ifDepth - 1
+				ifStack[sp].hadElse = true
+				ifStack[sp].thenSurvMask = aliasCacheEntrySurvivesMask(cache[:], nCache, &ifStack[sp])
+				nCache = ifStack[sp].count
+				for e = 0; e < nCache && e < 32; e++ {
+					cache[e] = ifStack[sp].entries[e]
+				}
+			} else {
+				nCache = 0
+			}
+			continue
+		}
+		if op == Opcode.EndIf {
+			if ifDepth > 0 {
+				ifDepth--
+				if ifDepth < 6 {
+					curMask := aliasCacheEntrySurvivesMask(cache[:], nCache, &ifStack[ifDepth])
+					survMask := curMask
+					if ifStack[ifDepth].hadElse {
+						survMask = curMask & ifStack[ifDepth].thenSurvMask
+					}
+					w = 0
+					for e = 0; e < ifStack[ifDepth].count && e < 32; e++ {
+						if (survMask & (u32(1) << e)) != 0 {
+							cache[w] = ifStack[ifDepth].entries[e]
+							cache[w].storeIdx = 0
+							w++
+						}
+					}
+					nCache = w
+				} else {
+					nCache = 0
+				}
+			} else {
+				nCache = 0
+			}
+			continue
+		}
+
+		// Loops / jumps / effects flush the straight-line memory cache
+		if op == Opcode.Loop || op == Opcode.LoopCont || op == Opcode.EndLoop ||
+			op == Opcode.Break || op == Opcode.Continue || op == Opcode.Return ||
+			op == Opcode.HandleBegin || op == Opcode.HandleEnd || op == Opcode.Resume ||
+			op == Opcode.Perform || op == Opcode.ZeroInit {
+			nCache = 0
+			continue
+		}
+
+		// Handle Call:
+		//   - If callee is inter-procedurally proven `SymFlagReadOnly`, NO caller memory is mutated:
+		//     keep ALL cached loads alive (only clear `storeIdx` since callee may read pending stores)!
+		//   - Otherwise, ONLY invalidate cached entries whose pointed-to objects are ESCAPED!
+		if op == Opcode.Call {
+			calleeRO := aliasCalleeIsReadOnly(ts, ins)
+			w = 0
+			for e = 0; e < nCache; e++ {
+				ent := cache[e]
+				if ent.val == ins.Dst || ent.ptr == ins.Dst || ent.idxDep == ins.Dst {
+					continue
+				}
+				clobbered := false
+				if !calleeRO {
+					pm := st.expandPts(sc.constVal[ent.ptr])
+					clobbered = (pm & (AliasObjExternal | st.escaped | st.paramMask | st.globalMask)) != 0
+				}
+				if !clobbered {
+					ent.storeIdx = 0
+					cache[w] = ent
+					w++
+				}
+			}
+			nCache = w
+			continue
+		}
+
+		// Load(dst, ptr=A, off=Imm): check cache for Store-to-Load forwarding or redundant Load CSE!
+		if op == Opcode.Load {
+			off := u32(ins.Imm)
+			var sz u32 = 0
+			if ins.Dst != 0 && usize(ins.Dst) < st.nLoc {
+				sz = f.Locals[ins.Dst].Size
+			}
+			for e = 0; e < nCache; e++ {
+				if cache[e].storeIdx != 0 && aliasMayOverlap(&st, sc, cache[e].ptr, cache[e].off, cache[e].size, ins.A, off, sz) {
+					cache[e].storeIdx = 0
+				}
+			}
+
+			replaced := false
+			if ins.Dst != 0 && usize(ins.Dst) < st.nLoc && aliasIsScalarLoadType(ts, ins.TypeID, sz) &&
+				!addrTaken[ins.Dst] && (f.Locals[ins.Dst].Flags&(LocParam|LocRet)) == 0 {
+				for e = 0; e < nCache; e++ {
+					ent := cache[e]
+					if ent.size == sz && ent.typeID == ins.TypeID &&
+						f.Locals[ent.val].TypeID == f.Locals[ins.Dst].TypeID &&
+						f.Locals[ent.val].Size == f.Locals[ins.Dst].Size &&
+						aliasMustEqualAddr(&st, sc, ent.ptr, ent.off, ins.A, off) {
+						if ent.val == ins.Dst {
+							f.Insts[i].Op = Opcode.Nop
+						} else {
+							f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ent.val, TypeID: ins.TypeID}
+						}
+						replaced = true
+						break
+					}
+				}
+			}
+
+			if ins.Dst != 0 {
+				w = 0
+				for e = 0; e < nCache; e++ {
+					if cache[e].val != ins.Dst && cache[e].ptr != ins.Dst && cache[e].idxDep != ins.Dst {
+						cache[w] = cache[e]
+						w++
+					}
+				}
+				nCache = w
+			}
+
+			if !replaced && ins.Dst != 0 && usize(ins.Dst) < st.nLoc && ins.A != ins.Dst &&
+				!addrTaken[ins.Dst] && !addrTaken[ins.A] && aliasIsScalarLoadType(ts, ins.TypeID, sz) {
+				var idxDep u16 = 0
+				if (sc.constKind[ins.A] & PtrFlagIdxAddr) != 0 {
+					idxDep = sc.readCount[ins.A]
+				}
+				if idxDep == 0 || !addrTaken[idxDep] {
+					if nCache < 32 {
+						cache[nCache] = memCacheEnt{ptr: ins.A, val: ins.Dst, idxDep: idxDep, off: off, size: sz, typeID: ins.TypeID, storeIdx: 0, originID: nextOrigin}
+						nextOrigin++
+						nCache++
+					}
+				}
+			}
+			continue
+		}
+
+		// Store(ptr=A, val=B, off=Imm)
+		if op == Opcode.Store {
+			off := u32(ins.Imm)
+			var sz u32 = 0
+			if ins.B != 0 && usize(ins.B) < st.nLoc {
+				sz = f.Locals[ins.B].Size
+			}
+			w = 0
+			for e = 0; e < nCache; e++ {
+				ent := cache[e]
+				if ent.storeIdx != 0 && ent.size == sz && aliasMustEqualAddr(&st, sc, ent.ptr, ent.off, ins.A, off) {
+					f.Insts[ent.storeIdx-1].Op = Opcode.Nop
+					continue
+				}
+				if !aliasMayOverlap(&st, sc, ent.ptr, ent.off, ent.size, ins.A, off, sz) {
+					cache[w] = ent
+					w++
+				}
+			}
+			nCache = w
+
+			if ins.A != 0 && ins.B != 0 && usize(ins.A) < st.nLoc && usize(ins.B) < st.nLoc &&
+				!addrTaken[ins.A] && !addrTaken[ins.B] && aliasIsScalarLoadType(ts, ins.TypeID, sz) {
+				var idxDep u16 = 0
+				if (sc.constKind[ins.A] & PtrFlagIdxAddr) != 0 {
+					idxDep = sc.readCount[ins.A]
+				}
+				if idxDep == 0 || !addrTaken[idxDep] {
+					if nCache < 32 {
+						cache[nCache] = memCacheEnt{ptr: ins.A, val: ins.B, idxDep: idxDep, off: off, size: sz, typeID: ins.TypeID, storeIdx: i + 1, originID: nextOrigin}
+						nextOrigin++
+						nCache++
+					}
+				}
+			}
+			continue
+		}
+
+		// Any other instruction writing `ins.Dst`
+		if ins.Dst != 0 && usize(ins.Dst) < st.nLoc {
+			dStackObj := u64(0)
+			if addrTaken[ins.Dst] {
+				for e = 1; e < st.numObjs; e++ {
+					if (st.globalMask&(u64(1)<<u64(e))) == 0 && (st.paramMask&(u64(1)<<u64(e))) == 0 && st.locToObj[e] == ins.Dst {
+						dStackObj = u64(1) << u64(e)
+						break
+					}
+				}
+			}
+			w = 0
+			for e = 0; e < nCache; e++ {
+				ent := cache[e]
+				if ent.val == ins.Dst || ent.ptr == ins.Dst || ent.idxDep == ins.Dst {
+					continue
+				}
+				if dStackObj != 0 && (st.expandPts(sc.constVal[ent.ptr])&dStackObj) != 0 {
+					continue
+				}
+				cache[w] = ent
+				w++
+			}
+			nCache = w
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Optimization 2: Andersen-Verified Loop-Invariant Load Hoisting (`optAliasLICM`)
+
+func optAliasLICM(ts const *types.State, f *Func, sc *OptScratch) {
+	if f.NumInsts < 4 || f.NumLocals <= 1 || f.HasHandle {
+		return
+	}
+	st := solveAndersenMIR(ts, f, sc)
+
+	// Recompute writeCount, firstDef, addrTaken (note: sc.writeCount already holds writeCount from solveAndersenMIR!)
+	writeCount := sc.writeCount[:st.nLoc]
+	firstDef := sc.defIdx[:st.nLoc]
+	addrTaken := sc.addrTaken[:st.nLoc]
+	modMark := sc.defReg[:st.nLoc]
+	nonNullAt := sc.firstUse[:st.nLoc] // 1-based inst index where base local was unconditionally dereferenced (0 = never)
+
+	for l := usize(0); l < st.nLoc; l++ {
+		firstDef[l] = 65535
+		if l > 0 && (f.Locals[l].Flags&LocParam) != 0 {
+			firstDef[l] = 0
+		}
+		addrTaken[l] = l > 0 && (f.Locals[l].Flags&LocAddrTaken) != 0
+		modMark[l] = 0
+		nonNullAt[l] = 0
+	}
+	var topIf u32 = 0
+	var topLoop u32 = 0
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.If {
+			topIf++
+		} else if ins.Op == Opcode.EndIf && topIf > 0 {
+			topIf--
+		} else if ins.Op == Opcode.Loop {
+			topLoop++
+		} else if ins.Op == Opcode.EndLoop && topLoop > 0 {
+			topLoop--
+		}
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && usize(ins.A) < st.nLoc {
+				addrTaken[ins.A] = true
+			}
+		}
+		if ins.Dst != 0 && usize(ins.Dst) < st.nLoc {
+			if firstDef[ins.Dst] == 65535 && i+1 < 65535 {
+				firstDef[ins.Dst] = u16(i + 1)
+			}
+		}
+		if topIf == 0 && topLoop == 0 && (ins.Op == Opcode.Load || ins.Op == Opcode.Store) {
+			q := ins.A
+			if q != 0 && usize(q) < st.nLoc && (sc.constKind[q]&PtrFlagExactOff) != 0 {
+				b := sc.slotSize[q]
+				if b > 0 && usize(b) < st.nLoc && nonNullAt[b] == 0 && i+1 < 65535 {
+					nonNullAt[b] = u16(i + 1)
+				}
+			}
+		}
+	}
+
+	var modGen u16 = 0
+	var hoisted [32]Inst
+
+	for idx := f.NumInsts; idx > 0; idx-- {
+		loopIdx := idx - 1
+		if f.Insts[loopIdx].Op != Opcode.Loop {
+			continue
+		}
+		loopEnd := mirFindMatchEndLoop(f, loopIdx)
+		if loopEnd == 0 || loopEnd <= loopIdx+1 {
+			continue
+		}
+
+		// Collect all locals written in loop + all Stores/Calls inside the loop
+		modGen++
+		if modGen == 0 {
+			for l := usize(0); l < st.nLoc; l++ {
+				modMark[l] = 0
+			}
+			modGen = 1
+		}
+		loopHasCall := false
+		loopHasWildWrite := false
+		var loopWrittenLocObjs u64 = 0
+		var storePtrs [64]u16
+		var storeOffs [64]u32
+		var storeSizes [64]u32
+		nStores := usize(0)
+
+		var j u32 = 0
+		for j = loopIdx + 1; j < loopEnd; j++ {
+			if f.Insts[j].Dst != 0 && usize(f.Insts[j].Dst) < st.nLoc {
+				modMark[f.Insts[j].Dst] = modGen
+				if addrTaken[f.Insts[j].Dst] {
+					for oid := u32(1); oid < st.numObjs; oid++ {
+						if (st.globalMask&(u64(1)<<u64(oid))) == 0 && (st.paramMask&(u64(1)<<u64(oid))) == 0 && st.locToObj[oid] == f.Insts[j].Dst {
+							loopWrittenLocObjs |= u64(1) << u64(oid)
+							break
+						}
+					}
+				}
+			}
+			if f.Insts[j].Op == Opcode.Call {
+				if !aliasCalleeIsReadOnly(ts, f.Insts[j]) {
+					loopHasCall = true
+				}
+			} else if f.Insts[j].Op == Opcode.Perform || f.Insts[j].Op == Opcode.Resume {
+				loopHasCall = true
+			} else if f.Insts[j].Op == Opcode.ZeroInit {
+				if f.Insts[j].Dst != 0 && usize(f.Insts[j].Dst) < st.nLoc && addrTaken[f.Insts[j].Dst] {
+					loopHasWildWrite = true
+				}
+			} else if f.Insts[j].Op == Opcode.Store {
+				if nStores < 64 {
+					storeSizes[nStores] = 0
+					if f.Insts[j].B != 0 && usize(f.Insts[j].B) < st.nLoc {
+						storeSizes[nStores] = f.Locals[f.Insts[j].B].Size
+					}
+					storePtrs[nStores] = f.Insts[j].A
+					storeOffs[nStores] = u32(f.Insts[j].Imm)
+					nStores++
+				} else {
+					loopHasWildWrite = true
+				}
+			}
+		}
+		if loopHasWildWrite {
+			continue
+		}
+
+		var ifDepth u32 = 0
+		var innerLoop u32 = 0
+		nH := u32(0)
+
+		for j = loopIdx + 1; j < loopEnd && nH < 32; j++ {
+			ins := f.Insts[j]
+			if ins.Op == Opcode.If {
+				ifDepth++
+				continue
+			}
+			if ins.Op == Opcode.EndIf {
+				if ifDepth > 0 {
+					ifDepth--
+				}
+				continue
+			}
+			if ins.Op == Opcode.Loop {
+				innerLoop++
+				continue
+			}
+			if ins.Op == Opcode.EndLoop {
+				if innerLoop > 0 {
+					innerLoop--
+				}
+				continue
+			}
+			if ins.Op != Opcode.Load || ifDepth != 0 || innerLoop != 0 {
+				continue
+			}
+			if ins.Dst == 0 || usize(ins.Dst) >= st.nLoc || ins.A == 0 || usize(ins.A) >= st.nLoc {
+				continue
+			}
+			if !aliasIsScalarLoadType(ts, ins.TypeID, f.Locals[ins.Dst].Size) || addrTaken[ins.Dst] || addrTaken[ins.A] {
+				continue
+			}
+			if (f.Locals[ins.Dst].Flags&(LocParam|LocRet)) != 0 || writeCount[ins.Dst] != 1 {
+				continue
+			}
+			if modMark[ins.A] == modGen || u32(firstDef[ins.A]) > loopIdx {
+				continue
+			}
+			isNonNull := (sc.constKind[ins.A] & PtrFlagNonNull) != 0
+			if !isNonNull && (sc.constKind[ins.A]&PtrFlagExactOff) != 0 {
+				if sc.slotSize[ins.A] > 0 && usize(sc.slotSize[ins.A]) < st.nLoc && nonNullAt[sc.slotSize[ins.A]] != 0 && u32(nonNullAt[sc.slotSize[ins.A]]) <= loopIdx {
+					isNonNull = true
+				}
+			}
+			if !isNonNull {
+				continue
+			}
+
+			safe := true
+			pm := st.expandPts(sc.constVal[ins.A])
+			if (pm & loopWrittenLocObjs) != 0 {
+				safe = false
+			}
+			if safe && loopHasCall && (pm&(AliasObjExternal|st.escaped|st.paramMask|st.globalMask)) != 0 {
+				safe = false
+			}
+			for si := usize(0); si < nStores && safe; si++ {
+				if aliasMayOverlap(&st, sc, ins.A, u32(ins.Imm), f.Locals[ins.Dst].Size, storePtrs[si], storeOffs[si], storeSizes[si]) {
+					safe = false
+				}
+			}
+			if !safe {
+				continue
+			}
+
+			hoisted[nH] = ins
+			nH++
+			f.Insts[j].Op = Opcode.Nop
+			modMark[ins.Dst] = 0
+			firstDef[ins.Dst] = 0
+		}
+
+		if nH > 0 {
+			w := loopEnd
+			for j = loopEnd; j > loopIdx; j-- {
+				if f.Insts[j-1].Op != Opcode.Nop {
+					w--
+					f.Insts[w] = f.Insts[j-1]
+				}
+			}
+			for j = 0; j < nH; j++ {
+				if loopIdx+j < w {
+					f.Insts[loopIdx+j] = hoisted[j]
+				}
+			}
+			for j = loopIdx + nH; j < w; j++ {
+				f.Insts[j].Op = Opcode.Nop
+			}
+		}
+	}
+}
