@@ -189,6 +189,114 @@ func (cCtx *Ctx) elfWriteShdrFull(off usize, name u32, shType u32, flags u64, ad
 	}
 }
 
+// elfFormatDemangledSym formats a human-readable FinCore function/method name
+// for DWARF `DW_AT_name`, leaving the mangled ELF symbol name in `DW_AT_linkage_name`.
+// Returns `(length, true)` if a demangled name distinct from the raw symbol was produced.
+func (cCtx *Ctx) elfFormatDemangledSym(dst []byte, si u32, monoPlus1 u32) (usize, bool) {
+	capLen := len(dst)
+	if capLen == 0 {
+		return 0, false
+	}
+	if monoPlus1 != 0 && cCtx.T != nil && cCtx.P != nil {
+		mi := monoPlus1 - 1
+		if mi < cCtx.Cg.Asm.MonoCount && mi < MaxMonoItems {
+			it := cCtx.Cg.Asm.MonoItems[mi]
+			p := usize(0)
+			if it.LitNode != 0 {
+				p = formatTo(dst, "func#%d", it.LabelNum)
+				return p, true
+			}
+			if it.FuncSym == cCtx.T.MainFuncSym {
+				p = copy(dst, const []byte("main.main"))
+			} else if it.FuncSym != 0 && it.FuncSym < cCtx.T.SymCount {
+				s := cCtx.T.Syms[it.FuncSym]
+				if s.PkgID < cCtx.T.PkgCount {
+					pkg := cCtx.T.Pkgs[s.PkgID]
+					if pkg.PrefixStr != 0 && pkg.ImportPathStr != 0 {
+						p += copy(dst[p:], cCtx.P.StrSlice(pkg.ImportPathStr))
+						if p < capLen {
+							dst[p] = '.'
+							p++
+						}
+					} else if pkg.NameStr != 0 {
+						p += copy(dst[p:], cCtx.P.StrSlice(pkg.NameStr))
+						if p < capLen {
+							dst[p] = '.'
+							p++
+						}
+					}
+				}
+				if s.Kind == types.SymMethod && s.Extra != 0 && s.Extra < cCtx.T.SymCount {
+					recvName := cCtx.P.StrSlice(cCtx.T.Syms[s.Extra].NameStr)
+					if (s.Flags & 8) != 0 {
+						p += copy(dst[p:], const []byte("(*"))
+						p += copy(dst[p:], recvName)
+						p += copy(dst[p:], const []byte(")."))
+					} else {
+						p += copy(dst[p:], recvName)
+						if p < capLen {
+							dst[p] = '.'
+							p++
+						}
+					}
+				}
+				p += copy(dst[p:], cCtx.P.StrSlice(s.NameStr))
+			}
+			if p > 0 && !it.IsPlain && it.TaCount > 0 {
+				if p < capLen {
+					dst[p] = '['
+					p++
+				}
+				for ti := u32(0); ti < it.TaCount; ti++ {
+					if ti > 0 {
+						p += copy(dst[p:], const []byte(", "))
+					}
+					if p < capLen {
+						p += cCtx.T.FormatType(cCtx.P, cCtx.T.TypeList[it.TaStart+ti], dst[p:])
+					}
+				}
+				if p < capLen {
+					dst[p] = ']'
+					p++
+				}
+			}
+			if p > 0 {
+				return p, true
+			}
+		}
+	}
+
+	// Fallback heuristic demangler for runtime symbols and raw-assembly tests.
+	raw := cCtx.xSymName(si)
+	if xBytesEq(raw, const []byte("_fc_main")) {
+		return copy(dst, const []byte("main.main")), true
+	}
+	if pool.BytesStartsWith(raw, "_fc_fn__pkg_") && len(raw) > 12 {
+		rest := raw[12:]
+		p := usize(0)
+		replaced := false
+		for k := usize(0); k < len(rest) && p < capLen; k++ {
+			if !replaced && rest[k] == '_' {
+				dst[p] = '.'
+				replaced = true
+			} else {
+				dst[p] = rest[k]
+			}
+			p++
+		}
+		return p, true
+	}
+	if pool.BytesStartsWith(raw, "_fc_fn_") && len(raw) > 7 {
+		return copy(dst, raw[7:]), true
+	}
+	if pool.BytesStartsWith(raw, "_fc_rt_") && len(raw) > 7 {
+		p := copy(dst, const []byte("runtime."))
+		p += copy(dst[p:], raw[7:])
+		return p, true
+	}
+	return 0, false
+}
+
 // elfAppendDebugLine appends spec-compliant DWARF v4 (`.debug_info`, `.debug_abbrev`,
 // `.debug_line`), full ELF64 `.symtab` + `.strtab`, `.shstrtab`, and the section
 // header table directly in memory (zero `as`/`ld`).
@@ -246,6 +354,43 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 			cCtx.Cg.Link.elfDbgTextSizes[i] = endOff - startOff
 		} else {
 			cCtx.Cg.Link.elfDbgTextSizes[i] = 0
+		}
+		cCtx.Cg.Link.elfDbgTextMono[i] = 0
+	}
+	// Map `.text` symbols back to their exact MonoItem for lossless DWARF demangling.
+	if cCtx.T != nil && cCtx.P != nil && nText > 0 {
+		var mBuf [512]byte
+		mc := cCtx.Cg.Asm.MonoCount
+		for mi := u32(0); mi < mc && mi < MaxMonoItems; mi++ {
+			mlen := cCtx.mFormatMonoSym(mBuf[:], mi)
+			if mlen == 0 {
+				continue
+			}
+			si, ok := cCtx.xFindGlobalSymBytes(mBuf[:mlen])
+			if !ok {
+				continue
+			}
+			sym := cCtx.Cg.X64.xSyms[si]
+			if sym.defined == 0 || sym.sec != XSecText {
+				continue
+			}
+			// Binary search `elfDbgTextSyms[0..nText]` by `.Off` (first index >= sym.Off).
+			lo := usize(0)
+			hi := nText
+			for step := usize(0); step < 20 && lo < hi; step++ {
+				mid := lo + ((hi - lo) >> 1)
+				if cCtx.Cg.X64.xSyms[cCtx.Cg.Link.elfDbgTextSyms[mid]].Off < sym.Off {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			for j := lo; j < nText && cCtx.Cg.X64.xSyms[cCtx.Cg.Link.elfDbgTextSyms[j]].Off == sym.Off; j++ {
+				if cCtx.Cg.Link.elfDbgTextSyms[j] == si {
+					cCtx.Cg.Link.elfDbgTextMono[j] = mi + 1
+					break
+				}
+			}
 		}
 	}
 
@@ -323,6 +468,9 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 	pos = cCtx.elfDbgPut1(pos, 0)
 	pos = cCtx.elfDbgPut1(pos, 0)
 	// Abbrev 2: DW_TAG_subprogram (0x2e), DW_CHILDREN_no (0)
+	// Note: emit human-readable FinCore name in DW_AT_name and keep the mangled
+	// ELF symbol in .symtab (omitting DW_AT_linkage_name so GDB displays DW_AT_name
+	// in `bt`, `info functions`, and `break` instead of trying C++ demangling on `_fc_fn_*`).
 	pos = cCtx.elfDbgPut1(pos, 2)
 	pos = cCtx.elfDbgPut1(pos, 0x2E)
 	pos = cCtx.elfDbgPut1(pos, 0)
@@ -358,7 +506,8 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 	pos = cCtx.elfDbgPut8(pos, textVaddr)
 	pos = cCtx.elfDbgPut8(pos, textVaddr+cCtx.Cg.X64.XTextLen)
 	pos = cCtx.elfDbgPut4(pos, 0) // DW_AT_stmt_list -> offset 0 in .debug_line
-	// Child DIEs: DW_TAG_subprogram (abbrev 2)
+	// Child DIEs: DW_TAG_subprogram (abbrev 2: demangled FinCore DW_AT_name)
+	var demBuf [512]byte
 	for i := usize(0); i < nText; i++ {
 		fsz := cCtx.Cg.Link.elfDbgTextSizes[i]
 		if fsz == 0 {
@@ -366,8 +515,14 @@ func (cCtx *Ctx) elfAppendDebugLine(baseOff usize, textVaddr u64, textFileOff u6
 		}
 		si := cCtx.Cg.Link.elfDbgTextSyms[i]
 		sym := cCtx.Cg.X64.xSyms[si]
+		rawName := cCtx.xSymName(si)
+		dLen, hasDem := cCtx.elfFormatDemangledSym(demBuf[:], si, cCtx.Cg.Link.elfDbgTextMono[i])
 		pos = cCtx.elfDbgPut1(pos, 2)
-		pos = cCtx.elfDbgPutCStr(pos, cCtx.xSymName(si))
+		if hasDem && dLen > 0 {
+			pos = cCtx.elfDbgPutCStr(pos, demBuf[:dLen])
+		} else {
+			pos = cCtx.elfDbgPutCStr(pos, rawName)
+		}
 		pos = cCtx.elfDbgPut8(pos, sym.vaddr)
 		pos = cCtx.elfDbgPut8(pos, sym.vaddr+fsz)
 	}
@@ -628,8 +783,8 @@ func (cCtx *Ctx) elfLinkStaticImpl(streamOnly bool) (ElfStreamLayout, bool) {
 	textVaddr := ELFBaseVaddr + textFileOff
 	textEndOff := textFileOff + cCtx.Cg.X64.XTextLen
 
-	roFileOff := types.AlignUp64Safe(textEndOff, ELFPageSize)
-	roVaddr := ELFBaseVaddr + roFileOff
+	roFileOff := types.AlignUp64Safe(textEndOff, 16)
+	roVaddr := types.AlignUp64Safe(ELFBaseVaddr+textEndOff, ELFPageSize) + (roFileOff & (ELFPageSize - 1))
 	roFileSz := cCtx.Cg.X64.XRodataLen
 	if roFileSz == 0 {
 		roFileSz = 1
@@ -651,8 +806,8 @@ func (cCtx *Ctx) elfLinkStaticImpl(streamOnly bool) (ElfStreamLayout, bool) {
 		}
 		totalFileSz = roEndOff
 	} else {
-		dataFileOff = types.AlignUp64Safe(roEndOff, ELFPageSize)
-		dataVaddr = ELFBaseVaddr + dataFileOff
+		dataFileOff = types.AlignUp64Safe(roEndOff, 16)
+		dataVaddr = types.AlignUp64Safe(roVaddr+roFileSz, ELFPageSize) + (dataFileOff & (ELFPageSize - 1))
 		bssRelOff := types.AlignUp64Safe(cCtx.Cg.X64.xDataLen, 16)
 		bssVaddr = dataVaddr + bssRelOff
 		dataMemSz = bssRelOff + cCtx.Cg.X64.xBssLen

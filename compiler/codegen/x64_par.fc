@@ -382,7 +382,17 @@ func mOptRegAllocLinearScan(insts []MInst, start u32, count u32, candOffs const 
 		}
 	}
 
+	firstEntryEnd := end
+	for i = start; i < end; i++ {
+		op := insts[i].Op
+		if op == MOpLabel || op == MOpJmp || op == MOpJcc || op == MOpRet {
+			firstEntryEnd = i
+			break
+		}
+	}
+
 	var canShare [64]bool
+	var defInEntry [64]bool
 	for c = 0; c < nCand; c++ {
 		if uses[c] == 0 || disqualified[c] {
 			continue
@@ -391,6 +401,9 @@ func mOptRegAllocLinearScan(insts []MInst, start u32, count u32, candOffs const 
 			firstUse[c] = start
 			canShare[c] = false
 			continue
+		}
+		if firstIsDef[c] && firstUse[c] < firstEntryEnd {
+			defInEntry[c] = true
 		}
 		if !lblOverflow && firstIsDef[c] {
 			noLbl := true
@@ -511,7 +524,7 @@ func mOptRegAllocLinearScan(insts []MInst, start u32, count u32, candOffs const 
 				plan.initOff[plan.nInits] = candOffs[bestC]
 				plan.initSz[plan.nInits] = candSz[bestC]
 				plan.nInits++
-			} else if !canShare[bestC] {
+			} else if !canShare[bestC] && !defInEntry[bestC] {
 				plan.initReg[plan.nInits] = reg
 				plan.initOff[plan.nInits] = 0
 				plan.initSz[plan.nInits] = 4
@@ -670,216 +683,381 @@ func mOptPromoteFloatSlotsRange(x64 *X64State, arch u8, start u32, count u32, ca
 	return nPromo
 }
 
-func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
-	end := start + count
-	for i := start; i < end; i++ {
-		a := x64.mProgInsts[i]
-		if a.Op == MOpNop {
+func mNextNonNop(insts const []MInst, from u32, end u32) u32 {
+	j := from
+	for step := u32(0); step < 8 && j < end; step++ {
+		if insts[j].Op != MOpNop && insts[j].Op != MOpLoc {
+			return j
+		}
+		j++
+	}
+	return end
+}
+
+func mInstReadsRax(in MInst) bool {
+	if in.srcK == MKReg && in.srcR == MRax {
+		return true
+	}
+	if in.srcK == MKMem && in.srcR == MRax {
+		return true
+	}
+	if in.srcK == MKSib && ((in.srcR&15) == MRax || (in.srcR>>4) == MRax) {
+		return true
+	}
+	if in.dstK == MKMem && in.dstR == MRax {
+		return true
+	}
+	if in.dstK == MKSib && ((in.dstR&15) == MRax || (in.dstR>>4) == MRax) {
+		return true
+	}
+	return false
+}
+
+// mRaxDeadAfter returns true only when `%rax` is provably fully overwritten
+// before any read or control-flow boundary within the next 12 instructions.
+func mRaxDeadAfter(insts const []MInst, from u32, end u32) bool {
+	seen := u32(0)
+	for j := from; j < end && seen < 12; j++ {
+		in := insts[j]
+		op := in.Op
+		if op == MOpNop || op == MOpLoc {
 			continue
 		}
-		// 1. Identity ops: mov %r, %r (sz 1/2/8); movsd %xmm, %xmm; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
-		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && a.srcR == a.dstR && (a.sz == 8 || a.sz == 1 || a.sz == 2) {
-			x64.mProgInsts[i].Op = MOpNop
-			continue
+		seen++
+		if op == MOpALU && in.Flags == 6 && (in.sz == 4 || in.sz == 8) && in.srcK == MKReg && in.dstK == MKReg && in.srcR == MRax && in.dstR == MRax {
+			return true
 		}
-		if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && a.srcR == a.dstR {
-			x64.mProgInsts[i].Op = MOpNop
-			continue
+		if mInstReadsRax(in) {
+			return false
 		}
-		if a.Op == MOpALU && (a.Flags == 0 || a.Flags == 5) && a.srcK == MKImm && a.imm == 0 {
-			if i+1 >= end || !mIsFlagReader(x64.mProgInsts[i+1]) {
-				x64.mProgInsts[i].Op = MOpNop
-				continue
-			}
+		if op == MOpLabel || op == MOpJmp || op == MOpJcc || op == MOpCall || op == MOpRet ||
+			(op == MOpUnary && in.Flags >= 4) || op == MOpCqto || op == MOpRepStosq || op == MOpRepStosb ||
+			op == MOpXchg || op == MOpCmpxchg || op == MOpXadd {
+			return false
 		}
-		// 1b. cmp $0, %r -> test %r, %r (smaller encoding; identical SF/ZF/CF=0/OF=0)
-		if a.Op == MOpALU && a.Flags == 7 && a.srcK == MKImm && a.imm == 0 && a.dstK == MKReg {
-			x64.mProgInsts[i] = MInst{Op: MOpTest, sz: a.sz, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
-			continue
-		}
-		if a.Op == MOpImul && a.Flags == 0 && a.srcK == MKImm && a.dstK == MKReg {
-			if a.imm == 1 {
-				x64.mProgInsts[i].Op = MOpNop
-				continue
+		if in.dstK == MKReg && in.dstR == MRax {
+			if (op == MOpMov && (in.sz == 8 || in.sz == 4)) || op == MOpLea || op == MOpMovZX || op == MOpMovSX {
+				return true
 			}
-			var sh i64 = 0
-			if a.imm == 2 {
-				sh = 1
-			} else if a.imm == 4 {
-				sh = 2
-			} else if a.imm == 8 {
-				sh = 3
-			} else if a.imm == 16 {
-				sh = 4
-			} else if a.imm == 32 {
-				sh = 5
-			} else if a.imm == 64 {
-				sh = 6
-			}
-			if sh > 0 {
-				x64.mProgInsts[i] = MInst{Op: MOpShift, sz: 8, Flags: 4, srcK: MKImm, imm: sh, dstK: MKReg, dstR: a.dstR}
-				continue
-			}
-		}
-		// 2. movq $0, %r -> xorl %r32, %r32; movq $imm32, %r -> movl $imm32, %r32
-		if a.Op == MOpMov && a.sz == 8 && a.srcK == MKImm && a.dstK == MKReg {
-			if a.imm == 0 && (i+1 >= end || !mIsFlagReader(x64.mProgInsts[i+1])) {
-				x64.mProgInsts[i] = MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
-				continue
-			}
-			if a.imm > 0 && a.imm <= 0x7FFFFFFF {
-				x64.mProgInsts[i].sz = 4
-				continue
-			}
-		}
-		// 3. Dead fallthrough `jmp L` right before `L:`
-		if a.Op == MOpJmp && (a.Flags&MFlagIndirect) == 0 && i+1 < end {
-			b := x64.mProgInsts[i+1]
-			if b.Op == MOpLabel && b.imm == a.imm {
-				x64.mProgInsts[i].Op = MOpNop
-				continue
-			}
-		}
-		// 4. Branch inversion: `jcc L1; jmp L2; L1:` -> `j!cc L2; L1:`
-		if a.Op == MOpJcc && a.dstK == MKLbl && i+2 < end {
-			b := x64.mProgInsts[i+1]
-			c := x64.mProgInsts[i+2]
-			if b.Op == MOpJmp && (b.Flags&MFlagIndirect) == 0 && c.Op == MOpLabel && c.imm == a.imm {
-				x64.mProgInsts[i].sz = mInvertCC(a.sz)
-				x64.mProgInsts[i].imm = b.imm
-				x64.mProgInsts[i+1].Op = MOpNop
-				continue
-			}
-		}
-		// 5. Store-to-frame followed immediately by reload from same frame slot
-		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKFrame && i+1 < end {
-			b := x64.mProgInsts[i+1]
-			if b.Op == MOpMov && b.srcK == MKFrame && b.dstK == MKReg && b.sz == a.sz && b.imm == a.imm2 {
-				if b.dstR == a.srcR && a.sz == 8 {
-					x64.mProgInsts[i+1].Op = MOpNop
-				} else if a.sz == 8 || a.sz == 4 {
-					x64.mProgInsts[i+1] = MInst{Op: MOpMov, sz: a.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: b.dstR}
-				}
-				continue
-			}
-			if b.Op == MOpMovZX && b.srcK == MKFrame && b.dstK == MKReg && b.sz == a.sz && b.imm == a.imm2 {
-				if i > start && b.dstR == a.srcR {
-					prev := x64.mProgInsts[i-1]
-					if prev.Op == MOpMovZX && prev.sz == b.sz && prev.dstK == MKReg && prev.dstR == a.srcR {
-						x64.mProgInsts[i+1].Op = MOpNop
-						continue
-					}
-				}
-				x64.mProgInsts[i+1] = MInst{Op: MOpMovZX, sz: b.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: b.dstR}
-				continue
-			}
-		}
-		// 5b. SSE store-to-frame followed immediately by reload into same XMM reg
-		if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKFrame && i+1 < end {
-			b := x64.mProgInsts[i+1]
-			if b.Op == MOpSseMov && b.srcK == MKFrame && b.dstK == MKXmm && b.sz == a.sz && b.imm == a.imm2 {
-				if b.dstR == a.srcR {
-					x64.mProgInsts[i+1].Op = MOpNop
-				} else {
-					x64.mProgInsts[i+1] = MInst{Op: MOpSseMov, sz: a.sz, srcK: MKXmm, srcR: a.srcR, dstK: MKXmm, dstR: b.dstR}
-				}
-				continue
-			}
-		}
-		// 5c. Reg-to-reg store (from slot promotion) followed by reload from promoted reg.
-		// Note: 32-bit `movl %rA, %rA` MUST NOT be dropped because it zero-extends bits 32..63!
-		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && i+1 < end {
-			b := x64.mProgInsts[i+1]
-			if b.Op == MOpMov && b.srcK == MKReg && b.dstK == MKReg && b.sz == a.sz && b.srcR == a.dstR {
-				if b.dstR == a.srcR && a.sz != 4 {
-					x64.mProgInsts[i+1].Op = MOpNop
-				} else {
-					x64.mProgInsts[i+1].srcR = a.srcR
-				}
-				continue
-			}
-			// 5f. Window-2 duplicate reg-to-reg mov across an unrelated reg/frame mov
-			if (a.sz == 8 || a.sz == 4) && i+2 < end {
-				bUnrel := (b.Op == MOpMov || b.Op == MOpLea) && ((b.dstK == MKReg && b.dstR != a.srcR && b.dstR != a.dstR) || b.dstK == MKFrame || b.dstK == MKRsp)
-				if bUnrel {
-					c := x64.mProgInsts[i+2]
-					if c.Op == MOpMov && c.srcK == MKReg && c.dstK == MKReg && c.sz == a.sz && c.srcR == a.srcR && c.dstR == a.dstR {
-						x64.mProgInsts[i+2].Op = MOpNop
-						continue
-					}
-				}
-			}
-		}
-		// 5e. Store-to-frame + unrelated reg load + reload-from-same-frame forwarding (window = 2)
-		if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKFrame && i+2 < end {
-			b := x64.mProgInsts[i+1]
-			bUnrel := (b.Op == MOpMov || b.Op == MOpLea || b.Op == MOpMovZX || b.Op == MOpMovSX) && b.dstK == MKReg && b.dstR != a.srcR
-			if bUnrel {
-				c := x64.mProgInsts[i+2]
-				if c.Op == MOpMov && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
-					if c.dstR == a.srcR && a.sz == 8 {
-						x64.mProgInsts[i+2].Op = MOpNop
-					} else if a.sz == 8 || a.sz == 4 {
-						x64.mProgInsts[i+2] = MInst{Op: MOpMov, sz: a.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
-					}
-					continue
-				}
-				if c.Op == MOpMovZX && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
-					x64.mProgInsts[i+2] = MInst{Op: MOpMovZX, sz: c.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
-					continue
-				}
-			}
-		}
-		// 5d. XMM-to-XMM store (from float slot promotion) followed by reload from promoted XMM
-		if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && i+1 < end {
-			b := x64.mProgInsts[i+1]
-			if b.Op == MOpSseMov && b.srcK == MKXmm && b.dstK == MKXmm && b.sz == a.sz && b.srcR == a.dstR {
-				if b.dstR == a.srcR {
-					x64.mProgInsts[i+1].Op = MOpNop
-				} else {
-					x64.mProgInsts[i+1].srcR = a.srcR
-				}
-				continue
-			}
-		}
-		// 6. Branch fusion: `setCC %al; movzbq %al, %rax; testb %al, %al; jz/jnz L`
-		if a.Op == MOpSetcc && a.dstK == MKReg && a.dstR == MRax && i+3 < end {
-			b := x64.mProgInsts[i+1]
-			c := x64.mProgInsts[i+2]
-			d := x64.mProgInsts[i+3]
-			if b.Op == MOpMovZX && b.sz == 1 && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR == MRax &&
-				c.Op == MOpTest && c.sz == 1 && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKReg && c.dstR == MRax &&
-				d.Op == MOpJcc && d.dstK == MKLbl && (d.sz == MCCE || d.sz == MCCNE) {
-				var targetCC u8 = a.sz
-				if d.sz == MCCE {
-					targetCC = mInvertCC(a.sz)
-				}
-				x64.mProgInsts[i].Op = MOpNop
-				x64.mProgInsts[i+1].Op = MOpNop
-				x64.mProgInsts[i+2].Op = MOpNop
-				x64.mProgInsts[i+3].sz = targetCC
-				continue
-			}
-		}
-		// 7. Direct branch fusion: `setCC slot; movzbq slot, %rax; testb %al, %al; jz/jnz L`
-		if a.Op == MOpSetcc && a.dstK == MKFrame && i+3 < end {
-			b := x64.mProgInsts[i+1]
-			c := x64.mProgInsts[i+2]
-			d := x64.mProgInsts[i+3]
-			if b.Op == MOpMovZX && b.sz == 1 && b.srcK == MKFrame && b.imm == a.imm2 && b.dstK == MKReg && b.dstR == MRax &&
-				c.Op == MOpTest && c.sz == 1 && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKReg && c.dstR == MRax &&
-				d.Op == MOpJcc && d.dstK == MKLbl && (d.sz == MCCE || d.sz == MCCNE) {
-				var targetCC u8 = a.sz
-				if d.sz == MCCE {
-					targetCC = mInvertCC(a.sz)
-				}
-				x64.mProgInsts[i+1].Op = MOpNop
-				x64.mProgInsts[i+2].Op = MOpNop
-				x64.mProgInsts[i+3].sz = targetCC
-				continue
-			}
+			return false
 		}
 	}
+	return false
+}
+
+func mOptPeepholeSlice(insts []MInst, start u32, count u32) {
+	end := start + count
+	for pass := u8(0); pass < 2; pass++ {
+		for i := start; i < end; i++ {
+			a := insts[i]
+			if a.Op == MOpNop || a.Op == MOpLoc {
+				continue
+			}
+			// 1. Identity ops: mov %r, %r (sz 1/2/8); movsd %xmm, %xmm; add/sub $0; imul $1 -> nop; imul pow2 -> shlq
+			if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && a.srcR == a.dstR && (a.sz == 8 || a.sz == 1 || a.sz == 2) {
+				insts[i].Op = MOpNop
+				continue
+			}
+			if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && a.srcR == a.dstR {
+				insts[i].Op = MOpNop
+				continue
+			}
+			if a.Op == MOpALU && (a.Flags == 0 || a.Flags == 5) && a.srcK == MKImm && a.imm == 0 {
+				ni := mNextNonNop(insts, i+1, end)
+				if ni >= end || !mIsFlagReader(insts[ni]) {
+					insts[i].Op = MOpNop
+					continue
+				}
+			}
+			// 1b. cmp $0, %r -> test %r, %r (smaller encoding; identical SF/ZF/CF=0/OF=0)
+			if a.Op == MOpALU && a.Flags == 7 && a.srcK == MKImm && a.imm == 0 && a.dstK == MKReg {
+				insts[i] = MInst{Op: MOpTest, sz: a.sz, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
+				continue
+			}
+			if a.Op == MOpImul && a.Flags == 0 && a.srcK == MKImm && a.dstK == MKReg {
+				if a.imm == 1 {
+					insts[i].Op = MOpNop
+					continue
+				}
+				var sh i64 = 0
+				if a.imm == 2 {
+					sh = 1
+				} else if a.imm == 4 {
+					sh = 2
+				} else if a.imm == 8 {
+					sh = 3
+				} else if a.imm == 16 {
+					sh = 4
+				} else if a.imm == 32 {
+					sh = 5
+				} else if a.imm == 64 {
+					sh = 6
+				}
+				if sh > 0 {
+					insts[i] = MInst{Op: MOpShift, sz: 8, Flags: 4, srcK: MKImm, imm: sh, dstK: MKReg, dstR: a.dstR}
+					continue
+				}
+			}
+			// 2. movq $0, %r -> xorl %r32, %r32; movq $imm32, %r -> movl $imm32, %r32
+			if a.Op == MOpMov && a.sz == 8 && a.srcK == MKImm && a.dstK == MKReg {
+				ni := mNextNonNop(insts, i+1, end)
+				if a.imm == 0 && (ni >= end || !mIsFlagReader(insts[ni])) {
+					insts[i] = MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
+					continue
+				}
+				if a.imm > 0 && a.imm <= 0x7FFFFFFF {
+					insts[i].sz = 4
+					continue
+				}
+			}
+			bi := mNextNonNop(insts, i+1, end)
+			// 3. Dead fallthrough `jmp L` right before `L:`
+			if a.Op == MOpJmp && (a.Flags&MFlagIndirect) == 0 && bi < end {
+				b := insts[bi]
+				if b.Op == MOpLabel && b.imm == a.imm {
+					insts[i].Op = MOpNop
+					continue
+				}
+			}
+			// 4. Branch inversion: `jcc L1; jmp L2; L1:` -> `j!cc L2; L1:`
+			if a.Op == MOpJcc && a.dstK == MKLbl && bi < end {
+				b := insts[bi]
+				ci := mNextNonNop(insts, bi+1, end)
+				if ci < end {
+					c := insts[ci]
+					if b.Op == MOpJmp && (b.Flags&MFlagIndirect) == 0 && c.Op == MOpLabel && c.imm == a.imm {
+						insts[i].sz = mInvertCC(a.sz)
+						insts[i].imm = b.imm
+						insts[bi].Op = MOpNop
+						continue
+					}
+				}
+			}
+			// 5. Store-to-frame followed immediately by reload from same frame slot
+			if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKFrame && bi < end {
+				b := insts[bi]
+				if b.Op == MOpMov && b.srcK == MKFrame && b.dstK == MKReg && b.sz == a.sz && b.imm == a.imm2 {
+					if b.dstR == a.srcR && a.sz == 8 {
+						insts[bi].Op = MOpNop
+					} else if a.sz == 8 || a.sz == 4 {
+						insts[bi] = MInst{Op: MOpMov, sz: a.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: b.dstR}
+					}
+					continue
+				}
+				if b.Op == MOpMovZX && b.srcK == MKFrame && b.dstK == MKReg && b.sz == a.sz && b.imm == a.imm2 {
+					if i > start && b.dstR == a.srcR {
+						prev := insts[i-1]
+						if prev.Op == MOpMovZX && prev.sz == b.sz && prev.dstK == MKReg && prev.dstR == a.srcR {
+							insts[bi].Op = MOpNop
+							continue
+						}
+					}
+					insts[bi] = MInst{Op: MOpMovZX, sz: b.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: b.dstR}
+					continue
+				}
+			}
+			// 5b. SSE store-to-frame followed immediately by reload into same XMM reg
+			if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKFrame && bi < end {
+				b := insts[bi]
+				if b.Op == MOpSseMov && b.srcK == MKFrame && b.dstK == MKXmm && b.sz == a.sz && b.imm == a.imm2 {
+					if b.dstR == a.srcR {
+						insts[bi].Op = MOpNop
+					} else {
+						insts[bi] = MInst{Op: MOpSseMov, sz: a.sz, srcK: MKXmm, srcR: a.srcR, dstK: MKXmm, dstR: b.dstR}
+					}
+					continue
+				}
+			}
+			// 5c. Reg-to-reg store followed by reload from same reg (preserve 32-bit zero-ext!)
+			if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKReg && bi < end {
+				b := insts[bi]
+				if b.Op == MOpMov && b.srcK == MKReg && b.dstK == MKReg && b.sz == a.sz && b.srcR == a.dstR {
+					if b.dstR == a.srcR && a.sz != 4 {
+						insts[bi].Op = MOpNop
+					} else {
+						insts[bi].srcR = a.srcR
+					}
+					continue
+				}
+				// 5f. Window-2 duplicate reg-to-reg mov across an unrelated reg/frame mov
+				if (a.sz == 8 || a.sz == 4) && bi+1 < end {
+					ci := mNextNonNop(insts, bi+1, end)
+					bUnrel := (b.Op == MOpMov || b.Op == MOpLea) && ((b.dstK == MKReg && b.dstR != a.srcR && b.dstR != a.dstR) || b.dstK == MKFrame || b.dstK == MKRsp)
+					if bUnrel && ci < end {
+						c := insts[ci]
+						if c.Op == MOpMov && c.srcK == MKReg && c.dstK == MKReg && c.sz == a.sz && c.srcR == a.srcR && c.dstR == a.dstR {
+							insts[ci].Op = MOpNop
+							continue
+						}
+					}
+				}
+			}
+			// 5e. Store-to-frame + unrelated reg load + reload-from-same-frame forwarding (window = 2)
+			if a.Op == MOpMov && a.srcK == MKReg && a.dstK == MKFrame && bi < end {
+				b := insts[bi]
+				ci := mNextNonNop(insts, bi+1, end)
+				bUnrel := (b.Op == MOpMov || b.Op == MOpLea || b.Op == MOpMovZX || b.Op == MOpMovSX) && b.dstK == MKReg && b.dstR != a.srcR
+				if bUnrel && ci < end {
+					c := insts[ci]
+					if c.Op == MOpMov && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
+						if c.dstR == a.srcR && a.sz == 8 {
+							insts[ci].Op = MOpNop
+						} else if a.sz == 8 || a.sz == 4 {
+							insts[ci] = MInst{Op: MOpMov, sz: a.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
+						}
+						continue
+					}
+					if c.Op == MOpMovZX && c.srcK == MKFrame && c.dstK == MKReg && c.sz == a.sz && c.imm == a.imm2 {
+						insts[ci] = MInst{Op: MOpMovZX, sz: c.sz, srcK: MKReg, srcR: a.srcR, dstK: MKReg, dstR: c.dstR}
+						continue
+					}
+				}
+			}
+			// 5d. XMM-to-XMM store followed by reload from promoted XMM
+			if a.Op == MOpSseMov && a.srcK == MKXmm && a.dstK == MKXmm && bi < end {
+				b := insts[bi]
+				if b.Op == MOpSseMov && b.srcK == MKXmm && b.dstK == MKXmm && b.sz == a.sz && b.srcR == a.dstR {
+					if b.dstR == a.srcR {
+						insts[bi].Op = MOpNop
+					} else {
+						insts[bi].srcR = a.srcR
+					}
+					continue
+				}
+			}
+			// 6. Branch fusion: `setCC %al; movzbq %al, %rax; testb/testq %rax, %rax; jz/jnz L`
+			if a.Op == MOpSetcc && a.dstK == MKReg && a.dstR == MRax && bi < end {
+				b := insts[bi]
+				ci := mNextNonNop(insts, bi+1, end)
+				di := mNextNonNop(insts, ci+1, end)
+				if di < end {
+					c := insts[ci]
+					d := insts[di]
+					if b.Op == MOpMovZX && b.sz == 1 && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR == MRax &&
+						c.Op == MOpTest && (c.sz == 1 || c.sz == 8) && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKReg && c.dstR == MRax &&
+						d.Op == MOpJcc && d.dstK == MKLbl && (d.sz == MCCE || d.sz == MCCNE) {
+						var targetCC u8 = a.sz
+						if d.sz == MCCE {
+							targetCC = mInvertCC(a.sz)
+						}
+						insts[i].Op = MOpNop
+						insts[bi].Op = MOpNop
+						insts[ci].Op = MOpNop
+						insts[di].sz = targetCC
+						continue
+					}
+				}
+			}
+			// 7. Direct branch fusion: `setCC slot; movzbq slot, %rax; testb/testq %rax, %rax; jz/jnz L`
+			if a.Op == MOpSetcc && a.dstK == MKFrame && bi < end {
+				b := insts[bi]
+				ci := mNextNonNop(insts, bi+1, end)
+				di := mNextNonNop(insts, ci+1, end)
+				if di < end {
+					c := insts[ci]
+					d := insts[di]
+					if b.Op == MOpMovZX && b.sz == 1 && b.srcK == MKFrame && b.imm == a.imm2 && b.dstK == MKReg && b.dstR == MRax &&
+						c.Op == MOpTest && (c.sz == 1 || c.sz == 8) && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKReg && c.dstR == MRax &&
+						d.Op == MOpJcc && d.dstK == MKLbl && (d.sz == MCCE || d.sz == MCCNE) {
+						var targetCC u8 = a.sz
+						if d.sz == MCCE {
+							targetCC = mInvertCC(a.sz)
+						}
+						insts[bi].Op = MOpNop
+						insts[ci].Op = MOpNop
+						insts[di].sz = targetCC
+						continue
+					}
+				}
+			}
+			// 8a. Direct LEA into target reg: `leaq src, %rax; movq %rax, %rDst` -> `leaq src, %rDst`
+			if a.Op == MOpLea && a.dstK == MKReg && a.dstR == MRax && bi < end {
+				b := insts[bi]
+				if b.Op == MOpMov && b.sz == 8 && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR != MRax && mRaxDeadAfter(insts, bi+1, end) {
+					insts[i].dstR = b.dstR
+					insts[bi].Op = MOpNop
+					continue
+				}
+			}
+			// 8b. Direct load/imm into target reg: `movq/movl src, %rax; movq/movl %rax, %rDst` -> `movq/movl src, %rDst`
+			if a.Op == MOpMov && (a.sz == 8 || a.sz == 4) && a.dstK == MKReg && a.dstR == MRax &&
+				(a.srcK == MKFrame || a.srcK == MKRsp || a.srcK == MKMem || a.srcK == MKSib || a.srcK == MKImm) && bi < end {
+				b := insts[bi]
+				if b.Op == MOpMov && b.sz == a.sz && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR != MRax && mRaxDeadAfter(insts, bi+1, end) {
+					insts[i].dstR = b.dstR
+					insts[bi].Op = MOpNop
+					continue
+				}
+				// 8d. Direct imm32 store to memory: `movl $imm, %eax; movq %rax, frame/rsp/mem` -> `movq $imm, frame/rsp/mem`
+				if a.sz == 4 && a.srcK == MKImm && a.imm >= 0 && a.imm <= 0x7FFFFFFF &&
+					b.Op == MOpMov && b.sz == 8 && b.srcK == MKReg && b.srcR == MRax &&
+					(b.dstK == MKFrame || b.dstK == MKRsp || (b.dstK == MKMem && b.dstR != MRax)) && mRaxDeadAfter(insts, bi+1, end) {
+					insts[bi].srcK = MKImm
+					insts[bi].srcR = 0
+					insts[bi].imm = a.imm
+					insts[i].Op = MOpNop
+					continue
+				}
+			}
+			// 8c/8e/8f/8g. Accumulator-bypass transforms for `mov %rA, %rax; ...`
+			if a.Op == MOpMov && a.srcK == MKReg && a.srcR != MRax && a.dstK == MKReg && a.dstR == MRax && bi < end {
+				b := insts[bi]
+				// 8c. Direct store from promoted reg: `mov %rA, %rax; mov %rax, frame/rsp/mem` -> `mov %rA, frame/rsp/mem`
+				if b.Op == MOpMov && b.sz == a.sz && b.srcK == MKReg && b.srcR == MRax &&
+					(b.dstK == MKFrame || b.dstK == MKRsp || (b.dstK == MKMem && b.dstR != MRax) || (b.dstK == MKSib && (b.dstR&15) != MRax && (b.dstR>>4) != MRax)) &&
+					mRaxDeadAfter(insts, bi+1, end) {
+					insts[bi].srcR = a.srcR
+					insts[i].Op = MOpNop
+					continue
+				}
+				// 8g. Direct reg-to-reg copy: `mov %rA, %rax; mov %rax, %rB` -> `mov %rA, %rB`
+				if (a.sz == 8 || a.sz == 4) && b.Op == MOpMov && b.sz == a.sz && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR != MRax &&
+					mRaxDeadAfter(insts, bi+1, end) {
+					insts[bi].srcR = a.srcR
+					insts[i].Op = MOpNop
+					continue
+				}
+				// 8e. Direct cmp/test on promoted reg: `mov %rA, %rax; cmp src, %rax` -> `cmp src, %rA`
+				if b.Op == MOpALU && b.Flags == 7 && b.sz == a.sz && b.dstK == MKReg && b.dstR == MRax &&
+					!(b.srcK == MKReg && b.srcR == MRax) && !(b.srcK == MKMem && b.srcR == MRax) && !(b.srcK == MKSib && ((b.srcR&15) == MRax || (b.srcR>>4) == MRax)) &&
+					mRaxDeadAfter(insts, bi+1, end) {
+					insts[bi].dstR = a.srcR
+					insts[i].Op = MOpNop
+					continue
+				}
+				if b.Op == MOpTest && b.sz == a.sz && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR == MRax &&
+					mRaxDeadAfter(insts, bi+1, end) {
+					insts[bi].srcR = a.srcR
+					insts[bi].dstR = a.srcR
+					insts[i].Op = MOpNop
+					continue
+				}
+				// 8f. True 2-address x86-64 ALU/Shift: `mov %rA, %rax; op src, %rax; mov %rax, %rA` -> `op src, %rA`
+				if (a.sz == 8 || a.sz == 4) && ((b.Op == MOpALU && b.Flags != 7) || b.Op == MOpShift) && b.sz == a.sz && b.dstK == MKReg && b.dstR == MRax &&
+					!(b.srcK == MKMem && b.srcR == MRax) && !(b.srcK == MKSib && ((b.srcR&15) == MRax || (b.srcR>>4) == MRax)) {
+					ci := mNextNonNop(insts, bi+1, end)
+					if ci < end {
+						c := insts[ci]
+						if c.Op == MOpMov && c.sz == a.sz && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKReg && c.dstR == a.srcR &&
+							mRaxDeadAfter(insts, ci+1, end) {
+							insts[bi].dstR = a.srcR
+							if b.srcK == MKReg && b.srcR == MRax {
+								insts[bi].srcR = a.srcR
+							}
+							insts[i].Op = MOpNop
+							insts[ci].Op = MOpNop
+							continue
+						}
+					}
+				}
+			}
+		}
+		mRunIsleRules(insts, start, count)
+	}
+}
+
+func mOptPeepholeRange(x64 *X64State, start u32, count u32) {
+	mOptPeepholeSlice(x64.mProgInsts[:], start, count)
 }
 
 // ---------------------------------------------------------------------------
@@ -1635,6 +1813,47 @@ func (cb *MCodeBuf) emitInst(inst MInst) {
 // ---------------------------------------------------------------------------
 // Per-Function Worker Entry Point (runs in parallel via ParScope.ForEachMut!)
 
+// mTrimFrameBytes computes the exact minimal 16-byte-aligned stack frame actually
+// referenced by `insts[start:start+count]` after register promotion and peepholes.
+// If register allocation eliminated every local stack slot (minOff >= -16 and envSaveOff == 0),
+// returns 0 so the function skips `subq $N, %rsp` and `rep stosq` completely!
+func mTrimFrameBytes(insts const []MInst, start u32, count u32, origFrameBytes u64, envSaveOff i64, hasHandle bool) u64 {
+	if origFrameBytes == 0 || hasHandle {
+		return origFrameBytes
+	}
+	var minOff i64 = -16
+	if envSaveOff < minOff {
+		minOff = envSaveOff
+	}
+	end := start + count
+	for i := start; i < end; i++ {
+		in := insts[i]
+		if in.Op == MOpNop || in.Op == MOpLoc {
+			continue
+		}
+		if (in.srcK == MKFrame || (in.srcK == MKMem && in.srcR == MRbp)) && in.imm < minOff {
+			minOff = in.imm
+		}
+		if (in.dstK == MKFrame || (in.dstK == MKMem && in.dstR == MRbp)) && in.imm2 < minOff {
+			minOff = in.imm2
+		}
+		if (in.srcK == MKSib && ((in.srcR&15) == MRbp || (in.srcR>>4) == MRbp)) ||
+			(in.dstK == MKSib && ((in.dstR&15) == MRbp || (in.dstR>>4) == MRbp)) ||
+			in.srcK == MKRsp || in.dstK == MKRsp {
+			return origFrameBytes
+		}
+	}
+	if minOff >= -16 {
+		return 0
+	}
+	needed := u64(-minOff - 16)
+	aligned := (needed + 15) & ^u64(15)
+	if aligned < origFrameBytes {
+		return aligned
+	}
+	return origFrameBytes
+}
+
 func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
 	// 1. Linear-Scan register allocation (%rbx, %r12, leaf %r8..%r11, %r13..%r15 + leaf %xmm2..%xmm7)
 	var promoPlan RegPromoPlan
@@ -1649,8 +1868,11 @@ func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
 	job.nPromoted = nPromoted
 	job.nFloatPromoted = nFloatPromoted
 
-	// 2. O(N) structured peephole pass over body + epilogue
+	// 2. O(N) structured peephole + ISLE pass over body + epilogue
 	mOptPeepholeRange(x64, job.instStart, job.instLen)
+
+	// 2b. Trim dead/promoted stack frame bytes (eliminates dead `subq` + `rep stosq` prologues!)
+	job.frameBytes = mTrimFrameBytes(x64.mProgInsts[:], job.instStart, job.instLen, job.frameBytes, job.envSaveOff, job.hasHandle)
 
 	// 3. Direct zero-copy x86_64 encoding into disjoint slice of mCodePool
 	cb := MCodeBuf{x64: x64}
@@ -1690,15 +1912,23 @@ func mParRunJob(x64 *X64State, arch u8, job *MFuncJob) {
 				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKRsp, imm2: i64(qi * 8)})
 			}
 		} else {
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRdi, dstK: MKReg, dstR: MR10})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRcx, dstK: MKReg, dstR: MR11})
+			if job.hasHandle {
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRdi, dstK: MKReg, dstR: MR10})
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRcx, dstK: MKReg, dstR: MR11})
+			}
 			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRsp, dstK: MKReg, dstR: MRdi})
 			cb.emitInst(MInst{Op: MOpALU, sz: 4, Flags: 6, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
+			if qwords <= 0x7FFFFFFF {
+				cb.emitInst(MInst{Op: MOpMov, sz: 4, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
+			} else {
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: i64(qwords), dstK: MKReg, dstR: MRcx})
+			}
 			cb.emitInst(MInst{Op: MOpCld})
 			cb.emitInst(MInst{Op: MOpRepStosq})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR10, dstK: MKReg, dstR: MRdi})
-			cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR11, dstK: MKReg, dstR: MRcx})
+			if job.hasHandle {
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR10, dstK: MKReg, dstR: MRdi})
+				cb.emitInst(MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR11, dstK: MKReg, dstR: MRcx})
+			}
 		}
 	}
 	if nPromoted >= 1 {

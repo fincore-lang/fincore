@@ -1,0 +1,608 @@
+// Package egraph provides a zero-GC, Layer-2 Total bounded E-Graph and
+// Equality Saturation engine (`egg`-style) for algebraic term rewriting and
+// cost-based optimal expression extraction.
+package egraph pure
+
+const (
+	OpVar   u8 = 1
+	OpConst u8 = 2
+	OpAdd   u8 = 3
+	OpSub   u8 = 4
+	OpMul   u8 = 5
+	OpAnd   u8 = 6
+	OpOr    u8 = 7
+	OpXor   u8 = 8
+	OpShl   u8 = 9
+	OpShr   u8 = 10
+	OpNeg   u8 = 11
+
+	MaxNodes   usize = 256
+	MaxClasses usize = 256
+	HashCap    usize = 512 // power of 2
+	InfCost    u32   = 0x3FFFFFFF
+)
+
+type ENode struct {
+	Op  u8
+	A   u16 // child e-class A (or var ID for OpVar)
+	B   u16 // child e-class B
+	Imm u64 // constant payload for OpConst
+}
+
+type EGraph struct {
+	Nodes      [MaxNodes]ENode
+	NodeClass  [MaxNodes]u16
+	NumNodes   usize
+	Parent     [MaxClasses]u16
+	NumClasses usize
+	HashSlot   [HashCap]u16 // 1-based index into Nodes (0 = empty)
+	BestCost   [MaxClasses]u32
+	BestNode   [MaxClasses]u16
+}
+
+func (eg *EGraph) Reset() {
+	eg.NumNodes = 0
+	eg.NumClasses = 0
+	for i := usize(0); i < HashCap; i++ {
+		eg.HashSlot[i] = 0
+	}
+}
+
+func (eg *EGraph) Find(id u16) u16 {
+	cur := id
+	for step := usize(0); step < 64; step++ {
+		if usize(cur) >= eg.NumClasses {
+			return cur
+		}
+		p := eg.Parent[cur]
+		if p == cur {
+			break
+		}
+		cur = p
+	}
+	// Path compression
+	c := id
+	for step := usize(0); step < 64; step++ {
+		if usize(c) >= eg.NumClasses {
+			break
+		}
+		p := eg.Parent[c]
+		if p == cur || p == c {
+			break
+		}
+		eg.Parent[c] = cur
+		c = p
+	}
+	return cur
+}
+
+func (eg *EGraph) canonNode(n ENode) ENode {
+	if n.Op == OpVar || n.Op == OpConst {
+		return n
+	}
+	n.A = eg.Find(n.A)
+	if n.Op != OpNeg {
+		n.B = eg.Find(n.B)
+	} else {
+		n.B = 0
+	}
+	// Canonicalize commutative operands so hashconsing immediately shares `(a+b)` and `(b+a)`!
+	if (n.Op == OpAdd || n.Op == OpMul || n.Op == OpAnd || n.Op == OpOr || n.Op == OpXor) && n.A > n.B {
+		tmp := n.A
+		n.A = n.B
+		n.B = tmp
+	}
+	return n
+}
+
+func eNodeHash(n ENode) usize {
+	h := u64(n.Op) * 0x9E3779B97F4A7C15
+	h ^= u64(n.A) * 0xBF58476D1CE4E5B9
+	h ^= u64(n.B) * 0x94D049BB133111EB
+	h ^= n.Imm * 0x517CC1B727220A95
+	h ^= h >> 32
+	return usize(h) & (HashCap - 1)
+}
+
+func eNodeEq(x ENode, y ENode) bool {
+	return x.Op == y.Op && x.A == y.A && x.B == y.B && x.Imm == y.Imm
+}
+
+func (eg *EGraph) rehashAll() {
+	for i := usize(0); i < HashCap; i++ {
+		eg.HashSlot[i] = 0
+	}
+	for ni := usize(0); ni < eg.NumNodes; ni++ {
+		n := eg.canonNode(eg.Nodes[ni])
+		eg.Nodes[ni] = n
+		eg.NodeClass[ni] = eg.Find(eg.NodeClass[ni])
+		h := eNodeHash(n)
+		for probe := usize(0); probe < HashCap; probe++ {
+			idx := (h + probe) & (HashCap - 1)
+			if eg.HashSlot[idx] == 0 {
+				eg.HashSlot[idx] = u16(ni + 1)
+				break
+			}
+		}
+	}
+}
+
+func (eg *EGraph) Add(raw ENode) u16 {
+	n := eg.canonNode(raw)
+	h := eNodeHash(n)
+	for probe := usize(0); probe < HashCap; probe++ {
+		idx := (h + probe) & (HashCap - 1)
+		s := eg.HashSlot[idx]
+		if s == 0 {
+			if eg.NumNodes >= MaxNodes || eg.NumClasses >= MaxClasses {
+				return 0
+			}
+			cid := u16(eg.NumClasses)
+			eg.Parent[cid] = cid
+			eg.NumClasses++
+			ni := eg.NumNodes
+			eg.Nodes[ni] = n
+			eg.NodeClass[ni] = cid
+			eg.NumNodes++
+			eg.HashSlot[idx] = u16(ni + 1)
+			return cid
+		}
+		ni := usize(s - 1)
+		if eNodeEq(eg.Nodes[ni], n) {
+			return eg.Find(eg.NodeClass[ni])
+		}
+	}
+	return 0
+}
+
+func (eg *EGraph) AddVar(varID u16) u16 {
+	return eg.Add(ENode{Op: OpVar, A: varID})
+}
+
+func (eg *EGraph) AddConst(val u64) u16 {
+	return eg.Add(ENode{Op: OpConst, Imm: val})
+}
+
+func (eg *EGraph) AddBin(op u8, a u16, b u16) u16 {
+	return eg.Add(ENode{Op: op, A: a, B: b})
+}
+
+func (eg *EGraph) AddNeg(a u16) u16 {
+	return eg.Add(ENode{Op: OpNeg, A: a})
+}
+
+func (eg *EGraph) Union(a u16, b u16) bool {
+	ra := eg.Find(a)
+	rb := eg.Find(b)
+	if ra == rb {
+		return false
+	}
+	if ra < rb {
+		eg.Parent[rb] = ra
+	} else {
+		eg.Parent[ra] = rb
+	}
+	return true
+}
+
+// Rebuild restores congruence invariants: if two e-nodes become equal after
+// canonicalizing their children, their enclosing e-classes are merged.
+func (eg *EGraph) Rebuild() bool {
+	anyMerged := false
+	for round := usize(0); round < 8; round++ {
+		merged := false
+		for i := usize(0); i < HashCap; i++ {
+			eg.HashSlot[i] = 0
+		}
+		for ni := usize(0); ni < eg.NumNodes; ni++ {
+			n := eg.canonNode(eg.Nodes[ni])
+			eg.Nodes[ni] = n
+			c := eg.Find(eg.NodeClass[ni])
+			eg.NodeClass[ni] = c
+			h := eNodeHash(n)
+			for probe := usize(0); probe < HashCap; probe++ {
+				idx := (h + probe) & (HashCap - 1)
+				s := eg.HashSlot[idx]
+				if s == 0 {
+					eg.HashSlot[idx] = u16(ni + 1)
+					break
+				}
+				oi := usize(s - 1)
+				if eNodeEq(eg.Nodes[oi], n) {
+					oc := eg.Find(eg.NodeClass[oi])
+					if oc != c {
+						if eg.Union(oc, c) {
+							merged = true
+							anyMerged = true
+						}
+					}
+					break
+				}
+			}
+		}
+		if !merged {
+			break
+		}
+	}
+	if anyMerged {
+		eg.rehashAll()
+	}
+	return anyMerged
+}
+
+func (eg *EGraph) findConstInClass(cid u16) (u64, bool) {
+	rc := eg.Find(cid)
+	for ni := usize(0); ni < eg.NumNodes; ni++ {
+		if eg.Find(eg.NodeClass[ni]) == rc && eg.Nodes[ni].Op == OpConst {
+			return eg.Nodes[ni].Imm, true
+		}
+	}
+	return 0, false
+}
+
+func isPow2Shift(v u64) (u64, bool) {
+	if v < 2 || (v&(v-1)) != 0 {
+		return 0, false
+	}
+	var sh u64 = 0
+	t := v
+	for step := usize(0); step < 64 && t > 1; step++ {
+		t >>= 1
+		sh++
+	}
+	return sh, true
+}
+
+// Saturate runs bounded equality saturation (up to `maxRounds` iterations,
+// strictly Layer-2 Total), discovering algebraic & bitwise equivalences without
+// phase-ordering limitations. Returns total rounds executed.
+func (eg *EGraph) Saturate(maxRounds u32) u32 {
+	var rounds u32 = 0
+	for r := u32(0); r < maxRounds && r < 16; r++ {
+		rounds++
+		changed := false
+		curNodes := eg.NumNodes
+		for ni := usize(0); ni < curNodes; ni++ {
+			if eg.NumNodes+4 >= MaxNodes || eg.NumClasses+4 >= MaxClasses {
+				break
+			}
+			n := eg.Nodes[ni]
+			cid := eg.Find(eg.NodeClass[ni])
+			if n.Op == OpVar || n.Op == OpConst {
+				continue
+			}
+			ca := eg.Find(n.A)
+			cb := eg.Find(n.B)
+			va, hasA := eg.findConstInClass(ca)
+			vb, hasB := eg.findConstInClass(cb)
+
+			// 1. Constant folding over e-classes
+			if n.Op == OpNeg && hasA {
+				cNew := eg.AddConst(u64(-i64(va)))
+				if eg.Union(cid, cNew) {
+					changed = true
+				}
+				continue
+			}
+			if hasA && hasB {
+				folded := false
+				var fv u64 = 0
+				if n.Op == OpAdd {
+					fv = va + vb
+					folded = true
+				} else if n.Op == OpSub {
+					fv = va - vb
+					folded = true
+				} else if n.Op == OpMul {
+					fv = va * vb
+					folded = true
+				} else if n.Op == OpAnd {
+					fv = va & vb
+					folded = true
+				} else if n.Op == OpOr {
+					fv = va | vb
+					folded = true
+				} else if n.Op == OpXor {
+					fv = va ^ vb
+					folded = true
+				} else if n.Op == OpShl && vb < 64 {
+					fv = va << vb
+					folded = true
+				} else if n.Op == OpShr && vb < 64 {
+					fv = va >> vb
+					folded = true
+				}
+				if folded {
+					cNew := eg.AddConst(fv)
+					if eg.Union(cid, cNew) {
+						changed = true
+					}
+					continue
+				}
+			}
+
+			// 2. Identities, annihilators, and self-cancellations
+			if n.Op == OpAdd {
+				if hasA && va == 0 && eg.Union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 0 && eg.Union(cid, ca) {
+					changed = true
+				}
+				if ca == cb {
+					// x + x => x << 1
+					c1 := eg.AddConst(1)
+					sh := eg.AddBin(OpShl, ca, c1)
+					if eg.Union(cid, sh) {
+						changed = true
+					}
+				}
+			} else if n.Op == OpSub {
+				if hasB && vb == 0 && eg.Union(cid, ca) {
+					changed = true
+				}
+				if ca == cb {
+					c0 := eg.AddConst(0)
+					if eg.Union(cid, c0) {
+						changed = true
+					}
+				}
+			} else if n.Op == OpMul {
+				if (hasA && va == 0) || (hasB && vb == 0) {
+					c0 := eg.AddConst(0)
+					if eg.Union(cid, c0) {
+						changed = true
+					}
+				}
+				if hasA && va == 1 && eg.Union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 1 && eg.Union(cid, ca) {
+					changed = true
+				}
+				if hasB {
+					if sh, ok2 := isPow2Shift(vb); ok2 {
+						csh := eg.AddConst(sh)
+						sn := eg.AddBin(OpShl, ca, csh)
+						if eg.Union(cid, sn) {
+							changed = true
+						}
+					}
+				}
+				if hasA {
+					if sh, ok2 := isPow2Shift(va); ok2 {
+						csh := eg.AddConst(sh)
+						sn := eg.AddBin(OpShl, cb, csh)
+						if eg.Union(cid, sn) {
+							changed = true
+						}
+					}
+				}
+			} else if n.Op == OpAnd {
+				if (hasA && va == 0) || (hasB && vb == 0) {
+					c0 := eg.AddConst(0)
+					if eg.Union(cid, c0) {
+						changed = true
+					}
+				}
+				if ca == cb && eg.Union(cid, ca) {
+					changed = true
+				}
+			} else if n.Op == OpOr {
+				if hasA && va == 0 && eg.Union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 0 && eg.Union(cid, ca) {
+					changed = true
+				}
+				if ca == cb && eg.Union(cid, ca) {
+					changed = true
+				}
+			} else if n.Op == OpXor {
+				if hasA && va == 0 && eg.Union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 0 && eg.Union(cid, ca) {
+					changed = true
+				}
+				if ca == cb {
+					c0 := eg.AddConst(0)
+					if eg.Union(cid, c0) {
+						changed = true
+					}
+				}
+			} else if n.Op == OpShl || n.Op == OpShr {
+				if hasB && vb == 0 && eg.Union(cid, ca) {
+					changed = true
+				}
+			}
+
+			// 3. Multi-node phase-ordering rules (factoring, cancellation, shift merging, reassociation)
+			if n.Op == OpAdd {
+				// Factorizing: (x * y) + (x * z) => x * (y + z)
+				for nj := usize(0); nj < curNodes; nj++ {
+					if eg.Find(eg.NodeClass[nj]) != ca || eg.Nodes[nj].Op != OpMul {
+						continue
+					}
+					m1 := eg.Nodes[nj]
+					for nk := usize(0); nk < curNodes; nk++ {
+						if eg.Find(eg.NodeClass[nk]) != cb || eg.Nodes[nk].Op != OpMul {
+							continue
+						}
+						m2 := eg.Nodes[nk]
+						m1a := eg.Find(m1.A)
+						m1b := eg.Find(m1.B)
+						m2a := eg.Find(m2.A)
+						m2b := eg.Find(m2.B)
+						var common u16 = 0
+						var rem1 u16 = 0
+						var rem2 u16 = 0
+						foundF := false
+						if m1a == m2a {
+							common = m1a; rem1 = m1b; rem2 = m2b; foundF = true
+						} else if m1a == m2b {
+							common = m1a; rem1 = m1b; rem2 = m2a; foundF = true
+						} else if m1b == m2a {
+							common = m1b; rem1 = m1a; rem2 = m2b; foundF = true
+						} else if m1b == m2b {
+							common = m1b; rem1 = m1a; rem2 = m2a; foundF = true
+						}
+						if foundF && eg.NumNodes+2 < MaxNodes && eg.NumClasses+2 < MaxClasses {
+							s := eg.AddBin(OpAdd, rem1, rem2)
+							p := eg.AddBin(OpMul, common, s)
+							if eg.Union(cid, p) {
+								changed = true
+							}
+						}
+					}
+				}
+				// (x - b) + b => x
+				for nj := usize(0); nj < curNodes; nj++ {
+					if eg.Find(eg.NodeClass[nj]) == ca && eg.Nodes[nj].Op == OpSub && eg.Find(eg.Nodes[nj].B) == cb {
+						if eg.Union(cid, eg.Find(eg.Nodes[nj].A)) {
+							changed = true
+						}
+					}
+					if eg.Find(eg.NodeClass[nj]) == cb && eg.Nodes[nj].Op == OpSub && eg.Find(eg.Nodes[nj].B) == ca {
+						if eg.Union(cid, eg.Find(eg.Nodes[nj].A)) {
+							changed = true
+						}
+					}
+				}
+				// Reassociation for constant merging: (x + c1) + c2 => x + (c1 + c2)
+				if hasB {
+					for nj := usize(0); nj < curNodes; nj++ {
+						if eg.Find(eg.NodeClass[nj]) == ca && eg.Nodes[nj].Op == OpAdd {
+							xa := eg.Find(eg.Nodes[nj].A)
+							xb := eg.Find(eg.Nodes[nj].B)
+							if vc, okC := eg.findConstInClass(xb); okC && eg.NumNodes+2 < MaxNodes {
+								cs := eg.AddConst(vc + vb)
+								an := eg.AddBin(OpAdd, xa, cs)
+								if eg.Union(cid, an) {
+									changed = true
+								}
+							} else if vc2, okC2 := eg.findConstInClass(xa); okC2 && eg.NumNodes+2 < MaxNodes {
+								cs := eg.AddConst(vc2 + vb)
+								an := eg.AddBin(OpAdd, xb, cs)
+								if eg.Union(cid, an) {
+									changed = true
+								}
+							}
+						}
+					}
+				}
+			} else if n.Op == OpSub {
+				// (x + b) - b => x  and  (b + x) - b => x
+				for nj := usize(0); nj < curNodes; nj++ {
+					if eg.Find(eg.NodeClass[nj]) == ca && eg.Nodes[nj].Op == OpAdd {
+						xa := eg.Find(eg.Nodes[nj].A)
+						xb := eg.Find(eg.Nodes[nj].B)
+						if xb == cb && eg.Union(cid, xa) {
+							changed = true
+						} else if xa == cb && eg.Union(cid, xb) {
+							changed = true
+						}
+					}
+				}
+			} else if n.Op == OpXor {
+				// (x ^ k) ^ k => x
+				for nj := usize(0); nj < curNodes; nj++ {
+					if eg.Find(eg.NodeClass[nj]) == ca && eg.Nodes[nj].Op == OpXor {
+						xa := eg.Find(eg.Nodes[nj].A)
+						xb := eg.Find(eg.Nodes[nj].B)
+						if xb == cb && eg.Union(cid, xa) {
+							changed = true
+						} else if xa == cb && eg.Union(cid, xb) {
+							changed = true
+						}
+					}
+					if eg.Find(eg.NodeClass[nj]) == cb && eg.Nodes[nj].Op == OpXor {
+						xa := eg.Find(eg.Nodes[nj].A)
+						xb := eg.Find(eg.Nodes[nj].B)
+						if xb == ca && eg.Union(cid, xa) {
+							changed = true
+						} else if xa == ca && eg.Union(cid, xb) {
+							changed = true
+						}
+					}
+				}
+			} else if (n.Op == OpShl || n.Op == OpShr) && hasB {
+				// Shift merging: (x << c1) << c2 => x << (c1 + c2) when c1 + c2 < 64
+				for nj := usize(0); nj < curNodes; nj++ {
+					if eg.Find(eg.NodeClass[nj]) == ca && eg.Nodes[nj].Op == n.Op {
+						if vc, okC := eg.findConstInClass(eg.Nodes[nj].B); okC && vc+vb < 64 && eg.NumNodes+2 < MaxNodes {
+							cs := eg.AddConst(vc + vb)
+							sn := eg.AddBin(n.Op, eg.Find(eg.Nodes[nj].A), cs)
+							if eg.Union(cid, sn) {
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if eg.Rebuild() {
+			changed = true
+		}
+		if !changed {
+			break
+		}
+	}
+	return rounds
+}
+
+func eNodeOpCost(op u8) u32 {
+	if op == OpVar || op == OpConst {
+		return 1
+	}
+	if op == OpMul {
+		return 5
+	}
+	return 2
+}
+
+// ComputeCosts computes the minimum AST extraction cost for every e-class via
+// bounded monotone fixed point (Bellman-Ford style over e-nodes).
+func (eg *EGraph) ComputeCosts() {
+	for c := usize(0); c < eg.NumClasses; c++ {
+		eg.BestCost[c] = InfCost
+		eg.BestNode[c] = 0
+	}
+	for round := usize(0); round < 16; round++ {
+		changed := false
+		for ni := usize(0); ni < eg.NumNodes; ni++ {
+			n := eg.Nodes[ni]
+			cid := eg.Find(eg.NodeClass[ni])
+			cost := eNodeOpCost(n.Op)
+			if n.Op != OpVar && n.Op != OpConst {
+				ca := eg.BestCost[eg.Find(n.A)]
+				if ca >= InfCost {
+					continue
+				}
+				cost += ca
+				if n.Op != OpNeg {
+					cb := eg.BestCost[eg.Find(n.B)]
+					if cb >= InfCost {
+						continue
+					}
+					cost += cb
+				}
+			}
+			if cost < eg.BestCost[cid] {
+				eg.BestCost[cid] = cost
+				eg.BestNode[cid] = u16(ni)
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+// BestNodeOf returns the minimum-cost e-node and total cost for e-class `cid`
+// after `ComputeCosts()`.
+func (eg *EGraph) BestNodeOf(cid u16) (ENode, u32) {
+	rc := eg.Find(cid)
+	return eg.Nodes[eg.BestNode[rc]], eg.BestCost[rc]
+}

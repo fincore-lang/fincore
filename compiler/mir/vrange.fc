@@ -1,0 +1,1518 @@
+package mir pure
+
+import (
+	"finc/types"
+)
+
+// Flix-style Lattice Datalog Value-Range & Relational Bounds-Check Elimination (`vrange.fc`).
+//
+// Evaluates a bounded monotone fixed point (Layer-2 Total, < 4 KiB stack for 32 KiB
+// ParScope fibers) over:
+//   - Unsigned interval lattice [lo(x), hi(x)] over u64
+//   - Relational order facts: lt(x, y) [x <u y], le(x, y) [x <=u y], eq(x, y) [x == y]
+//   - Slice length relation:  lenOf(n, s) [n == len(s)]
+//   - Short-circuit boolean trees: CombOr(lhs, rhs), CombAnd(lhs, rhs), CombNot(inner)
+//
+// Datalog + Lattice Closure Rules:
+//   1. Transitivity:   lt(X, Z) :- lt(X, Y), (lt(Y, Z) | le(Y, Z) | eq(Y, Z)).
+//                      lt(X, Z) :- (le(X, Y) | eq(X, Y)), lt(Y, Z).
+//   2. Order -> Range: lo(Y) = max(lo(Y), lo(X)+1), hi(X) = min(hi(X), hi(Y)-1) :- lt(X, Y).
+//                      lo(Y) = max(lo(Y), lo(X)),   hi(X) = min(hi(X), hi(Y))   :- le(X, Y).
+//                      meet([lo(X), hi(X)], [lo(Y), hi(Y)])                     :- eq(X, Y).
+//   3. Bounds Proof:   bounds_proven(IndexAddr[slice](s, i)) :- lenOf(N, s), (lt(i, N) | hi(i) < lo(N)).
+//                      bounds_proven(IndexAddr[array](a, i)) :- hi(i) < arrayLen(a).
+
+const (
+	vrRelLT u8 = 1
+	vrRelLE u8 = 2
+	vrRelEQ u8 = 3
+
+	vrCombCmp u8 = 1
+	vrCombNot u8 = 2
+	vrCombAnd u8 = 3
+	vrCombOr  u8 = 4
+
+	vrMaxRels   usize = 96
+	vrMaxBnds   usize = 96
+	vrMaxCombs  usize = 64
+	vrMaxOffs   usize = 64
+	vrMaxSlices usize = 16
+	vrMaxDepth  usize = 16
+	vrMaxMods   usize = 4
+)
+
+type vrSliceBound struct {
+	sliceLoc u16
+	minLen   u64
+	maxLen   u64
+}
+
+type vrSliceOrder struct {
+	loc      u16
+	sliceLoc u16
+	kind     u8  // vrRelLT, vrRelLE, vrRelEQ
+	subK     u64 // loc <op> len(sliceLoc) - subK
+}
+
+type vrOffset struct {
+	dst   u16
+	base  u16
+	delta u64
+	isSub bool
+	depth u16
+}
+
+type vrModEntry struct {
+	loc    u16
+	preOk  bool
+	thenOk bool
+	preLo  u64
+	preHi  u64
+	thenLo u64
+	thenHi u64
+}
+
+type vrRel struct {
+	kind  u8
+	a     u16
+	b     u16
+	depth u16
+}
+
+type vrBound struct {
+	loc   u16
+	lo    u64
+	hi    u64
+	depth u16
+}
+
+type vrComb struct {
+	dst      u16
+	kind     u8
+	subOp    u8 // BinOp for vrCombCmp
+	a        u16
+	b        u16
+	verA     u32
+	verB     u32
+	rhsCmpOp u8 // coalesced BinOp when short-circuit RHS writes directly to `dst`
+	rhsA     u16
+	rhsB     u16
+	rhsVerA  u32
+	rhsVerB  u32
+}
+
+type vrIfFrame struct {
+	condLoc      u16
+	condVer      u32
+	hasElse      bool
+	thenExits    bool
+	isShortOr    bool
+	isShortAnd   bool
+	shortWrote   bool
+	shortRes     u16
+	shortLhs     u16
+	shortRhs     u16
+	shortLhsVer  u32
+	shortRhsOp   u8
+	shortRhsA    u16
+	shortRhsB    u16
+	shortRhsVerA u32
+	shortRhsVerB u32
+	savedRels    usize
+	savedBnds    usize
+	mods         [vrMaxMods]vrModEntry
+	nMods        usize
+}
+
+type vrState struct {
+	rels    [vrMaxRels]vrRel
+	nRels   usize
+	bnds    [vrMaxBnds]vrBound
+	nBnds   usize
+	combs   [vrMaxCombs]vrComb
+	nCombs  usize
+	offs    [vrMaxOffs]vrOffset
+	nOffs   usize
+	slBnds  [vrMaxSlices]vrSliceBound
+	nSlBnds usize
+	slOrds  [vrMaxSlices]vrSliceOrder
+	nSlOrds usize
+	depth   u16
+}
+
+func vrUnsignedTypeMax(ts const *types.State, ty u32) (u64, bool) {
+	u := ts.Under(ty)
+	if u == types.TYBool {
+		return 1, true
+	}
+	if u == types.TYU8 {
+		return 255, true
+	}
+	if u == types.TYU16 {
+		return 65535, true
+	}
+	if u == types.TYU32 {
+		return 4294967295, true
+	}
+	if u == types.TYU64 || u == types.TYUsize {
+		return ^u64(0), true
+	}
+	return 0, false
+}
+
+func vrGetRange(st const *vrState, ts const *types.State, f const *Func, constKind const []u8, constVal const []u64, loc u16) (u64, u64, bool) {
+	if loc == 0 || loc >= f.NumLocals {
+		return 0, ^u64(0), false
+	}
+	tmax, isU := vrUnsignedTypeMax(ts, f.Locals[loc].TypeID)
+	var lo u64 = 0
+	var hi u64 = ^u64(0)
+	valid := isU
+	if isU {
+		hi = tmax
+	}
+	if constKind[loc] == 1 {
+		cv := constVal[loc]
+		if isU {
+			lo = cv
+			hi = cv
+		} else if ts.IsSignedInt(f.Locals[loc].TypeID) && i64(cv) >= 0 {
+			lo = cv
+			hi = cv
+			valid = true
+		}
+	}
+	for i := usize(0); i < st.nBnds; i++ {
+		if st.bnds[i].loc == loc {
+			if !valid {
+				lo = st.bnds[i].lo
+				hi = st.bnds[i].hi
+				valid = true
+			} else {
+				if st.bnds[i].lo > lo {
+					lo = st.bnds[i].lo
+				}
+				if st.bnds[i].hi < hi {
+					hi = st.bnds[i].hi
+				}
+			}
+		}
+	}
+	return lo, hi, valid
+}
+
+func vrAddBound(st *vrState, loc u16, lo u64, hi u64) bool {
+	if loc == 0 || lo > hi {
+		return false
+	}
+	// Update existing entry at current depth if present
+	for i := st.nBnds; i > 0; i-- {
+		idx := i - 1
+		if st.bnds[idx].depth < st.depth {
+			break
+		}
+		if st.bnds[idx].loc == loc {
+			changed := false
+			if lo > st.bnds[idx].lo {
+				st.bnds[idx].lo = lo
+				changed = true
+			}
+			if hi < st.bnds[idx].hi {
+				st.bnds[idx].hi = hi
+				changed = true
+			}
+			return changed
+		}
+	}
+	if st.nBnds < vrMaxBnds {
+		st.bnds[st.nBnds] = vrBound{loc: loc, lo: lo, hi: hi, depth: st.depth}
+		st.nBnds++
+		return true
+	}
+	return false
+}
+
+func vrHasRel(st const *vrState, kind u8, a u16, b u16) bool {
+	for i := usize(0); i < st.nRels; i++ {
+		r := st.rels[i]
+		if r.kind == kind && r.a == a && r.b == b {
+			return true
+		}
+		if kind == vrRelEQ && r.kind == vrRelEQ && r.a == b && r.b == a {
+			return true
+		}
+	}
+	return false
+}
+
+func vrAddRel(st *vrState, kind u8, a u16, b u16) bool {
+	if a == 0 || b == 0 || a == b {
+		return false
+	}
+	if vrHasRel(st, kind, a, b) {
+		return false
+	}
+	if st.nRels < vrMaxRels {
+		st.rels[st.nRels] = vrRel{kind: kind, a: a, b: b, depth: st.depth}
+		st.nRels++
+		return true
+	}
+	return false
+}
+
+// vrCloseFixedPoint evaluates the Flix-style Datalog + Interval Lattice rules
+// to fixed point (bounded to 4 iterations for Layer-2 Totality).
+func vrCloseFixedPoint(st *vrState, ts const *types.State, f const *Func, constKind const []u8, constVal const []u64) {
+	for round := usize(0); round < 4; round++ {
+		changed := false
+		// Rule 1: Relational transitivity (lt/le/eq)
+		curN := st.nRels
+		for i := usize(0); i < curN; i++ {
+			r1 := st.rels[i]
+			for j := usize(0); j < curN; j++ {
+				if i == j {
+					continue
+				}
+				r2 := st.rels[j]
+				// r1: a rel1 b, r2: b rel2 c
+				if r1.b == r2.a && r1.a != r2.b {
+					if r1.kind == vrRelLT && (r2.kind == vrRelLT || r2.kind == vrRelLE || r2.kind == vrRelEQ) {
+						if vrAddRel(st, vrRelLT, r1.a, r2.b) {
+							changed = true
+						}
+					} else if (r1.kind == vrRelLE || r1.kind == vrRelEQ) && r2.kind == vrRelLT {
+						if vrAddRel(st, vrRelLT, r1.a, r2.b) {
+							changed = true
+						}
+					} else if r1.kind == vrRelEQ && r2.kind == vrRelLE {
+						if vrAddRel(st, vrRelLE, r1.a, r2.b) {
+							changed = true
+						}
+					}
+				}
+				// Symmetry of EQ: r1: eq(x, y) and r2: lt(y, z) or lt(z, y)
+				if r1.kind == vrRelEQ {
+					if r2.a == r1.a && r2.kind == vrRelLT && r1.b != r2.b {
+						if vrAddRel(st, vrRelLT, r1.b, r2.b) {
+							changed = true
+						}
+					}
+					if r2.b == r1.a && r2.kind == vrRelLT && r2.a != r1.b {
+						if vrAddRel(st, vrRelLT, r2.a, r1.b) {
+							changed = true
+						}
+					}
+					if r2.b == r1.b && r2.kind == vrRelLT && r2.a != r1.a {
+						if vrAddRel(st, vrRelLT, r2.a, r1.a) {
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		// Rule 2: Order <-> Interval Lattice propagation
+		for i := usize(0); i < st.nRels; i++ {
+			r := st.rels[i]
+			alo, ahi, aok := vrGetRange(st, ts, f, constKind, constVal, r.a)
+			blo, bhi, bok := vrGetRange(st, ts, f, constKind, constVal, r.b)
+			if !aok || !bok {
+				continue
+			}
+			if r.kind == vrRelLT {
+				if alo < ^u64(0) && alo+1 > blo && alo+1 <= bhi {
+					if vrAddBound(st, r.b, alo+1, bhi) {
+						changed = true
+					}
+				}
+				if bhi > 0 && bhi-1 < ahi && alo <= bhi-1 {
+					if vrAddBound(st, r.a, alo, bhi-1) {
+						changed = true
+					}
+				}
+			} else if r.kind == vrRelLE {
+				if alo > blo && alo <= bhi {
+					if vrAddBound(st, r.b, alo, bhi) {
+						changed = true
+					}
+				}
+				if bhi < ahi && alo <= bhi {
+					if vrAddBound(st, r.a, alo, bhi) {
+						changed = true
+					}
+				}
+			} else if r.kind == vrRelEQ {
+				mlo := alo
+				if blo > mlo {
+					mlo = blo
+				}
+				mhi := ahi
+				if bhi < mhi {
+					mhi = bhi
+				}
+				if mlo <= mhi {
+					if (mlo > alo || mhi < ahi) && vrAddBound(st, r.a, mlo, mhi) {
+						changed = true
+					}
+					if (mlo > blo || mhi < bhi) && vrAddBound(st, r.b, mlo, mhi) {
+						changed = true
+					}
+				}
+			}
+		}
+		// Rule 3: Offset relation forward/backward refinement (`dst = base +- delta`)
+		for i := usize(0); i < st.nOffs; i++ {
+			o := st.offs[i]
+			blo, bhi, bok := vrGetRange(st, ts, f, constKind, constVal, o.base)
+			dlo, dhi, dok := vrGetRange(st, ts, f, constKind, constVal, o.dst)
+			if o.isSub {
+				if bok && blo >= o.delta {
+					if vrAddBound(st, o.dst, blo-o.delta, bhi-o.delta) {
+						changed = true
+					}
+					if dok && dhi <= ^u64(0)-o.delta {
+						if vrAddBound(st, o.base, dlo+o.delta, dhi+o.delta) {
+							changed = true
+						}
+					}
+					if o.delta > 0 && vrAddRel(st, vrRelLT, o.dst, o.base) {
+						changed = true
+					}
+				}
+			} else {
+				if bok && bhi <= ^u64(0)-o.delta {
+					if vrAddBound(st, o.dst, blo+o.delta, bhi+o.delta) {
+						changed = true
+					}
+					if dok && dlo >= o.delta {
+						if vrAddBound(st, o.base, dlo-o.delta, dhi-o.delta) {
+							changed = true
+						}
+					}
+					if o.delta > 0 && vrAddRel(st, vrRelLT, o.base, o.dst) {
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+func vrFindComb(st const *vrState, loc u16) (vrComb, bool) {
+	for i := st.nCombs; i > 0; i-- {
+		if st.combs[i-1].dst == loc {
+			return st.combs[i-1], true
+		}
+	}
+	return vrComb{}, false
+}
+
+func vrPutComb(st *vrState, c vrComb) {
+	for i := usize(0); i < st.nCombs; i++ {
+		if st.combs[i].dst == c.dst {
+			st.combs[i] = c
+			return
+		}
+	}
+	if st.nCombs < vrMaxCombs {
+		st.combs[st.nCombs] = c
+		st.nCombs++
+	}
+}
+
+func vrAddOff(st *vrState, o vrOffset) {
+	for i := usize(0); i < st.nOffs; i++ {
+		if st.offs[i].dst == o.dst {
+			st.offs[i] = o
+			return
+		}
+	}
+	if st.nOffs < vrMaxOffs {
+		st.offs[st.nOffs] = o
+		st.nOffs++
+	}
+}
+
+func vrPopDepth(st *vrState) {
+	for step := usize(0); step < vrMaxRels && st.nRels > 0 && st.rels[st.nRels-1].depth >= st.depth; step++ {
+		st.nRels--
+	}
+	for step := usize(0); step < vrMaxBnds && st.nBnds > 0 && st.bnds[st.nBnds-1].depth >= st.depth; step++ {
+		st.nBnds--
+	}
+}
+
+func vrInvalidateLocal(st *vrState, d u16) {
+	w := usize(0)
+	for i := usize(0); i < st.nRels; i++ {
+		if st.rels[i].a != d && st.rels[i].b != d {
+			st.rels[w] = st.rels[i]
+			w++
+		}
+	}
+	st.nRels = w
+	wb := usize(0)
+	for i := usize(0); i < st.nBnds; i++ {
+		if st.bnds[i].loc != d {
+			st.bnds[wb] = st.bnds[i]
+			wb++
+		}
+	}
+	st.nBnds = wb
+	wo := usize(0)
+	for i := usize(0); i < st.nOffs; i++ {
+		if st.offs[i].dst != d && st.offs[i].base != d {
+			st.offs[wo] = st.offs[i]
+			wo++
+		}
+	}
+	st.nOffs = wo
+	wsb := usize(0)
+	for i := usize(0); i < st.nSlBnds; i++ {
+		if st.slBnds[i].sliceLoc != d {
+			st.slBnds[wsb] = st.slBnds[i]
+			wsb++
+		}
+	}
+	st.nSlBnds = wsb
+	wso := usize(0)
+	for i := usize(0); i < st.nSlOrds; i++ {
+		if st.slOrds[i].loc != d && st.slOrds[i].sliceLoc != d {
+			st.slOrds[wso] = st.slOrds[i]
+			wso++
+		}
+	}
+	st.nSlOrds = wso
+}
+
+func vrAddSliceBound(st *vrState, sliceLoc u16, minL u64, maxL u64) {
+	if sliceLoc == 0 || minL > maxL {
+		return
+	}
+	for i := usize(0); i < st.nSlBnds; i++ {
+		if st.slBnds[i].sliceLoc == sliceLoc {
+			if minL > st.slBnds[i].minLen {
+				st.slBnds[i].minLen = minL
+			}
+			if maxL < st.slBnds[i].maxLen {
+				st.slBnds[i].maxLen = maxL
+			}
+			return
+		}
+	}
+	if st.nSlBnds < vrMaxSlices {
+		st.slBnds[st.nSlBnds] = vrSliceBound{sliceLoc: sliceLoc, minLen: minL, maxLen: maxL}
+		st.nSlBnds++
+	}
+}
+
+func vrGetSliceMinLen(st const *vrState, sliceLoc u16) (u64, u64, bool) {
+	for i := usize(0); i < st.nSlBnds; i++ {
+		if st.slBnds[i].sliceLoc == sliceLoc {
+			return st.slBnds[i].minLen, st.slBnds[i].maxLen, true
+		}
+	}
+	return 0, ^u64(0), false
+}
+
+func vrAddSliceOrder(st *vrState, loc u16, sliceLoc u16, kind u8, subK u64) {
+	if loc == 0 || sliceLoc == 0 {
+		return
+	}
+	for i := usize(0); i < st.nSlOrds; i++ {
+		if st.slOrds[i].loc == loc && st.slOrds[i].sliceLoc == sliceLoc && st.slOrds[i].kind == kind && st.slOrds[i].subK == subK {
+			return
+		}
+	}
+	if st.nSlOrds < vrMaxSlices {
+		st.slOrds[st.nSlOrds] = vrSliceOrder{loc: loc, sliceLoc: sliceLoc, kind: kind, subK: subK}
+		st.nSlOrds++
+	}
+}
+
+func vrFlipBinOp(bop BinOp) BinOp {
+	if bop == BinOp.Lt {
+		return BinOp.Gt
+	}
+	if bop == BinOp.Le {
+		return BinOp.Ge
+	}
+	if bop == BinOp.Gt {
+		return BinOp.Lt
+	}
+	if bop == BinOp.Ge {
+		return BinOp.Le
+	}
+	return bop
+}
+
+// vrInjectRefinFact injects a statically-proven Wave 3 refinement / dependent-type
+// predicate into the Flix Interval + Relational Lattice so downstream BCE is zero-cost!
+func vrInjectRefinFact(
+	st *vrState,
+	ts const *types.State,
+	f const *Func,
+	constKind const []u8,
+	constVal const []u64,
+	sliceLenOf const []u16,
+	addrTaken const []bool,
+	rf RefinFact,
+) {
+	lk := rf.LKind
+	rk := rf.RKind
+	ll := rf.LLoc
+	rl := rf.RLoc
+	li := rf.LImm
+	ri := rf.RImm
+	bop := BinOp(rf.Op)
+
+	// Canonicalize: put Const on RHS, and Len/LenSub on RHS when paired with Local
+	if lk == RefinAtomConst && rk != RefinAtomConst {
+		lk, rk = rk, lk
+		ll, rl = rl, ll
+		li, ri = ri, li
+		bop = vrFlipBinOp(bop)
+	} else if (lk == RefinAtomLen || lk == RefinAtomLenSub) && (rk == RefinAtomLocal || rk == RefinAtomLocAdd || rk == RefinAtomLocSub) {
+		lk, rk = rk, lk
+		ll, rl = rl, ll
+		li, ri = ri, li
+		bop = vrFlipBinOp(bop)
+	}
+
+	changed := false
+	// 1. Local op Const (e.g. `slot < 16`, `base >= 2`, `base <= 36`, `port > 0`, `n == 4`)
+	if lk == RefinAtomLocal && rk == RefinAtomConst && ll > 0 && ll < f.NumLocals && !addrTaken[ll] {
+		tmax, isU := vrUnsignedTypeMax(ts, f.Locals[ll].TypeID)
+		if isU {
+			var lo u64 = 0
+			var hi u64 = tmax
+			ok := false
+			if bop == BinOp.Lt && ri > 0 {
+				hi = ri - 1
+				ok = true
+			} else if bop == BinOp.Le {
+				hi = ri
+				ok = true
+			} else if bop == BinOp.Gt && ri < tmax {
+				lo = ri + 1
+				ok = true
+			} else if bop == BinOp.Ge && ri <= tmax {
+				lo = ri
+				ok = true
+			} else if bop == BinOp.Eq && ri <= tmax {
+				lo = ri
+				hi = ri
+				ok = true
+			} else if bop == BinOp.Neq && ri == 0 && tmax >= 1 {
+				lo = 1
+				ok = true
+			}
+			if ok {
+				if hi > tmax {
+					hi = tmax
+				}
+				if vrAddBound(st, ll, lo, hi) {
+					changed = true
+				}
+			}
+		}
+	} else if lk == RefinAtomLocal && rk == RefinAtomLocal && ll > 0 && rl > 0 && ll < f.NumLocals && rl < f.NumLocals && !addrTaken[ll] && !addrTaken[rl] {
+		// 2. Local op Local (e.g. `n <= lim`, `i < n`, `a == b`)
+		_, lu := vrUnsignedTypeMax(ts, f.Locals[ll].TypeID)
+		_, ru := vrUnsignedTypeMax(ts, f.Locals[rl].TypeID)
+		if lu && ru {
+			if bop == BinOp.Lt && vrAddRel(st, vrRelLT, ll, rl) {
+				changed = true
+			} else if bop == BinOp.Le && vrAddRel(st, vrRelLE, ll, rl) {
+				changed = true
+			} else if bop == BinOp.Gt && vrAddRel(st, vrRelLT, rl, ll) {
+				changed = true
+			} else if bop == BinOp.Ge && vrAddRel(st, vrRelLE, rl, ll) {
+				changed = true
+			} else if bop == BinOp.Eq && vrAddRel(st, vrRelEQ, ll, rl) {
+				changed = true
+			}
+		}
+	} else if lk == RefinAtomLen && rk == RefinAtomConst && ll > 0 && ll < f.NumLocals && !addrTaken[ll] {
+		// 3. len(slice) op Const (e.g. `len(b) >= 8`, `len(b) > 0`, `len(ip) == 4`)
+		var lo u64 = 0
+		var hi u64 = ^u64(0)
+		ok := false
+		if bop == BinOp.Ge {
+			lo = ri
+			ok = true
+		} else if bop == BinOp.Gt && ri < ^u64(0) {
+			lo = ri + 1
+			ok = true
+		} else if bop == BinOp.Eq {
+			lo = ri
+			hi = ri
+			ok = true
+		} else if bop == BinOp.Le {
+			hi = ri
+			ok = true
+		} else if bop == BinOp.Lt && ri > 0 {
+			hi = ri - 1
+			ok = true
+		} else if bop == BinOp.Neq && ri == 0 {
+			lo = 1
+			ok = true
+		}
+		if ok {
+			vrAddSliceBound(st, ll, lo, hi)
+			for lloc := u16(1); lloc < f.NumLocals; lloc++ {
+				if sliceLenOf[lloc] == ll {
+					if vrAddBound(st, lloc, lo, hi) {
+						changed = true
+					}
+				}
+			}
+		}
+	} else if lk == RefinAtomLocal && (rk == RefinAtomLen || rk == RefinAtomLenSub) && ll > 0 && rl > 0 && ll < f.NumLocals && rl < f.NumLocals && !addrTaken[ll] && !addrTaken[rl] {
+		// 4. Local <op> len(slice) [- K] (e.g. `i < len(b)`, `n <= len(dst)`, `off <= len(b) - 8`)
+		_, lu := vrUnsignedTypeMax(ts, f.Locals[ll].TypeID)
+		if lu {
+			subK := u64(0)
+			if rk == RefinAtomLenSub {
+				subK = ri
+			}
+			var rkind u8 = 0
+			if bop == BinOp.Lt {
+				rkind = vrRelLT
+			} else if bop == BinOp.Le {
+				rkind = vrRelLE
+			} else if bop == BinOp.Eq {
+				rkind = vrRelEQ
+			}
+			if rkind != 0 {
+				vrAddSliceOrder(st, ll, rl, rkind, subK)
+				if subK == 0 {
+					for lloc := u16(1); lloc < f.NumLocals; lloc++ {
+						if sliceLenOf[lloc] == rl {
+							if vrAddRel(st, rkind, ll, lloc) {
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if changed {
+		vrCloseFixedPoint(st, ts, f, constKind, constVal)
+	}
+}
+
+func vrApplyCmp(
+	st *vrState,
+	ts const *types.State,
+	f const *Func,
+	constKind const []u8,
+	constVal const []u64,
+	defVer const []u32,
+	addrTaken const []bool,
+	subOp u8,
+	a u16,
+	b u16,
+	verA u32,
+	verB u32,
+	wt bool,
+) bool {
+	if a >= f.NumLocals || b >= f.NumLocals || defVer[a] != verA || defVer[b] != verB {
+		return false
+	}
+	if addrTaken[a] || addrTaken[b] {
+		return false
+	}
+	_, aU := vrUnsignedTypeMax(ts, f.Locals[a].TypeID)
+	_, bU := vrUnsignedTypeMax(ts, f.Locals[b].TypeID)
+	if !aU || !bU {
+		return false
+	}
+	bop := BinOp(subOp)
+	if !wt {
+		if bop == BinOp.Lt {
+			bop = BinOp.Ge
+		} else if bop == BinOp.Le {
+			bop = BinOp.Gt
+		} else if bop == BinOp.Gt {
+			bop = BinOp.Le
+		} else if bop == BinOp.Ge {
+			bop = BinOp.Lt
+		} else if bop == BinOp.Eq {
+			bop = BinOp.Neq
+		} else if bop == BinOp.Neq {
+			bop = BinOp.Eq
+		}
+	}
+	if bop == BinOp.Lt {
+		return vrAddRel(st, vrRelLT, a, b)
+	}
+	if bop == BinOp.Le {
+		return vrAddRel(st, vrRelLE, a, b)
+	}
+	if bop == BinOp.Gt {
+		return vrAddRel(st, vrRelLT, b, a)
+	}
+	if bop == BinOp.Ge {
+		return vrAddRel(st, vrRelLE, b, a)
+	}
+	if bop == BinOp.Eq {
+		return vrAddRel(st, vrRelEQ, a, b)
+	}
+	if bop == BinOp.Neq {
+		if constKind[b] == 1 && constVal[b] == 0 {
+			_, ahi, aok := vrGetRange(st, ts, f, constKind, constVal, a)
+			if aok && ahi >= 1 {
+				return vrAddBound(st, a, 1, ahi)
+			}
+		} else if constKind[a] == 1 && constVal[a] == 0 {
+			_, bhi, bok := vrGetRange(st, ts, f, constKind, constVal, b)
+			if bok && bhi >= 1 {
+				return vrAddBound(st, b, 1, bhi)
+			}
+		}
+	}
+	return false
+}
+
+// vrAssertBool iteratively unfolds short-circuit &&/||/! trees and asserts
+// relational + interval constraints onto `st`, then runs the Datalog closure.
+func vrAssertBool(
+	st *vrState,
+	ts const *types.State,
+	f const *Func,
+	constKind const []u8,
+	constVal const []u64,
+	defVer const []u32,
+	addrTaken const []bool,
+	condLoc u16,
+	wantTrue bool,
+) {
+	var wlLoc [16]u16
+	var wlWant [16]bool
+	wlLen := usize(0)
+	wlLoc[0] = condLoc
+	wlWant[0] = wantTrue
+	wlLen = 1
+	added := false
+
+	for step := usize(0); step < 16 && wlLen > 0; step++ {
+		wlLen--
+		cl := wlLoc[wlLen]
+		wt := wlWant[wlLen]
+		cb, ok := vrFindComb(st, cl)
+		if !ok {
+			continue
+		}
+		if cb.kind == vrCombNot {
+			if cb.a < f.NumLocals && defVer[cb.a] == cb.verA && wlLen < 16 {
+				wlLoc[wlLen] = cb.a
+				wlWant[wlLen] = !wt
+				wlLen++
+			}
+			continue
+		}
+		if cb.kind == vrCombOr && !wt {
+			// !(lhs || rhs)  ==>  !lhs (and !rhs if tracked or coalesced)
+			if cb.a != 0 && cb.a < f.NumLocals && defVer[cb.a] == cb.verA && wlLen < 16 {
+				wlLoc[wlLen] = cb.a
+				wlWant[wlLen] = false
+				wlLen++
+			}
+			if cb.b != 0 && cb.b < f.NumLocals && defVer[cb.b] == cb.verB && wlLen < 16 {
+				wlLoc[wlLen] = cb.b
+				wlWant[wlLen] = false
+				wlLen++
+			} else if cb.rhsCmpOp != 0 {
+				if vrApplyCmp(st, ts, f, constKind, constVal, defVer, addrTaken, cb.rhsCmpOp, cb.rhsA, cb.rhsB, cb.rhsVerA, cb.rhsVerB, false) {
+					added = true
+				}
+			}
+			continue
+		}
+		if cb.kind == vrCombAnd && wt {
+			// (lhs && rhs)  ==>  lhs (and rhs if tracked or coalesced)
+			if cb.a != 0 && cb.a < f.NumLocals && defVer[cb.a] == cb.verA && wlLen < 16 {
+				wlLoc[wlLen] = cb.a
+				wlWant[wlLen] = true
+				wlLen++
+			}
+			if cb.b != 0 && cb.b < f.NumLocals && defVer[cb.b] == cb.verB && wlLen < 16 {
+				wlLoc[wlLen] = cb.b
+				wlWant[wlLen] = true
+				wlLen++
+			} else if cb.rhsCmpOp != 0 {
+				if vrApplyCmp(st, ts, f, constKind, constVal, defVer, addrTaken, cb.rhsCmpOp, cb.rhsA, cb.rhsB, cb.rhsVerA, cb.rhsVerB, true) {
+					added = true
+				}
+			}
+			continue
+		}
+		if cb.kind == vrCombCmp {
+			if vrApplyCmp(st, ts, f, constKind, constVal, defVer, addrTaken, cb.subOp, cb.a, cb.b, cb.verA, cb.verB, wt) {
+				added = true
+			}
+		}
+	}
+	if added {
+		vrCloseFixedPoint(st, ts, f, constKind, constVal)
+	}
+}
+
+// vrCheckBranchExits returns true if the `If` at `ifIdx` has no `Else` and its
+// top-level body ends unconditionally with Return/Break/Continue.
+func vrCheckBranchExits(f const *Func, ifIdx u32) bool {
+	depth := u32(0)
+	lastOp := Opcode.Nop
+	for j := ifIdx + 1; j < f.NumInsts; j++ {
+		op := f.Insts[j].Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+		if op == Opcode.If {
+			depth++
+			lastOp = op
+		} else if op == Opcode.Else {
+			if depth == 0 {
+				return false
+			}
+		} else if op == Opcode.EndIf {
+			if depth == 0 {
+				return lastOp == Opcode.Return || lastOp == Opcode.Break || lastOp == Opcode.Continue
+			}
+			depth--
+			lastOp = op
+		} else if depth == 0 {
+			lastOp = op
+		}
+	}
+	return false
+}
+
+// optLatticeValueRangeBCE proves `IdxFlagBoundsProven` using Flix-style Lattice
+// Interval + Relational Datalog propagation (handling transitive bounds like
+// `colon < len(b) && i < colon => i < len(b)`, `colon == 9 && colon < len(b) => len(b) >= 10`,
+// short-circuit `&&`/`||` early-return guards, `& mask`, `% K`, and `>> k`).
+func optLatticeValueRangeBCE(ts const *types.State, f *Func, sc *OptScratch) {
+	if !f.LowerOK || f.NumInsts == 0 {
+		return
+	}
+	writeCount := sc.writeCount[:]
+	addrTaken := sc.addrTaken[:]
+	constKind := sc.constKind[:]
+	constVal := sc.constVal[:]
+	sliceLenOf := sc.defIdx[:]
+	defVer := sc.slotSize[:]
+
+	for l := u16(0); l < f.NumLocals; l++ {
+		writeCount[l] = 0
+		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+		constKind[l] = 0
+		constVal[l] = 0
+		sliceLenOf[l] = 0
+		defVer[l] = 0
+	}
+
+	hasUnprovenIdx := false
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				addrTaken[ins.A] = true
+			}
+		}
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			writeCount[ins.Dst]++
+		}
+		if ins.Op == Opcode.IndexAddr && (ins.SubOp&IdxFlagBoundsProven) == 0 {
+			kind := ins.SubOp & IdxKindMask
+			if kind == IdxArray || kind == IdxSlice {
+				hasUnprovenIdx = true
+			}
+		}
+	}
+	if !hasUnprovenIdx {
+		return
+	}
+
+	var st vrState
+	// Inject Wave 3 function-entry refinement / dependent-type facts (`TriggerLoc == 0`)!
+	for fi := u16(0); fi < f.NumRefinFacts; fi++ {
+		if f.RefinFacts[fi].TriggerLoc == 0 {
+			vrInjectRefinFact(&st, ts, f, constKind, constVal, sliceLenOf, addrTaken, f.RefinFacts[fi])
+		}
+	}
+	var ifStack [vrMaxDepth]vrIfFrame
+	ifSP := usize(0)
+	var loopSavedRels [vrMaxDepth]usize
+	var loopSavedBnds [vrMaxDepth]usize
+	loopSP := usize(0)
+
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+
+		if op == Opcode.Loop {
+			if loopSP < vrMaxDepth {
+				loopSavedRels[loopSP] = st.nRels
+				loopSavedBnds[loopSP] = st.nBnds
+			}
+			loopSP++
+			st.depth++
+			endIdx := mirFindMatchEndLoop(f, i)
+			if endIdx > 0 {
+				for j := i + 1; j < endIdx; j++ {
+					d := f.Insts[j].Dst
+					if d != 0 && d < f.NumLocals {
+						defVer[d]++
+						constKind[d] = 0
+						vrInvalidateLocal(&st, d)
+					}
+				}
+			} else {
+				st.nRels = 0
+				st.nBnds = 0
+			}
+			continue
+		}
+		if op == Opcode.LoopCont {
+			vrPopDepth(&st)
+			continue
+		}
+		if op == Opcode.EndLoop {
+			vrPopDepth(&st)
+			if st.depth > 0 {
+				st.depth--
+			}
+			if loopSP > 0 {
+				loopSP--
+				if loopSP < vrMaxDepth {
+					if st.nRels > loopSavedRels[loopSP] {
+						st.nRels = loopSavedRels[loopSP]
+					}
+					if st.nBnds > loopSavedBnds[loopSP] {
+						st.nBnds = loopSavedBnds[loopSP]
+					}
+				}
+			}
+			continue
+		}
+
+		if op == Opcode.If {
+			fr := vrIfFrame{
+				condLoc:   ins.A,
+				condVer:   0,
+				hasElse:   false,
+				thenExits: vrCheckBranchExits(f, i),
+				savedRels: st.nRels,
+				savedBnds: st.nBnds,
+			}
+			if ins.A < f.NumLocals {
+				fr.condVer = defVer[ins.A]
+			}
+			if ifSP < vrMaxDepth {
+				ifStack[ifSP] = fr
+			}
+			ifSP++
+			st.depth++
+			if ins.A < f.NumLocals {
+				vrAssertBool(&st, ts, f, constKind, constVal, defVer, addrTaken, ins.A, true)
+			}
+			continue
+		}
+		if op == Opcode.Else {
+			if ifSP > 0 && ifSP <= vrMaxDepth {
+				top := &ifStack[ifSP-1]
+				// Snapshot end-of-then ranges for modified locals before popping then-depth
+				for mi := usize(0); mi < top.nMods; mi++ {
+					tlo, thi, tok := vrGetRange(&st, ts, f, constKind, constVal, top.mods[mi].loc)
+					top.mods[mi].thenOk = tok
+					top.mods[mi].thenLo = tlo
+					top.mods[mi].thenHi = thi
+				}
+			}
+			vrPopDepth(&st)
+			if ifSP > 0 && ifSP <= vrMaxDepth {
+				top := &ifStack[ifSP-1]
+				top.hasElse = true
+				top.isShortOr = false
+				top.isShortAnd = false
+				// Restore pre-branch ranges of locals mutated in `then` so `else` sees pre-If state
+				for mi := usize(0); mi < top.nMods; mi++ {
+					if top.mods[mi].preOk {
+						_ = vrAddBound(&st, top.mods[mi].loc, top.mods[mi].preLo, top.mods[mi].preHi)
+					}
+				}
+				cl := top.condLoc
+				if cl < f.NumLocals && defVer[cl] == top.condVer {
+					vrAssertBool(&st, ts, f, constKind, constVal, defVer, addrTaken, cl, false)
+				}
+			}
+			continue
+		}
+		if op == Opcode.EndIf {
+			// Snapshot final branch ranges for Flix lattice JOIN before popping inner depth
+			var endOk [vrMaxMods]bool
+			var endLo [vrMaxMods]u64
+			var endHi [vrMaxMods]u64
+			if ifSP > 0 && ifSP <= vrMaxDepth {
+				top := &ifStack[ifSP-1]
+				for mi := usize(0); mi < top.nMods; mi++ {
+					elo, ehi, eok := vrGetRange(&st, ts, f, constKind, constVal, top.mods[mi].loc)
+					endOk[mi] = eok
+					endLo[mi] = elo
+					endHi[mi] = ehi
+				}
+			}
+			vrPopDepth(&st)
+			if st.depth > 0 {
+				st.depth--
+			}
+			if ifSP > 0 {
+				ifSP--
+				if ifSP < vrMaxDepth {
+					fr := ifStack[ifSP]
+					// Flix Interval Lattice JOIN at EndIf merge point!
+					for mi := usize(0); mi < fr.nMods; mi++ {
+						m := fr.mods[mi]
+						if !fr.hasElse {
+							if fr.thenExits {
+								if m.preOk {
+									_ = vrAddBound(&st, m.loc, m.preLo, m.preHi)
+								}
+							} else if m.preOk && endOk[mi] {
+								jlo := m.preLo
+								if endLo[mi] < jlo {
+									jlo = endLo[mi]
+								}
+								jhi := m.preHi
+								if endHi[mi] > jhi {
+									jhi = endHi[mi]
+								}
+								_ = vrAddBound(&st, m.loc, jlo, jhi)
+							}
+						} else if m.thenOk && endOk[mi] {
+							jlo := m.thenLo
+							if endLo[mi] < jlo {
+								jlo = endLo[mi]
+							}
+							jhi := m.thenHi
+							if endHi[mi] > jhi {
+								jhi = endHi[mi]
+							}
+							_ = vrAddBound(&st, m.loc, jlo, jhi)
+						}
+					}
+					// Record short-circuit OR/AND boolean tree when recognized
+					// Even if `rhs` was coalesced directly into `shortRes` (so `shortRhs == 0`),
+					// `shortRes == false => !shortLhs` (OR) and `shortRes == true => shortLhs` (AND) ALWAYS hold!
+					if !fr.hasElse && fr.shortRes != 0 && fr.shortWrote {
+						var vb u32 = 0
+						if fr.shortRhs != 0 && fr.shortRhs < f.NumLocals {
+							vb = defVer[fr.shortRhs]
+						}
+						if fr.isShortOr {
+							vrPutComb(&st, vrComb{
+								dst:      fr.shortRes,
+								kind:     vrCombOr,
+								a:        fr.shortLhs,
+								b:        fr.shortRhs,
+								verA:     fr.shortLhsVer,
+								verB:     vb,
+								rhsCmpOp: fr.shortRhsOp,
+								rhsA:     fr.shortRhsA,
+								rhsB:     fr.shortRhsB,
+								rhsVerA:  fr.shortRhsVerA,
+								rhsVerB:  fr.shortRhsVerB,
+							})
+						} else if fr.isShortAnd {
+							vrPutComb(&st, vrComb{
+								dst:      fr.shortRes,
+								kind:     vrCombAnd,
+								a:        fr.shortLhs,
+								b:        fr.shortRhs,
+								verA:     fr.shortLhsVer,
+								verB:     vb,
+								rhsCmpOp: fr.shortRhsOp,
+								rhsA:     fr.shortRhsA,
+								rhsB:     fr.shortRhsB,
+								rhsVerA:  fr.shortRhsVerA,
+								rhsVerB:  fr.shortRhsVerB,
+							})
+						}
+					}
+					// If `if cond { ...; return/break/continue }` without else, then `!cond` holds at outer depth!
+					if !fr.hasElse && fr.thenExits && fr.condLoc < f.NumLocals && defVer[fr.condLoc] == fr.condVer {
+						vrAssertBool(&st, ts, f, constKind, constVal, defVer, addrTaken, fr.condLoc, false)
+					}
+				}
+			}
+			continue
+		}
+
+		// Try to prove bounds on unproven IndexAddr using our Flix Lattice + Relational facts!
+		if op == Opcode.IndexAddr && (ins.SubOp&IdxFlagBoundsProven) == 0 && ins.B < f.NumLocals {
+			kind := ins.SubOp & IdxKindMask
+			_, idxHi, idxOk := vrGetRange(&st, ts, f, constKind, constVal, ins.B)
+			proven := false
+			if kind == IdxArray && ins.Aux > 0 {
+				if idxOk && idxHi < u64(ins.Aux) {
+					proven = true
+				}
+			} else if kind == IdxSlice && ins.A < f.NumLocals && idxOk {
+				// Find any lenLoc such that lenOf(lenLoc, ins.A)
+				idxBase := ins.B
+				var idxDelta u64 = 0
+				for oi := usize(0); oi < st.nOffs; oi++ {
+					if st.offs[oi].dst == ins.B && !st.offs[oi].isSub {
+						idxBase = st.offs[oi].base
+						idxDelta = st.offs[oi].delta
+						break
+					}
+				}
+				for ll := u16(1); ll < f.NumLocals; ll++ {
+					if sliceLenOf[ll] == ins.A {
+						if vrHasRel(&st, vrRelLT, ins.B, ll) {
+							proven = true
+							break
+						}
+						lenLo, _, lenOk := vrGetRange(&st, ts, f, constKind, constVal, ll)
+						if lenOk && idxHi < lenLo {
+							proven = true
+							break
+						}
+						// Sound no-overflow offset proof: `subLoc = len - K` (with `len >= K`)
+						// and `base <= subLoc` (for `base + c` with `c < K`) or `base < subLoc` (`c <= K`).
+						if lenOk {
+							for oi := usize(0); oi < st.nOffs; oi++ {
+								so := st.offs[oi]
+								if so.isSub && so.base == ll && lenLo >= so.delta {
+									if (vrHasRel(&st, vrRelLE, idxBase, so.dst) && idxDelta < so.delta) ||
+										(vrHasRel(&st, vrRelLT, idxBase, so.dst) && idxDelta <= so.delta) {
+										proven = true
+										break
+									}
+								}
+							}
+							if proven {
+								break
+							}
+						}
+					}
+				}
+				// Wave 3 Refinement / Dependent-Type slice proofs (even when `len(s)` was never materialized in body!)
+				if !proven {
+					slMin, _, slHasMin := vrGetSliceMinLen(&st, ins.A)
+					if slHasMin && idxHi < slMin {
+						proven = true
+					}
+					for soi := usize(0); !proven && soi < st.nSlOrds; soi++ {
+						so := st.slOrds[soi]
+						if so.sliceLoc != ins.A {
+							continue
+						}
+						if so.subK == 0 {
+							if so.kind == vrRelLT && idxDelta == 0 &&
+								(idxBase == so.loc || vrHasRel(&st, vrRelEQ, idxBase, so.loc) || vrHasRel(&st, vrRelLE, idxBase, so.loc) || vrHasRel(&st, vrRelLT, idxBase, so.loc)) {
+								proven = true
+							} else if (so.kind == vrRelLE || so.kind == vrRelEQ) && idxDelta == 0 && vrHasRel(&st, vrRelLT, idxBase, so.loc) {
+								proven = true
+							}
+						} else if slHasMin && slMin >= so.subK {
+							if (so.kind == vrRelLE || so.kind == vrRelEQ) && idxDelta < so.subK &&
+								(idxBase == so.loc || vrHasRel(&st, vrRelEQ, idxBase, so.loc) || vrHasRel(&st, vrRelLE, idxBase, so.loc) || vrHasRel(&st, vrRelLT, idxBase, so.loc)) {
+								proven = true
+							} else if so.kind == vrRelLT && idxDelta <= so.subK &&
+								(idxBase == so.loc || vrHasRel(&st, vrRelEQ, idxBase, so.loc) || vrHasRel(&st, vrRelLE, idxBase, so.loc) || vrHasRel(&st, vrRelLT, idxBase, so.loc)) {
+								proven = true
+							}
+						}
+					}
+				}
+			}
+			if proven {
+				f.Insts[i].SubOp = ins.SubOp | IdxFlagBoundsProven
+			}
+		}
+
+		// Recognize short-circuit `res = false; if lhs { ...; res = rhs }` (AND) or
+		// `res = true; notLhs = !lhs; if notLhs { ...; res = rhs }` (OR) for arbitrary nesting!
+		if ins.Dst != 0 && ins.Dst < f.NumLocals && f.Locals[ins.Dst].TypeID == types.TYBool && ifSP > 0 && ifSP <= vrMaxDepth {
+			top := &ifStack[ifSP-1]
+			if !top.hasElse && !top.thenExits && !top.shortWrote && constKind[ins.Dst] == 1 {
+				if constVal[ins.Dst] == 0 {
+					top.isShortAnd = true
+					top.shortRes = ins.Dst
+					top.shortLhs = top.condLoc
+					top.shortLhsVer = top.condVer
+					top.shortWrote = true
+					if op == Opcode.Copy {
+						top.shortRhs = ins.A
+					} else if op == Opcode.Binary && ins.A < f.NumLocals && ins.B < f.NumLocals {
+						bop := BinOp(ins.SubOp)
+						if bop == BinOp.Lt || bop == BinOp.Le || bop == BinOp.Gt || bop == BinOp.Ge || bop == BinOp.Eq || bop == BinOp.Neq {
+							top.shortRhsOp = ins.SubOp
+							top.shortRhsA = ins.A
+							top.shortRhsB = ins.B
+							top.shortRhsVerA = defVer[ins.A]
+							top.shortRhsVerB = defVer[ins.B]
+						}
+					}
+				} else if constVal[ins.Dst] == 1 {
+					if cb, ok := vrFindComb(&st, top.condLoc); ok && cb.kind == vrCombNot && cb.a < f.NumLocals && defVer[cb.a] == cb.verA {
+						top.isShortOr = true
+						top.shortRes = ins.Dst
+						top.shortLhs = cb.a
+						top.shortLhsVer = cb.verA
+						top.shortWrote = true
+						if op == Opcode.Copy {
+							top.shortRhs = ins.A
+						} else if op == Opcode.Binary && ins.A < f.NumLocals && ins.B < f.NumLocals {
+							bop := BinOp(ins.SubOp)
+							if bop == BinOp.Lt || bop == BinOp.Le || bop == BinOp.Gt || bop == BinOp.Ge || bop == BinOp.Eq || bop == BinOp.Neq {
+								top.shortRhsOp = ins.SubOp
+								top.shortRhsA = ins.A
+								top.shortRhsB = ins.B
+								top.shortRhsVerA = defVer[ins.A]
+								top.shortRhsVerB = defVer[ins.B]
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Process write to ins.Dst & interval transfer functions
+		d := ins.Dst
+		if d != 0 && d < f.NumLocals {
+			// Record pre-branch range of genuinely mutable locals in enclosing If frames
+			// BEFORE mutating `d`, for EndIf Flix lattice JOIN!
+			if !addrTaken[d] && writeCount[d] > 1 && ifSP > 0 {
+				plo, phi, pok := vrGetRange(&st, ts, f, constKind, constVal, d)
+				if pok {
+					for fi := usize(0); fi < ifSP && fi < vrMaxDepth; fi++ {
+						fr := &ifStack[fi]
+						foundMod := false
+						for mi := usize(0); mi < fr.nMods; mi++ {
+							if fr.mods[mi].loc == d {
+								foundMod = true
+								break
+							}
+						}
+						if !foundMod && fr.nMods < vrMaxMods {
+							fr.mods[fr.nMods] = vrModEntry{
+								loc:   d,
+								preOk: pok,
+								preLo: plo,
+								preHi: phi,
+							}
+							fr.nMods++
+						}
+					}
+				}
+			}
+			// Compute transfer function from old state BEFORE invalidating `d`!
+			hasNewBnd := false
+			var newLo u64 = 0
+			var newHi u64 = ^u64(0)
+			newEqSrc := u16(0)
+			newSliceLen := u16(0)
+			newConst := false
+			var newConstV u64 = 0
+			hasNewComb := false
+			var newComb vrComb
+			hasNewOff := false
+			var newOff vrOffset
+
+			if !addrTaken[d] {
+				tmax, isU := vrUnsignedTypeMax(ts, f.Locals[d].TypeID)
+				if op == Opcode.ConstInt {
+					cv := maskForIntType(ts, ins.TypeID, ins.Imm)
+					newConst = true
+					newConstV = cv
+					if isU {
+						hasNewBnd = true
+						newLo = cv
+						newHi = cv
+					}
+				} else if op == Opcode.Copy && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] {
+					if constKind[ins.A] == 1 && (ts.IsIntType(ins.TypeID) || ts.IsBoolType(ins.TypeID)) {
+						newConst = true
+						newConstV = maskForIntType(ts, ins.TypeID, constVal[ins.A])
+					}
+					if sliceLenOf[ins.A] != 0 {
+						newSliceLen = sliceLenOf[ins.A]
+					}
+					alo, ahi, aok := vrGetRange(&st, ts, f, constKind, constVal, ins.A)
+					if aok && isU {
+						hasNewBnd = true
+						newLo = alo
+						newHi = ahi
+						if newHi > tmax {
+							newHi = tmax
+						}
+					}
+					if ins.A != d {
+						newEqSrc = ins.A
+					}
+				} else if op == Opcode.SliceLen && ins.SubOp == 0 && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] {
+					if writeCount[ins.A] == 0 || (writeCount[ins.A] == 1 && defVer[ins.A] == 1) {
+						newSliceLen = ins.A
+					}
+				} else if op == Opcode.Unary && UnaryOp(ins.SubOp) == UnaryOp.Not && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] {
+					hasNewComb = true
+					newComb = vrComb{dst: d, kind: vrCombNot, a: ins.A, verA: defVer[ins.A]}
+				} else if op == Opcode.Cast && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] && isU {
+					alo, ahi, aok := vrGetRange(&st, ts, f, constKind, constVal, ins.A)
+					if aok && ahi <= tmax {
+						hasNewBnd = true
+						newLo = alo
+						newHi = ahi
+						if ins.A != d {
+							newEqSrc = ins.A
+							hasNewOff = true
+							newOff = vrOffset{dst: d, base: ins.A, delta: 0, isSub: false, depth: st.depth}
+						}
+					}
+				} else if op == Opcode.Binary && ins.A < f.NumLocals && ins.B < f.NumLocals && !addrTaken[ins.A] && !addrTaken[ins.B] {
+					bop := BinOp(ins.SubOp)
+					if bop == BinOp.Lt || bop == BinOp.Le || bop == BinOp.Gt || bop == BinOp.Ge || bop == BinOp.Eq || bop == BinOp.Neq {
+						hasNewComb = true
+						newComb = vrComb{dst: d, kind: vrCombCmp, subOp: ins.SubOp, a: ins.A, b: ins.B, verA: defVer[ins.A], verB: defVer[ins.B]}
+					} else if isU {
+						alo, ahi, aok := vrGetRange(&st, ts, f, constKind, constVal, ins.A)
+						blo, bhi, bok := vrGetRange(&st, ts, f, constKind, constVal, ins.B)
+						if bop == BinOp.And && bok {
+							hasNewBnd = true
+							newLo = 0
+							newHi = bhi
+							if aok && ahi < newHi {
+								newHi = ahi
+							}
+						} else if bop == BinOp.Rem && constKind[ins.B] == 1 && constVal[ins.B] > 0 {
+							hasNewBnd = true
+							newLo = 0
+							newHi = constVal[ins.B] - 1
+							if aok && ahi < newHi {
+								newHi = ahi
+							}
+						} else if bop == BinOp.Shr && aok && constKind[ins.B] == 1 && constVal[ins.B] < 64 {
+							sh := constVal[ins.B]
+							hasNewBnd = true
+							newLo = alo >> sh
+							newHi = ahi >> sh
+						} else if bop == BinOp.Shl && aok && constKind[ins.B] == 1 && constVal[ins.B] < 64 {
+							sh := constVal[ins.B]
+							if ahi <= (tmax >> sh) {
+								hasNewBnd = true
+								newLo = alo << sh
+								newHi = ahi << sh
+							}
+						} else if bop == BinOp.Mul && aok && bok {
+							if bhi == 0 || ahi == 0 {
+								hasNewBnd = true
+								newLo = 0
+								newHi = 0
+							} else if ahi <= 0xFFFFFFFF && bhi <= 0xFFFFFFFF {
+								prod := ahi * bhi
+								if prod <= tmax {
+									hasNewBnd = true
+									newLo = alo * blo
+									newHi = prod
+								}
+							}
+						} else if bop == BinOp.Add {
+							if aok && bok && ahi <= tmax-bhi {
+								hasNewBnd = true
+								newLo = alo + blo
+								newHi = ahi + bhi
+							}
+							if constKind[ins.B] == 1 && ins.A != d {
+								hasNewOff = true
+								newOff = vrOffset{dst: d, base: ins.A, delta: constVal[ins.B], isSub: false, depth: st.depth}
+							} else if constKind[ins.A] == 1 && ins.B != d {
+								hasNewOff = true
+								newOff = vrOffset{dst: d, base: ins.B, delta: constVal[ins.A], isSub: false, depth: st.depth}
+							}
+						} else if bop == BinOp.Sub {
+							if aok && bok && alo >= bhi {
+								hasNewBnd = true
+								newLo = alo - bhi
+								newHi = ahi - blo
+							}
+							if constKind[ins.B] == 1 && ins.A != d {
+								hasNewOff = true
+								newOff = vrOffset{dst: d, base: ins.A, delta: constVal[ins.B], isSub: true, depth: st.depth}
+							}
+						}
+					}
+				}
+			}
+
+			defVer[d]++
+			vrInvalidateLocal(&st, d)
+			constKind[d] = 0
+			sliceLenOf[d] = newSliceLen
+			if newConst {
+				constKind[d] = 1
+				constVal[d] = newConstV
+			}
+			if hasNewBnd && newLo <= newHi {
+				_ = vrAddBound(&st, d, newLo, newHi)
+			}
+			if hasNewOff {
+				vrAddOff(&st, newOff)
+				vrCloseFixedPoint(&st, ts, f, constKind, constVal)
+			}
+			if newEqSrc != 0 {
+				if vrAddRel(&st, vrRelEQ, d, newEqSrc) {
+					vrCloseFixedPoint(&st, ts, f, constKind, constVal)
+				}
+			}
+			if hasNewComb {
+				vrPutComb(&st, newComb)
+			}
+			// Propagate Wave 3 slice refinement bounds/orders on SliceLen & slice Copy
+			if op == Opcode.SliceLen && ins.SubOp == 0 && newSliceLen != 0 {
+				slMin, slMax, slHas := vrGetSliceMinLen(&st, newSliceLen)
+				slChanged := false
+				if slHas && vrAddBound(&st, d, slMin, slMax) {
+					slChanged = true
+				}
+				for soi := usize(0); soi < st.nSlOrds; soi++ {
+					so := st.slOrds[soi]
+					if so.sliceLoc == newSliceLen && so.subK == 0 {
+						if vrAddRel(&st, so.kind, so.loc, d) {
+							slChanged = true
+						}
+					}
+				}
+				if slChanged {
+					vrCloseFixedPoint(&st, ts, f, constKind, constVal)
+				}
+			} else if op == Opcode.Copy && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] && !addrTaken[d] {
+				if slMin, slMax, slHas := vrGetSliceMinLen(&st, ins.A); slHas {
+					vrAddSliceBound(&st, d, slMin, slMax)
+				}
+				curOrd := st.nSlOrds
+				for soi := usize(0); soi < curOrd; soi++ {
+					if st.slOrds[soi].sliceLoc == ins.A {
+						vrAddSliceOrder(&st, st.slOrds[soi].loc, d, st.slOrds[soi].kind, st.slOrds[soi].subK)
+					}
+				}
+			}
+			// Trigger post-write Wave 3 refinement facts (dependent returns & named refined locals)
+			for fi := u16(0); fi < f.NumRefinFacts; fi++ {
+				if f.RefinFacts[fi].TriggerLoc == d {
+					vrInjectRefinFact(&st, ts, f, constKind, constVal, sliceLenOf, addrTaken, f.RefinFacts[fi])
+				}
+			}
+		}
+	}
+}

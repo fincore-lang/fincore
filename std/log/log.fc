@@ -1,17 +1,93 @@
-// Package log provides a zero-allocation structured logger over Stdio + Clock.
-// `opaque scoped type Logger` encapsulates `Stdio` + `Clock` capabilities cleanly.
-// Output format and ANSI colors match Go's `zerolog.ConsoleWriter`:
-//   \x1b[90mHH:MM:SS\x1b[0m <LVL> <msg> \x1b[36m<key>=\x1b[0m<val>
-package log with Stdio, Clock
+// Package log provides a zero-allocation, compile-time-safe structured logger
+// inspired by Go's zerolog and powered by FinCore's unique language features:
+//
+//   1. Linear `Event` & `Context` (`linear type`): forgetting `.Msg()`/`.Send()`
+//      or `.Logger()` is a compile-time error [E3004] — zero silent dropped logs!
+//   2. Zero-reflection comptime struct logging (`log.Fields`, `log.Field`):
+//      uses `comptime for` + `fieldCount`/`fieldName`/`fieldRef` to unroll structs
+//      directly into typed field writes with zero heap allocation or runtime reflect.
+//   3. Compile-time secret redaction (`log.Secret` + `MarshalLog`): opaque secrets
+//      always emit `[REDACTED]` — impossible to accidentally leak credentials.
+//   4. Algebraic effect `log.Log` + pure `log.Recorder`: ambient structured logging
+//      without plumbing a logger parameter, plus 100% pure unit-test log capture
+//      requiring zero `Stdio`/`Clock` capabilities.
+//   5. Pre-baked sub-loggers (`lg.With().Str(...).Logger()`), dual Console ANSI
+//      (matching `zerolog.ConsoleWriter`) + NDJSON output, and lock-free `Sampler`.
+//   6. Zero `std/rt/fmt` dependency — direct byte-buffer encoding, Layer-2 Total.
+package log with Stdio, Clock, Log
+
+import "std/core"
 
 const (
-	LevelDebug u8 = 0
-	LevelInfo  u8 = 1
-	LevelWarn  u8 = 2
-	LevelError u8 = 3
+	LevelTrace    u8 = 0
+	LevelDebug    u8 = 1
+	LevelInfo     u8 = 2
+	LevelWarn     u8 = 3
+	LevelError    u8 = 4
+	LevelDisabled u8 = 5
+
+	FormatConsole      u8 = 0 // ANSI colored ConsoleWriter format (default)
+	FormatConsolePlain u8 = 1 // Plain console format (no ANSI escapes)
+	FormatJSON         u8 = 2 // Zerolog-compatible NDJSON format
+
+	maxFieldBuf usize = 256
+	maxCtxBuf   usize = 128
+	maxLineBuf  usize = 384
+	maxRecBuf   usize = 2048
 )
 
+// ---------------------------------------------------------------------------
+// Compile-time Secret type (always redacted in logs — never leaks plaintext!)
+
+opaque type Secret struct {
+	raw string
+}
+
+func NewSecret(val string) Secret {
+	return Secret{raw: val}
+}
+
+func (s const *Secret) Expose() string {
+	return s.raw
+}
+
+func (s const *Secret) MarshalLog(dst []byte) usize {
+	return copy(dst, const []byte("[REDACTED]"))
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free zero-allocation Sampler (e.g. log 1 of every N events)
+
+type Sampler struct {
+	every   u64
+	counter Atomic[u64]
+}
+
+func Every(n u64) Sampler {
+	var s Sampler
+	if n == 0 {
+		s.every = 1
+	} else {
+		s.every = n
+	}
+	return s
+}
+
+func (s *Sampler) Allow() bool {
+	if s.every <= 1 {
+		return true
+	}
+	prev := s.counter.Add(1)
+	return (prev % s.every) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Low-level zero-alloc byte encoders (zero std/rt/fmt dependency, Layer-2 Total)
+
 func levelName(lvl u8) string {
+	if lvl == LevelTrace {
+		return "TRC"
+	}
 	if lvl == LevelDebug {
 		return "DBG"
 	}
@@ -24,7 +100,26 @@ func levelName(lvl u8) string {
 	return "ERR"
 }
 
+func levelJSONName(lvl u8) string {
+	if lvl == LevelTrace {
+		return "trace"
+	}
+	if lvl == LevelDebug {
+		return "debug"
+	}
+	if lvl == LevelInfo {
+		return "info"
+	}
+	if lvl == LevelWarn {
+		return "warn"
+	}
+	return "error"
+}
+
 func levelColored(lvl u8) string {
+	if lvl == LevelTrace {
+		return "\x1b[35mTRC\x1b[0m"
+	}
 	if lvl == LevelDebug {
 		return "\x1b[33mDBG\x1b[0m"
 	}
@@ -37,6 +132,43 @@ func levelColored(lvl u8) string {
 	return "\x1b[1;31mERR\x1b[0m"
 }
 
+func errName(err error) string {
+	if err == ErrEOF {
+		return "EOF"
+	}
+	if err == ErrTimeout {
+		return "timeout"
+	}
+	if err == ErrCancelled {
+		return "cancelled"
+	}
+	if err == ErrZeroWrite {
+		return "zero write"
+	}
+	if err == ErrClosed {
+		return "closed"
+	}
+	if err == ErrIO {
+		return "I/O error"
+	}
+	if err == ErrNotFound {
+		return "not found"
+	}
+	if err == ErrMaxDepth {
+		return "max depth exceeded"
+	}
+	if err == ErrArenaFull {
+		return "arena full"
+	}
+	if err == ErrExec {
+		return "exec failed"
+	}
+	if err == ErrParse {
+		return "parse error"
+	}
+	return "error"
+}
+
 func isErrKey(key string) bool {
 	b := const []byte(key)
 	if len(b) == 5 && b[0] == 'e' && b[1] == 'r' && b[2] == 'r' && b[3] == 'o' && b[4] == 'r' {
@@ -44,6 +176,192 @@ func isErrKey(key string) bool {
 	}
 	if len(b) == 3 && b[0] == 'e' && b[1] == 'r' && b[2] == 'r' {
 		return true
+	}
+	return false
+}
+
+func putByte(dst []byte, pos usize, c byte) usize {
+	if pos < len(dst) {
+		dst[pos] = c
+		return pos + 1
+	}
+	return pos
+}
+
+func putStr(dst []byte, pos usize, s string) usize {
+	if pos >= len(dst) {
+		return pos
+	}
+	return pos + copy(dst[pos:], const []byte(s))
+}
+
+func putBytes(dst []byte, pos usize, b const []byte) usize {
+	if pos >= len(dst) {
+		return pos
+	}
+	return pos + copy(dst[pos:], b)
+}
+
+func putU64(dst []byte, pos usize, v u64) usize {
+	var tmp [20]byte
+	if v == 0 {
+		return putByte(dst, pos, '0')
+	}
+	n := usize(0)
+	cur := v
+	for step := usize(0); step < 20 && cur > 0; step++ {
+		tmp[n] = byte('0' + (cur % 10))
+		n++
+		cur /= 10
+	}
+	p := pos
+	for i := n; i > 0; i-- {
+		p = putByte(dst, p, tmp[i-1])
+	}
+	return p
+}
+
+func putI64(dst []byte, pos usize, v i64) usize {
+	p := pos
+	if v < 0 {
+		p = putByte(dst, p, '-')
+		return putU64(dst, p, u64(0)-u64(v))
+	}
+	return putU64(dst, p, u64(v))
+}
+
+func putHex(dst []byte, pos usize, v u64) usize {
+	const hexDigits = "0123456789abcdef"
+	p := putStr(dst, pos, "0x")
+	if v == 0 {
+		return putByte(dst, p, '0')
+	}
+	var tmp [16]byte
+	n := usize(0)
+	cur := v
+	for step := usize(0); step < 16 && cur > 0; step++ {
+		tmp[n] = hexDigits[usize(cur&0xF)]
+		n++
+		cur >>= 4
+	}
+	for i := n; i > 0; i-- {
+		p = putByte(dst, p, tmp[i-1])
+	}
+	return p
+}
+
+func putFloat(dst []byte, pos usize, v f64) usize {
+	p := pos
+	val := v
+	if val < 0.0 {
+		p = putByte(dst, p, '-')
+		val = -val
+	}
+	if val != val {
+		return putStr(dst, p, "NaN")
+	}
+	if val > 1.0e15 {
+		return putStr(dst, p, "Inf")
+	}
+	// Scale to 3 decimal places with rounding; trim trailing zeroes
+	scaled := u64(val*1000.0 + 0.5)
+	whole := scaled / 1000
+	frac := scaled % 1000
+	p = putU64(dst, p, whole)
+	if frac == 0 {
+		return p
+	}
+	p = putByte(dst, p, '.')
+	d1 := byte('0' + (frac / 100))
+	d2 := byte('0' + ((frac / 10) % 10))
+	d3 := byte('0' + (frac % 10))
+	p = putByte(dst, p, d1)
+	if d2 != '0' || d3 != '0' {
+		p = putByte(dst, p, d2)
+		if d3 != '0' {
+			p = putByte(dst, p, d3)
+		}
+	}
+	return p
+}
+
+func putDuration(dst []byte, pos usize, ns u64) usize {
+	if ns < 1000 {
+		p := putU64(dst, pos, ns)
+		return putStr(dst, p, "ns")
+	}
+	if ns < 1_000_000 {
+		p := putU64(dst, pos, ns/1000)
+		rem := (ns % 1000) / 100
+		if rem > 0 {
+			p = putByte(dst, p, '.')
+			p = putByte(dst, p, byte('0'+rem))
+		}
+		return putStr(dst, p, "us")
+	}
+	if ns < 1_000_000_000 {
+		p := putU64(dst, pos, ns/1_000_000)
+		rem := (ns % 1_000_000) / 100_000
+		if rem > 0 {
+			p = putByte(dst, p, '.')
+			p = putByte(dst, p, byte('0'+rem))
+		}
+		return putStr(dst, p, "ms")
+	}
+	p := putU64(dst, pos, ns/1_000_000_000)
+	rem := (ns % 1_000_000_000) / 100_000_000
+	if rem > 0 {
+		p = putByte(dst, p, '.')
+		p = putByte(dst, p, byte('0'+rem))
+	}
+	return putByte(dst, p, 's')
+}
+
+func putIPv4(dst []byte, pos usize, ip u32) usize {
+	p := putU64(dst, pos, u64((ip>>24)&0xFF))
+	p = putByte(dst, p, '.')
+	p = putU64(dst, p, u64((ip>>16)&0xFF))
+	p = putByte(dst, p, '.')
+	p = putU64(dst, p, u64((ip>>8)&0xFF))
+	p = putByte(dst, p, '.')
+	return putU64(dst, p, u64(ip&0xFF))
+}
+
+func putJSONEscaped(dst []byte, pos usize, b const []byte) usize {
+	const hexDigits = "0123456789abcdef"
+	p := putByte(dst, pos, '"')
+	for i := usize(0); i < len(b); i++ {
+		c := b[i]
+		if c == '"' {
+			p = putStr(dst, p, "\\\"")
+		} else if c == '\\' {
+			p = putStr(dst, p, "\\\\")
+		} else if c == '\n' {
+			p = putStr(dst, p, "\\n")
+		} else if c == '\r' {
+			p = putStr(dst, p, "\\r")
+		} else if c == '\t' {
+			p = putStr(dst, p, "\\t")
+		} else if c < 0x20 {
+			p = putStr(dst, p, "\\u00")
+			p = putByte(dst, p, hexDigits[usize((c>>4)&0xF)])
+			p = putByte(dst, p, hexDigits[usize(c&0xF)])
+		} else {
+			p = putByte(dst, p, c)
+		}
+	}
+	return putByte(dst, p, '"')
+}
+
+func consoleNeedsQuote(b const []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	for i := usize(0); i < len(b); i++ {
+		c := b[i]
+		if c == ' ' || c == '"' || c == '\t' || c == '\n' || c == '=' {
+			return true
+		}
 	}
 	return false
 }
@@ -67,111 +385,702 @@ func formatClockHMS(dst []byte, unixNs u64) usize {
 	return 8
 }
 
-func formatLine(dst []byte, unixNs u64, lvl u8, msg string) usize {
-	var ts [8]byte
-	tn := formatClockHMS(ts[:], unixNs)
-	return formatTo(dst, "\x1b[90m%s\x1b[0m %s %s\n", string(ts[:tn]), levelColored(lvl), msg)
+// ---------------------------------------------------------------------------
+// Unified zero-alloc field encoder (`EventBuf`) shared by Event, Context, EffEvent
+
+type EventBuf struct {
+	fmt     u8
+	lvl     u8
+	enabled bool
+	n       usize
+	buf     [maxFieldBuf]byte
 }
 
-func formatKV(dst []byte, unixNs u64, lvl u8, msg string, key string, val u64) usize {
-	var ts [8]byte
-	tn := formatClockHMS(ts[:], unixNs)
-	if isErrKey(key) {
-		return formatTo(dst, "\x1b[90m%s\x1b[0m %s %s \x1b[1;36m%s=\x1b[0m\x1b[1;31m%d\x1b[0m\n", string(ts[:tn]), levelColored(lvl), msg, key, val)
+func (b *EventBuf) appendByte(c byte) {
+	if b.n < maxFieldBuf {
+		b.buf[b.n] = c
+		b.n++
 	}
-	return formatTo(dst, "\x1b[90m%s\x1b[0m %s %s \x1b[36m%s=\x1b[0m%d\n", string(ts[:tn]), levelColored(lvl), msg, key, val)
 }
 
-func formatKVStr(dst []byte, unixNs u64, lvl u8, msg string, key string, val string) usize {
+func (b *EventBuf) appendStr(s string) {
+	if b.n < maxFieldBuf {
+		b.n += copy(b.buf[b.n:], const []byte(s))
+	}
+}
+
+func (b *EventBuf) appendBytes(v const []byte) {
+	if b.n < maxFieldBuf {
+		b.n += copy(b.buf[b.n:], v)
+	}
+}
+
+func (b *EventBuf) putKey(k string, highlightErr bool) {
+	if b.fmt == FormatJSON {
+		b.appendByte(',')
+		b.n = putJSONEscaped(b.buf[:], b.n, const []byte(k))
+		b.appendByte(':')
+		return
+	}
+	if b.fmt == FormatConsole {
+		if highlightErr || isErrKey(k) {
+			b.appendStr(" \x1b[1;36m")
+		} else {
+			b.appendStr(" \x1b[36m")
+		}
+		b.appendStr(k)
+		b.appendStr("=\x1b[0m")
+		return
+	}
+	// FormatConsolePlain
+	b.appendByte(' ')
+	b.appendStr(k)
+	b.appendByte('=')
+}
+
+func (b *EventBuf) addStrBytes(k string, v const []byte, isErrVal bool) {
+	if !b.enabled {
+		return
+	}
+	errStyle := isErrVal || isErrKey(k)
+	b.putKey(k, errStyle)
+	if b.fmt == FormatJSON {
+		b.n = putJSONEscaped(b.buf[:], b.n, v)
+		return
+	}
+	if b.fmt == FormatConsole && errStyle {
+		b.appendStr("\x1b[1;31m")
+		if consoleNeedsQuote(v) {
+			b.n = putJSONEscaped(b.buf[:], b.n, v)
+		} else {
+			b.appendBytes(v)
+		}
+		b.appendStr("\x1b[0m")
+		return
+	}
+	if consoleNeedsQuote(v) {
+		b.n = putJSONEscaped(b.buf[:], b.n, v)
+	} else {
+		b.appendBytes(v)
+	}
+}
+
+func (b *EventBuf) addUint(k string, v u64) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	b.n = putU64(b.buf[:], b.n, v)
+}
+
+func (b *EventBuf) addInt(k string, v i64) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	b.n = putI64(b.buf[:], b.n, v)
+}
+
+func (b *EventBuf) addHex(k string, v u64) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	if b.fmt == FormatJSON {
+		b.appendByte('"')
+		b.n = putHex(b.buf[:], b.n, v)
+		b.appendByte('"')
+		return
+	}
+	b.n = putHex(b.buf[:], b.n, v)
+}
+
+func (b *EventBuf) addFloat(k string, v f64) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	b.n = putFloat(b.buf[:], b.n, v)
+}
+
+func (b *EventBuf) addBool(k string, v bool) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	if v {
+		b.appendStr("true")
+	} else {
+		b.appendStr("false")
+	}
+}
+
+func (b *EventBuf) addErr(k string, err error) {
+	if !b.enabled || err == nil {
+		return
+	}
+	b.addStrBytes(k, const []byte(errName(err)), true)
+}
+
+func (b *EventBuf) addDur(k string, ns u64) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	if b.fmt == FormatJSON {
+		b.n = putU64(b.buf[:], b.n, ns)
+		return
+	}
+	b.n = putDuration(b.buf[:], b.n, ns)
+}
+
+func (b *EventBuf) addIPv4(k string, ip u32) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	if b.fmt == FormatJSON {
+		b.appendByte('"')
+		b.n = putIPv4(b.buf[:], b.n, ip)
+		b.appendByte('"')
+		return
+	}
+	b.n = putIPv4(b.buf[:], b.n, ip)
+}
+
+func (b *EventBuf) addRawJSON(k string, raw const []byte) {
+	if !b.enabled {
+		return
+	}
+	b.putKey(k, false)
+	b.appendBytes(raw)
+}
+
+func (b *EventBuf) finalizeLine(out []byte, unixNs u64, msg string) usize {
+	p := usize(0)
+	if b.fmt == FormatJSON {
+		p = putStr(out, p, "{\"level\":\"")
+		p = putStr(out, p, levelJSONName(b.lvl))
+		p = putStr(out, p, "\",\"time\":")
+		p = putU64(out, p, unixNs/1_000_000_000)
+		p = putBytes(out, p, b.buf[:b.n])
+		if len(msg) > 0 {
+			p = putStr(out, p, ",\"message\":")
+			p = putJSONEscaped(out, p, const []byte(msg))
+		}
+		p = putStr(out, p, "}\n")
+		return p
+	}
 	var ts [8]byte
 	tn := formatClockHMS(ts[:], unixNs)
-	if isErrKey(key) {
-		return formatTo(dst, "\x1b[90m%s\x1b[0m %s %s \x1b[1;36m%s=\x1b[0m\x1b[1;31m%s\x1b[0m\n", string(ts[:tn]), levelColored(lvl), msg, key, val)
+	if b.fmt == FormatConsole {
+		p = putStr(out, p, "\x1b[90m")
+		p = putBytes(out, p, ts[:tn])
+		p = putStr(out, p, "\x1b[0m ")
+		p = putStr(out, p, levelColored(b.lvl))
+	} else {
+		p = putBytes(out, p, ts[:tn])
+		p = putByte(out, p, ' ')
+		p = putStr(out, p, levelName(b.lvl))
 	}
-	return formatTo(dst, "\x1b[90m%s\x1b[0m %s %s \x1b[36m%s=\x1b[0m%s\n", string(ts[:tn]), levelColored(lvl), msg, key, val)
+	if len(msg) > 0 {
+		p = putByte(out, p, ' ')
+		p = putStr(out, p, msg)
+	}
+	p = putBytes(out, p, b.buf[:b.n])
+	return putByte(out, p, '\n')
 }
+
+// Comptime reflection encoder: unrolls any FinCore struct or value at compile time
+// with zero runtime reflect, automatically redacting `log.Secret` / custom `MarshalLog`!
+func encodeComptimeField[T any](b *EventBuf, k string, v const *T) {
+	if !b.enabled {
+		return
+	}
+	comptime if hasMethod(v, "MarshalLog") {
+		var tmp [128]byte
+		n := v.MarshalLog(tmp[:])
+		b.addStrBytes(k, tmp[:n], false)
+		return
+	}
+	const kd = typeKind(v)
+	comptime if kd == core.KindBool {
+		b.addBool(k, *v)
+	} else comptime if core.IsSignedKind(kd) {
+		b.addInt(k, i64(*v))
+	} else comptime if core.IsUnsignedKind(kd) {
+		b.addUint(k, u64(*v))
+	} else comptime if core.IsFloatKind(kd) {
+		b.addFloat(k, f64(*v))
+	} else comptime if kd == core.KindString {
+		b.addStrBytes(k, const []byte(*v), false)
+	} else comptime if kd == core.KindByteSlice {
+		b.addStrBytes(k, *v, false)
+	} else comptime if kd == core.KindByteArray {
+		b.addStrBytes(k, (*v)[:], false)
+	} else comptime if kd == core.KindPtr {
+		encodeComptimeField(b, k, *v)
+	} else comptime if kd == core.KindStruct {
+		comptime for i := range fieldCount(v) {
+			encodeComptimeField(b, fieldName(v, i), fieldRef(v, i))
+		}
+	} else comptime if kd == core.KindEnum {
+		comptime if variantCount(v) == 2 &&
+			variantName(v, 0) == "None" && variantName(v, 1) == "Some" &&
+			variantPayCount(v, 0) == 0 && variantPayCount(v, 1) == 1 {
+			match *v {
+				None    -> b.addStrBytes(k, const []byte("none"), false)
+				Some(x) -> encodeComptimeField(b, k, &x)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Explicit Capability Logger (`Logger`), Linear `Context`, Linear `Event`
 
 opaque scoped type Logger struct {
 	io       Stdio
 	clock    Clock
 	minLevel u8
+	fmt      u8
+	ctxLen   usize
+	ctxBuf   [maxCtxBuf]byte
 }
 
 func New(io Stdio, clock Clock, minLevel u8) Logger {
-	return Logger{io: io, clock: clock, minLevel: minLevel}
+	return Logger{io: io, clock: clock, minLevel: minLevel, fmt: FormatConsole}
 }
 
-func (l const *Logger) writeLine(lvl u8, msg string) {
-	if lvl < l.minLevel {
+func NewJSON(io Stdio, clock Clock, minLevel u8) Logger {
+	return Logger{io: io, clock: clock, minLevel: minLevel, fmt: FormatJSON}
+}
+
+func NewPlain(io Stdio, clock Clock, minLevel u8) Logger {
+	return Logger{io: io, clock: clock, minLevel: minLevel, fmt: FormatConsolePlain}
+}
+
+func (l const *Logger) Level(minLevel u8) Logger {
+	out := *l
+	out.minLevel = minLevel
+	return out
+}
+
+func (l const *Logger) Format(fmt u8) Logger {
+	out := *l
+	out.fmt = fmt
+	return out
+}
+
+func (l const *Logger) NoColor() Logger {
+	out := *l
+	if out.fmt == FormatConsole {
+		out.fmt = FormatConsolePlain
+	}
+	return out
+}
+
+func (l const *Logger) Enabled(lvl u8) bool {
+	return lvl >= l.minLevel && l.minLevel < LevelDisabled
+}
+
+func (l const *Logger) startEvent(lvl u8) Event {
+	en := l.Enabled(lvl)
+	e := Event{io: l.io, clock: l.clock}
+	e.b.fmt = l.fmt
+	e.b.lvl = lvl
+	e.b.enabled = en
+	if en && l.ctxLen > 0 {
+		e.b.n = copy(e.b.buf[:], l.ctxBuf[:l.ctxLen])
+	}
+	return e
+}
+
+func (l const *Logger) Trace() Event { return l.startEvent(LevelTrace) }
+func (l const *Logger) Debug() Event { return l.startEvent(LevelDebug) }
+func (l const *Logger) Info() Event  { return l.startEvent(LevelInfo) }
+func (l const *Logger) Warn() Event  { return l.startEvent(LevelWarn) }
+func (l const *Logger) Error() Event { return l.startEvent(LevelError) }
+func (l const *Logger) Log(lvl u8) Event { return l.startEvent(lvl) }
+
+func (l const *Logger) With() Context {
+	c := Context{io: l.io, clock: l.clock, minLevel: l.minLevel, fmt: l.fmt}
+	c.b.fmt = l.fmt
+	c.b.enabled = true
+	if l.ctxLen > 0 {
+		c.b.n = copy(c.b.buf[:], l.ctxBuf[:l.ctxLen])
+	}
+	return c
+}
+
+// HandleEmit bridges an algebraic `log.Log` effect handler directly to `l`.
+func (l const *Logger) HandleEmit(lvl u8, line const []byte) {
+	if l.Enabled(lvl) {
+		_ = l.io.WriteStderr(line)
+	}
+}
+
+func (l const *Logger) NowNs() u64 { return l.clock.UnixNs() }
+func (l const *Logger) MinLevel() u8 { return l.minLevel }
+func (l const *Logger) OutputFormat() u8 { return l.fmt }
+
+// ---------------------------------------------------------------------------
+// Linear `Context` for pre-baked zero-alloc sub-loggers (`lg.With()...Logger()`)
+
+linear type Context struct {
+	io       Stdio
+	clock    Clock
+	minLevel u8
+	fmt      u8
+	b        EventBuf
+}
+
+func (c Context) Str(k string, v string) Context {
+	c.b.addStrBytes(k, const []byte(v), false)
+	return c
+}
+
+func (c Context) Bytes(k string, v const []byte) Context {
+	c.b.addStrBytes(k, v, false)
+	return c
+}
+
+func (c Context) Uint(k string, v u64) Context {
+	c.b.addUint(k, v)
+	return c
+}
+
+func (c Context) Int(k string, v i64) Context {
+	c.b.addInt(k, v)
+	return c
+}
+
+func (c Context) Hex(k string, v u64) Context {
+	c.b.addHex(k, v)
+	return c
+}
+
+func (c Context) Float(k string, v f64) Context {
+	c.b.addFloat(k, v)
+	return c
+}
+
+func (c Context) Bool(k string, v bool) Context {
+	c.b.addBool(k, v)
+	return c
+}
+
+func (c Context) Err(err error) Context {
+	c.b.addErr("error", err)
+	return c
+}
+
+func (c Context) Dur(k string, ns u64) Context {
+	c.b.addDur(k, ns)
+	return c
+}
+
+func (c Context) IPv4(k string, ip u32) Context {
+	c.b.addIPv4(k, ip)
+	return c
+}
+
+func (c Context) Secret(k string, s Secret) Context {
+	_ = s
+	c.b.addStrBytes(k, const []byte("[REDACTED]"), false)
+	return c
+}
+
+func (c Context) Logger() Logger {
+	out := Logger{io: c.io, clock: c.clock, minLevel: c.minLevel, fmt: c.fmt}
+	out.ctxLen = copy(out.ctxBuf[:], c.b.buf[:c.b.n])
+	return out
+}
+
+// CtxFields appends all fields of struct `v` into sub-logger `Context` via comptime reflection.
+func CtxFields[T any](c Context, v const *T) Context {
+	encodeComptimeField(&c.b, "", v)
+	return c
+}
+
+// ---------------------------------------------------------------------------
+// Linear `Event` — compile-time proof [E3004] that every event ends in Msg/Send/Discard!
+
+linear type Event struct {
+	io    Stdio
+	clock Clock
+	b     EventBuf
+}
+
+func (e Event) Str(k string, v string) Event {
+	e.b.addStrBytes(k, const []byte(v), false)
+	return e
+}
+
+func (e Event) Bytes(k string, v const []byte) Event {
+	e.b.addStrBytes(k, v, false)
+	return e
+}
+
+func (e Event) Uint(k string, v u64) Event {
+	e.b.addUint(k, v)
+	return e
+}
+
+func (e Event) Int(k string, v i64) Event {
+	e.b.addInt(k, v)
+	return e
+}
+
+func (e Event) Hex(k string, v u64) Event {
+	e.b.addHex(k, v)
+	return e
+}
+
+func (e Event) Float(k string, v f64) Event {
+	e.b.addFloat(k, v)
+	return e
+}
+
+func (e Event) Bool(k string, v bool) Event {
+	e.b.addBool(k, v)
+	return e
+}
+
+func (e Event) Err(err error) Event {
+	e.b.addErr("error", err)
+	return e
+}
+
+func (e Event) AnErr(k string, err error) Event {
+	e.b.addErr(k, err)
+	return e
+}
+
+func (e Event) Dur(k string, ns u64) Event {
+	e.b.addDur(k, ns)
+	return e
+}
+
+func (e Event) IPv4(k string, ip u32) Event {
+	e.b.addIPv4(k, ip)
+	return e
+}
+
+func (e Event) RawJSON(k string, raw const []byte) Event {
+	e.b.addRawJSON(k, raw)
+	return e
+}
+
+func (e Event) Secret(k string, s Secret) Event {
+	_ = s
+	e.b.addStrBytes(k, const []byte("[REDACTED]"), false)
+	return e
+}
+
+func (e Event) Msg(msg string) {
+	if !e.b.enabled {
 		return
 	}
-	var buf [512]byte
-	n := formatLine(buf[:], l.clock.UnixNs(), lvl, msg)
-	_ = l.io.WriteStderr(buf[:n])
+	var out [maxLineBuf]byte
+	n := e.b.finalizeLine(out[:], e.clock.UnixNs(), msg)
+	_ = e.io.WriteStderr(out[:n])
 }
 
-func (l const *Logger) writeKV(lvl u8, msg string, key string, val u64) {
-	if lvl < l.minLevel {
+func (e Event) Send() {
+	if !e.b.enabled {
 		return
 	}
-	var buf [512]byte
-	n := formatKV(buf[:], l.clock.UnixNs(), lvl, msg, key, val)
-	_ = l.io.WriteStderr(buf[:n])
+	var out [maxLineBuf]byte
+	n := e.b.finalizeLine(out[:], e.clock.UnixNs(), "")
+	_ = e.io.WriteStderr(out[:n])
 }
 
-func (l const *Logger) writeKVStr(lvl u8, msg string, key string, val string) {
-	if lvl < l.minLevel {
+func (e Event) Discard() {
+	_ = e.b.enabled
+}
+
+// Fields appends every field of struct `v` into `e` at compile time (zero reflection,
+// automatic `log.Secret` redaction and custom `MarshalLog` support).
+func Fields[T any](e Event, v const *T) Event {
+	encodeComptimeField(&e.b, "", v)
+	return e
+}
+
+// Field appends a single typed value `v` (or custom `MarshalLog`) under key `k`.
+func Field[T any](e Event, k string, v const *T) Event {
+	encodeComptimeField(&e.b, k, v)
+	return e
+}
+
+// ---------------------------------------------------------------------------
+// Algebraic Effect `Log` + Pure Zero-Capability Test `Recorder` + `EffEvent`
+
+type Log effect {
+	emit(lvl u8, line const []byte)
+	minLevel() u8
+	nowNs() u64
+	format() u8
+}
+
+// Recorder captures structured log lines into a pure stack buffer for unit tests
+// with ZERO Stdio / Clock capabilities and ZERO heap allocations.
+type Recorder struct {
+	len   usize
+	count u32
+	buf   [maxRecBuf]byte
+}
+
+func (r *Recorder) Write(line const []byte) {
+	if r.len < maxRecBuf {
+		r.len += copy(r.buf[r.len:], line)
+	}
+	r.count++
+}
+
+func (r const *Recorder) Bytes() const []byte {
+	return r.buf[:r.len]
+}
+
+func (r const *Recorder) Count() u32 {
+	return r.count
+}
+
+func (r const *Recorder) Contains(sub string) bool {
+	sb := const []byte(sub)
+	if len(sb) == 0 {
+		return true
+	}
+	if len(sb) > r.len {
+		return false
+	}
+	lim := r.len - len(sb)
+	for i := usize(0); i <= lim; i++ {
+		eq := true
+		for j := usize(0); j < len(sb); j++ {
+			if r.buf[i+j] != sb[j] {
+				eq = false
+				break
+			}
+		}
+		if eq {
+			return true
+		}
+	}
+	return false
+}
+
+// Linear `EffEvent`: ambient zerolog builder powered by FinCore's algebraic `Log` effect!
+linear type EffEvent struct {
+	b EventBuf
+}
+
+func startEffEvent(lvl u8) EffEvent with Log {
+	minL := Log.minLevel()
+	e := EffEvent{}
+	e.b.lvl = lvl
+	e.b.enabled = lvl >= minL && minL < LevelDisabled
+	if e.b.enabled {
+		e.b.fmt = Log.format()
+	}
+	return e
+}
+
+func Trace() EffEvent with Log { return startEffEvent(LevelTrace) }
+func Debug() EffEvent with Log { return startEffEvent(LevelDebug) }
+func Info() EffEvent with Log  { return startEffEvent(LevelInfo) }
+func Warn() EffEvent with Log  { return startEffEvent(LevelWarn) }
+func Error() EffEvent with Log { return startEffEvent(LevelError) }
+
+func (e EffEvent) Str(k string, v string) EffEvent {
+	e.b.addStrBytes(k, const []byte(v), false)
+	return e
+}
+
+func (e EffEvent) Bytes(k string, v const []byte) EffEvent {
+	e.b.addStrBytes(k, v, false)
+	return e
+}
+
+func (e EffEvent) Uint(k string, v u64) EffEvent {
+	e.b.addUint(k, v)
+	return e
+}
+
+func (e EffEvent) Int(k string, v i64) EffEvent {
+	e.b.addInt(k, v)
+	return e
+}
+
+func (e EffEvent) Hex(k string, v u64) EffEvent {
+	e.b.addHex(k, v)
+	return e
+}
+
+func (e EffEvent) Float(k string, v f64) EffEvent {
+	e.b.addFloat(k, v)
+	return e
+}
+
+func (e EffEvent) Bool(k string, v bool) EffEvent {
+	e.b.addBool(k, v)
+	return e
+}
+
+func (e EffEvent) Err(err error) EffEvent {
+	e.b.addErr("error", err)
+	return e
+}
+
+func (e EffEvent) Dur(k string, ns u64) EffEvent {
+	e.b.addDur(k, ns)
+	return e
+}
+
+func (e EffEvent) IPv4(k string, ip u32) EffEvent {
+	e.b.addIPv4(k, ip)
+	return e
+}
+
+func (e EffEvent) RawJSON(k string, raw const []byte) EffEvent {
+	e.b.addRawJSON(k, raw)
+	return e
+}
+
+func (e EffEvent) Secret(k string, s Secret) EffEvent {
+	_ = s
+	e.b.addStrBytes(k, const []byte("[REDACTED]"), false)
+	return e
+}
+
+func (e EffEvent) Msg(msg string) with Log {
+	if !e.b.enabled {
 		return
 	}
-	var buf [512]byte
-	n := formatKVStr(buf[:], l.clock.UnixNs(), lvl, msg, key, val)
-	_ = l.io.WriteStderr(buf[:n])
+	var out [maxLineBuf]byte
+	n := e.b.finalizeLine(out[:], Log.nowNs(), msg)
+	Log.emit(e.b.lvl, out[:n])
 }
 
-func (l const *Logger) Debug(msg string) {
-	l.writeLine(LevelDebug, msg)
+func (e EffEvent) Send() with Log {
+	if !e.b.enabled {
+		return
+	}
+	var out [maxLineBuf]byte
+	n := e.b.finalizeLine(out[:], Log.nowNs(), "")
+	Log.emit(e.b.lvl, out[:n])
 }
 
-func (l const *Logger) Info(msg string) {
-	l.writeLine(LevelInfo, msg)
+func (e EffEvent) Discard() {
+	_ = e.b.enabled
 }
 
-func (l const *Logger) Warn(msg string) {
-	l.writeLine(LevelWarn, msg)
+func EffFields[T any](e EffEvent, v const *T) EffEvent {
+	encodeComptimeField(&e.b, "", v)
+	return e
 }
 
-func (l const *Logger) Error(msg string) {
-	l.writeLine(LevelError, msg)
-}
-
-func (l const *Logger) DebugKV(msg string, key string, val u64) {
-	l.writeKV(LevelDebug, msg, key, val)
-}
-
-func (l const *Logger) InfoKV(msg string, key string, val u64) {
-	l.writeKV(LevelInfo, msg, key, val)
-}
-
-func (l const *Logger) WarnKV(msg string, key string, val u64) {
-	l.writeKV(LevelWarn, msg, key, val)
-}
-
-func (l const *Logger) ErrorKV(msg string, key string, val u64) {
-	l.writeKV(LevelError, msg, key, val)
-}
-
-func (l const *Logger) DebugStr(msg string, key string, val string) {
-	l.writeKVStr(LevelDebug, msg, key, val)
-}
-
-func (l const *Logger) InfoStr(msg string, key string, val string) {
-	l.writeKVStr(LevelInfo, msg, key, val)
-}
-
-func (l const *Logger) WarnStr(msg string, key string, val string) {
-	l.writeKVStr(LevelWarn, msg, key, val)
-}
-
-func (l const *Logger) ErrorStr(msg string, key string, val string) {
-	l.writeKVStr(LevelError, msg, key, val)
+func EffField[T any](e EffEvent, k string, v const *T) EffEvent {
+	encodeComptimeField(&e.b, k, v)
+	return e
 }

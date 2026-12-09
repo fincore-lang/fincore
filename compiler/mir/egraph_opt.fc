@@ -1,0 +1,807 @@
+package mir pure
+
+import (
+	"finc/types"
+)
+
+// Bounded E-Graph Equality Saturation Pass over Pure MIR Expressions (`egraph_opt.fc`).
+//
+// Self-contained (zero external std/* import so Stage-1 rolling seed always builds
+// cleanly), strictly Layer-2 Total (< 8 KiB stack, bounded fuel, zero GC).
+// Solves phase-ordering on 64-bit integer arithmetic & bitwise expression trees:
+//   - Factoring + const-fold + strength reduction: (x*3) + (x*5) => x*(3+5) => x<<3
+//   - Additive/XOR cancellations:                  (x+a)-a => x, (x-a)+a => x, (x^k)^k => x
+//   - Shift merging & reassociation:               (x<<2)<<3 => x<<5, (x+7)+9 => x+16
+//   - Identities, annihilators, idempotence:       x*1, x*0, x&x, x|x, x^x, x-x
+
+const (
+	egOpVar   u8 = 1
+	egOpConst u8 = 2
+	egOpAdd   u8 = 3
+	egOpSub   u8 = 4
+	egOpMul   u8 = 5
+	egOpAnd   u8 = 6
+	egOpOr    u8 = 7
+	egOpXor   u8 = 8
+	egOpShl   u8 = 9
+	egOpShr   u8 = 10
+
+	egMaxNodes   usize = 256
+	egMaxClasses usize = 256
+	egHashCap    usize = 512
+	egInfCost    u32   = 0x3FFFFFFF
+)
+
+type mirENode struct {
+	op  u8
+	a   u16
+	b   u16
+	imm u64
+}
+
+type mirEGraph struct {
+	nodes      [egMaxNodes]mirENode
+	nodeClass  [egMaxNodes]u16
+	numNodes   usize
+	parent     [egMaxClasses]u16
+	numClasses usize
+	hashSlot   [egHashCap]u16
+	bestCost   [egMaxClasses]u32
+	bestNode   [egMaxClasses]u16
+}
+
+func (eg *mirEGraph) reset() {
+	eg.numNodes = 0
+	eg.numClasses = 0
+	for i := usize(0); i < egHashCap; i++ {
+		eg.hashSlot[i] = 0
+	}
+}
+
+func (eg *mirEGraph) find(id u16) u16 {
+	cur := id
+	for step := usize(0); step < 64; step++ {
+		if usize(cur) >= eg.numClasses {
+			return cur
+		}
+		p := eg.parent[cur]
+		if p == cur {
+			break
+		}
+		cur = p
+	}
+	c := id
+	for step := usize(0); step < 64; step++ {
+		if usize(c) >= eg.numClasses {
+			break
+		}
+		p := eg.parent[c]
+		if p == cur || p == c {
+			break
+		}
+		eg.parent[c] = cur
+		c = p
+	}
+	return cur
+}
+
+func (eg *mirEGraph) canon(n mirENode) mirENode {
+	if n.op == egOpVar || n.op == egOpConst {
+		return n
+	}
+	n.a = eg.find(n.a)
+	n.b = eg.find(n.b)
+	if (n.op == egOpAdd || n.op == egOpMul || n.op == egOpAnd || n.op == egOpOr || n.op == egOpXor) && n.a > n.b {
+		tmp := n.a
+		n.a = n.b
+		n.b = tmp
+	}
+	return n
+}
+
+func egHash(n mirENode) usize {
+	h := u64(n.op) * 0x9E3779B97F4A7C15
+	h ^= u64(n.a) * 0xBF58476D1CE4E5B9
+	h ^= u64(n.b) * 0x94D049BB133111EB
+	h ^= n.imm * 0x517CC1B727220A95
+	h ^= h >> 32
+	return usize(h) & (egHashCap - 1)
+}
+
+func egEq(x mirENode, y mirENode) bool {
+	return x.op == y.op && x.a == y.a && x.b == y.b && x.imm == y.imm
+}
+
+func (eg *mirEGraph) add(raw mirENode) u16 {
+	n := eg.canon(raw)
+	h := egHash(n)
+	for probe := usize(0); probe < egHashCap; probe++ {
+		idx := (h + probe) & (egHashCap - 1)
+		s := eg.hashSlot[idx]
+		if s == 0 {
+			if eg.numNodes >= egMaxNodes || eg.numClasses >= egMaxClasses {
+				return 0
+			}
+			cid := u16(eg.numClasses)
+			eg.parent[cid] = cid
+			eg.numClasses++
+			ni := eg.numNodes
+			eg.nodes[ni] = n
+			eg.nodeClass[ni] = cid
+			eg.numNodes++
+			eg.hashSlot[idx] = u16(ni + 1)
+			return cid
+		}
+		ni := usize(s - 1)
+		if egEq(eg.nodes[ni], n) {
+			return eg.find(eg.nodeClass[ni])
+		}
+	}
+	return 0
+}
+
+func (eg *mirEGraph) union(a u16, b u16) bool {
+	ra := eg.find(a)
+	rb := eg.find(b)
+	if ra == rb {
+		return false
+	}
+	if ra < rb {
+		eg.parent[rb] = ra
+	} else {
+		eg.parent[ra] = rb
+	}
+	return true
+}
+
+func (eg *mirEGraph) rebuild() bool {
+	anyMerged := false
+	for round := usize(0); round < 6; round++ {
+		merged := false
+		for i := usize(0); i < egHashCap; i++ {
+			eg.hashSlot[i] = 0
+		}
+		for ni := usize(0); ni < eg.numNodes; ni++ {
+			n := eg.canon(eg.nodes[ni])
+			eg.nodes[ni] = n
+			c := eg.find(eg.nodeClass[ni])
+			eg.nodeClass[ni] = c
+			h := egHash(n)
+			for probe := usize(0); probe < egHashCap; probe++ {
+				idx := (h + probe) & (egHashCap - 1)
+				s := eg.hashSlot[idx]
+				if s == 0 {
+					eg.hashSlot[idx] = u16(ni + 1)
+					break
+				}
+				oi := usize(s - 1)
+				if egEq(eg.nodes[oi], n) {
+					oc := eg.find(eg.nodeClass[oi])
+					if oc != c && eg.union(oc, c) {
+						merged = true
+						anyMerged = true
+					}
+					break
+				}
+			}
+		}
+		if !merged {
+			break
+		}
+	}
+	return anyMerged
+}
+
+func (eg *mirEGraph) findConst(cid u16) (u64, bool) {
+	rc := eg.find(cid)
+	for ni := usize(0); ni < eg.numNodes; ni++ {
+		if eg.find(eg.nodeClass[ni]) == rc && eg.nodes[ni].op == egOpConst {
+			return eg.nodes[ni].imm, true
+		}
+	}
+	return 0, false
+}
+
+func egPow2(v u64) (u64, bool) {
+	if v < 2 || (v&(v-1)) != 0 {
+		return 0, false
+	}
+	var sh u64 = 0
+	t := v
+	for step := usize(0); step < 64 && t > 1; step++ {
+		t >>= 1
+		sh++
+	}
+	return sh, true
+}
+
+func (eg *mirEGraph) saturate(maxRounds u32) {
+	for r := u32(0); r < maxRounds && r < 8; r++ {
+		changed := false
+		curN := eg.numNodes
+		for ni := usize(0); ni < curN; ni++ {
+			if eg.numNodes+4 >= egMaxNodes || eg.numClasses+4 >= egMaxClasses {
+				break
+			}
+			n := eg.nodes[ni]
+			if n.op == egOpVar || n.op == egOpConst {
+				continue
+			}
+			cid := eg.find(eg.nodeClass[ni])
+			ca := eg.find(n.a)
+			cb := eg.find(n.b)
+			va, hasA := eg.findConst(ca)
+			vb, hasB := eg.findConst(cb)
+
+			if hasA && hasB {
+				folded := false
+				var fv u64 = 0
+				if n.op == egOpAdd {
+					fv = va + vb; folded = true
+				} else if n.op == egOpSub {
+					fv = va - vb; folded = true
+				} else if n.op == egOpMul {
+					fv = va * vb; folded = true
+				} else if n.op == egOpAnd {
+					fv = va & vb; folded = true
+				} else if n.op == egOpOr {
+					fv = va | vb; folded = true
+				} else if n.op == egOpXor {
+					fv = va ^ vb; folded = true
+				} else if n.op == egOpShl && vb < 64 {
+					fv = va << vb; folded = true
+				} else if n.op == egOpShr && vb < 64 {
+					fv = va >> vb; folded = true
+				}
+				if folded {
+					if eg.union(cid, eg.add(mirENode{op: egOpConst, imm: fv})) {
+						changed = true
+					}
+					continue
+				}
+			}
+
+			if n.op == egOpAdd {
+				if hasA && va == 0 && eg.union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 0 && eg.union(cid, ca) {
+					changed = true
+				}
+				// Factoring: (x * y) + (x * z) => x * (y + z)
+				for nj := usize(0); nj < curN; nj++ {
+					if eg.find(eg.nodeClass[nj]) != ca || eg.nodes[nj].op != egOpMul {
+						continue
+					}
+					m1a := eg.find(eg.nodes[nj].a)
+					m1b := eg.find(eg.nodes[nj].b)
+					for nk := usize(0); nk < curN; nk++ {
+						if eg.find(eg.nodeClass[nk]) != cb || eg.nodes[nk].op != egOpMul {
+							continue
+						}
+						m2a := eg.find(eg.nodes[nk].a)
+						m2b := eg.find(eg.nodes[nk].b)
+						var com u16 = 0
+						var r1 u16 = 0
+						var r2 u16 = 0
+						okF := false
+						if m1a == m2a {
+							com = m1a; r1 = m1b; r2 = m2b; okF = true
+						} else if m1a == m2b {
+							com = m1a; r1 = m1b; r2 = m2a; okF = true
+						} else if m1b == m2a {
+							com = m1b; r1 = m1a; r2 = m2b; okF = true
+						} else if m1b == m2b {
+							com = m1b; r1 = m1a; r2 = m2a; okF = true
+						}
+						if okF && eg.numNodes+2 < egMaxNodes && eg.numClasses+2 < egMaxClasses {
+							s := eg.add(mirENode{op: egOpAdd, a: r1, b: r2})
+							p := eg.add(mirENode{op: egOpMul, a: com, b: s})
+							if eg.union(cid, p) {
+								changed = true
+							}
+						}
+					}
+				}
+				// (x - b) + b => x
+				for nj := usize(0); nj < curN; nj++ {
+					if eg.find(eg.nodeClass[nj]) == ca && eg.nodes[nj].op == egOpSub && eg.find(eg.nodes[nj].b) == cb {
+						if eg.union(cid, eg.find(eg.nodes[nj].a)) {
+							changed = true
+						}
+					}
+					if eg.find(eg.nodeClass[nj]) == cb && eg.nodes[nj].op == egOpSub && eg.find(eg.nodes[nj].b) == ca {
+						if eg.union(cid, eg.find(eg.nodes[nj].a)) {
+							changed = true
+						}
+					}
+				}
+				// (x + c1) + c2 => x + (c1 + c2)
+				if hasB {
+					for nj := usize(0); nj < curN; nj++ {
+						if eg.find(eg.nodeClass[nj]) == ca && eg.nodes[nj].op == egOpAdd {
+							xa := eg.find(eg.nodes[nj].a)
+							xb := eg.find(eg.nodes[nj].b)
+							if vc, okC := eg.findConst(xb); okC && eg.numNodes+2 < egMaxNodes {
+								cs := eg.add(mirENode{op: egOpConst, imm: vc + vb})
+								if eg.union(cid, eg.add(mirENode{op: egOpAdd, a: xa, b: cs})) {
+									changed = true
+								}
+							} else if vc2, okC2 := eg.findConst(xa); okC2 && eg.numNodes+2 < egMaxNodes {
+								cs := eg.add(mirENode{op: egOpConst, imm: vc2 + vb})
+								if eg.union(cid, eg.add(mirENode{op: egOpAdd, a: xb, b: cs})) {
+									changed = true
+								}
+							}
+						}
+					}
+				}
+			} else if n.op == egOpSub {
+				if hasB && vb == 0 && eg.union(cid, ca) {
+					changed = true
+				}
+				if ca == cb && eg.union(cid, eg.add(mirENode{op: egOpConst, imm: 0})) {
+					changed = true
+				}
+				for nj := usize(0); nj < curN; nj++ {
+					if eg.find(eg.nodeClass[nj]) == ca && eg.nodes[nj].op == egOpAdd {
+						xa := eg.find(eg.nodes[nj].a)
+						xb := eg.find(eg.nodes[nj].b)
+						if xb == cb && eg.union(cid, xa) {
+							changed = true
+						} else if xa == cb && eg.union(cid, xb) {
+							changed = true
+						}
+					}
+				}
+			} else if n.op == egOpMul {
+				if ((hasA && va == 0) || (hasB && vb == 0)) && eg.union(cid, eg.add(mirENode{op: egOpConst, imm: 0})) {
+					changed = true
+				}
+				if hasA && va == 1 && eg.union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 1 && eg.union(cid, ca) {
+					changed = true
+				}
+				if hasB {
+					if sh, ok2 := egPow2(vb); ok2 {
+						cs := eg.add(mirENode{op: egOpConst, imm: sh})
+						if eg.union(cid, eg.add(mirENode{op: egOpShl, a: ca, b: cs})) {
+							changed = true
+						}
+					}
+				}
+				if hasA {
+					if sh, ok2 := egPow2(va); ok2 {
+						cs := eg.add(mirENode{op: egOpConst, imm: sh})
+						if eg.union(cid, eg.add(mirENode{op: egOpShl, a: cb, b: cs})) {
+							changed = true
+						}
+					}
+				}
+			} else if n.op == egOpAnd {
+				if ((hasA && va == 0) || (hasB && vb == 0)) && eg.union(cid, eg.add(mirENode{op: egOpConst, imm: 0})) {
+					changed = true
+				}
+				if ca == cb && eg.union(cid, ca) {
+					changed = true
+				}
+			} else if n.op == egOpOr {
+				if hasA && va == 0 && eg.union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 0 && eg.union(cid, ca) {
+					changed = true
+				}
+				if ca == cb && eg.union(cid, ca) {
+					changed = true
+				}
+			} else if n.op == egOpXor {
+				if hasA && va == 0 && eg.union(cid, cb) {
+					changed = true
+				}
+				if hasB && vb == 0 && eg.union(cid, ca) {
+					changed = true
+				}
+				if ca == cb && eg.union(cid, eg.add(mirENode{op: egOpConst, imm: 0})) {
+					changed = true
+				}
+				for nj := usize(0); nj < curN; nj++ {
+					if eg.find(eg.nodeClass[nj]) == ca && eg.nodes[nj].op == egOpXor {
+						xa := eg.find(eg.nodes[nj].a)
+						xb := eg.find(eg.nodes[nj].b)
+						if xb == cb && eg.union(cid, xa) {
+							changed = true
+						} else if xa == cb && eg.union(cid, xb) {
+							changed = true
+						}
+					}
+					if eg.find(eg.nodeClass[nj]) == cb && eg.nodes[nj].op == egOpXor {
+						xa := eg.find(eg.nodes[nj].a)
+						xb := eg.find(eg.nodes[nj].b)
+						if xb == ca && eg.union(cid, xa) {
+							changed = true
+						} else if xa == ca && eg.union(cid, xb) {
+							changed = true
+						}
+					}
+				}
+			} else if (n.op == egOpShl || n.op == egOpShr) && hasB {
+				if vb == 0 && eg.union(cid, ca) {
+					changed = true
+				}
+				for nj := usize(0); nj < curN; nj++ {
+					if eg.find(eg.nodeClass[nj]) == ca && eg.nodes[nj].op == n.op {
+						if vc, okC := eg.findConst(eg.nodes[nj].b); okC && vc < 64 && vb < 64 && vc+vb < 64 && eg.numNodes+2 < egMaxNodes {
+							cs := eg.add(mirENode{op: egOpConst, imm: vc + vb})
+							if eg.union(cid, eg.add(mirENode{op: n.op, a: eg.find(eg.nodes[nj].a), b: cs})) {
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if eg.rebuild() {
+			changed = true
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+func (eg *mirEGraph) computeCosts() {
+	for c := usize(0); c < eg.numClasses; c++ {
+		eg.bestCost[c] = egInfCost
+		eg.bestNode[c] = 0
+	}
+	for round := usize(0); round < 12; round++ {
+		changed := false
+		for ni := usize(0); ni < eg.numNodes; ni++ {
+			n := eg.nodes[ni]
+			cid := eg.find(eg.nodeClass[ni])
+			cost := u32(2)
+			if n.op == egOpVar || n.op == egOpConst {
+				cost = 1
+			} else if n.op == egOpMul {
+				cost = 5
+			}
+			if n.op != egOpVar && n.op != egOpConst {
+				ca := eg.bestCost[eg.find(n.a)]
+				cb := eg.bestCost[eg.find(n.b)]
+				if ca >= egInfCost || cb >= egInfCost {
+					continue
+				}
+				cost += ca + cb
+			}
+			if cost < eg.bestCost[cid] {
+				eg.bestCost[cid] = cost
+				eg.bestNode[cid] = u16(ni)
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+func mirBinToEgOp(bop BinOp) (u8, bool) {
+	if bop == BinOp.Add {
+		return egOpAdd, true
+	}
+	if bop == BinOp.Sub {
+		return egOpSub, true
+	}
+	if bop == BinOp.Mul {
+		return egOpMul, true
+	}
+	if bop == BinOp.And {
+		return egOpAnd, true
+	}
+	if bop == BinOp.Or {
+		return egOpOr, true
+	}
+	if bop == BinOp.Xor {
+		return egOpXor, true
+	}
+	if bop == BinOp.Shl {
+		return egOpShl, true
+	}
+	if bop == BinOp.Shr {
+		return egOpShr, true
+	}
+	return 0, false
+}
+
+func egOpToMirBin(op u8) (BinOp, bool) {
+	if op == egOpAdd {
+		return BinOp.Add, true
+	}
+	if op == egOpSub {
+		return BinOp.Sub, true
+	}
+	if op == egOpMul {
+		return BinOp.Mul, true
+	}
+	if op == egOpAnd {
+		return BinOp.And, true
+	}
+	if op == egOpOr {
+		return BinOp.Or, true
+	}
+	if op == egOpXor {
+		return BinOp.Xor, true
+	}
+	if op == egOpShl {
+		return BinOp.Shl, true
+	}
+	if op == egOpShr {
+		return BinOp.Shr, true
+	}
+	return BinOp.None, false
+}
+
+// optEGraphExprSat runs bounded equality saturation over straight-line 64-bit
+// integer expression trees inside `f`.
+func optEGraphExprSat(ts const *types.State, f *Func, sc *OptScratch) {
+	if !f.LowerOK || f.NumInsts < 3 || f.NumLocals >= MaxLocals-8 {
+		return
+	}
+	hasTrigger := false
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.Binary && ins.Dst != 0 && ins.Dst < f.NumLocals && f.Locals[ins.Dst].Size == 8 {
+			u := ts.Under(f.Locals[ins.Dst].TypeID)
+			if u == types.TYU64 || u == types.TYUsize || u == types.TYI64 || u == types.TYInt {
+				bop := BinOp(ins.SubOp)
+				if bop == BinOp.Mul || bop == BinOp.Shl || bop == BinOp.Shr || bop == BinOp.Xor || bop == BinOp.Sub {
+					hasTrigger = true
+					break
+				}
+			}
+		}
+	}
+	if !hasTrigger {
+		return
+	}
+
+	writeCount := sc.writeCount[:]
+	addrTaken := sc.addrTaken[:]
+	for l := u16(0); l < f.NumLocals; l++ {
+		writeCount[l] = 0
+		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+	}
+	for i := u32(0); i < f.NumInsts; i++ {
+		ins := f.Insts[i]
+		if ins.Op == Opcode.AddrLocal || (ins.Op == Opcode.FieldAddr && ins.SubOp == 0) {
+			if ins.A != 0 && ins.A < f.NumLocals {
+				addrTaken[ins.A] = true
+			}
+		}
+		if ins.Dst != 0 && ins.Dst < f.NumLocals {
+			writeCount[ins.Dst]++
+		}
+	}
+
+	var eg mirEGraph
+	eg.reset()
+	locClass := sc.defIdx[:]
+	for l := u16(0); l < f.NumLocals; l++ {
+		locClass[l] = 0
+	}
+	var classLocal [egMaxClasses]u16
+	var classDef [egMaxClasses]u32
+	var origCost [egMaxClasses]u32
+	for ci := usize(0); ci < egMaxClasses; ci++ {
+		classDef[ci] = 0xFFFFFFFF
+		origCost[ci] = egInfCost
+	}
+	var exprInstIdx [64]u32
+	var exprClass [64]u16
+	nExprs := usize(0)
+	blockHasChain := false
+
+	for i := u32(0); i <= f.NumInsts; i++ {
+		atBarrier := i == f.NumInsts
+		overwriteBarrier := false
+		if !atBarrier {
+			insChk := f.Insts[i]
+			op := insChk.Op
+			if op == Opcode.If || op == Opcode.Else || op == Opcode.EndIf ||
+				op == Opcode.Loop || op == Opcode.LoopCont || op == Opcode.EndLoop ||
+				op == Opcode.Break || op == Opcode.Continue || op == Opcode.Return ||
+				op == Opcode.HandleBegin || op == Opcode.HandleEnd || op == Opcode.Perform || op == Opcode.Resume {
+				atBarrier = true
+			} else if insChk.Dst != 0 && insChk.Dst < f.NumLocals && locClass[insChk.Dst] != 0 {
+				// Overwriting a local already referenced in the active E-graph:
+				// flush the active segment BEFORE this write so stale pre-write
+				// classes can never alias the post-write value.
+				overwriteBarrier = true
+			}
+		}
+
+		if atBarrier || overwriteBarrier {
+			if nExprs >= 2 && blockHasChain && eg.numNodes >= 3 {
+				eg.saturate(6)
+				eg.computeCosts()
+
+				var canonLoc [egMaxClasses]u16
+				var canonDef [egMaxClasses]u32
+				for ci := usize(0); ci < eg.numClasses; ci++ {
+					canonDef[ci] = 0xFFFFFFFF
+				}
+				for ci := usize(0); ci < eg.numClasses; ci++ {
+					if classLocal[ci] != 0 {
+						rc := eg.find(u16(ci))
+						if classDef[ci] < canonDef[rc] {
+							canonLoc[rc] = classLocal[ci]
+							canonDef[rc] = classDef[ci]
+						}
+					}
+				}
+				for ni := usize(0); ni < eg.numNodes; ni++ {
+					if eg.nodes[ni].op == egOpVar {
+						rc := eg.find(eg.nodeClass[ni])
+						canonLoc[rc] = eg.nodes[ni].a
+						canonDef[rc] = 0
+					}
+				}
+
+				for ei := usize(0); ei < nExprs; ei++ {
+					instIdx := exprInstIdx[ei]
+					rc := eg.find(exprClass[ei])
+					best := eg.nodes[eg.bestNode[rc]]
+					bcost := eg.bestCost[rc]
+					if bcost >= origCost[exprClass[ei]] {
+						continue
+					}
+					ins := f.Insts[instIdx]
+					if best.op == egOpConst {
+						f.Insts[instIdx] = Inst{Op: Opcode.ConstInt, Dst: ins.Dst, TypeID: ins.TypeID, Imm: best.imm}
+					} else if best.op == egOpVar && best.a != 0 && best.a < f.NumLocals && f.Locals[best.a].Size == f.Locals[ins.Dst].Size {
+						f.Insts[instIdx] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: best.a, TypeID: ins.TypeID}
+					} else if bop, okB := egOpToMirBin(best.op); okB {
+						ra := eg.find(best.a)
+						rb := eg.find(best.b)
+						la := canonLoc[ra]
+						lb := canonLoc[rb]
+						if (lb == 0 || canonDef[rb] > instIdx) && f.NumLocals+1 < MaxLocals && f.NumInsts+1 < MaxInsts {
+							bnB := eg.nodes[eg.bestNode[rb]]
+							if bnB.op == egOpConst {
+								nl := f.NumLocals
+								f.Locals[nl] = Local{TypeID: ins.TypeID, Size: 8, Align: 8, Flags: LocTemp}
+								f.NumLocals++
+								for k := f.NumInsts; k > instIdx; k-- {
+									f.Insts[k] = f.Insts[k-1]
+								}
+								f.Insts[instIdx] = Inst{Op: Opcode.ConstInt, Dst: nl, TypeID: ins.TypeID, Imm: bnB.imm}
+								f.NumInsts++
+								for ci := usize(0); ci < eg.numClasses; ci++ {
+									if canonDef[ci] != 0xFFFFFFFF && canonDef[ci] > instIdx {
+										canonDef[ci]++
+									}
+								}
+								instIdx++
+								i++
+								for ej := ei + 1; ej < nExprs; ej++ {
+									if exprInstIdx[ej] >= instIdx-1 {
+										exprInstIdx[ej]++
+									}
+								}
+								lb = nl
+								canonLoc[rb] = nl
+								canonDef[rb] = instIdx
+							}
+						}
+						if la != 0 && lb != 0 && la < f.NumLocals && lb < f.NumLocals &&
+							canonDef[ra] <= instIdx && canonDef[rb] <= instIdx &&
+							f.Locals[la].Size == 8 && f.Locals[lb].Size == 8 {
+							f.Insts[instIdx] = Inst{Op: Opcode.Binary, SubOp: u8(bop), Dst: ins.Dst, A: la, B: lb, TypeID: ins.TypeID}
+						}
+					}
+				}
+			}
+			if eg.numNodes > 0 {
+				eg.reset()
+				for ci := usize(0); ci < egMaxClasses; ci++ {
+					classLocal[ci] = 0
+					classDef[ci] = 0xFFFFFFFF
+					origCost[ci] = egInfCost
+				}
+				for l := u16(0); l < f.NumLocals; l++ {
+					locClass[l] = 0
+				}
+			}
+			nExprs = 0
+			blockHasChain = false
+			if atBarrier {
+				continue
+			}
+		}
+
+		ins := f.Insts[i]
+		if ins.Dst == 0 || ins.Dst >= f.NumLocals || addrTaken[ins.Dst] || writeCount[ins.Dst] != 1 {
+			continue
+		}
+		if f.Locals[ins.Dst].Size != 8 {
+			continue
+		}
+		du := ts.Under(f.Locals[ins.Dst].TypeID)
+		if du != types.TYU64 && du != types.TYUsize && du != types.TYI64 && du != types.TYInt && du != types.TYUntypedInt {
+			continue
+		}
+		if eg.numNodes+8 >= egMaxNodes || eg.numClasses+8 >= egMaxClasses {
+			continue
+		}
+
+		if ins.Op == Opcode.ConstInt {
+			c := eg.add(mirENode{op: egOpConst, imm: ins.Imm})
+			locClass[ins.Dst] = c + 1
+			if classLocal[c] == 0 {
+				classLocal[c] = ins.Dst
+				classDef[c] = i + 1
+			}
+			origCost[c] = 1
+		} else if ins.Op == Opcode.Copy && ins.A != 0 && ins.A < f.NumLocals && !addrTaken[ins.A] && f.Locals[ins.A].Size == 8 {
+			ca := locClass[ins.A]
+			if ca == 0 {
+				c := eg.add(mirENode{op: egOpVar, a: ins.A})
+				locClass[ins.A] = c + 1
+				classLocal[c] = ins.A
+				classDef[c] = 0
+				origCost[c] = 1
+				ca = c + 1
+			}
+			locClass[ins.Dst] = ca
+		} else if ins.Op == Opcode.Binary && ins.A < f.NumLocals && ins.B < f.NumLocals && !addrTaken[ins.A] && !addrTaken[ins.B] {
+			bop := BinOp(ins.SubOp)
+			if bop == BinOp.Shr && (du == types.TYI64 || du == types.TYInt) {
+				continue
+			}
+			eop, okOp := mirBinToEgOp(bop)
+			if !okOp || f.Locals[ins.A].Size != 8 || f.Locals[ins.B].Size != 8 {
+				continue
+			}
+			ca := locClass[ins.A]
+			if ca == 0 {
+				c := eg.add(mirENode{op: egOpVar, a: ins.A})
+				locClass[ins.A] = c + 1
+				classLocal[c] = ins.A
+				classDef[c] = 0
+				origCost[c] = 1
+				ca = c + 1
+			}
+			cb := locClass[ins.B]
+			if cb == 0 {
+				c := eg.add(mirENode{op: egOpVar, a: ins.B})
+				locClass[ins.B] = c + 1
+				classLocal[c] = ins.B
+				classDef[c] = 0
+				origCost[c] = 1
+				cb = c + 1
+			}
+			cRes := eg.add(mirENode{op: eop, a: ca - 1, b: cb - 1})
+			locClass[ins.Dst] = cRes + 1
+			if classLocal[cRes] == 0 {
+				classLocal[cRes] = ins.Dst
+				classDef[cRes] = i + 1
+			}
+			opC := u32(2)
+			if eop == egOpMul {
+				opC = 5
+			}
+			origCost[cRes] = opC + origCost[ca-1] + origCost[cb-1]
+			if nExprs < 64 {
+				exprInstIdx[nExprs] = i
+				exprClass[nExprs] = cRes
+				nExprs++
+			}
+			if bop == BinOp.Mul || bop == BinOp.Shl || bop == BinOp.Shr || bop == BinOp.Xor || bop == BinOp.Sub {
+				blockHasChain = true
+			}
+		}
+	}
+}

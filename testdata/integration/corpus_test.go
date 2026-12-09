@@ -475,6 +475,10 @@ func TestDwarfAndLSP(t *testing.T) {
 	if err != nil || !strings.Contains(string(reOut), ".debug_line") {
 		t.Fatalf("missing .debug_line in -g binary: err=%v\n%s", err, reOut)
 	}
+	diOut, err := exec.Command("readelf", "--debug-dump=info", dbgBin).CombinedOutput()
+	if err != nil || !strings.Contains(string(diOut), "main.addTwo") || !strings.Contains(string(diOut), "main.main") {
+		t.Fatalf("missing demangled DWARF DW_AT_name (main.addTwo / main.main) in -g binary: err=%v\n%s", err, diOut)
+	}
 
 	// 2. End-to-end `finc lsp` JSON-RPC session
 	frame := func(body string) string {

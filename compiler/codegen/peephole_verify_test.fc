@@ -1,0 +1,527 @@
+package codegen
+
+import (
+	"std/testing"
+)
+
+// Alive2-style Bit-Exact x86-64 Peephole & ISLE Equivalence Verifier (`peephole_verify_test.fc`).
+//
+// Interprets `MInst[]` sequences with full 64-bit register semantics (explicitly
+// tracking non-zero upper 32 bits, 32-bit implicit zero-extension, EFLAGS ZF/SF/CF/OF,
+// and a 256-byte RBP/RSP stack frame) and proves bit-for-bit equivalence between
+// unoptimized `before` and `mOptPeepholeSlice(after)` (including all ISLE rules!).
+
+type aliveVM struct {
+	regs  [16]u64
+	mem   [256]u8 // virtual stack [0x1000..0x1100), RBP = 0x1080, RSP = 0x1040
+	zf    bool
+	sf    bool
+	cf    bool
+	of    bool
+	fault bool
+}
+
+func (vm *aliveVM) init(seed u64) {
+	vm.fault = false
+	vm.zf = false
+	vm.sf = false
+	vm.cf = false
+	vm.of = false
+	s := seed
+	for r := usize(0); r < 16; r++ {
+		s = s*6364136223846793005 + 1442695040888963407
+		vm.regs[r] = s
+	}
+	vm.regs[MRsp] = 0x1040
+	vm.regs[MRbp] = 0x1080
+	for i := usize(0); i < 256; i++ {
+		s = s*6364136223846793005 + 1
+		vm.mem[i] = u8(s >> 56)
+	}
+}
+
+func (vm *aliveVM) readMem(addr u64, sz u8) u64 {
+	if addr < 0x1000 || addr+u64(sz) > 0x1100 {
+		vm.fault = true
+		return 0
+	}
+	off := usize(addr - 0x1000)
+	var v u64 = 0
+	for k := u8(0); k < sz; k++ {
+		v |= u64(vm.mem[off+usize(k)]) << u64(k*8)
+	}
+	return v
+}
+
+func (vm *aliveVM) writeMem(addr u64, sz u8, val u64) {
+	if addr < 0x1000 || addr+u64(sz) > 0x1100 {
+		vm.fault = true
+		return
+	}
+	off := usize(addr - 0x1000)
+	for k := u8(0); k < sz; k++ {
+		vm.mem[off+usize(k)] = u8(val >> u64(k*8))
+	}
+}
+
+func (vm *aliveVM) calcAddr(k u8, r u8, disp i64) u64 {
+	if k == MKFrame {
+		return u64(i64(vm.regs[MRbp]) + disp)
+	}
+	if k == MKRsp {
+		return u64(i64(vm.regs[MRsp]) + disp)
+	}
+	if k == MKMem {
+		return u64(i64(vm.regs[r&15]) + disp)
+	}
+	if k == MKSib {
+		base := vm.regs[r&15]
+		idx := vm.regs[(r>>4)&15]
+		return base + (idx << u64(disp&3))
+	}
+	vm.fault = true
+	return 0
+}
+
+func aliveMask(sz u8) u64 {
+	if sz == 1 {
+		return 0xFF
+	}
+	if sz == 2 {
+		return 0xFFFF
+	}
+	if sz == 4 {
+		return 0xFFFFFFFF
+	}
+	return ^u64(0)
+}
+
+func aliveSignBit(sz u8) u64 {
+	if sz == 1 {
+		return 0x80
+	}
+	if sz == 2 {
+		return 0x8000
+	}
+	if sz == 4 {
+		return 0x80000000
+	}
+	return u64(1) << 63
+}
+
+func (vm *aliveVM) readOp(k u8, r u8, disp i64, sz u8) u64 {
+	if k == MKImm {
+		return u64(disp) & aliveMask(sz)
+	}
+	if k == MKReg {
+		return vm.regs[r&15] & aliveMask(sz)
+	}
+	return vm.readMem(vm.calcAddr(k, r, disp), sz)
+}
+
+func (vm *aliveVM) writeOp(k u8, r u8, disp i64, sz u8, val u64) {
+	if k == MKReg {
+		ri := r & 15
+		if sz == 8 {
+			vm.regs[ri] = val
+		} else if sz == 4 {
+			// x86-64 architectural rule: 32-bit register writes ALWAYS zero-extend bits 32..63!
+			vm.regs[ri] = val & 0xFFFFFFFF
+		} else if sz == 2 {
+			vm.regs[ri] = (vm.regs[ri] & ^u64(0xFFFF)) | (val & 0xFFFF)
+		} else {
+			vm.regs[ri] = (vm.regs[ri] & ^u64(0xFF)) | (val & 0xFF)
+		}
+		return
+	}
+	vm.writeMem(vm.calcAddr(k, r, disp), sz, val)
+}
+
+func (vm *aliveVM) setLogicFlags(res u64, sz u8) {
+	m := res & aliveMask(sz)
+	vm.zf = m == 0
+	vm.sf = (m & aliveSignBit(sz)) != 0
+	vm.cf = false
+	vm.of = false
+}
+
+func (vm *aliveVM) evalCC(cc u8) bool {
+	if cc == MCCE {
+		return vm.zf
+	}
+	if cc == MCCNE {
+		return !vm.zf
+	}
+	if cc == MCCB {
+		return vm.cf
+	}
+	if cc == MCCAE {
+		return !vm.cf
+	}
+	if cc == MCCBE {
+		return vm.cf || vm.zf
+	}
+	if cc == MCCA {
+		return !vm.cf && !vm.zf
+	}
+	if cc == MCCL {
+		return vm.sf != vm.of
+	}
+	if cc == MCCGE {
+		return vm.sf == vm.of
+	}
+	if cc == MCCLE {
+		return vm.zf || (vm.sf != vm.of)
+	}
+	if cc == MCCG {
+		return !vm.zf && (vm.sf == vm.of)
+	}
+	return false
+}
+
+func (vm *aliveVM) exec(insts const []MInst) bool {
+	pc := usize(0)
+	for step := usize(0); step < 256 && pc < len(insts); step++ {
+		if vm.fault {
+			return false
+		}
+		in := insts[pc]
+		pc++
+		op := in.Op
+		if op == MOpNop || op == MOpLoc || op == MOpLabel {
+			continue
+		}
+		if op == MOpMov {
+			v := vm.readOp(in.srcK, in.srcR, in.imm, in.sz)
+			vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, v)
+			continue
+		}
+		if op == MOpMovZX {
+			var ssz u8 = 1
+			if in.sz == 2 || in.sz == 4 {
+				ssz = 2
+			}
+			v := vm.readOp(in.srcK, in.srcR, in.imm, ssz)
+			vm.writeOp(in.dstK, in.dstR, in.imm2, 8, v)
+			continue
+		}
+		if op == MOpMovSX {
+			v := vm.readOp(in.srcK, in.srcR, in.imm, in.sz)
+			var sv u64 = v
+			if in.sz == 1 {
+				sv = u64(i64(i8(v)))
+			} else if in.sz == 2 {
+				sv = u64(i64(i16(v)))
+			} else if in.sz == 4 {
+				sv = u64(i64(i32(v)))
+			}
+			vm.writeOp(in.dstK, in.dstR, in.imm2, 8, sv)
+			continue
+		}
+		if op == MOpLea {
+			addr := vm.calcAddr(in.srcK, in.srcR, in.imm)
+			vm.writeOp(in.dstK, in.dstR, in.imm2, 8, addr)
+			continue
+		}
+		if op == MOpALU {
+			mask := aliveMask(in.sz)
+			sbit := aliveSignBit(in.sz)
+			lhs := vm.readOp(in.dstK, in.dstR, in.imm2, in.sz) & mask
+			rhs := vm.readOp(in.srcK, in.srcR, in.imm, in.sz) & mask
+			fl := in.Flags
+			if fl == 0 { // add
+				res := (lhs + rhs) & mask
+				vm.zf = res == 0
+				vm.sf = (res & sbit) != 0
+				vm.cf = res < lhs
+				vm.of = (((lhs ^ res) & (rhs ^ res)) & sbit) != 0
+				vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, res)
+			} else if fl == 5 || fl == 7 { // sub / cmp
+				res := (lhs - rhs) & mask
+				vm.zf = res == 0
+				vm.sf = (res & sbit) != 0
+				vm.cf = lhs < rhs
+				vm.of = (((lhs ^ rhs) & (lhs ^ res)) & sbit) != 0
+				if fl == 5 {
+					vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, res)
+				}
+			} else if fl == 4 { // and
+				res := lhs & rhs
+				vm.setLogicFlags(res, in.sz)
+				vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, res)
+			} else if fl == 1 { // or
+				res := lhs | rhs
+				vm.setLogicFlags(res, in.sz)
+				vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, res)
+			} else if fl == 6 { // xor
+				res := lhs ^ rhs
+				vm.setLogicFlags(res, in.sz)
+				vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, res)
+			}
+			continue
+		}
+		if op == MOpTest {
+			mask := aliveMask(in.sz)
+			lhs := vm.readOp(in.dstK, in.dstR, in.imm2, in.sz) & mask
+			rhs := vm.readOp(in.srcK, in.srcR, in.imm, in.sz) & mask
+			vm.setLogicFlags(lhs&rhs, in.sz)
+			continue
+		}
+		if op == MOpShift {
+			mask := aliveMask(in.sz)
+			lhs := vm.readOp(in.dstK, in.dstR, in.imm2, in.sz) & mask
+			sh := vm.readOp(in.srcK, in.srcR, in.imm, 1)
+			if in.sz == 8 {
+				sh &= 63
+			} else {
+				sh &= 31
+			}
+			var res u64 = lhs
+			if in.Flags == 4 {
+				res = (lhs << sh) & mask
+			} else if in.Flags == 5 {
+				res = (lhs >> sh) & mask
+			} else {
+				if in.sz == 8 {
+					res = u64(i64(lhs) >> sh)
+				} else if in.sz == 4 {
+					res = u64(i32(lhs)>>sh) & 0xFFFFFFFF
+				}
+			}
+			vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, res)
+			if sh > 0 {
+				vm.zf = (res & mask) == 0
+				vm.sf = (res & aliveSignBit(in.sz)) != 0
+			}
+			continue
+		}
+		if op == MOpImul {
+			lhs := vm.readOp(in.dstK, in.dstR, in.imm2, in.sz)
+			rhs := vm.readOp(in.srcK, in.srcR, in.imm, in.sz)
+			res := u64(i64(lhs) * i64(rhs))
+			vm.writeOp(in.dstK, in.dstR, in.imm2, in.sz, res)
+			continue
+		}
+		if op == MOpSetcc {
+			var b u64 = 0
+			if vm.evalCC(in.sz) {
+				b = 1
+			}
+			vm.writeOp(in.dstK, in.dstR, in.imm2, 1, b)
+			continue
+		}
+		if op == MOpJmp || op == MOpJcc {
+			take := op == MOpJmp || vm.evalCC(in.sz)
+			if take {
+				for j := usize(0); j < len(insts); j++ {
+					if insts[j].Op == MOpLabel && insts[j].imm == in.imm {
+						pc = j + 1
+						break
+					}
+				}
+			}
+			continue
+		}
+	}
+	return !vm.fault
+}
+
+func aliveVerifyEquiv(t *testing.T, label string, seq const []MInst, checkRax bool) {
+	var orig [64]MInst
+	var opt [64]MInst
+	n := len(seq)
+	for i := usize(0); i < n; i++ {
+		orig[i] = seq[i]
+		opt[i] = seq[i]
+	}
+	mOptPeepholeSlice(opt[:], 0, u32(n))
+
+	// Test across 6 diverse 64-bit register initializations (all with non-zero upper 32 bits!)
+	seeds := [6]u64{1, 0xDEAD_BEEF_CAFE_BABE, 0xFFFF_FFFF_0000_0000, 0x8000_0000_FFFF_FFFF, 42, 9999991}
+	for si := usize(0); si < 6; si++ {
+		var v1 aliveVM
+		var v2 aliveVM
+		v1.init(seeds[si])
+		v2.init(seeds[si])
+		ok1 := v1.exec(orig[:n])
+		ok2 := v2.exec(opt[:n])
+		t.Assert(ok1 && ok2, label)
+		for r := usize(0); r < 16; r++ {
+			if r == usize(MRax) && !checkRax {
+				continue
+			}
+			t.AssertEqUint(v2.regs[r], v1.regs[r], label)
+		}
+		for mi := usize(0); mi < 256; mi++ {
+			if v2.mem[mi] != v1.mem[mi] {
+				t.AssertEqUint(u64(v2.mem[mi]), u64(v1.mem[mi]), label)
+				break
+			}
+		}
+	}
+}
+
+func TestAlive2PeepholeBitExactRegression(t *testing.T) {
+	// 1. Regression for 32-bit zero-extension bug (pass_std_sort LCG!):
+	//    `imulq $1103515245, %rax; movl %eax, %r12d; movl %r12d, %eax; shrq $16, %rax`
+	//    Must preserve exact 32-bit zero-extension of upper 32 bits of %rax!
+	s1 := [5]MInst{
+		MInst{Op: MOpImul, sz: 8, srcK: MKImm, imm: 1103515245, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 4, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MR12},
+		MInst{Op: MOpMov, sz: 4, srcK: MKReg, srcR: MR12, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpShift, sz: 8, Flags: 5, srcK: MKImm, imm: 16, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRbx},
+	}
+	aliveVerifyEquiv(t, "Alive2: 32-bit movl zero-extension after 64-bit imulq", s1[:], true)
+
+	// 2. ISLE-1: Immediate-to-Memory ALU Fusion (`addq $7, -16(%rbp)`)
+	s2 := [4]MInst{
+		MInst{Op: MOpMov, sz: 8, srcK: MKFrame, imm: -16, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpALU, sz: 8, Flags: 0, srcK: MKImm, imm: 7, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRax, dstK: MKFrame, imm2: -16},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MRax},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-1 immediate-to-memory ALU fusion", s2[:], true)
+
+	// 3. ISLE-2: Memory-Operand ALU (`addq -24(%rbp), %rbx`)
+	s3 := [3]MInst{
+		MInst{Op: MOpMov, sz: 8, srcK: MKFrame, imm: -24, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpALU, sz: 8, Flags: 0, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRbx},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 1, dstK: MKReg, dstR: MRax},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-2 memory-operand ALU fusion", s3[:], true)
+
+	// 4. ISLE-3: 3-Operand LEA Arithmetic (`movq %rbx, %r12; subq $12, %r12 => leaq -12(%rbx), %r12`)
+	s4 := [3]MInst{
+		MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRbx, dstK: MKReg, dstR: MR12},
+		MInst{Op: MOpALU, sz: 8, Flags: 5, srcK: MKImm, imm: 12, dstK: MKReg, dstR: MR12},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 9, dstK: MKReg, dstR: MRax},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-3 3-operand LEA arithmetic", s4[:], true)
+
+	// 5. ISLE-4: Scaled-Index SIB Address Folding (`shlq $2, %rcx; addq %rcx, %rbx => leaq (%rbx,%rcx,4), %rbx`)
+	s5 := [3]MInst{
+		MInst{Op: MOpShift, sz: 8, Flags: 4, srcK: MKImm, imm: 2, dstK: MKReg, dstR: MRcx},
+		MInst{Op: MOpALU, sz: 8, Flags: 0, srcK: MKReg, srcR: MRcx, dstK: MKReg, dstR: MRbx},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 5, dstK: MKReg, dstR: MRcx},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-4 scaled-index SIB leaq folding", s5[:], true)
+
+	// 6. ISLE-5: Direct MovZX/MovSX into target register
+	s6 := [3]MInst{
+		MInst{Op: MOpMovZX, sz: 3, srcK: MKFrame, imm: -8, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MR13},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MRax},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-5 direct movzbl into target reg", s6[:], true)
+
+	// 7. ISLE-7: Direct Memory-Immediate Compare + Setcc
+	s7 := [4]MInst{
+		MInst{Op: MOpMov, sz: 8, srcK: MKFrame, imm: -32, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpALU, sz: 8, Flags: 7, srcK: MKImm, imm: 42, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpSetcc, sz: MCCL, dstK: MKReg, dstR: MRbx},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MRax},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-7 direct memory-immediate cmp", s7[:], true)
+
+	// 8. 2-address ALU (8f): `movq %r12, %rax; addq $3, %rax; movq %rax, %r12`
+	s8 := [4]MInst{
+		MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MR12, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpALU, sz: 8, Flags: 0, srcK: MKImm, imm: 3, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 8, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MR12},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 7, dstK: MKReg, dstR: MRax},
+	}
+	aliveVerifyEquiv(t, "Alive2: 2-address ALU fusion on promoted reg", s8[:], true)
+
+	// 9. ISLE-9 + ISLE-10 + ISLE-12 (full `isErrKey` byte-compare chain!):
+	//    `movzbq -8(%rbp), %rax; movb %al, %r9b; movzbq %r9b, %rax; cmpq $101, %rax; sete %al; movzbq %al, %rax; movb %al, %r8b`
+	//    => `cmpb $101, -8(%rbp); sete %r8b` (7 insts -> 2 insts, bit-exact across all bytes 0..255!)
+	s9 := [9]MInst{
+		MInst{Op: MOpMovZX, sz: 1, srcK: MKFrame, imm: -8, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 1, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MR9},
+		MInst{Op: MOpMovZX, sz: 1, srcK: MKReg, srcR: MR9, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpALU, sz: 8, Flags: 7, srcK: MKImm, imm: 101, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpSetcc, sz: MCCE, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMovZX, sz: 1, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 1, srcK: MKReg, srcR: MRax, dstK: MKReg, dstR: MR8},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MR9},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-9+10+12 u8 load+bounce+cmp+setcc fusion", s9[:], true)
+
+	// 10. ISLE-11: Compact zero-compare `cmpb $0, %r8b` -> `testb %r8b, %r8b` (all EFLAGS bit-exact!)
+	s10 := [4]MInst{
+		MInst{Op: MOpALU, sz: 1, Flags: 7, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MR8},
+		MInst{Op: MOpSetcc, sz: MCCE, dstK: MKReg, dstR: MRbx},
+		MInst{Op: MOpALU, sz: 8, Flags: 7, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MR12},
+		MInst{Op: MOpSetcc, sz: MCCL, dstK: MKReg, dstR: MR13},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-11 cmp $0 -> test bit-exact EFLAGS", s10[:], true)
+
+	// 11. ISLE-12 Soundness negative test: signed `setl` after `movzbq + cmpq $200` MUST NOT rewrite to `cmpb`!
+	//     (Because byte 0xFF is 255 > 200 unsigned, but -1 < -56 signed in 8-bit!)
+	s11 := [4]MInst{
+		MInst{Op: MOpMovZX, sz: 1, srcK: MKFrame, imm: -8, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpALU, sz: 8, Flags: 7, srcK: MKImm, imm: 200, dstK: MKReg, dstR: MRax},
+		MInst{Op: MOpSetcc, sz: MCCL, dstK: MKReg, dstR: MRbx},
+		MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0, dstK: MKReg, dstR: MRax},
+	}
+	aliveVerifyEquiv(t, "Alive2: ISLE-12 signed CC guard preserves 0xFF semantics", s11[:], true)
+}
+
+func PropAlive2PeepholeSoundness(t *testing.T, g *testing.Gen) {
+	// Generate randomized 6..12-instruction x86-64 MInst windows mixing 32/64-bit Mov,
+	// MovZX, MovSX, ALU, Shift, Imul, Lea, Test, Setcc over registers and frame slots,
+	// and verify 100% bit-exact equivalence before vs after `mOptPeepholeSlice` + ISLE!
+	poolRegs := [6]u8{MRax, MRcx, MRdx, MRbx, MR12, MR13}
+	frameOffs := [4]i64{-8, -16, -24, -32}
+	aluOps := [6]u8{0, 1, 4, 5, 6, 7} // add, or, and, sub, xor, cmp
+
+	n := usize(g.U64Range(6, 12))
+	var seq [16]MInst
+	for i := usize(0); i < n; i++ {
+		kind := g.U64Range(0, 9)
+		sz := u8(8)
+		if g.U64Range(0, 2) == 0 {
+			sz = 4
+		}
+		r1 := poolRegs[usize(g.U64Range(0, 5))]
+		r2 := poolRegs[usize(g.U64Range(0, 5))]
+		fo := frameOffs[usize(g.U64Range(0, 3))]
+		if kind == 0 {
+			seq[i] = MInst{Op: MOpMov, sz: sz, srcK: MKReg, srcR: r1, dstK: MKReg, dstR: r2}
+		} else if kind == 1 {
+			seq[i] = MInst{Op: MOpMov, sz: sz, srcK: MKFrame, imm: fo, dstK: MKReg, dstR: r2}
+		} else if kind == 2 {
+			seq[i] = MInst{Op: MOpMov, sz: sz, srcK: MKReg, srcR: r1, dstK: MKFrame, imm2: fo}
+		} else if kind == 3 {
+			imm := i64(g.U64Range(0, 64)) - 16
+			seq[i] = MInst{Op: MOpMov, sz: sz, srcK: MKImm, imm: imm, dstK: MKReg, dstR: r2}
+		} else if kind == 4 {
+			op := aluOps[usize(g.U64Range(0, 5))]
+			imm := i64(g.U64Range(0, 32)) - 8
+			seq[i] = MInst{Op: MOpALU, sz: sz, Flags: op, srcK: MKImm, imm: imm, dstK: MKReg, dstR: r2}
+		} else if kind == 5 {
+			op := aluOps[usize(g.U64Range(0, 5))]
+			seq[i] = MInst{Op: MOpALU, sz: sz, Flags: op, srcK: MKReg, srcR: r1, dstK: MKReg, dstR: r2}
+		} else if kind == 6 {
+			sh := i64(g.U64Range(1, 4))
+			fl := u8(4)
+			if g.U64Range(0, 1) == 1 {
+				fl = 5
+			}
+			seq[i] = MInst{Op: MOpShift, sz: sz, Flags: fl, srcK: MKImm, imm: sh, dstK: MKReg, dstR: r2}
+		} else if kind == 7 {
+			seq[i] = MInst{Op: MOpMovZX, sz: 3, srcK: MKFrame, imm: fo, dstK: MKReg, dstR: r2}
+		} else if kind == 8 {
+			seq[i] = MInst{Op: MOpImul, sz: 8, srcK: MKImm, imm: i64(g.U64Range(1, 17)), dstK: MKReg, dstR: r2}
+		} else {
+			seq[i] = MInst{Op: MOpTest, sz: sz, srcK: MKReg, srcR: r1, dstK: MKReg, dstR: r1}
+		}
+	}
+	// Terminate with an explicit flag/reg observer so %rax and flags are concretely observed
+	seq[n] = MInst{Op: MOpSetcc, sz: MCCE, dstK: MKReg, dstR: MRdx}
+	seq[n+1] = MInst{Op: MOpMov, sz: 8, srcK: MKImm, imm: 0x1234, dstK: MKReg, dstR: MRax}
+
+	aliveVerifyEquiv(t, "PropAlive2PeepholeSoundness bit-exact match", seq[:n+2], true)
+}

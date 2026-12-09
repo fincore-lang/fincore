@@ -254,3 +254,264 @@ func main() { _ = runDisjointTest() }
 	t.Assert(eok, "EvalVM runs disjoint array test")
 	t.AssertEqUint(got, 159, "disjoint array + branch-write invalidation preserves exact semantics (159)")
 }
+
+func TestFlixLatticeValueRangeBCE(t *testing.T, env Env) {
+	src := `package main
+
+func parseTag(b const []u8) u64 {
+	n := len(b)
+	colon := n
+	for i := usize(0); i < n; i++ {
+		if b[i] == 58 {
+			colon = i
+		}
+	}
+	if colon >= n || colon+1 >= n {
+		return 0
+	}
+	if colon == 4 && b[0] == 104 && b[1] == 111 && b[2] == 115 && b[3] == 116 {
+		return 100
+	}
+	var sum u64 = 0
+	for i := usize(0); i < colon; i++ {
+		sum += u64(b[i])
+	}
+	var lut [8]u64
+	lut[0] = 7
+	lut[3] = 11
+	return sum + lut[usize(sum) & 7] + lut[usize(sum) % 4]
+}
+
+func uncheckedBad(b const []u8, k usize) u8 {
+	return b[k]
+}
+
+func main() {
+	var arr [6]u8
+	arr[0] = 104; arr[1] = 111; arr[2] = 115; arr[3] = 116; arr[4] = 58; arr[5] = 49
+	_ = parseTag(arr[:])
+	_ = uncheckedBad(arr[:], 0)
+}
+`
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "Flix lattice value-range BCE test source typechecks")
+	if !ok {
+		return
+	}
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+
+	symGood := mirTestFindFn("parseTag")
+	t.Assert(symGood != 0, "found parseTag")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, symGood, empty[:], empty[:], cfg, &mirTestFn), "lowered parseTag")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	vok, _ := VerifyFuncTyped(&mirTestT, &mirTestFn)
+	t.Assert(vok, "parseTag verifies typed MIR")
+
+	var unprovenGood u32 = 0
+	var provenGood u32 = 0
+	for ii := u32(0); ii < mirTestFn.NumInsts; ii++ {
+		ins := mirTestFn.Insts[ii]
+		if ins.Op == Opcode.IndexAddr {
+			if (ins.SubOp & IdxFlagBoundsProven) != 0 {
+				provenGood++
+			} else {
+				unprovenGood++
+			}
+		}
+	}
+	t.Assert(provenGood >= 6, "Flix lattice BCE proved >= 6 indexed accesses in parseTag")
+	t.AssertEqUint(u64(unprovenGood), 0, "Flix lattice BCE proved ALL indexed accesses in parseTag (0 unproven!)")
+
+	symBad := mirTestFindFn("uncheckedBad")
+	t.Assert(symBad != 0, "found uncheckedBad")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, symBad, empty[:], empty[:], cfg, &mirTestFn), "lowered uncheckedBad")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	var badUnproven u32 = 0
+	for ii := u32(0); ii < mirTestFn.NumInsts; ii++ {
+		ins := mirTestFn.Insts[ii]
+		if ins.Op == Opcode.IndexAddr && (ins.SubOp&IdxFlagBoundsProven) == 0 {
+			badUnproven++
+		}
+	}
+	t.AssertEqUint(u64(badUnproven), 1, "uncheckedBad keeps its bounds check (soundness!)")
+}
+
+func TestEGraphMIRPhaseOrdering(t *testing.T, env Env) {
+	src := `package main
+
+func fusePhase(x u64, k u64) u64 {
+	// Phase-ordering: (x*3 + x*5) => x<<3; ((x^k)^k) => x; (x<<2)<<3 => x<<5
+	a := (x * 3) + (x * 5)
+	b := (x ^ k) ^ k
+	c := (x << 2) << 3
+	return a + b + c
+}
+
+func runEGraphTest() u64 {
+	// x=7, k=999: a=56, b=7, c=224 -> 287
+	return fusePhase(7, 999)
+}
+
+func main() { _ = runEGraphTest() }
+`
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "EGraph MIR phase-ordering source typechecks")
+	if !ok {
+		return
+	}
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+	mirTestMod.Reset()
+
+	symF := mirTestFindFn("fusePhase")
+	t.Assert(symF != 0, "found fusePhase")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, symF, empty[:], empty[:], cfg, &mirTestFn), "lowered fusePhase")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	vok, _ := VerifyFuncTyped(&mirTestT, &mirTestFn)
+	t.Assert(vok, "fusePhase verifies typed MIR after E-Graph saturation")
+
+	var mulCnt u32 = 0
+	var xorCnt u32 = 0
+	var shlCnt u32 = 0
+	for ii := u32(0); ii < mirTestFn.NumInsts; ii++ {
+		ins := mirTestFn.Insts[ii]
+		if ins.Op == Opcode.Binary {
+			if BinOp(ins.SubOp) == BinOp.Mul {
+				mulCnt++
+			} else if BinOp(ins.SubOp) == BinOp.Xor {
+				xorCnt++
+			} else if BinOp(ins.SubOp) == BinOp.Shl {
+				shlCnt++
+			}
+		}
+	}
+	t.AssertEqUint(u64(mulCnt), 0, "E-Graph eliminated both Muls in (x*3)+(x*5) => x<<3!")
+	t.AssertEqUint(u64(xorCnt), 0, "E-Graph cancelled both Xors in (x^k)^k => x!")
+	t.AssertEqUint(u64(shlCnt), 2, "E-Graph left only 2 optimal Shl instructions (x<<3 and x<<5)!")
+
+	_, okAdd1 := mirTestMod.AddFunc(&mirTestFn)
+	t.Assert(okAdd1, "added fusePhase")
+	symR := mirTestFindFn("runEGraphTest")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, symR, empty[:], empty[:], cfg, &mirTestFn), "lowered runEGraphTest")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	rIdx, okAdd2 := mirTestMod.AddFunc(&mirTestFn)
+	t.Assert(okAdd2, "added runEGraphTest")
+
+	mirTestVM.Reset()
+	var noArgs [0]u64
+	got, eok := mirTestVM.EvalFunc(&mirTestT, &mirTestMod, rIdx, noArgs[:])
+	t.Assert(eok, "EvalVM runs E-Graph phase-ordering test")
+	t.AssertEqUint(got, 287, "E-Graph preserves exact semantics (56 + 7 + 224 = 287)")
+}
+
+func TestWave3RefinementsDriveZeroCostBCE(t *testing.T, env Env) {
+	src := `package main
+
+type SlotIdx = usize where self < 16
+
+// 1. Named refinement type on param: zero bounds checks on fixed array [16]u64!
+func readSlot(tbl const *[16]u64, s SlotIdx) u64 {
+	return tbl[s]
+}
+
+// 2. Dependent param refinement: zero bounds checks on slice indexing with no inner if!
+func getByteAt(b const []byte, i usize where i < len(b)) byte {
+	return b[i]
+}
+
+// 3. Compound window refinement: ALL 8 reads b[off]..b[off+7] proved zero-cost with NO inner if!
+func readU64Refined(b const []byte, off usize where len(b) >= 8 && off <= len(b)-8) u64 {
+	return u64(b[off]) |
+		(u64(b[off+1]) << 8) |
+		(u64(b[off+2]) << 16) |
+		(u64(b[off+3]) << 24) |
+		(u64(b[off+4]) << 32) |
+		(u64(b[off+5]) << 40) |
+		(u64(b[off+6]) << 48) |
+		(u64(b[off+7]) << 56)
+}
+
+// 4. Dependent return refinement flowing into caller's loop: n <= len(dst) + i < n => i < len(dst)!
+func boundedLen(dst const []byte, want usize) (n usize where n <= len(dst), err error) {
+	if want <= len(dst) {
+		return want, nil
+	}
+	return len(dst), nil
+}
+
+func sumBounded(buf const []byte, want usize) u64 {
+	n, _ := boundedLen(buf, want)
+	var sum u64 = 0
+	for i := usize(0); i < n; i++ {
+		sum += u64(buf[i])
+	}
+	return sum
+}
+
+// 5. Soundness negative check: unrefined function MUST keep its bounds check!
+func unrefinedGet(b const []byte, i usize) byte {
+	return b[i]
+}
+
+func main() {
+	var tbl [16]u64
+	var s SlotIdx = 3
+	_ = readSlot(&tbl, s)
+	var buf [12]byte
+	_ = getByteAt(buf[:], 5)
+	_ = readU64Refined(buf[:], 2)
+	_ = sumBounded(buf[:], 10)
+	_ = unrefinedGet(buf[:], 0)
+}
+`
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "Wave 3 refinement-to-BCE source typechecks")
+	if !ok {
+		return
+	}
+	cfg := ConfigForArch(types.TargetX86_64)
+	var empty [0]u32
+
+	// Helper check closure-free: inspect proven/unproven counts on each function
+	checkZeroBounds := func(name string, minProven u32) {
+		sym := mirTestFindFn(name)
+		t.Assert(sym != 0, name)
+		t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, sym, empty[:], empty[:], cfg, &mirTestFn), name)
+		OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+		vok, _ := VerifyFuncTyped(&mirTestT, &mirTestFn)
+		t.Assert(vok, name)
+		var prov u32 = 0
+		var unprov u32 = 0
+		for ii := u32(0); ii < mirTestFn.NumInsts; ii++ {
+			ins := mirTestFn.Insts[ii]
+			if ins.Op == Opcode.IndexAddr {
+				if (ins.SubOp & IdxFlagBoundsProven) != 0 {
+					prov++
+				} else {
+					unprov++
+				}
+			}
+		}
+		t.Assert(prov >= minProven, name)
+		t.AssertEqUint(u64(unprov), 0, name)
+	}
+
+	checkZeroBounds("readSlot", 1)
+	checkZeroBounds("getByteAt", 1)
+	checkZeroBounds("readU64Refined", 8)
+	checkZeroBounds("sumBounded", 1)
+
+	symBad := mirTestFindFn("unrefinedGet")
+	t.Assert(symBad != 0, "found unrefinedGet")
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, symBad, empty[:], empty[:], cfg, &mirTestFn), "lowered unrefinedGet")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	var badUnprov u32 = 0
+	for ii := u32(0); ii < mirTestFn.NumInsts; ii++ {
+		ins := mirTestFn.Insts[ii]
+		if ins.Op == Opcode.IndexAddr && (ins.SubOp&IdxFlagBoundsProven) == 0 {
+			badUnprov++
+		}
+	}
+	t.AssertEqUint(u64(badUnprov), 1, "unrefinedGet keeps its bounds check (soundness!)")
+}

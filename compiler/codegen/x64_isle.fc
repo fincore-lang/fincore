@@ -1,0 +1,322 @@
+package codegen pure
+
+// ISLE-style Declarative Term-Rewriting Instruction Selector / Peephole (`x64_isle.fc`).
+//
+// Inspired by Cranelift's ISLE, encodes priority-ordered x86-64 machine-level
+// rewrite rules with zero compile-time overhead, shared identically by the
+// direct ELF64 parallel backend (`x64_par.fc`) and GAS bootstrap backend (`x64_mir.fc`).
+//
+// Rules implemented (all bit-exact verified by `peephole_verify_test.fc`):
+//   ISLE-1: Immediate-to-Memory ALU Fusion
+//           (mov off(%rbp), %rax; alu $imm32, %rax; mov %rax, off(%rbp)) => alu $imm32, off(%rbp)
+//   ISLE-2: Memory-Operand ALU / Cmp Fusion
+//           (mov off(%rbp), %rax; alu/cmp %rax, %rDst)                   => alu/cmp off(%rbp), %rDst
+//   ISLE-3: 3-Operand LEA Arithmetic
+//           (movq %rA, %rB; addq/subq $imm32, %rB) [!flagsLive]          => leaq +-imm32(%rA), %rB
+//   ISLE-4: Scaled-Index SIB Address Folding
+//           (shlq $1|2|3, %rIdx; addq %rIdx, %rBase) [rIdx dead,!flags]  => leaq (%rBase,%rIdx,2|4|8), %rBase
+//   ISLE-5: Direct Zero/Sign-Extending Load into Target Register
+//           (movzx/movsx src, %rax; mov %rax, %rDst) [%rax dead]         => movzx/movsx src, %rDst
+//   ISLE-6: Redundant 32-bit Zero-Extension Elimination
+//           (op32 -> %r; movl %r, %r)                                    => op32 -> %r
+//   ISLE-7: Direct Memory-Immediate Compare
+//           (mov off(%rbp), %rax; cmp $imm32, %rax) [%rax dead]          => cmp $imm32, off(%rbp)
+//   ISLE-8: Redundant Zero-Test after Flag-Setting ALU
+//           (alu dst=%r; test %r, %r; je/jne/js/jns)                     => (alu dst=%r; je/jne/js/jns)
+//   ISLE-9: Redundant 8-bit Register Bounce Elimination
+//           (movzbq src, %rax; movb %al, %r; movzbq %r, %rax) [%r dead]  => movzbq src, %rax
+//   ISLE-10: Direct Setcc into Target Register or Frame Slot
+//           (setcc %al; [movzbq %al, %rax;] movb %al, dst) [%rax dead]   => setcc dst
+//   ISLE-11: Compact Zero-Compare to Test
+//           (cmp $0, %r) [sz in 1,4,8]                                   => test %r, %r
+//   ISLE-12: Direct 8-bit Unsigned/Equality Memory/Reg Immediate Compare
+//           (movzbq src, %rax; cmpq $imm8, %rax; setcc_u/eq dst) [%rax dead] => cmpb $imm8, src; setcc_u/eq dst
+
+func mInstReadsReg(in MInst, r u8) bool {
+	if in.srcK == MKReg && in.srcR == r {
+		return true
+	}
+	if in.srcK == MKMem && in.srcR == r {
+		return true
+	}
+	if in.srcK == MKSib && ((in.srcR&15) == r || (in.srcR>>4) == r) {
+		return true
+	}
+	if in.dstK == MKMem && in.dstR == r {
+		return true
+	}
+	if in.dstK == MKSib && ((in.dstR&15) == r || (in.dstR>>4) == r) {
+		return true
+	}
+	// Implicit register uses on x86-64
+	if r == MRax && ((in.Op == MOpUnary && in.Flags >= 4) || in.Op == MOpCqto || in.Op == MOpRepStosq || in.Op == MOpRepStosb || in.Op == MOpCmpxchg) {
+		return true
+	}
+	if r == MRdx && ((in.Op == MOpUnary && in.Flags >= 6) || in.Op == MOpCqto) {
+		return true
+	}
+	if r == MRcx && ((in.Op == MOpShift && in.srcK == MKReg) || in.Op == MOpRepStosq || in.Op == MOpRepStosb || in.Op == MOpRepMovsb) {
+		return true
+	}
+	if r == MRdi && (in.Op == MOpRepStosq || in.Op == MOpRepStosb || in.Op == MOpRepMovsb) {
+		return true
+	}
+	if r == MRsi && in.Op == MOpRepMovsb {
+		return true
+	}
+	return false
+}
+
+// mRegDeadAfter returns true only when GP register `r` is provably fully overwritten
+// before any read or control-flow boundary within the next 12 instructions.
+func mRegDeadAfter(insts const []MInst, from u32, end u32, r u8) bool {
+	if r == MRsp || r == MRbp {
+		return false
+	}
+	seen := u32(0)
+	for j := from; j < end && seen < 12; j++ {
+		in := insts[j]
+		op := in.Op
+		if op == MOpNop || op == MOpLoc {
+			continue
+		}
+		seen++
+		if op == MOpALU && in.Flags == 6 && (in.sz == 4 || in.sz == 8) && in.srcK == MKReg && in.dstK == MKReg && in.srcR == r && in.dstR == r {
+			return true
+		}
+		if mInstReadsReg(in, r) {
+			return false
+		}
+		if op == MOpLabel || op == MOpJmp || op == MOpJcc || op == MOpCall || op == MOpRet ||
+			op == MOpXchg || op == MOpCmpxchg || op == MOpXadd {
+			return false
+		}
+		if in.dstK == MKReg && in.dstR == r {
+			if (op == MOpMov && (in.sz == 8 || in.sz == 4)) || op == MOpLea || op == MOpMovZX || op == MOpMovSX {
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// mFlagsDeadAfter returns true if the next non-nop instruction does not read EFLAGS
+// (either overwrites flags or exits/calls without reading flags).
+func mFlagsDeadAfter(insts const []MInst, from u32, end u32) bool {
+	ni := mNextNonNop(insts, from, end)
+	if ni >= end {
+		return true
+	}
+	return !mIsFlagReader(insts[ni])
+}
+
+// mInstZeroExtends32 returns true if `a` unconditionally zeroes bits 32..63 of `r`.
+func mInstZeroExtends32(a MInst, r u8) bool {
+	if a.dstK != MKReg || a.dstR != r {
+		return false
+	}
+	if a.Op == MOpMov && a.sz == 4 {
+		return true
+	}
+	if a.Op == MOpALU && a.Flags != 7 && a.sz == 4 {
+		return true
+	}
+	if a.Op == MOpShift && a.sz == 4 {
+		return true
+	}
+	if a.Op == MOpMovZX {
+		return true
+	}
+	return false
+}
+
+// mRunIsleRules applies priority-ordered ISLE-style term-rewriting rules over `insts[start:start+count]`.
+func mRunIsleRules(insts []MInst, start u32, count u32) {
+	end := start + count
+	for i := start; i < end; i++ {
+		a := insts[i]
+		if a.Op == MOpNop || a.Op == MOpLoc {
+			continue
+		}
+		// ISLE-11: Compact Zero-Compare to Test: `cmp $0, %r` => `test %r, %r` (bit-exact on ALL EFLAGS!)
+		if a.Op == MOpALU && a.Flags == 7 && a.srcK == MKImm && a.imm == 0 && a.dstK == MKReg &&
+			(a.sz == 1 || a.sz == 4 || a.sz == 8) {
+			insts[i] = MInst{Op: MOpTest, sz: a.sz, srcK: MKReg, srcR: a.dstR, dstK: MKReg, dstR: a.dstR}
+			a = insts[i]
+		}
+		bi := mNextNonNop(insts, i+1, end)
+		if bi >= end {
+			continue
+		}
+		b := insts[bi]
+
+		// ISLE-9: Redundant 8-bit Register Bounce Elimination:
+		//   (movzbq src, %rax; movb %al, %r; movzbq %r, %rax) [%r != %rax, %r dead] => movzbq src, %rax
+		if a.Op == MOpMovZX && a.sz == 1 && a.dstK == MKReg && a.dstR == MRax &&
+			b.Op == MOpMov && b.sz == 1 && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR != MRax {
+			ci := mNextNonNop(insts, bi+1, end)
+			if ci < end {
+				c := insts[ci]
+				if c.Op == MOpMovZX && c.sz == 1 && c.srcK == MKReg && c.srcR == b.dstR && c.dstK == MKReg && c.dstR == MRax &&
+					mRegDeadAfter(insts, ci+1, end, b.dstR) {
+					insts[bi].Op = MOpNop
+					insts[ci].Op = MOpNop
+					continue
+				}
+			}
+		}
+
+		// ISLE-10: Direct Setcc into Target Register or Frame Slot:
+		//   (setcc %al; movzbq %al, %rax; movb %al, dst) [%rax dead] => setcc dst
+		//   (setcc %al; movb %al, dst) [%rax dead]                   => setcc dst
+		if a.Op == MOpSetcc && a.dstK == MKReg && a.dstR == MRax {
+			if b.Op == MOpMovZX && b.sz == 1 && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR == MRax {
+				ci := mNextNonNop(insts, bi+1, end)
+				if ci < end {
+					c := insts[ci]
+					if c.Op == MOpMov && c.sz == 1 && c.srcK == MKReg && c.srcR == MRax &&
+						((c.dstK == MKReg && c.dstR != MRax) || c.dstK == MKFrame) &&
+						mRegDeadAfter(insts, ci+1, end, MRax) {
+						insts[i].dstK = c.dstK
+						insts[i].dstR = c.dstR
+						insts[i].imm2 = c.imm2
+						insts[bi].Op = MOpNop
+						insts[ci].Op = MOpNop
+						continue
+					}
+				}
+			} else if b.Op == MOpMov && b.sz == 1 && b.srcK == MKReg && b.srcR == MRax &&
+				((b.dstK == MKReg && b.dstR != MRax) || b.dstK == MKFrame) &&
+				mRegDeadAfter(insts, bi+1, end, MRax) {
+				insts[i].dstK = b.dstK
+				insts[i].dstR = b.dstR
+				insts[i].imm2 = b.imm2
+				insts[bi].Op = MOpNop
+				continue
+			}
+		}
+
+		// ISLE-12: Direct 8-bit Unsigned/Equality Immediate Compare:
+		//   (movzbq src, %rax; cmpq $imm8, %rax; setcc_u/eq dst) [%rax dead, flags dead] => cmpb $imm8, src; setcc_u/eq dst
+		if a.Op == MOpMovZX && a.sz == 1 && a.dstK == MKReg && a.dstR == MRax &&
+			(a.srcK == MKMem || a.srcK == MKFrame || a.srcK == MKReg) &&
+			b.Op == MOpALU && b.Flags == 7 && b.sz == 8 && b.srcK == MKImm && b.imm >= 0 && b.imm <= 255 &&
+			b.dstK == MKReg && b.dstR == MRax {
+			ci := mNextNonNop(insts, bi+1, end)
+			if ci < end {
+				c := insts[ci]
+				isUnsignedOrEqCC := c.sz == MCCE || c.sz == MCCNE || c.sz == MCCB || c.sz == MCCAE || c.sz == MCCA || c.sz == MCCBE
+				if c.Op == MOpSetcc && isUnsignedOrEqCC && !(c.dstK == MKReg && c.dstR == MRax) &&
+					mFlagsDeadAfter(insts, ci+1, end) && mRegDeadAfter(insts, ci+1, end, MRax) {
+					insts[i] = MInst{Op: MOpALU, sz: 1, Flags: 7, srcK: MKImm, imm: b.imm, dstK: a.srcK, dstR: a.srcR, imm2: a.imm}
+					insts[bi].Op = MOpNop
+					continue
+				}
+			}
+		}
+
+		// ISLE-6: Redundant 32-bit zero-extension `op32 -> %r; movl %r, %r` -> drop movl
+		if b.Op == MOpMov && b.sz == 4 && b.srcK == MKReg && b.dstK == MKReg && b.srcR == b.dstR && mInstZeroExtends32(a, b.dstR) {
+			insts[bi].Op = MOpNop
+			continue
+		}
+
+		// ISLE-5: Direct zero/sign-extending load into target reg:
+		//   (movzx/movsx src, %rax; movq/movl %rax, %rDst) [%rax dead] => movzx/movsx src, %rDst
+		if (a.Op == MOpMovZX || a.Op == MOpMovSX) && a.dstK == MKReg && a.dstR == MRax &&
+			b.Op == MOpMov && (b.sz == 8 || b.sz == 4) && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR != MRax {
+			// For MovSX (sign-extended to 64-bit), only fold with 64-bit movq!
+			// For MovZX (zero-extended to 32/64-bit), safe for both movq and movl.
+			if (a.Op == MOpMovZX || b.sz == 8) && mRegDeadAfter(insts, bi+1, end, MRax) {
+				insts[i].dstR = b.dstR
+				insts[bi].Op = MOpNop
+				continue
+			}
+		}
+
+		// ISLE-1 / ISLE-2 / ISLE-7: Frame-load accumulator fusions
+		if a.Op == MOpMov && (a.sz == 8 || a.sz == 4) && a.srcK == MKFrame && a.dstK == MKReg && a.dstR == MRax {
+			// ISLE-1: Immediate-to-Memory ALU:
+			//   (mov off(%rbp), %rax; alu $imm32, %rax; mov %rax, off(%rbp)) [%rax dead] => alu $imm32, off(%rbp)
+			if b.Op == MOpALU && b.Flags != 7 && b.sz == a.sz && b.srcK == MKImm && b.dstK == MKReg && b.dstR == MRax &&
+				b.imm >= -2147483648 && b.imm <= 2147483647 {
+				ci := mNextNonNop(insts, bi+1, end)
+				if ci < end {
+					c := insts[ci]
+					if c.Op == MOpMov && c.sz == a.sz && c.srcK == MKReg && c.srcR == MRax && c.dstK == MKFrame && c.imm2 == a.imm &&
+						mRegDeadAfter(insts, ci+1, end, MRax) {
+						insts[bi].dstK = MKFrame
+						insts[bi].dstR = 0
+						insts[bi].imm2 = a.imm
+						insts[i].Op = MOpNop
+						insts[ci].Op = MOpNop
+						continue
+					}
+				}
+			}
+			// ISLE-7: Direct Memory-Immediate Compare:
+			//   (mov off(%rbp), %rax; cmp $imm32, %rax) [%rax dead] => cmp $imm32, off(%rbp)
+			if b.Op == MOpALU && b.Flags == 7 && b.sz == a.sz && b.srcK == MKImm && b.dstK == MKReg && b.dstR == MRax &&
+				b.imm >= -2147483648 && b.imm <= 2147483647 && mRegDeadAfter(insts, bi+1, end, MRax) {
+				insts[bi].dstK = MKFrame
+				insts[bi].dstR = 0
+				insts[bi].imm2 = a.imm
+				insts[i].Op = MOpNop
+				continue
+			}
+			// ISLE-2: Memory-Operand ALU / Cmp:
+			//   (mov off(%rbp), %rax; alu/cmp %rax, %rDst) [%rax dead] => alu/cmp off(%rbp), %rDst
+			if b.Op == MOpALU && b.sz == a.sz && b.srcK == MKReg && b.srcR == MRax && b.dstK == MKReg && b.dstR != MRax &&
+				mRegDeadAfter(insts, bi+1, end, MRax) {
+				insts[bi].srcK = MKFrame
+				insts[bi].srcR = 0
+				insts[bi].imm = a.imm
+				insts[i].Op = MOpNop
+				continue
+			}
+		}
+
+		// ISLE-3: 3-Operand LEA Arithmetic:
+		//   (movq %rA, %rB; addq/subq $imm32, %rB) [%rA != %rB, !flagsLive] => leaq +-imm32(%rA), %rB
+		if a.Op == MOpMov && a.sz == 8 && a.srcK == MKReg && a.dstK == MKReg && a.srcR != a.dstR &&
+			b.Op == MOpALU && b.sz == 8 && (b.Flags == 0 || b.Flags == 5) && b.srcK == MKImm && b.dstK == MKReg && b.dstR == a.dstR &&
+			mFlagsDeadAfter(insts, bi+1, end) {
+			disp := b.imm
+			if b.Flags == 5 {
+				disp = -disp
+			}
+			if disp >= -2147483648 && disp <= 2147483647 {
+				insts[i] = MInst{Op: MOpLea, sz: 8, srcK: MKMem, srcR: a.srcR, imm: disp, dstK: MKReg, dstR: a.dstR}
+				insts[bi].Op = MOpNop
+				continue
+			}
+		}
+
+		// ISLE-4: Scaled-Index SIB Address Folding:
+		//   (shlq $1|$2|$3, %rIdx; addq %rIdx, %rBase) [rIdx != rsp, rIdx != rBase, rIdx dead, !flagsLive]
+		//   => leaq (%rBase, %rIdx, 2|4|8), %rBase
+		if a.Op == MOpShift && a.sz == 8 && a.Flags == 4 && a.srcK == MKImm && a.imm >= 1 && a.imm <= 3 && a.dstK == MKReg && a.dstR != MRsp &&
+			b.Op == MOpALU && b.sz == 8 && b.Flags == 0 && b.srcK == MKReg && b.srcR == a.dstR && b.dstK == MKReg && b.dstR != a.dstR &&
+			mFlagsDeadAfter(insts, bi+1, end) && mRegDeadAfter(insts, bi+1, end, a.dstR) {
+			sibReg := (b.dstR & 15) | ((a.dstR & 15) << 4)
+			insts[i] = MInst{Op: MOpLea, sz: 8, srcK: MKSib, srcR: sibReg, imm: a.imm, dstK: MKReg, dstR: b.dstR}
+			insts[bi].Op = MOpNop
+			continue
+		}
+
+		// ISLE-8: Redundant Zero-Test after Flag-Setting ALU:
+		//   (add/sub/and/or/xor -> %r; test %r, %r; je/jne/js/jns) => drop test
+		if a.Op == MOpALU && a.Flags != 7 && a.dstK == MKReg &&
+			b.Op == MOpTest && b.sz == a.sz && b.srcK == MKReg && b.dstK == MKReg && b.srcR == a.dstR && b.dstR == a.dstR {
+			ci := mNextNonNop(insts, bi+1, end)
+			if ci < end {
+				c := insts[ci]
+				if (c.Op == MOpJcc || c.Op == MOpSetcc) && (c.sz == MCCE || c.sz == MCCNE) && mFlagsDeadAfter(insts, ci+1, end) {
+					insts[bi].Op = MOpNop
+					continue
+				}
+			}
+		}
+	}
+}

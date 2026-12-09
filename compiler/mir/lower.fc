@@ -3552,6 +3552,33 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 				Aux:    ci.CalleeSym,
 				Imm:    callImm,
 			})
+			// Wave 3 Dependent Return Refinements: attach statically-proved return `where`
+			// predicates (e.g. `func f(dst []byte) (n usize where n <= len(dst), err error)`)
+			// onto `dst` so downstream loops/indexing get zero-cost BCE!
+			if dst != 0 && ci.CalleeSym != 0 && ci.CalleeSym < l.ts.SymCount {
+				cdecl := l.ts.Syms[ci.CalleeSym].DeclNode
+				if cdecl != 0 && cdecl < l.st.NodeCount && l.st.Nodes[cdecl].Kind == syntax.NKFuncDecl {
+					csig := l.st.Nodes[cdecl].C
+					argStart := usize(0)
+					if l.st.Nodes[cdecl].B != 0 && nA > 0 {
+						argStart = 1 // skip receiver arg so index matches NKFuncSig param index
+					}
+					if csig != 0 && csig < l.st.NodeCount && l.st.Nodes[csig].Kind == syntax.NKFuncSig {
+						retList := l.st.Nodes[csig].E
+						if retList != 0 && retList < l.st.NodeCount && l.st.Nodes[retList].Kind == syntax.NKList && l.st.Nodes[retList].B >= 1 {
+							rn0 := l.st.ListPool[l.st.Nodes[retList].A]
+							if rn0 < l.st.NodeCount && l.st.Nodes[rn0].Kind == syntax.NKParam && l.st.ParamWhere[rn0] != 0 {
+								l.lowerRefinWhereExpr(l.st.ParamWhere[rn0], dst, l.st.Nodes[rn0].A, dst, cdecl, args[argStart:nA], 0)
+							}
+						}
+					}
+				}
+				dty := l.fn.Locals[dst].TypeID
+				if dty < types.MaxTypes && l.ts.TypeRefine[dty] != 0 {
+					var emptyArgs [0]u16
+					l.lowerRefinWhereExpr(l.ts.TypeRefine[dty], dst, 0, dst, 0, emptyArgs[:], 0)
+				}
+			}
 			l.depth--
 			return dst
 		}
@@ -5002,6 +5029,192 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 	l.depth--
 }
 
+// ---------------------------------------------------------------------------
+// Wave 3 Refinement / Dependent Type -> MIR RefinFact extraction (Layer-2 Total).
+
+func (l *Lowerer) lowerRefinConst(nid u32, depth u32) (u64, bool) decreases(16 - depth) {
+	if nid == 0 || nid >= l.st.NodeCount || depth >= 16 {
+		return 0, false
+	}
+	n := l.st.Nodes[nid]
+	if n.Kind == syntax.NKIntLit {
+		return l.st.U64Pool[n.B], true
+	}
+	if n.Kind == syntax.NKCharLit {
+		return u64(n.A), true
+	}
+	if n.Kind == syntax.NKIdent {
+		sym := l.ts.NodeSym[nid]
+		if sym != 0 && sym < l.ts.SymCount && l.ts.Syms[sym].Kind == types.SymConst {
+			dn := l.ts.Syms[sym].DeclNode
+			if dn != 0 && dn < l.st.NodeCount && l.st.Nodes[dn].Kind == syntax.NKConstDecl && l.st.Nodes[dn].C != 0 {
+				return l.lowerRefinConst(l.st.Nodes[dn].C, depth+1)
+			}
+		}
+		return 0, false
+	}
+	if n.Kind == syntax.NKBinary {
+		lv, lok := l.lowerRefinConst(n.A, depth+1)
+		rv, rok := l.lowerRefinConst(n.B, depth+1)
+		if !lok || !rok {
+			return 0, false
+		}
+		if n.Op == syntax.TKAdd {
+			return lv + rv, true
+		}
+		if n.Op == syntax.TKSub && lv >= rv {
+			return lv - rv, true
+		}
+		if n.Op == syntax.TKMul {
+			return lv * rv, true
+		}
+	}
+	return 0, false
+}
+
+func (l *Lowerer) lowerRefinLocal(nid u32, selfLoc u16, selfNameStr u32, calleeDecl u32, callArgs const []u16) (u16, bool) {
+	if nid == 0 || nid >= l.st.NodeCount {
+		return 0, false
+	}
+	n := l.st.Nodes[nid]
+	if n.Kind != syntax.NKIdent {
+		return 0, false
+	}
+	if pool.SliceEq(l.ps.StrSlice(n.A), const []byte("self")) || (selfNameStr != 0 && n.A == selfNameStr) {
+		return selfLoc, selfLoc != 0
+	}
+	if calleeDecl != 0 && calleeDecl < l.st.NodeCount && l.st.Nodes[calleeDecl].Kind == syntax.NKFuncDecl {
+		csig := l.st.Nodes[calleeDecl].C
+		if csig != 0 && csig < l.st.NodeCount && l.st.Nodes[csig].Kind == syntax.NKFuncSig {
+			sn := l.st.Nodes[csig]
+			for pi := u32(0); pi < sn.D && usize(pi) < len(callArgs); pi++ {
+				pn := l.st.ListPool[sn.C+pi]
+				if pn < l.st.NodeCount && l.st.Nodes[pn].Kind == syntax.NKParam && l.st.Nodes[pn].A == n.A {
+					return callArgs[pi], callArgs[pi] != 0
+				}
+			}
+		}
+		return 0, false
+	}
+	sym := l.ts.NodeSym[nid]
+	if sym != 0 {
+		if loc, ok := l.lookupLocal(sym); ok {
+			return loc, true
+		}
+	}
+	// Match by parameter name if NodeSym wasn't resolved on a `where` clause ident
+	for loc := u16(1); loc <= l.fn.NumParams && loc < l.fn.NumLocals; loc++ {
+		ls := l.fn.Locals[loc].SymID
+		if ls != 0 && ls < l.ts.SymCount && l.ts.Syms[ls].NameStr == n.A {
+			return loc, true
+		}
+	}
+	return 0, false
+}
+
+func (l *Lowerer) lowerRefinAtom(nid u32, selfLoc u16, selfNameStr u32, calleeDecl u32, callArgs const []u16, depth u32) (u8, u16, u64) decreases(16 - depth) {
+	if nid == 0 || nid >= l.st.NodeCount || depth >= 16 {
+		return RefinAtomNone, 0, 0
+	}
+	if cv, ok := l.lowerRefinConst(nid, depth+1); ok {
+		return RefinAtomConst, 0, cv
+	}
+	if loc, ok := l.lowerRefinLocal(nid, selfLoc, selfNameStr, calleeDecl, callArgs); ok {
+		return RefinAtomLocal, loc, 0
+	}
+	n := l.st.Nodes[nid]
+	if n.Kind == syntax.NKCall && n.C == 1 {
+		cal := l.st.Nodes[n.A]
+		argNode := l.st.ListPool[n.B]
+		if cal.Kind == syntax.NKIdent && pool.SliceEq(l.ps.StrSlice(cal.A), const []byte("len")) {
+			if sloc, ok := l.lowerRefinLocal(argNode, selfLoc, selfNameStr, calleeDecl, callArgs); ok {
+				return RefinAtomLen, sloc, 0
+			}
+			return RefinAtomNone, 0, 0
+		}
+		// Unwrap integer cast `i64(len(buf))` / `usize(x)` in refinement predicates (never arbitrary calls!)
+		if cal.Kind == syntax.NKIdent || cal.Kind == syntax.NKTypeName {
+			cname := l.ps.StrSlice(cal.A)
+			if cal.Kind == syntax.NKTypeName {
+				cname = l.ps.StrSlice(cal.B)
+			}
+			if pool.SliceEq(cname, const []byte("usize")) ||
+				pool.SliceEq(cname, const []byte("u64")) ||
+				pool.SliceEq(cname, const []byte("i64")) ||
+				pool.SliceEq(cname, const []byte("int")) ||
+				pool.SliceEq(cname, const []byte("u32")) ||
+				pool.SliceEq(cname, const []byte("i32")) {
+				return l.lowerRefinAtom(argNode, selfLoc, selfNameStr, calleeDecl, callArgs, depth+1)
+			}
+		}
+		return RefinAtomNone, 0, 0
+	}
+	if n.Kind == syntax.NKBinary {
+		lk, ll, li := l.lowerRefinAtom(n.A, selfLoc, selfNameStr, calleeDecl, callArgs, depth+1)
+		rk, rl, ri := l.lowerRefinAtom(n.B, selfLoc, selfNameStr, calleeDecl, callArgs, depth+1)
+		if n.Op == syntax.TKSub && rk == RefinAtomConst {
+			if lk == RefinAtomLen {
+				return RefinAtomLenSub, ll, ri
+			}
+			if lk == RefinAtomLocal {
+				return RefinAtomLocSub, ll, ri
+			}
+		} else if n.Op == syntax.TKAdd {
+			if lk == RefinAtomLocal && rk == RefinAtomConst {
+				return RefinAtomLocAdd, ll, ri
+			}
+			if rk == RefinAtomLocal && lk == RefinAtomConst {
+				return RefinAtomLocAdd, rl, li
+			}
+		}
+	}
+	return RefinAtomNone, 0, 0
+}
+
+func (l *Lowerer) lowerRefinWhereExpr(whNode u32, selfLoc u16, selfNameStr u32, triggerLoc u16, calleeDecl u32, callArgs const []u16, depth u32) decreases(16 - depth) {
+	if whNode == 0 || whNode >= l.st.NodeCount || depth >= 16 {
+		return
+	}
+	n := l.st.Nodes[whNode]
+	if n.Kind == syntax.NKBinary && n.Op == syntax.TKLAnd {
+		l.lowerRefinWhereExpr(n.A, selfLoc, selfNameStr, triggerLoc, calleeDecl, callArgs, depth+1)
+		l.lowerRefinWhereExpr(n.B, selfLoc, selfNameStr, triggerLoc, calleeDecl, callArgs, depth+1)
+		return
+	}
+	if n.Kind == syntax.NKBinary {
+		var bop BinOp = BinOp.None
+		if n.Op == syntax.TKLss {
+			bop = BinOp.Lt
+		} else if n.Op == syntax.TKLeq {
+			bop = BinOp.Le
+		} else if n.Op == syntax.TKGtr {
+			bop = BinOp.Gt
+		} else if n.Op == syntax.TKGeq {
+			bop = BinOp.Ge
+		} else if n.Op == syntax.TKEql {
+			bop = BinOp.Eq
+		} else if n.Op == syntax.TKNeq {
+			bop = BinOp.Neq
+		}
+		if bop != BinOp.None {
+			lk, ll, li := l.lowerRefinAtom(n.A, selfLoc, selfNameStr, calleeDecl, callArgs, depth+1)
+			rk, rl, ri := l.lowerRefinAtom(n.B, selfLoc, selfNameStr, calleeDecl, callArgs, depth+1)
+			if lk != RefinAtomNone && rk != RefinAtomNone {
+				l.fn.AddRefinFact(RefinFact{
+					TriggerLoc: triggerLoc,
+					Op:         u8(bop),
+					LKind:      lk,
+					RKind:      rk,
+					LLoc:       ll,
+					RLoc:       rl,
+					LImm:       li,
+					RImm:       ri,
+				})
+			}
+		}
+	}
+}
+
 // LowerFuncRaw lowers a checked FinCore function/method declaration into MIR
 // without running `LayoutFrame` yet (used by parallel pipeline where `OptimizeFunc`
 // runs `LayoutFrame` on worker cores).
@@ -5121,11 +5334,53 @@ func LowerFuncRaw(
 		out.NumParams++
 	}
 
+	// 2c. Extract Wave 3 refinement / dependent-type facts on receiver & parameters into EntryFacts (`TriggerLoc = 0`)
+	var noCallArgs [0]u16
+	if fnode.B != 0 && out.NumParams >= 1 {
+		rty := out.Locals[1].TypeID
+		if rty < types.MaxTypes && ts.TypeRefine[rty] != 0 {
+			l.lowerRefinWhereExpr(ts.TypeRefine[rty], 1, 0, 0, 0, noCallArgs[:], 0)
+		}
+	}
+	if sigTy != 0 && ts.Types[sigTy].Kind == types.TKindSig {
+		psig := ts.Types[sigTy]
+		hasSigNode := sigNode != 0 && st.Nodes[sigNode].Kind == syntax.NKFuncSig
+		sn := st.Nodes[sigNode]
+		paramBase := u16(1)
+		if fnode.B != 0 {
+			paramBase = 2
+		}
+		for i := u32(0); i < psig.B; i++ {
+			ploc := paramBase + u16(i)
+			if ploc >= out.NumLocals {
+				break
+			}
+			pty := out.Locals[ploc].TypeID
+			if pty < types.MaxTypes && ts.TypeRefine[pty] != 0 {
+				l.lowerRefinWhereExpr(ts.TypeRefine[pty], ploc, 0, 0, 0, noCallArgs[:], 0)
+			}
+			if hasSigNode && i < sn.D {
+				pn := st.ListPool[sn.C+i]
+				if pn < st.NodeCount && st.ParamWhere[pn] != 0 {
+					l.lowerRefinWhereExpr(st.ParamWhere[pn], ploc, st.Nodes[pn].A, 0, 0, noCallArgs[:], 0)
+				}
+			}
+		}
+	}
+
 	// Reserve prologue zero-init slot for defer active flags if needed (we patch them at top!)
 	bodyStartInst := out.NumInsts
 	l.emitLocForNode(dn)
 	l.lowerStmt(fnode.D)
 	l.lowerNodeDrops(sym.DeclNode)
+
+	// Extract named refinement type facts on non-parameter locals (`var x SlotIdx = ...`)
+	for loc := out.NumParams + 1; loc < out.NumLocals; loc++ {
+		lty := out.Locals[loc].TypeID
+		if lty < types.MaxTypes && ts.TypeRefine[lty] != 0 {
+			l.lowerRefinWhereExpr(ts.TypeRefine[lty], loc, 0, loc, 0, noCallArgs[:], 0)
+		}
+	}
 
 	// Splice LIFO defers before implicit void fallthrough if last inst isn't Opcode.Return
 	if out.NumInsts == 0 || out.Insts[out.NumInsts-1].Op != Opcode.Return {

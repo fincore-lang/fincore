@@ -893,6 +893,8 @@ func optConstFoldAndBranch(ts const *types.State, f *Func, sc *OptScratch) {
 					}
 				}
 			}
+		} else if op == Opcode.IndexAddr && (ins.SubOp&IdxKindMask) == IdxArray && (ins.SubOp&IdxFlagBoundsProven) != 0 && ins.B < f.NumLocals && constKind[ins.B] == 1 && constVal[ins.B] == 0 {
+			f.Insts[i] = Inst{Op: Opcode.Copy, Dst: ins.Dst, A: ins.A, TypeID: ins.TypeID}
 		}
 
 		// Update flow-sensitive constant table for ins.Dst
@@ -965,15 +967,55 @@ func mirResolveAlias(alias const []u16, id u16) u16 {
 // optCopyPropAndDSE performs sound single-assignment copy propagation and
 // iterative dead-store elimination, eliminating redundant temp chains like
 // `_m_9 = _m_7 + _m_8; _m_10 = _m_9; return _m_10` across all 6 backends.
-func optCopyPropAndDSE(f *Func, sc *OptScratch) {
+func mirSameValueType(ts const *types.State, a u32, b u32) bool {
+	if a == b {
+		return true
+	}
+	ua := ts.Under(a)
+	ub := ts.Under(b)
+	if ua == ub {
+		return true
+	}
+	ka := ts.Types[ua].Kind
+	kb := ts.Types[ub].Kind
+	if ka == types.TKindSlice && kb == types.TKindSlice {
+		return ts.Under(ts.Types[ua].A) == ts.Under(ts.Types[ub].A)
+	}
+	if mirIsAddrLikeType(ts, ua) && mirIsAddrLikeType(ts, ub) {
+		return true
+	}
+	return false
+}
+
+// mirFindEnclosingLoopEnd returns the 1-based PC of the EndLoop that closes
+// the innermost Loop enclosing instruction `idx` (0 if not inside any loop).
+func mirFindEnclosingLoopEnd(f const *Func, idx u32) u32 {
+	depth := i32(0)
+	for j := idx + 1; j < f.NumInsts; j++ {
+		op := f.Insts[j].Op
+		if op == Opcode.Loop {
+			depth++
+		} else if op == Opcode.EndLoop {
+			if depth == 0 {
+				return j + 1
+			}
+			depth--
+		}
+	}
+	return 0
+}
+
+func optCopyPropAndDSE(ts const *types.State, f *Func, sc *OptScratch) {
 	writeCount := sc.writeCount[:]
 	defIdx := sc.defIdx[:]
 	defReg := sc.defReg[:]
 	defLoop := sc.defLoop[:]
 	firstUse := sc.firstUse[:]
+	lastUse := sc.slotEndPC[:]
 	useReg := sc.useReg[:]
 	multiUseReg := sc.multiUseReg[:]
 	addrTaken := sc.addrTaken[:]
+	firstAddrIdx := sc.slotAlign[:]
 	alias := sc.alias[:]
 	for l := u16(0); l < f.NumLocals; l++ {
 		writeCount[l] = 0
@@ -981,9 +1023,16 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 		defReg[l] = 0
 		defLoop[l] = 0
 		firstUse[l] = 0
+		lastUse[l] = 0
 		useReg[l] = 0
 		multiUseReg[l] = false
-		addrTaken[l] = l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+		isPinnedAddr := l > 0 && ((f.Locals[l].Flags&LocAddrTaken) != 0 || (f.HasHandle && f.Locals[l].SymID != 0))
+		addrTaken[l] = isPinnedAddr
+		if isPinnedAddr {
+			firstAddrIdx[l] = 1
+		} else {
+			firstAddrIdx[l] = 0
+		}
 		alias[l] = 0
 	}
 
@@ -1017,6 +1066,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 				} else if useReg[ins.A] != reg {
 					multiUseReg[ins.A] = true
 				}
+				lastUse[ins.A] = pc
 			}
 			reg++
 			continue
@@ -1026,6 +1076,9 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 		if op == Opcode.AddrLocal || (op == Opcode.FieldAddr && ins.SubOp == 0) {
 			if ins.A != 0 && ins.A < f.NumLocals {
 				addrTaken[ins.A] = true
+				if firstAddrIdx[ins.A] == 0 {
+					firstAddrIdx[ins.A] = pc
+				}
 			}
 		}
 		// Mark reads
@@ -1041,6 +1094,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 						} else if useReg[lid] != reg {
 							multiUseReg[lid] = true
 						}
+						lastUse[lid] = pc
 					}
 				}
 			}
@@ -1052,6 +1106,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 				} else if useReg[ins.A] != reg {
 					multiUseReg[ins.A] = true
 				}
+				lastUse[ins.A] = pc
 			} else if ins.B > 1 {
 				for k := u16(0); k < ins.B; k++ {
 					ai := u32(ins.A) + u32(k)
@@ -1064,6 +1119,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 							} else if useReg[lid] != reg {
 								multiUseReg[lid] = true
 							}
+							lastUse[lid] = pc
 						}
 					}
 				}
@@ -1076,6 +1132,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 				} else if useReg[ins.A] != reg {
 					multiUseReg[ins.A] = true
 				}
+				lastUse[ins.A] = pc
 			}
 			if ins.B != 0 && ins.B < f.NumLocals && (op == Opcode.Binary || op == Opcode.Store || op == Opcode.IndexAddr || op == Opcode.SliceMake) {
 				if firstUse[ins.B] == 0 {
@@ -1084,6 +1141,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 				} else if useReg[ins.B] != reg {
 					multiUseReg[ins.B] = true
 				}
+				lastUse[ins.B] = pc
 			}
 			if op == Opcode.SliceMake && ins.Aux != 0 && ins.Aux < u32(f.NumLocals) {
 				cid := u16(ins.Aux)
@@ -1093,6 +1151,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 				} else if useReg[cid] != reg {
 					multiUseReg[cid] = true
 				}
+				lastUse[cid] = pc
 			}
 		}
 		// Mark writes
@@ -1123,7 +1182,7 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 		if (dloc.Flags & (LocParam | LocRet | LocAddrTaken)) != 0 {
 			continue
 		}
-		if dloc.TypeID != sloc.TypeID || dloc.Size != sloc.Size {
+		if dloc.Size != sloc.Size || !mirSameValueType(ts, dloc.TypeID, sloc.TypeID) {
 			continue
 		}
 		if writeCount[dst] != 1 {
@@ -1144,6 +1203,11 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 			} else if !multiUseReg[dst] && (firstUse[dst] == 0 || useReg[dst] == defReg[dst]) {
 				// All uses of dst lie in the same straight-line region after pc -> defIdx[src] cannot re-execute before any use of dst
 				canAlias = true
+			} else if defLoop[src] == defLoop[dst] {
+				encEnd := mirFindEnclosingLoopEnd(f, u32(defIdx[src]-1))
+				if encEnd > 0 && u32(pc) <= encEnd && (lastUse[dst] == 0 || u32(lastUse[dst]) <= encEnd) {
+					canAlias = true
+				}
 			}
 		}
 		if canAlias {
@@ -1189,6 +1253,19 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 		}
 		if f.Insts[i].Op == Opcode.Copy && f.Insts[i].Dst == f.Insts[i].A {
 			f.Insts[i].Op = Opcode.Nop
+		}
+	}
+	// Keep Wave 3 RefinFacts synced with copy-propagated local aliases
+	for fi := u16(0); fi < f.NumRefinFacts; fi++ {
+		rf := f.RefinFacts[fi]
+		if rf.TriggerLoc != 0 {
+			f.RefinFacts[fi].TriggerLoc = mirResolveAlias(alias[:], rf.TriggerLoc)
+		}
+		if rf.LLoc != 0 {
+			f.RefinFacts[fi].LLoc = mirResolveAlias(alias[:], rf.LLoc)
+		}
+		if rf.RLoc != 0 {
+			f.RefinFacts[fi].RLoc = mirResolveAlias(alias[:], rf.RLoc)
 		}
 	}
 
@@ -1253,6 +1330,163 @@ func optCopyPropAndDSE(f *Func, sc *OptScratch) {
 		}
 		if killed == 0 {
 			break
+		}
+	}
+
+	// Pass 5: Single-use temporary coalescing, aggregate copy-elision & NRVO:
+	//   5a) `t = op(...); dst = copy t` -> `dst = op(...)` (including CallDirect/CallMono/CallIndirect
+	//       and fresh address-taken aggregate destinations, eliminating 400B struct copy chains!)
+	//   5b) `t = copy x; return t` -> `return x` (NRVO even when `x` is addrTaken or LocParam!)
+	//   5c) `t = copy x; call(..., t, ...)` -> `call(..., x, ...)` (zero-copy arg forwarding!)
+	for i := u32(0); i+1 < f.NumInsts; i++ {
+		a := f.Insts[i]
+		if a.Op == Opcode.Nop || a.Op == Opcode.Loc || a.Dst == 0 {
+			continue
+		}
+		ni := i + 1
+		for ; ni < f.NumInsts; ni++ {
+			if f.Insts[ni].Op != Opcode.Nop && f.Insts[ni].Op != Opcode.Loc {
+				break
+			}
+		}
+		if ni >= f.NumInsts {
+			break
+		}
+		b := f.Insts[ni]
+		t := a.Dst
+		if t >= f.NumLocals || writeCount[t] != 1 || readCount[t] != 1 {
+			continue
+		}
+		if addrTaken[t] || (f.Locals[t].Flags&(LocParam|LocRet|LocAddrTaken)) != 0 {
+			continue
+		}
+
+		// 5b) Adjacent Return Copy Elision / NRVO: `t = copy x; return t` -> `return x`
+		if a.Op == Opcode.Copy && b.Op == Opcode.Return && a.A != 0 && a.A != t && a.A < f.NumLocals {
+			x := a.A
+			if f.Locals[t].Size == f.Locals[x].Size && mirSameValueType(ts, f.Locals[t].TypeID, f.Locals[x].TypeID) {
+				rewrote := false
+				if b.B == 1 && b.A == t {
+					f.Insts[ni].A = x
+					rewrote = true
+				} else if b.B > 1 {
+					for k := u16(0); k < b.B; k++ {
+						ai := u32(b.A) + u32(k)
+						if ai < f.NumArgs && f.Args[ai] == t {
+							f.Args[ai] = x
+							rewrote = true
+							break
+						}
+					}
+				}
+				if rewrote {
+					f.Insts[i].Op = Opcode.Nop
+					for fi := u16(0); fi < f.NumRefinFacts; fi++ {
+						if f.RefinFacts[fi].TriggerLoc == t {
+							f.RefinFacts[fi].TriggerLoc = x
+						}
+						if f.RefinFacts[fi].LLoc == t {
+							f.RefinFacts[fi].LLoc = x
+						}
+						if f.RefinFacts[fi].RLoc == t {
+							f.RefinFacts[fi].RLoc = x
+						}
+					}
+					continue
+				}
+			}
+		}
+
+		// 5c) Adjacent Call-Arg Copy Elision: `t = copy x; call(..., t, ...)` -> `call(..., x, ...)`
+		if a.Op == Opcode.Copy && b.Op == Opcode.Call && (b.SubOp == CallDirect || b.SubOp == CallMono || b.SubOp == CallIndirect) && a.A != 0 && a.A != t && a.A < f.NumLocals {
+			x := a.A
+			if f.Locals[t].Size == f.Locals[x].Size && mirSameValueType(ts, f.Locals[t].TypeID, f.Locals[x].TypeID) {
+				rewrote := false
+				for k := u16(0); k < b.B; k++ {
+					ai := u32(b.A) + u32(k)
+					if ai < f.NumArgs && f.Args[ai] == t {
+						f.Args[ai] = x
+						rewrote = true
+						break
+					}
+				}
+				if rewrote {
+					f.Insts[i].Op = Opcode.Nop
+					for fi := u16(0); fi < f.NumRefinFacts; fi++ {
+						if f.RefinFacts[fi].TriggerLoc == t {
+							f.RefinFacts[fi].TriggerLoc = x
+						}
+						if f.RefinFacts[fi].LLoc == t {
+							f.RefinFacts[fi].LLoc = x
+						}
+						if f.RefinFacts[fi].RLoc == t {
+							f.RefinFacts[fi].RLoc = x
+						}
+					}
+					continue
+				}
+			}
+		}
+
+		// 5d) Adjacent Store-Val Copy Elision: `t = copy x; store ptr, t` -> `store ptr, x`
+		if a.Op == Opcode.Copy && b.Op == Opcode.Store && b.B == t && b.A != t && a.A != 0 && a.A != t && a.A < f.NumLocals {
+			x := a.A
+			if f.Locals[t].Size == f.Locals[x].Size && mirSameValueType(ts, f.Locals[t].TypeID, f.Locals[x].TypeID) {
+				f.Insts[ni].B = x
+				f.Insts[i].Op = Opcode.Nop
+				for fi := u16(0); fi < f.NumRefinFacts; fi++ {
+					if f.RefinFacts[fi].TriggerLoc == t {
+						f.RefinFacts[fi].TriggerLoc = x
+					}
+					if f.RefinFacts[fi].LLoc == t {
+						f.RefinFacts[fi].LLoc = x
+					}
+					if f.RefinFacts[fi].RLoc == t {
+						f.RefinFacts[fi].RLoc = x
+					}
+				}
+				continue
+			}
+		}
+
+		// 5a) Single-use temporary coalescing: `t = op(...); dst = copy t` -> `dst = op(...)`
+		if b.Op != Opcode.Copy || b.A != t || b.Dst == 0 || b.Dst == t {
+			continue
+		}
+		dst := b.Dst
+		if dst >= f.NumLocals {
+			continue
+		}
+		if (f.Locals[dst].Flags&(LocParam|LocRet|LocAddrTaken)) != 0 || (f.HasHandle && f.Locals[dst].SymID != 0) {
+			continue
+		}
+		if f.Locals[t].Size != f.Locals[dst].Size || !mirSameValueType(ts, f.Locals[t].TypeID, f.Locals[dst].TypeID) {
+			continue
+		}
+		dstFreshAddr := !addrTaken[dst] || (defLoop[dst] == 0 && (firstAddrIdx[dst] == 0 || firstAddrIdx[dst] > u16(i+1)))
+		isPureOp := a.Op == Opcode.Binary || a.Op == Opcode.Unary || a.Op == Opcode.Cast ||
+			a.Op == Opcode.ConstInt || a.Op == Opcode.ConstFloat || a.Op == Opcode.ConstStr ||
+			a.Op == Opcode.AddrLocal || a.Op == Opcode.AddrGlobal || a.Op == Opcode.FieldAddr ||
+			a.Op == Opcode.IndexAddr || a.Op == Opcode.SliceLen || a.Op == Opcode.ZeroInit ||
+			a.Op == Opcode.SliceMake || (a.Op == Opcode.Copy && a.A != dst)
+		isCallOp := a.Op == Opcode.Call && (a.SubOp == CallDirect || a.SubOp == CallMono || a.SubOp == CallIndirect) &&
+			(ni+1 >= f.NumInsts || f.Insts[ni+1].Op != Opcode.MultiRetGet)
+		okOp := isPureOp || isCallOp || (a.Op == Opcode.Load && a.A != dst && dstFreshAddr)
+		if !okOp {
+			continue
+		}
+		f.Insts[i].Dst = dst
+		f.Insts[ni].Op = Opcode.Nop
+		for fi := u16(0); fi < f.NumRefinFacts; fi++ {
+			if f.RefinFacts[fi].TriggerLoc == t {
+				f.RefinFacts[fi].TriggerLoc = dst
+			}
+			if f.RefinFacts[fi].LLoc == t {
+				f.RefinFacts[fi].LLoc = dst
+			}
+			if f.RefinFacts[fi].RLoc == t {
+				f.RefinFacts[fi].RLoc = dst
+			}
 		}
 	}
 }
@@ -1322,7 +1556,7 @@ func cseInvalidateLocal(tbl const []cseEntry, nEnt u32, activeMask *u64, ifStack
 // Unary, Cast, AddrLocal, AddrGlobal, FieldAddr, SliceLen, and repeated IndexAddr with
 // identical base/index) across structured If/Else/EndIf and Loop scopes. Replaced
 // instructions become `Copy`, which the subsequent `optCopyPropAndDSE` collapses completely.
-func optLocalCSE(f *Func, sc *OptScratch) {
+func optLocalCSE(ts const *types.State, f *Func, sc *OptScratch) {
 	addrTaken := sc.addrTaken[:]
 	writeCount := sc.writeCount[:]
 	for l := u16(0); l < f.NumLocals; l++ {
@@ -1528,12 +1762,14 @@ func optLocalCSE(f *Func, sc *OptScratch) {
 				}
 				ent := tbl[e]
 				if ent.op == op && ent.subOp == kSub && ent.a == kA && ent.b == kB &&
-					ent.imm == kImm && ent.aux == kAux && ent.typeID == ins.TypeID {
+					ent.imm == kImm && ent.aux == kAux &&
+					(ent.typeID == ins.TypeID || (op == Opcode.AddrLocal && mirSameValueType(ts, ent.typeID, ins.TypeID))) {
 					hit = ent.dst
 					break
 				}
 			}
-			if hit != 0 && f.Locals[hit].TypeID == f.Locals[ins.Dst].TypeID && f.Locals[hit].Size == f.Locals[ins.Dst].Size {
+			if hit != 0 && f.Locals[hit].Size == f.Locals[ins.Dst].Size &&
+				(f.Locals[hit].TypeID == f.Locals[ins.Dst].TypeID || (op == Opcode.AddrLocal && mirSameValueType(ts, f.Locals[hit].TypeID, f.Locals[ins.Dst].TypeID))) {
 				if hit == ins.Dst {
 					f.Insts[i].Op = Opcode.Nop
 				} else {
@@ -2726,7 +2962,9 @@ func OptimizeFuncWithScratch(ts const *types.State, f *Func, cfg TargetConfig, s
 	compactMirNops(f)
 	optConstFoldAndBranch(ts, f, sc)
 	compactMirNops(f)
-	optCopyPropAndDSE(f, sc)
+	optEGraphExprSat(ts, f, sc)
+	compactMirNops(f)
+	optCopyPropAndDSE(ts, f, sc)
 	compactMirNops(f)
 	optDevirt(ts, f, sc)
 	optLICM(f, cfg, sc)
@@ -2735,25 +2973,26 @@ func OptimizeFuncWithScratch(ts const *types.State, f *Func, cfg TargetConfig, s
 	compactMirNops(f)
 	optLICM(f, cfg, sc)
 	compactMirNops(f)
-	optLocalCSE(f, sc)
+	optLocalCSE(ts, f, sc)
 	compactMirNops(f)
-	optCopyPropAndDSE(f, sc)
+	optCopyPropAndDSE(ts, f, sc)
 	compactMirNops(f)
-	optLocalCSE(f, sc)
+	optLocalCSE(ts, f, sc)
 	compactMirNops(f)
-	optCopyPropAndDSE(f, sc)
+	optCopyPropAndDSE(ts, f, sc)
 	compactMirNops(f)
 	optAliasLoadForwardAndDSE(ts, f, sc)
 	compactMirNops(f)
-	optCopyPropAndDSE(f, sc)
+	optCopyPropAndDSE(ts, f, sc)
 	compactMirNops(f)
 	optConstFoldAndBranch(ts, f, sc)
 	compactMirNops(f)
 	optAliasLoadForwardAndDSE(ts, f, sc)
 	compactMirNops(f)
-	optCopyPropAndDSE(f, sc)
+	optCopyPropAndDSE(ts, f, sc)
 	compactMirNops(f)
 	optBCE(ts, f, sc)
+	optLatticeValueRangeBCE(ts, f, sc)
 	f.LayoutFrameWithScratch(cfg, sc)
 }
 
