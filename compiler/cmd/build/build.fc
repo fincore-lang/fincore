@@ -13,7 +13,13 @@ import (
 	"finc/codegen"
 	"finc/analysis"
 	"finc/cli"
+	"finc/mir"
 	"finc/version"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
 )
 
 // Native static ELF64 / PE32+ build & run driver for FinCore Self-Hosted Compiler.
@@ -30,6 +36,15 @@ var rtSrcBuf [auto]byte
 var ioOutBuf [auto]byte
 var buildEmitMirBuf [512]byte
 var buildEmitMirLen usize
+var bFMirMod mir.Module
+var bFMirFn mir.Func
+var bFBridge mir.FMIRBridgeCtx
+var bFMod ir.Module
+var bFAnd verify.AndersenState
+var bFVR verify.VRangeState
+var bFOpt opt.OptState
+var bFArm64 aarch64.State
+var bFRV64 riscv64.State
 
 func writeElfStaticStreaming(fs FS, cCtx *codegen.Ctx, outPath const []byte, lay codegen.ElfStreamLayout) error {
 	_ = fs.RemoveAll(string(outPath))
@@ -487,6 +502,47 @@ func BuildNativeBinary(io Stdio, env Env, fs FS, target []byte, outPath []byte, 
 		_ = io.WriteStdout(sb[:sn])
 		return nil
 	}
+	if store.T.TargetArch == types.TargetArm64 || store.T.TargetArch == types.TargetRiscV64 {
+		cfg := mir.ConfigForArch(types.TargetX86_64)
+		var empty [0]u32
+		bFMirMod.Reset()
+		rootPkg := store.T.RootPkgID
+		for sid := u32(1); sid < store.T.SymCount; sid++ {
+			sym := store.T.Syms[sid]
+			if sym.Kind != types.SymFunc || sym.PkgID != rootPkg || sym.DeclNode == 0 || (sym.Flags&types.SymFlagFFI) != 0 {
+				continue
+			}
+			if mir.LowerFunc(&store.P, &store.S, &store.T, sid, empty[:], empty[:], cfg, &bFMirFn) {
+				mir.OptimizeFunc(&store.T, &bFMirFn, cfg)
+				_, _ = bFMirMod.AddFunc(&bFMirFn)
+			}
+		}
+		_ = mir.LowerModuleToFMIR(&store.P, &store.T, &bFMirMod, &bFMod, &bFBridge, string(outPath), ir.LayoutX64())
+		if !ir.ValidateModule(&bFMod).OK {
+			_ = io.WriteStderr(const []byte("finc build: fMIR kernel validation failed\n"))
+			return ErrIO
+		}
+		verify.RunAll(&bFMod, &bFAnd, &bFVR)
+		opt.OptimizeModule(&bFMod, &bFOpt)
+		_ = fs.RemoveAll(string(outPath))
+		if store.T.TargetArch == types.TargetArm64 {
+			if !aarch64.CompileModule(&bFMod, &bFArm64) || !aarch64.LinkELF64(&bFArm64) {
+				_ = io.WriteStderr(const []byte("finc build --target=linux_arm64: failed to emit AArch64 ELF64\n"))
+				return ErrIO
+			}
+			fs.WriteFile(string(outPath), bFArm64.OutBuf[:bFArm64.OutLen])?
+		} else {
+			if !riscv64.CompileModule(&bFMod, &bFRV64) || !riscv64.LinkELF64(&bFRV64) {
+				_ = io.WriteStderr(const []byte("finc build --target=linux_riscv64: failed to emit RISC-V 64 ELF64\n"))
+				return ErrIO
+			}
+			fs.WriteFile(string(outPath), bFRV64.OutBuf[:bFRV64.OutLen])?
+		}
+		if len(outPath) > 0 {
+			rtFsChmodExec(&outPath[0], len(outPath))
+		}
+		return nil
+	}
 	if store.T.TargetArch == types.TargetRP2040 {
 		if !cCtx.GenerateRP2040Image() {
 			_ = cli.PrintDiagsFS(&store.P, fs, io)
@@ -881,7 +937,7 @@ func BuildNativeBinary(io Stdio, env Env, fs FS, target []byte, outPath []byte, 
 
 type buildCliOpts struct {
 	Out          [512]byte     `flag:"out,o" usage:"output binary path"`
-	Target       [64]byte      `flag:"target" usage:"target arch (linux, windows, rp2040, avr, wasm, spirv, wgsl, web)"`
+	Target       [64]byte      `flag:"target" usage:"target arch (linux, linux_arm64, linux_riscv64, windows, rp2040, avr, wasm, spirv, wgsl, web)"`
 	Cpu          [64]byte      `flag:"cpu" usage:"target CPU cache profile (generic, native, skylake, zen4, apple)"`
 	EmitAsm      [512]byte     `flag:"emit-asm" usage:"emit GAS assembly to path"`
 	Debug        bool          `flag:"g" usage:"emit DWARF v4 debug info"`
