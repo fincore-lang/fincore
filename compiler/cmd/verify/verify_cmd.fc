@@ -14,16 +14,21 @@ import (
 	"github.com/fincore-lang/fverify/verify"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-// Subcommand: `finc verify [--json] <file.fc | dir>`
+// Subcommand: `finc verify [--json] [--emit-x64=PATH] [--emit-arm64=PATH] [--emit-riscv64=PATH] [--emit-pe64=PATH] [--emit-wgsl=PATH] <file.fc | dir>`
 //
 // Lowers the FinCore program through `finc/mir` -> universal `fmir/ir.Module`
-// and runs the shared 4-repo formal verification stack:
+// and runs the shared 4-repo formal verification + zero-toolchain codegen stack:
 //   1. `fmir/ir.ValidateModule` (Lean5-style Trusted Kernel)
 //   2. `fverify/verify.RunAll` (Andersen 5-tier + VRange/CHC + α,β-CROWN + GPU Gate)
 //   3. `fverify/verify.RunBMCPass` (Zani/Certus RUP-verified bitvector BMC)
 //   4. `fcodegen/backend/x64.ValidateLoweringTV` (LLVM2 per-instruction RUP TV)
+//   5. Optional zero-toolchain native emission (x64 ELF64+DWARF4, Windows PE32+,
+//      Linux ARM64 ELF64, Linux RISC-V 64 ELF64, Proof-Gated WebGPU WGSL)
 
 type State struct {
 	MirMod  mir.Module
@@ -34,12 +39,22 @@ type State struct {
 	VR      verify.VRangeState
 	BMC     bv.BMCCtx
 	Opt     opt.OptState
+	X64     x64.State
+	X64LC   x64.LowerCtx
+	Arm64   aarch64.State
+	RiscV64 riscv64.State
+	Wgsl    wgsl.State
 	JsonBuf [16384]byte
 }
 
 type VerifyCliOpts struct {
-	JSON      bool          `flag:"json" usage:"emit fmir-evidence-v1 JSON bundle"`
-	Overrides [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
+	JSON        bool          `flag:"json" usage:"emit fmir-evidence-v1 JSON bundle"`
+	EmitX64     [256]byte     `flag:"emit-x64" usage:"emit verified Linux x86-64 ELF64+DWARF4 binary"`
+	EmitArm64   [256]byte     `flag:"emit-arm64" usage:"emit verified Linux ARM64 (AArch64) ELF64 binary"`
+	EmitRiscV64 [256]byte     `flag:"emit-riscv64" usage:"emit verified Linux RISC-V 64 (RV64IM) ELF64 binary"`
+	EmitPE64    [256]byte     `flag:"emit-pe64" usage:"emit verified Windows x86-64 PE32+ (.exe) binary"`
+	EmitWGSL    [256]byte     `flag:"emit-wgsl" usage:"emit proof-gated WebGPU WGSL compute shader"`
+	Overrides   [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
 }
 
 func CmdVerify(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, vs *State, io Stdio, env Env, fs FS) error {
@@ -64,7 +79,7 @@ func CmdVerify(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.Stat
 	sCtx.ValsInit()
 	sCtx.ResolveInit(env)
 	sCtx.ResetCliModOverrides()
-	for oi := usize(0); oi < res.FieldCount(1); oi++ {
+	for oi := usize(0); oi < res.FieldCount(6); oi++ {
 		if !sCtx.AddCliModOverride(core.ByteArrayTrimNul(opts.Overrides[oi][:])) {
 			_ = io.WriteStderr(const []byte("finc verify: invalid --override (expected MOD=DIR)\n"))
 			return ErrIO
@@ -125,6 +140,48 @@ func CmdVerify(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.Stat
 	}
 	if !vr.OK || bmcRes.CounterexCount > 0 || tvRep.FailedOps > 0 {
 		return ErrIO
+	}
+
+	// Optional zero-toolchain verified native emission!
+	ex64 := core.ByteArrayTrimNul(opts.EmitX64[:])
+	if len(ex64) > 0 {
+		if !x64.CompileModule(&vs.FMod, &vs.X64, &vs.X64LC, false) || !x64.LinkELF64WithSymbols(&vs.X64, &vs.FMod) {
+			_ = io.WriteStderr(const []byte("finc verify: x64 ELF64 emission failed\n"))
+			return ErrIO
+		}
+		fs.WriteFile(string(ex64), vs.X64.OutBuf[:vs.X64.OutLen])?
+	}
+	earm := core.ByteArrayTrimNul(opts.EmitArm64[:])
+	if len(earm) > 0 {
+		if !aarch64.CompileModule(&vs.FMod, &vs.Arm64) || !aarch64.LinkELF64(&vs.Arm64) {
+			_ = io.WriteStderr(const []byte("finc verify: ARM64 ELF64 emission failed\n"))
+			return ErrIO
+		}
+		fs.WriteFile(string(earm), vs.Arm64.OutBuf[:vs.Arm64.OutLen])?
+	}
+	erv := core.ByteArrayTrimNul(opts.EmitRiscV64[:])
+	if len(erv) > 0 {
+		if !riscv64.CompileModule(&vs.FMod, &vs.RiscV64) || !riscv64.LinkELF64(&vs.RiscV64) {
+			_ = io.WriteStderr(const []byte("finc verify: RISC-V 64 ELF64 emission failed\n"))
+			return ErrIO
+		}
+		fs.WriteFile(string(erv), vs.RiscV64.OutBuf[:vs.RiscV64.OutLen])?
+	}
+	epe := core.ByteArrayTrimNul(opts.EmitPE64[:])
+	if len(epe) > 0 {
+		if !x64.CompileModule(&vs.FMod, &vs.X64, &vs.X64LC, true) || !x64.LinkPE32Plus(&vs.X64) {
+			_ = io.WriteStderr(const []byte("finc verify: Windows PE32+ emission failed\n"))
+			return ErrIO
+		}
+		fs.WriteFile(string(epe), vs.X64.OutBuf[:vs.X64.OutLen])?
+	}
+	ewg := core.ByteArrayTrimNul(opts.EmitWGSL[:])
+	if len(ewg) > 0 {
+		if !wgsl.CompileModule(&vs.FMod, &vs.Wgsl) {
+			_ = io.WriteStderr(const []byte("finc verify: WGSL emission failed (no GPU-safe functions)\n"))
+			return ErrIO
+		}
+		fs.WriteFile(string(ewg), vs.Wgsl.OutBuf[:vs.Wgsl.OutLen])?
 	}
 	return nil
 }
