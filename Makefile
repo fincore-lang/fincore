@@ -44,6 +44,7 @@ bundle: ## pack embedded runtime/*.s and std/*.fc archives into compiler/bundle/
 	@./scripts/pack_bundle.sh
 
 finc1: finc-seed bundle ## build Stage 1 native compiler (bin/finc1) using rolling seed
+	(cd compiler && ../$(FINCSEED) get)
 	FINCROOT=$$(pwd) FINCORE_ROOT=$$(pwd) $(FINCSEED) build -o $(FINC1) ./compiler
 
 finc: finc1 ## build self-hosted native compiler (bin/finc = finc2, 100% self-contained)

@@ -1,0 +1,493 @@
+// Bridge lowering FinCore's structured typed `finc/mir.Module` into the universal
+// proof-carrying `github.com/fincore-lang/fmir/ir.Module` (`mir/fmir_bridge.fc`).
+//
+// 100% pure, Layer-2 Total, zero Globals — unlocks the shared 4-repo ecosystem
+// (`fmir`, `fsolve`, `fverify`, `fcodegen`) for FinCore programs:
+//   - Lean5-style Trusted Kernel Validator (`fmir/ir.ValidateModule`)
+//   - Unified Verifier: Andersen 5-Tier + VRange/CHC + α,β-CROWN + BMC + GPU Gate
+//   - tRust-style `fmir-evidence-v1` JSON Audit Bundle & Domination Gate
+//   - LLVM2-style RUP-verified x86-64 Translation Validation & 8 Zero-Toolchain Backends
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/types"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+type FMIRBridgeCtx struct {
+	FuncMap [MaxModFuncs]u32
+	LocSlot [MaxLocals]u32
+	LocType [MaxLocals]u32
+}
+
+type ifFrame struct {
+	ElseBlk  u32
+	MergeBlk u32
+	SawElse  bool
+}
+
+type loopFrame struct {
+	HdrBlk  u32
+	ContBlk u32
+	ExitBlk u32
+	SawCont bool
+}
+
+func mapFincType(ts const *types.State, dst *ir.Module, tid u32) u32 {
+	if tid == types.TYInvalid || tid >= ts.TypeCount {
+		return ir.TyVoid
+	}
+	u := ts.Under(tid)
+	if u == types.TYBool || u == types.TYUntypedBool { return ir.TyBool }
+	if u == types.TYU8 { return ir.TyU8 }
+	if u == types.TYU16 { return ir.TyU16 }
+	if u == types.TYU32 { return ir.TyU32 }
+	if u == types.TYU64 || u == types.TYUsize { return ir.TyU64 }
+	if u == types.TYI8 { return ir.TyI8 }
+	if u == types.TYI16 { return ir.TyI16 }
+	if u == types.TYI32 { return ir.TyI32 }
+	if u == types.TYI64 || u == types.TYInt || u == types.TYUntypedInt { return ir.TyI64 }
+	if u == types.TYF32 { return ir.TyF32 }
+	if u == types.TYF64 || u == types.TYUntypedFloat { return ir.TyF64 }
+	if u == types.TYString || u == types.TYUntypedStr { return ir.TyStr }
+	if u < ts.TypeCount {
+		k := ts.Types[u].Kind
+		if k == types.TKindPtr {
+			return dst.Types.InternPtr(ir.TyI64, ir.AddrGeneric, true)
+		}
+		if k == types.TKindSlice {
+			return dst.Types.InternSlice(ir.TyI64)
+		}
+	}
+	return ir.TyI64
+}
+
+func isFincUnsigned(ts const *types.State, tid u32) bool {
+	if tid == types.TYInvalid || tid >= ts.TypeCount { return false }
+	u := ts.Under(tid)
+	return u == types.TYU8 || u == types.TYU16 || u == types.TYU32 || u == types.TYU64 || u == types.TYUsize
+}
+
+func isFincFloat(ts const *types.State, tid u32) bool {
+	if tid == types.TYInvalid || tid >= ts.TypeCount { return false }
+	u := ts.Under(tid)
+	return u == types.TYF32 || u == types.TYF64 || u == types.TYUntypedFloat
+}
+
+func mapFincBinOp(sub u8, isUnsigned bool, isFloat bool) (u8, bool) {
+	if isFloat {
+		if sub == u8(BinOp.Add) { return ir.BinFAdd, true }
+		if sub == u8(BinOp.Sub) { return ir.BinFSub, true }
+		if sub == u8(BinOp.Mul) { return ir.BinFMul, true }
+		if sub == u8(BinOp.Div) { return ir.BinFDiv, true }
+		return 0, false
+	}
+	if sub == u8(BinOp.Add) { return ir.BinAdd, true }
+	if sub == u8(BinOp.Sub) { return ir.BinSub, true }
+	if sub == u8(BinOp.Mul) { return ir.BinMul, true }
+	if sub == u8(BinOp.Div) { if isUnsigned { return ir.BinUDiv, true }; return ir.BinSDiv, true }
+	if sub == u8(BinOp.Rem) { if isUnsigned { return ir.BinURem, true }; return ir.BinSRem, true }
+	if sub == u8(BinOp.And) { return ir.BinAnd, true }
+	if sub == u8(BinOp.Or) { return ir.BinOr, true }
+	if sub == u8(BinOp.Xor) { return ir.BinXor, true }
+	if sub == u8(BinOp.Shl) { return ir.BinShl, true }
+	if sub == u8(BinOp.Shr) { if isUnsigned { return ir.BinLShr, true }; return ir.BinAShr, true }
+	return 0, false
+}
+
+func mapFincCmpOp(sub u8, isUnsigned bool, isFloat bool) (u8, bool) {
+	if isFloat {
+		if sub == u8(BinOp.Eq) { return ir.CmpFEq, true }
+		if sub == u8(BinOp.Neq) { return ir.CmpFNe, true }
+		if sub == u8(BinOp.Lt) { return ir.CmpFLt, true }
+		if sub == u8(BinOp.Le) { return ir.CmpFLe, true }
+		if sub == u8(BinOp.Gt) { return ir.CmpFGt, true }
+		if sub == u8(BinOp.Ge) { return ir.CmpFGe, true }
+		return 0, false
+	}
+	if sub == u8(BinOp.Eq) { return ir.CmpEq, true }
+	if sub == u8(BinOp.Neq) { return ir.CmpNe, true }
+	if sub == u8(BinOp.Lt) { if isUnsigned { return ir.CmpULt, true }; return ir.CmpSLt, true }
+	if sub == u8(BinOp.Le) { if isUnsigned { return ir.CmpULe, true }; return ir.CmpSLe, true }
+	if sub == u8(BinOp.Gt) { if isUnsigned { return ir.CmpUGt, true }; return ir.CmpSGt, true }
+	if sub == u8(BinOp.Ge) { if isUnsigned { return ir.CmpUGe, true }; return ir.CmpSGe, true }
+	return 0, false
+}
+
+func loadMirLocal(dst *ir.Module, bc const *FMIRBridgeCtx, blk u32, loc u16) u32 {
+	if loc == 0 || usize(loc) >= MaxLocals || bc.LocSlot[loc] == 0 {
+		return dst.EmitConstInt(blk, ir.TyI64, 0)
+	}
+	ty := bc.LocType[loc]
+	if ty == ir.TyVoid { ty = ir.TyI64 }
+	v := dst.NewVal(ty)
+	dst.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ty, A: bc.LocSlot[loc]})
+	return v
+}
+
+func storeMirLocal(dst *ir.Module, bc const *FMIRBridgeCtx, blk u32, loc u16, val u32) {
+	if loc == 0 || usize(loc) >= MaxLocals || bc.LocSlot[loc] == 0 {
+		return
+	}
+	ty := bc.LocType[loc]
+	if ty == ir.TyVoid { ty = ir.TyI64 }
+	dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: ty, A: bc.LocSlot[loc], B: val})
+}
+
+// LowerModuleToFMIR translates a packed FinCore `mir.Module` into a universal
+// proof-carrying `fmir/ir.Module`.
+func LowerModuleToFMIR(p *pool.State, ts const *types.State, src const *Module, dst *ir.Module, bc *FMIRBridgeCtx, modName string, layout ir.TargetLayout) bool {
+	dst.Reset(modName, layout)
+
+	// Pass 1: Declare all functions in `dst`
+	for fi := u32(0); fi < src.FuncCount && usize(fi) < MaxModFuncs; fi++ {
+		fs := src.Funcs[fi]
+		var nameBytes const []byte = p.StrSlice(0)
+		if fs.FuncSym > 0 && fs.FuncSym < ts.SymCount {
+			nameBytes = p.StrSlice(ts.Syms[fs.FuncSym].NameStr)
+		}
+		retTy := mapFincType(ts, dst, fs.RetType)
+		var pTypes [16]u32
+		var pCnt usize = 0
+		for lid := u16(1); lid < fs.LocalCount && pCnt < 16; lid++ {
+			loc := src.Locals[fs.LocalStart+u32(lid)]
+			if (loc.Flags & LocParam) != 0 {
+				pt := mapFincType(ts, dst, loc.TypeID)
+				if pt == ir.TyVoid { pt = ir.TyI64 }
+				pTypes[pCnt] = pt
+				pCnt++
+			}
+		}
+		nameStr := dst.Strings.Intern(nameBytes)
+		fid := dst.AddFunc("", pTypes[:pCnt], retTy)
+		dst.Funcs[fid].NameStr = nameStr
+		bc.FuncMap[fi] = fid
+		if pool.SliceEq(nameBytes, const []byte("main")) {
+			dst.EntryFunc = i32(fid)
+		}
+	}
+
+	// Pass 2: Lower each function's structured MIR instructions into flat fMIR CFG blocks
+	for fi := u32(0); fi < src.FuncCount && usize(fi) < MaxModFuncs; fi++ {
+		fs := src.Funcs[fi]
+		dfid := bc.FuncMap[fi]
+		entryBlk := dst.AddBlock(dfid, ir.HintNone)
+
+		// Allocate stack slots for live locals (1..LocalCount-1) and store incoming params
+		var pIdx u32 = 0
+		for lid := u16(1); lid < fs.LocalCount && usize(lid) < MaxLocals; lid++ {
+			loc := src.Locals[fs.LocalStart+u32(lid)]
+			if (loc.Flags & LocDead) != 0 && (loc.Flags & LocParam) == 0 {
+				bc.LocSlot[lid] = 0
+				bc.LocType[lid] = ir.TyVoid
+				continue
+			}
+			lty := mapFincType(ts, dst, loc.TypeID)
+			if lty == ir.TyVoid { lty = ir.TyI64 }
+			bc.LocType[lid] = lty
+			ptrTy := dst.Types.InternPtr(lty, ir.AddrStack, true)
+			aid := dst.AddAllocSite(dfid, lty, 1)
+			slot := dst.NewVal(ptrTy)
+			dst.Emit(entryBlk, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: lty, A: aid})
+			bc.LocSlot[lid] = slot
+			if (loc.Flags & LocParam) != 0 && pIdx < dst.Funcs[dfid].ParamCount {
+				pv := dst.FuncParamVal(dfid, pIdx)
+				dst.Emit(entryBlk, ir.Inst{Op: ir.OpStore, TypeID: lty, A: slot, B: pv})
+				pIdx++
+			}
+		}
+
+		curBlk := entryBlk
+		curTerm := false
+		var ifStack [32]ifFrame
+		var ifDepth usize = 0
+		var loopStack [32]loopFrame
+		var loopDepth usize = 0
+
+		for ii := u32(0); ii < fs.InstCount; ii++ {
+			ins := src.Insts[fs.InstStart+ii]
+			op := ins.Op
+
+			// Structured CFG terminators & delimiters are always processed even if curTerm
+			if op == Opcode.Else {
+				if ifDepth > 0 {
+					fr := ifStack[ifDepth-1]
+					if !curTerm {
+						dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: fr.MergeBlk})
+					}
+					ifStack[ifDepth-1].SawElse = true
+					curBlk = fr.ElseBlk
+					curTerm = false
+				}
+				continue
+			} else if op == Opcode.EndIf {
+				if ifDepth > 0 {
+					ifDepth--
+					fr := ifStack[ifDepth]
+					if !curTerm {
+						dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: fr.MergeBlk})
+					}
+					if !fr.SawElse {
+						dst.Emit(fr.ElseBlk, ir.Inst{Op: ir.OpBr, A: fr.MergeBlk})
+					}
+					curBlk = fr.MergeBlk
+					curTerm = false
+				}
+				continue
+			} else if op == Opcode.LoopCont {
+				if loopDepth > 0 {
+					lf := loopStack[loopDepth-1]
+					if !curTerm {
+						dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: lf.ContBlk})
+					}
+					loopStack[loopDepth-1].SawCont = true
+					curBlk = lf.ContBlk
+					curTerm = false
+				}
+				continue
+			} else if op == Opcode.EndLoop {
+				if loopDepth > 0 {
+					loopDepth--
+					lf := loopStack[loopDepth]
+					if !lf.SawCont {
+						if !curTerm {
+							dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: lf.ContBlk})
+						}
+						dst.Emit(lf.ContBlk, ir.Inst{Op: ir.OpBr, A: lf.HdrBlk})
+					} else {
+						if !curTerm {
+							dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: lf.HdrBlk})
+						}
+					}
+					curBlk = lf.ExitBlk
+					curTerm = false
+				}
+				continue
+			}
+
+			if curTerm || op == Opcode.Nop {
+				continue
+			}
+
+			if op == Opcode.Loc {
+				ln := u32(ins.Imm >> 32)
+				col := u32(ins.Imm & 0xFFFFFFFF)
+				if ln > 0 {
+					dst.Emit(curBlk, ir.Inst{Op: ir.OpLoc, A: ins.Aux, B: ln, C: col})
+				}
+			} else if op == Opcode.If {
+				cond := loadMirLocal(dst, bc, curBlk, ins.A)
+				thenBlk := dst.AddBlock(dfid, ir.HintIfHeader)
+				elseBlk := dst.AddBlock(dfid, ir.HintNone)
+				mergeBlk := dst.AddBlock(dfid, ir.HintIfMerge)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpCondBr, A: cond, B: thenBlk, C: elseBlk})
+				if ifDepth < 32 {
+					ifStack[ifDepth] = ifFrame{ElseBlk: elseBlk, MergeBlk: mergeBlk, SawElse: false}
+					ifDepth++
+				}
+				curBlk = thenBlk
+				curTerm = false
+			} else if op == Opcode.Loop {
+				hdrBlk := dst.AddBlock(dfid, ir.HintLoopHeader)
+				contBlk := dst.AddBlock(dfid, ir.HintNone)
+				exitBlk := dst.AddBlock(dfid, ir.HintLoopExit)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: hdrBlk})
+				if loopDepth < 32 {
+					loopStack[loopDepth] = loopFrame{HdrBlk: hdrBlk, ContBlk: contBlk, ExitBlk: exitBlk, SawCont: false}
+					loopDepth++
+				}
+				curBlk = hdrBlk
+				curTerm = false
+			} else if op == Opcode.Break {
+				d := usize(ins.Aux)
+				if loopDepth > d {
+					dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: loopStack[loopDepth-1-d].ExitBlk})
+					curTerm = true
+				}
+			} else if op == Opcode.Continue {
+				d := usize(ins.Aux)
+				if loopDepth > d {
+					dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: loopStack[loopDepth-1-d].ContBlk})
+					curTerm = true
+				}
+			} else if op == Opcode.ConstInt {
+				fty := mapFincType(ts, dst, ins.TypeID)
+				if fty == ir.TyVoid { fty = ir.TyI64 }
+				v := dst.EmitConstInt(curBlk, fty, i64(ins.Imm))
+				storeMirLocal(dst, bc, curBlk, ins.Dst, v)
+			} else if op == Opcode.ConstStr {
+				sid := dst.Strings.Intern(p.StrSlice(ins.Aux))
+				v := dst.NewVal(ir.TyStr)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: v, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic})
+				storeMirLocal(dst, bc, curBlk, ins.Dst, v)
+			} else if op == Opcode.Copy {
+				v := loadMirLocal(dst, bc, curBlk, ins.A)
+				storeMirLocal(dst, bc, curBlk, ins.Dst, v)
+			} else if op == Opcode.ZeroInit {
+				if ins.Dst > 0 && usize(ins.Dst) < MaxLocals && bc.LocSlot[ins.Dst] != 0 {
+					sz := u32(ins.Imm)
+					if sz == 0 { sz = 8 }
+					dst.Emit(curBlk, ir.Inst{Op: ir.OpZeroInit, A: bc.LocSlot[ins.Dst], B: sz})
+				}
+			} else if op == Opcode.AddrLocal {
+				if ins.A > 0 && usize(ins.A) < MaxLocals && bc.LocSlot[ins.A] != 0 {
+					ptr := bc.LocSlot[ins.A]
+					if ins.Imm != 0 {
+						p2 := dst.NewVal(dst.Types.InternPtr(ir.TyI64, ir.AddrStack, true))
+						dst.Emit(curBlk, ir.Inst{Op: ir.OpFieldAddr, Dst: p2, TypeID: ir.TyRawPtr, A: ptr, B: u32(ins.Imm)})
+						ptr = p2
+					}
+					storeMirLocal(dst, bc, curBlk, ins.Dst, ptr)
+				}
+			} else if op == Opcode.Load {
+				ptr := loadMirLocal(dst, bc, curBlk, ins.A)
+				fty := mapFincType(ts, dst, ins.TypeID)
+				if fty == ir.TyVoid { fty = ir.TyI64 }
+				v := dst.NewVal(fty)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: fty, A: ptr, B: u32(ins.Imm)})
+				storeMirLocal(dst, bc, curBlk, ins.Dst, v)
+			} else if op == Opcode.Store {
+				ptr := loadMirLocal(dst, bc, curBlk, ins.A)
+				val := loadMirLocal(dst, bc, curBlk, ins.B)
+				fty := mapFincType(ts, dst, ins.TypeID)
+				if fty == ir.TyVoid { fty = ir.TyI64 }
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: fty, A: ptr, B: val, C: u32(ins.Imm)})
+			} else if op == Opcode.FieldAddr {
+				var base u32 = 0
+				if ins.SubOp == 0 && ins.A > 0 && usize(ins.A) < MaxLocals {
+					base = bc.LocSlot[ins.A]
+				} else {
+					base = loadMirLocal(dst, bc, curBlk, ins.A)
+				}
+				res := dst.NewVal(ir.TyRawPtr)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpFieldAddr, Dst: res, TypeID: ir.TyRawPtr, A: base, B: u32(ins.Imm)})
+				storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+			} else if op == Opcode.IndexAddr {
+				base := loadMirLocal(dst, bc, curBlk, ins.A)
+				idx := loadMirLocal(dst, bc, curBlk, ins.B)
+				stride := u32(ins.Imm)
+				if stride == 0 { stride = 8 }
+				res := dst.NewVal(ir.TyRawPtr)
+				var pf u32 = 0
+				if (ins.SubOp & IdxFlagBoundsProven) != 0 { pf = ir.PFInBounds }
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpIndexAddr, Dst: res, TypeID: ir.TyRawPtr, A: base, B: idx, C: stride, ProofFlags: pf})
+				storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+			} else if op == Opcode.SliceMake {
+				pVal := loadMirLocal(dst, bc, curBlk, ins.A)
+				lVal := loadMirLocal(dst, bc, curBlk, ins.B)
+				fty := mapFincType(ts, dst, ins.TypeID)
+				if fty == ir.TyVoid { fty = dst.Types.InternSlice(ir.TyI64) }
+				res := dst.NewVal(fty)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: pVal, B: lVal})
+				storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+			} else if op == Opcode.SliceLen {
+				if ins.SubOp == 1 {
+					v := dst.EmitConstInt(curBlk, ir.TyI64, i64(ins.Imm))
+					storeMirLocal(dst, bc, curBlk, ins.Dst, v)
+				} else {
+					sl := loadMirLocal(dst, bc, curBlk, ins.A)
+					res := dst.NewVal(ir.TyI64)
+					dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMeta, Dst: res, TypeID: ir.TyI64, A: sl})
+					storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+				}
+			} else if op == Opcode.Unary {
+				av := loadMirLocal(dst, bc, curBlk, ins.A)
+				fty := mapFincType(ts, dst, ins.TypeID)
+				if fty == ir.TyVoid { fty = ir.TyI64 }
+				var uop u8 = ir.UnNeg
+				if ins.SubOp == u8(UnaryOp.Not) { uop = ir.UnNot }
+				if ins.SubOp == u8(UnaryOp.BitNot) { uop = ir.UnBitNot }
+				if ins.SubOp == u8(UnaryOp.Neg) && isFincFloat(ts, ins.TypeID) { uop = ir.UnFNeg }
+				res := dst.NewVal(fty)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpUnary, Aux: uop, Dst: res, TypeID: fty, A: av})
+				storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+			} else if op == Opcode.Binary {
+				av := loadMirLocal(dst, bc, curBlk, ins.A)
+				bv := loadMirLocal(dst, bc, curBlk, ins.B)
+				var opType u32 = ins.TypeID
+				if ins.A > 0 && ins.A < fs.LocalCount {
+					opType = src.Locals[fs.LocalStart+u32(ins.A)].TypeID
+				}
+				isUns := isFincUnsigned(ts, opType)
+				isFlt := isFincFloat(ts, opType)
+				if cop, okC := mapFincCmpOp(ins.SubOp, isUns, isFlt); okC {
+					res := dst.EmitCmp(curBlk, cop, av, bv)
+					storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+				} else if bop, okB := mapFincBinOp(ins.SubOp, isUns, isFlt); okB {
+					fty := mapFincType(ts, dst, ins.TypeID)
+					if fty == ir.TyVoid { fty = ir.TyI64 }
+					res := dst.EmitBin(curBlk, bop, fty, av, bv)
+					storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+				}
+			} else if op == Opcode.Cast {
+				av := loadMirLocal(dst, bc, curBlk, ins.A)
+				fty := mapFincType(ts, dst, ins.TypeID)
+				if fty == ir.TyVoid { fty = ir.TyI64 }
+				var srcTy u32 = types.TYI64
+				if ins.A > 0 && ins.A < fs.LocalCount {
+					srcTy = src.Locals[fs.LocalStart+u32(ins.A)].TypeID
+				}
+				var castOp u8 = ir.CastBitcast
+				if isFincFloat(ts, ins.TypeID) && !isFincFloat(ts, srcTy) {
+					castOp = ir.CastSIToFP
+				} else if !isFincFloat(ts, ins.TypeID) && isFincFloat(ts, srcTy) {
+					castOp = ir.CastFPToSI
+				} else if dst.Types.SizeOf(fty) < dst.Types.SizeOf(mapFincType(ts, dst, srcTy)) {
+					castOp = ir.CastTrunc
+				} else {
+					castOp = ir.CastSExt
+				}
+				res := dst.NewVal(fty)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: castOp, Dst: res, TypeID: fty, A: av})
+				storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+			} else if op == Opcode.Call {
+				if ins.SubOp == CallDirect || ins.SubOp == CallMono {
+					if cidx, okF := src.FindFunc(ins.Aux); okF && usize(cidx) < MaxModFuncs {
+						var callArgs [16]u32
+						var ac usize = 0
+						for k := u32(0); k < u32(ins.B) && ac < 16; k++ {
+							callArgs[ac] = loadMirLocal(dst, bc, curBlk, src.Args[fs.ArgStart+u32(ins.A)+k])
+							ac++
+						}
+						fty := mapFincType(ts, dst, ins.TypeID)
+						res := dst.EmitCall(curBlk, bc.FuncMap[cidx], callArgs[:ac], fty)
+						if ins.Dst != 0 && res != 0 {
+							storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+						}
+					}
+				} else if ins.SubOp == CallIndirect {
+					fnPtr := loadMirLocal(dst, bc, curBlk, u16(ins.Aux))
+					argStart := dst.ArgCount
+					for k := u32(0); k < u32(ins.B); k++ {
+						dst.AddArg(loadMirLocal(dst, bc, curBlk, src.Args[fs.ArgStart+u32(ins.A)+k]))
+					}
+					fty := mapFincType(ts, dst, ins.TypeID)
+					var res u32 = 0
+					var rc u8 = 0
+					if ins.Dst != 0 && fty != ir.TyVoid {
+						res = dst.NewVal(fty)
+						rc = 1
+					}
+					dst.Emit(curBlk, ir.Inst{Op: ir.OpCallIndirect, Aux: rc, Dst: res, TypeID: fty, A: fnPtr, B: argStart, C: u32(ins.B)})
+					if ins.Dst != 0 && res != 0 {
+						storeMirLocal(dst, bc, curBlk, ins.Dst, res)
+					}
+				}
+			} else if op == Opcode.Return {
+				if ins.B >= 1 && ins.A != 0 {
+					rv := loadMirLocal(dst, bc, curBlk, ins.A)
+					dst.EmitRet(curBlk, rv)
+				} else {
+					dst.Emit(curBlk, ir.Inst{Op: ir.OpReturn, Aux: 0})
+				}
+				curTerm = true
+			}
+		}
+
+		if !curTerm {
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		}
+	}
+	return true
+}

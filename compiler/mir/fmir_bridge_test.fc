@@ -1,0 +1,114 @@
+package mir
+
+import (
+	"finc/types"
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fsolve/bv"
+	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/wasm"
+	"github.com/fincore-lang/fcodegen/backend/rp2040"
+	"github.com/fincore-lang/fcodegen/backend/avr"
+	"github.com/fincore-lang/fcodegen/backend/wgsl"
+)
+
+var fcBridge FMIRBridgeCtx
+var fcFMod ir.Module
+var fcFVM eval.VM
+var fcFAnd verify.AndersenState
+var fcFVR verify.VRangeState
+var fcFBMC bv.BMCCtx
+var fcFOpt opt.OptState
+var fcFX64 x64.State
+var fcFLC x64.LowerCtx
+var fcFA64 aarch64.State
+var fcFRV riscv64.State
+var fcFWasm wasm.State
+var fcFRP rp2040.State
+var fcFAVR avr.State
+var fcFWGSL wgsl.State
+var fcFTVM rp2040.ThumbVM
+var fcFAVM avr.AVRVM
+var fcFJson [8192]byte
+
+func TestFinCoreSourceEndToEndThroughUniversalFMIRAndAll8Backends(t *testing.T, env Env) {
+	src := "package main\n" +
+		"func sumTo(n i64) i64 {\n" +
+		"  acc := i64(0)\n" +
+		"  for i := i64(1); i <= n; i++ {\n" +
+		"    acc = acc + i\n" +
+		"  }\n" +
+		"  return acc\n" +
+		"}\n" +
+		"func main() i64 {\n" +
+		"  return sumTo(10)\n" +
+		"}\n"
+
+	ok := mirTestCheckSrc(env, src)
+	t.Assert(ok, "FinCore source typechecks")
+	if !ok {
+		return
+	}
+
+	cfg := ConfigForArch(types.TargetX86_64)
+	cfg.EmitLoc = true
+	var empty [0]u32
+	mirTestMod.Reset()
+
+	sumSym := mirTestFindFn("sumTo")
+	mainSym := mirTestFindFn("main")
+	t.Assert(sumSym != 0 && mainSym != 0, "found sumTo and main symbols")
+
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, sumSym, empty[:], empty[:], cfg, &mirTestFn), "LowerFunc sumTo")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	_, okA1 := mirTestMod.AddFunc(&mirTestFn)
+	t.Assert(okA1, "AddFunc sumTo")
+
+	t.Assert(LowerFunc(&mirTestP, &mirTestS, &mirTestT, mainSym, empty[:], empty[:], cfg, &mirTestFn), "LowerFunc main")
+	OptimizeFunc(&mirTestT, &mirTestFn, cfg)
+	_, okA2 := mirTestMod.AddFunc(&mirTestFn)
+	t.Assert(okA2, "AddFunc main")
+
+	// 1. Lower FinCore MIR -> Universal fMIR
+	t.Assert(LowerModuleToFMIR(&mirTestP, &mirTestT, &mirTestMod, &fcFMod, &fcBridge, "fincore_e2e.fc", ir.LayoutX64()), "LowerModuleToFMIR")
+	t.Assert(ir.ValidateModule(&fcFMod).OK, "fMIR Trusted Kernel validates FinCore module")
+
+	// 2. Unified fVerify (Andersen 5-tier + VRange/CHC + GPU Gate + JSON Evidence + BMC + Domination Gate)
+	verify.RunAll(&fcFMod, &fcFAnd, &fcFVR)
+	t.Assert(fcFMod.GPUEligibleFuncs >= 2, "FinCore pure functions pass fVerify GPU eligibility gate")
+	jn := verify.EmitAuditJSON(&fcFMod, &fcFAnd, fcFJson[:])
+	t.Assert(jn > 64, "fVerify emits fmir-evidence-v1 JSON for FinCore module")
+	bmcRes := verify.RunBMCPass(&fcFMod, &fcFBMC, 4)
+	t.Assert(bmcRes.CounterexCount == 0, "BMC finds 0 counterexamples on FinCore sumTo")
+	snap := verify.CaptureSnapshot(&fcFMod)
+	t.Assert(verify.CheckDominationGate(snap, snap).Passed, "tRust domination gate passes")
+
+	// 3. Optimize fMIR & check EvalVM Oracle: sumTo(10) == 55!
+	opt.OptimizeModule(&fcFMod, &fcFOpt)
+	noArgs := [0]i64{}
+	ev := fcFVM.Run(&fcFMod, u32(fcFMod.EntryFunc), noArgs[:], 10000)
+	t.Assert(ev.OK && ev.IntVal == 55, "fMIR EvalVM executes FinCore main() == 55")
+
+	// 4. All 8 Zero-Toolchain Backends + RUP Translation Validation + DWARF v4!
+	tvRep := x64.ValidateLoweringTV(&fcFMod, &fcFBMC)
+	t.Assert(tvRep.CheckedOps > 0 && tvRep.ProvenRUP == tvRep.CheckedOps && tvRep.FailedOps == 0, "RUP translation validation 100% pass on FinCore")
+
+	t.Assert(x64.CompileModule(&fcFMod, &fcFX64, &fcFLC, false) && x64.LinkELF64WithSymbols(&fcFX64, &fcFMod), "x64 ELF64+DWARF4")
+	t.Assert(fcFX64.LineCount > 0, "FinCore fMIR emits DWARF v4 .debug_line entries")
+	t.Assert(x64.CompileModule(&fcFMod, &fcFX64, &fcFLC, true) && x64.LinkPE32Plus(&fcFX64), "Windows PE32+")
+	t.Assert(aarch64.CompileModule(&fcFMod, &fcFA64) && aarch64.LinkELF64(&fcFA64) && fcFA64.OutBuf[18] == 183, "AArch64 ELF64")
+	t.Assert(riscv64.CompileModule(&fcFMod, &fcFRV) && riscv64.LinkELF64(&fcFRV) && fcFRV.OutBuf[18] == 243, "RISC-V 64 ELF64")
+	t.Assert(wasm.CompileModule(&fcFMod, &fcFWasm) && fcFWasm.OutBuf[0] == 0x00 && fcFWasm.OutBuf[1] == 'a', "Wasm32 binary")
+	t.Assert(rp2040.CompileModule(&fcFMod, &fcFRP), "RP2040 UF2")
+	r0, okTh := fcFTVM.ExecFunc(&fcFRP, fcFRP.FuncOff[0], 10, 5000)
+	t.Assert(okTh && r0 == 55, "RP2040 ThumbVM executes FinCore sumTo(10) == 55")
+	t.Assert(avr.CompileModule(&fcFMod, &fcFAVR), "AVR Intel HEX")
+	r16, okAvr := fcFAVM.ExecFunc(&fcFAVR, fcFAVR.FuncOff[0], 10, 5000)
+	t.Assert(okAvr && r16 == 55, "AVRVM executes FinCore sumTo(10) == 55")
+	t.Assert(wgsl.CompileModule(&fcFMod, &fcFWGSL) && fcFWGSL.EmittedKernels >= 1, "WebGPU WGSL shader")
+}

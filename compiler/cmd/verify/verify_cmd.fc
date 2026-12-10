@@ -1,0 +1,130 @@
+package verifycmd with FS, Env, Stdio
+
+import (
+	"std/core"
+	"std/flag"
+	"finc/cli"
+	"finc/mir"
+	"finc/pool"
+	"finc/sema"
+	"finc/syntax"
+	"finc/types"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fsolve/bv"
+	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+)
+
+// Subcommand: `finc verify [--json] <file.fc | dir>`
+//
+// Lowers the FinCore program through `finc/mir` -> universal `fmir/ir.Module`
+// and runs the shared 4-repo formal verification stack:
+//   1. `fmir/ir.ValidateModule` (Lean5-style Trusted Kernel)
+//   2. `fverify/verify.RunAll` (Andersen 5-tier + VRange/CHC + α,β-CROWN + GPU Gate)
+//   3. `fverify/verify.RunBMCPass` (Zani/Certus RUP-verified bitvector BMC)
+//   4. `fcodegen/backend/x64.ValidateLoweringTV` (LLVM2 per-instruction RUP TV)
+
+type State struct {
+	MirMod  mir.Module
+	MirFn   mir.Func
+	Bridge  mir.FMIRBridgeCtx
+	FMod    ir.Module
+	And     verify.AndersenState
+	VR      verify.VRangeState
+	BMC     bv.BMCCtx
+	Opt     opt.OptState
+	JsonBuf [16384]byte
+}
+
+type VerifyCliOpts struct {
+	JSON      bool          `flag:"json" usage:"emit fmir-evidence-v1 JSON bundle"`
+	Overrides [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
+}
+
+func CmdVerify(ps *pool.State, st *syntax.State, ts *types.State, sem *sema.State, vs *State, io Stdio, env Env, fs FS) error {
+	var opts VerifyCliOpts
+	var res flag.ParseResult
+	if perr := flag.ParseEnv[VerifyCliOpts](env, 2, &opts, &res); perr != nil {
+		flag.WriteStructUsage[VerifyCliOpts](io, "finc verify [flags] <file.fc | dir>", &opts)
+		return ErrIO
+	}
+	if res.HelpWanted || res.NumPos == 0 {
+		flag.WriteStructUsage[VerifyCliOpts](io, "finc verify [flags] <file.fc | dir>", &opts)
+		if res.HelpWanted {
+			return nil
+		}
+		return ErrIO
+	}
+	ps.PoolInit()
+	st.LexerInit(ps)
+	st.AstInit()
+	ts.TypesInit(ps, st)
+	sCtx := sema.NewCtx(ps, st, ts, sem)
+	sCtx.ValsInit()
+	sCtx.ResolveInit(env)
+	sCtx.ResetCliModOverrides()
+	for oi := usize(0); oi < res.FieldCount(1); oi++ {
+		if !sCtx.AddCliModOverride(core.ByteArrayTrimNul(opts.Overrides[oi][:])) {
+			_ = io.WriteStderr(const []byte("finc verify: invalid --override (expected MOD=DIR)\n"))
+			return ErrIO
+		}
+	}
+	var targetBuf [512]byte
+	pos0 := res.PosBytes(0)
+	tlen := usize(0)
+	for k := usize(0); k < len(pos0) && k < len(targetBuf); k++ {
+		targetBuf[k] = pos0[k]
+		tlen++
+	}
+	sCtx.LoadProgram(fs, targetBuf[:tlen])?
+	if !ps.HasErrors() {
+		sCtx.CheckProgram()
+	}
+	if ps.HasErrors() {
+		_ = cli.PrintDiags(ps, io)
+		return ErrIO
+	}
+
+	// Lower all concrete functions in root package into `finc/mir.Module`
+	cfg := mir.ConfigForArch(types.TargetX86_64)
+	cfg.EmitLoc = true
+	var empty [0]u32
+	vs.MirMod.Reset()
+	rootPkg := ts.RootPkgID
+	for sid := u32(1); sid < ts.SymCount; sid++ {
+		sym := ts.Syms[sid]
+		if sym.Kind != types.SymFunc || sym.PkgID != rootPkg || sym.DeclNode == 0 {
+			continue
+		}
+		if (sym.Flags & types.SymFlagFFI) != 0 {
+			continue
+		}
+		if mir.LowerFunc(ps, st, ts, sid, empty[:], empty[:], cfg, &vs.MirFn) {
+			mir.OptimizeFunc(ts, &vs.MirFn, cfg)
+			_, _ = vs.MirMod.AddFunc(&vs.MirFn)
+		}
+	}
+
+	_ = mir.LowerModuleToFMIR(ps, ts, &vs.MirMod, &vs.FMod, &vs.Bridge, string(targetBuf[:tlen]), ir.LayoutX64())
+	vr := ir.ValidateModule(&vs.FMod)
+	verify.RunAll(&vs.FMod, &vs.And, &vs.VR)
+	bmcRes := verify.RunBMCPass(&vs.FMod, &vs.BMC, 4)
+	opt.OptimizeModule(&vs.FMod, &vs.Opt)
+	tvRep := x64.ValidateLoweringTV(&vs.FMod, &vs.BMC)
+
+	if opts.JSON {
+		jn := verify.EmitAuditJSON(&vs.FMod, &vs.And, vs.JsonBuf[:])
+		_ = io.WriteStdout(vs.JsonBuf[:jn])
+	} else {
+		var out [256]byte
+		n := formatTo(out[:], "finc verify (fMIR+fSolve+fVerify+fCodegen): kernel_ok=%d gpu_safe=%d bmc_proven=%d bmc_ce=%d tv_rup=%d/%d lineage=%d\n",
+			u64(vr.FuncChecked), u64(vs.FMod.GPUEligibleFuncs), u64(bmcRes.ProvenCount), u64(bmcRes.CounterexCount),
+			u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(vs.FMod.LineageCount))
+		_ = io.WriteStdout(out[:n])
+	}
+	if !vr.OK || bmcRes.CounterexCount > 0 || tvRep.FailedOps > 0 {
+		return ErrIO
+	}
+	return nil
+}
