@@ -756,7 +756,7 @@ _fc_rt_region_alloc:
     movq    %rax, _fc_rt_reg_slab(%rip)
     leaq    (%rax, %r12), %rcx
     movq    %rcx, _fc_rt_reg_end(%rip)
-    leaq    24(%rax), %rax
+    leaq    32(%rax), %rax
     leaq    (%rax, %rbx), %rcx
     movq    %rcx, _fc_rt_reg_cur(%rip)
     addq    $40, %rsp
@@ -778,7 +778,7 @@ _fc_rt_region_exit:
     movq    _fc_rt_reg_slab(%rip), %r12
     testq   %r12, %r12
     jz      .L_wreg_exit_done
-    leaq    24(%r12), %rax
+    leaq    32(%r12), %rax
     cmpq    %rax, %rbx
     jb      .L_wreg_exit_pop
     cmpq    _fc_rt_reg_end(%rip), %rbx
