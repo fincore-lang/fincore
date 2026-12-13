@@ -78,6 +78,7 @@ _fc_rt_cont_start:
 
     # Invoke body_fn() with body_env in %r12
     xorq    %rbp, %rbp
+    xorq    %r15, %r15
     movq    72(%rbx), %r12
     movq    64(%rbx), %rax
     call    *%rax
@@ -395,6 +396,7 @@ _fc_rt_cont_start_on_typed:
     movq    %rbx, 0(%rsp)
 
     xorq    %rbp, %rbp
+    xorq    %r15, %r15
     movq    72(%rbx), %r12
     movq    64(%rbx), %rax
     call    *%rax
@@ -503,6 +505,22 @@ _fc_rt_cont_tag:
     ret
 .L_ct_zero:
     xorq    %rax, %rax
+    ret
+
+# _fc_rt_fiber_yield_sysv() -> void
+# Stable 0-argument SysV AMD64 C-ABI cooperative yield entrypoint for foreign
+# workers (ZeroGo, C, Rust) executing inside a FinCore std/fiber task.
+.global _fc_rt_fiber_yield_sysv
+_fc_rt_fiber_yield_sysv:
+    movq    $1, %rdi            # opYield = 1
+    xorq    %rsi, %rsi
+    xorq    %rdx, %rdx
+    jmp     _fc_rt_cont_yield_cur
+
+# _fc_rt_fiber_yield_sysv_ptr() -> %rax = &_fc_rt_fiber_yield_sysv
+.global _fc_rt_fiber_yield_sysv_ptr
+_fc_rt_fiber_yield_sysv_ptr:
+    leaq    _fc_rt_fiber_yield_sysv(%rip), %rax
     ret
 
 # _fc_rt_clone_closure(%rdi=dst_ptr, %rsi=dst_len, %rdx=env_ptr) -> (%rax=new_env_ptr, %rdx=ok)
