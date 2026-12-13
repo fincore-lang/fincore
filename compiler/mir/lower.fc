@@ -52,6 +52,11 @@ scoped type Lowerer struct {
 	defers   [MaxLowerDefers]DeferEntry
 	nDefers  u32
 
+	// Active lexical regions (`region r { ... }`, unwound LIFO on exit/return/break/continue)
+	regionLocs      [32]u16
+	regionLoopDepth [32]u32
+	nRegions        u32
+
 	// Return types of the current function
 	retTypes [16]u32
 	nRets    u16
@@ -596,8 +601,23 @@ func (l *Lowerer) emitDefersLIFOFrom(base u32) {
 	}
 }
 
+func (l *Lowerer) emitRegionExitsFrom(base u32) {
+	for ri := l.nRegions; ri > base; ri-- {
+		l.fn.Emit(Inst{Op: Opcode.RegionExit, A: l.regionLocs[ri-1]})
+	}
+}
+
+func (l *Lowerer) emitLoopRegionExits() {
+	for ri := l.nRegions; ri > 0; ri-- {
+		if l.regionLoopDepth[ri-1] >= l.loopDepth {
+			l.fn.Emit(Inst{Op: Opcode.RegionExit, A: l.regionLocs[ri-1]})
+		}
+	}
+}
+
 func (l *Lowerer) emitDefersLIFO() {
 	l.emitDefersLIFOFrom(0)
+	l.emitRegionExitsFrom(0)
 }
 
 func (l *Lowerer) lookupEvHandle(evSym u32) (u32, bool) {
@@ -3670,6 +3690,72 @@ func (l *Lowerer) lowerExpr(en u32) u16 decreases(MaxLowerDepth - l.depth) {
 		// Builtin capability / resource method (`io.WriteStdout`, `fs.ReadFile`, `env.GetEnv`, `mem.*`, `Atomic.*`, `sig.*`, etc.)
 		if ci.Kind == types.CKBuiltinMeth {
 			bm := ci.BuiltinID
+			if bm == types.BMRegionBytes && n.C == 1 {
+				regLoc := l.lowerExprForType(ci.RecvExpr, types.TYRegion)
+				nLoc := l.lowerExprForType(l.st.ListPool[n.B], types.TYUsize)
+				ptrLoc := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.RegionAlloc, Dst: ptrLoc, A: regLoc, B: nLoc, TypeID: types.TYUsize, Imm: 8})
+				sliceTy := l.ts.MakeSliceType(types.TYU8)
+				dst := l.allocTemp(sliceTy)
+				l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: dst, A: ptrLoc, B: nLoc, TypeID: sliceTy})
+				l.depth--
+				return dst
+			}
+			if bm == types.BMRegionFmt && n.C >= 1 {
+				regLoc := l.lowerExprForType(ci.RecvExpr, types.TYRegion)
+				fmtNode := l.st.ListPool[n.B]
+				var baseCap u64 = 256
+				if l.ts.NodeVal[fmtNode] != 0 {
+					// Add extra room for literal template bytes (conservative upper bound)
+					baseCap += 256
+				}
+				capLoc := l.emitConstInt(types.TYUsize, baseCap)
+				var args [33]u16
+				nA := usize(1)
+				for i := u32(1); i < n.C && nA < 33; i++ {
+					an := l.st.ListPool[n.B+i]
+					at := l.typeOf(an)
+					if types.IsUntyped(at) {
+						at = types.DefaultType(at)
+					}
+					aloc := l.lowerExprForType(an, at)
+					args[nA] = aloc
+					nA++
+					if l.ts.IsStringType(at) || l.ts.IsByteSlice(at) {
+						slen := l.allocTemp(types.TYUsize)
+						l.fn.Emit(Inst{Op: Opcode.SliceLen, SubOp: 0, Dst: slen, A: aloc, TypeID: types.TYUsize})
+						two := l.emitConstInt(types.TYUsize, 2)
+						doubled := l.allocTemp(types.TYUsize)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Mul), Dst: doubled, A: slen, B: two, TypeID: types.TYUsize})
+						nextCap := l.allocTemp(types.TYUsize)
+						l.fn.Emit(Inst{Op: Opcode.Binary, SubOp: u8(BinOp.Add), Dst: nextCap, A: capLoc, B: doubled, TypeID: types.TYUsize})
+						capLoc = nextCap
+					}
+				}
+				ptrLoc := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{Op: Opcode.RegionAlloc, Dst: ptrLoc, A: regLoc, B: capLoc, TypeID: types.TYUsize, Imm: 8})
+				bufTy := l.ts.MakeSliceType(types.TYU8)
+				bufLoc := l.allocTemp(bufTy)
+				l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: bufLoc, A: ptrLoc, B: capLoc, TypeID: bufTy})
+				args[0] = bufLoc
+				as, ac := l.fn.PushArgs(args[:nA])
+				writtenLoc := l.allocTemp(types.TYUsize)
+				l.fn.Emit(Inst{
+					Op:     Opcode.Call,
+					SubOp:  CallBuiltin,
+					Dst:    writtenLoc,
+					A:      as,
+					B:      ac,
+					TypeID: types.TYUsize,
+					Aux:    u32(types.BFFormatTo),
+					Imm:    u64(cid),
+				})
+				outTy := l.ts.MakeConstSliceType(types.TYU8)
+				dst := l.allocTemp(outTy)
+				l.fn.Emit(Inst{Op: Opcode.SliceMake, Dst: dst, A: ptrLoc, B: writtenLoc, TypeID: outTy})
+				l.depth--
+				return dst
+			}
 			if bm >= types.BMAtomicLoad && bm <= types.BMAtomicCAS {
 				var args [4]u16
 				nA := usize(0)
@@ -4697,13 +4783,37 @@ func (l *Lowerer) lowerStmt(sn u32) decreases(MaxLowerDepth - l.depth) {
 	}
 	if s.Kind == syntax.NKBreak {
 		l.lowerNodeDrops(sn)
+		l.emitLoopRegionExits()
 		l.fn.Emit(Inst{Op: Opcode.Break, Aux: 0})
 		l.depth--
 		return
 	}
 	if s.Kind == syntax.NKContinue {
 		l.lowerNodeDrops(sn)
+		l.emitLoopRegionExits()
 		l.fn.Emit(Inst{Op: Opcode.Continue, Aux: 0})
+		l.depth--
+		return
+	}
+	if s.Kind == syntax.NKRegion {
+		oldScope := l.curScope
+		l.scopeSeq++
+		l.curScope = l.scopeSeq
+		rsym := l.ts.NodeSym[sn]
+		regLoc := l.fn.AllocLocal(l.ts, rsym, types.TYRegion, l.curScope, 0)
+		l.bindLocal(rsym, regLoc)
+		l.fn.Emit(Inst{Op: Opcode.RegionEnter, Dst: regLoc, TypeID: types.TYRegion})
+		savedReg := l.nRegions
+		if l.nRegions < 32 {
+			l.regionLocs[l.nRegions] = regLoc
+			l.regionLoopDepth[l.nRegions] = l.loopDepth
+			l.nRegions++
+		}
+		l.lowerStmt(s.B)
+		l.lowerNodeDrops(sn)
+		l.nRegions = savedReg
+		l.fn.Emit(Inst{Op: Opcode.RegionExit, A: regLoc})
+		l.curScope = oldScope
 		l.depth--
 		return
 	}

@@ -683,6 +683,134 @@ _fc_rt_exit:
     call    *__imp_ExitProcess(%rip)
     ud2
 
+# ---------------------------------------------------------------------------
+# Lexical Region Arena (`region r { ... }` — Windows x64 VirtualAlloc/VirtualFree)
+.global _fc_rt_region_enter
+_fc_rt_region_enter:
+    movq    _fc_rt_reg_cur(%rip), %rax
+    testq   %rax, %rax
+    jnz     .L_wreg_enter_ok
+    leaq    _fc_rt_reg_base(%rip), %rax
+    movq    %rax, _fc_rt_reg_cur(%rip)
+    leaq    65536(%rax), %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    movq    $0, _fc_rt_reg_slab(%rip)
+.L_wreg_enter_ok:
+    ret
+
+.global _fc_rt_region_alloc
+_fc_rt_region_alloc:
+    movq    _fc_rt_reg_cur(%rip), %rax
+    testq   %rax, %rax
+    jnz     .L_wreg_init_ok
+    leaq    _fc_rt_reg_base(%rip), %rax
+    movq    %rax, _fc_rt_reg_cur(%rip)
+    leaq    65536(%rax), %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    movq    $0, _fc_rt_reg_slab(%rip)
+.L_wreg_init_ok:
+    cmpq    $8, %rdx
+    jae     .L_wreg_align_ok
+    movq    $8, %rdx
+.L_wreg_align_ok:
+    leaq    -1(%rdx), %rcx
+    addq    %rcx, %rax
+    notq    %rcx
+    andq    %rcx, %rax
+    leaq    (%rax, %rsi), %r8
+    cmpq    %rax, %r8
+    jb      .L_wreg_grow
+    cmpq    _fc_rt_reg_end(%rip), %r8
+    ja      .L_wreg_grow
+    movq    %r8, _fc_rt_reg_cur(%rip)
+    movq    %rax, %r9
+    movq    %rax, %rdi
+    movq    %rsi, %rcx
+    xorl    %eax, %eax
+    rep     stosb
+    movq    %r9, %rax
+    ret
+.L_wreg_grow:
+    pushq   %rbx
+    pushq   %r12
+    subq    $40, %rsp
+    movq    %rsi, %rbx
+    leaq    4127(%rbx), %r12
+    andq    $-4096, %r12
+    cmpq    $1048576, %r12
+    jae     .L_wreg_sz_ok
+    movq    $1048576, %r12
+.L_wreg_sz_ok:
+    xorq    %rcx, %rcx          # lpAddress = NULL
+    movq    %r12, %rdx          # dwSize
+    movq    $0x3000, %r8        # MEM_COMMIT|MEM_RESERVE
+    movq    $4, %r9             # PAGE_READWRITE
+    call    *__imp_VirtualAlloc(%rip)
+    testq   %rax, %rax
+    jz      .L_wreg_oom
+    movq    _fc_rt_reg_slab(%rip), %rcx
+    movq    %rcx, 0(%rax)
+    movq    %r12, 8(%rax)
+    movq    _fc_rt_reg_cur(%rip), %rcx
+    movq    %rcx, 16(%rax)
+    movq    %rax, _fc_rt_reg_slab(%rip)
+    leaq    (%rax, %r12), %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    leaq    24(%rax), %rax
+    leaq    (%rax, %rbx), %rcx
+    movq    %rcx, _fc_rt_reg_cur(%rip)
+    addq    $40, %rsp
+    popq    %r12
+    popq    %rbx
+    ret
+.L_wreg_oom:
+    leaq    .L_wreg_oom_msg(%rip), %rdi
+    movq    $24, %rsi
+    call    _fc_rt_panic
+
+.global _fc_rt_region_exit
+_fc_rt_region_exit:
+    pushq   %rbx
+    pushq   %r12
+    subq    $40, %rsp
+    movq    %rdi, %rbx
+.L_wreg_exit_loop:
+    movq    _fc_rt_reg_slab(%rip), %r12
+    testq   %r12, %r12
+    jz      .L_wreg_exit_done
+    leaq    24(%r12), %rax
+    cmpq    %rax, %rbx
+    jb      .L_wreg_exit_pop
+    cmpq    _fc_rt_reg_end(%rip), %rbx
+    jbe     .L_wreg_exit_done
+.L_wreg_exit_pop:
+    movq    0(%r12), %rax
+    movq    %rax, _fc_rt_reg_slab(%rip)
+    testq   %rax, %rax
+    jnz     .L_wreg_prev_slab
+    leaq    _fc_rt_reg_base(%rip), %rcx
+    addq    $65536, %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    jmp     .L_wreg_do_free
+.L_wreg_prev_slab:
+    movq    8(%rax), %rcx
+    addq    %rax, %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+.L_wreg_do_free:
+    movq    %r12, %rcx          # lpAddress
+    xorq    %rdx, %rdx          # dwSize = 0
+    movq    $0x8000, %r8        # MEM_RELEASE
+    call    *__imp_VirtualFree(%rip)
+    jmp     .L_wreg_exit_loop
+.L_wreg_exit_done:
+    movq    %rbx, _fc_rt_reg_cur(%rip)
+    addq    $40, %rsp
+    popq    %r12
+    popq    %rbx
+    ret
+.L_wreg_oom_msg:
+    .ascii "panic: region VirtualOOM"
+
 .global _fc_rt_panic_bounds
 _fc_rt_panic_bounds:
     leaq    .L_panic_bounds(%rip), %rdi
@@ -2539,3 +2667,9 @@ _fc_ambient_state:     .skip 8
 _fc_ambient_deadline:  .skip 8
 _fc_tmp_seq:           .skip 8
 _fc_win_env_block:     .skip 8
+.balign 8
+_fc_rt_reg_slab:       .skip 8
+_fc_rt_reg_cur:        .skip 8
+_fc_rt_reg_end:        .skip 8
+.balign 16
+_fc_rt_reg_base:       .skip 65536

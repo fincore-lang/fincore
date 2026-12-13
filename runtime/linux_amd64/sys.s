@@ -377,6 +377,136 @@ _fc_rt_exit:
     syscall
     ud2
 
+# ---------------------------------------------------------------------------
+# Lexical Region Arena (`region r { ... }` — O(1) bump alloc + bulk rewind,
+# 64 KiB zero-syscall static fast slab + dynamic SYS_mmap/SYS_munmap overflow)
+.global _fc_rt_region_enter
+_fc_rt_region_enter:
+    movq    _fc_rt_reg_cur(%rip), %rax
+    testq   %rax, %rax
+    jnz     .L_reg_enter_ok
+    leaq    _fc_rt_reg_base(%rip), %rax
+    movq    %rax, _fc_rt_reg_cur(%rip)
+    leaq    65536(%rax), %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    movq    $0, _fc_rt_reg_slab(%rip)
+.L_reg_enter_ok:
+    ret
+
+.global _fc_rt_region_alloc
+# _fc_rt_region_alloc(%rdi = mark, %rsi = size, %rdx = align) -> %rax (zeroed ptr)
+_fc_rt_region_alloc:
+    movq    _fc_rt_reg_cur(%rip), %rax
+    testq   %rax, %rax
+    jnz     .L_reg_alloc_init_ok
+    leaq    _fc_rt_reg_base(%rip), %rax
+    movq    %rax, _fc_rt_reg_cur(%rip)
+    leaq    65536(%rax), %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    movq    $0, _fc_rt_reg_slab(%rip)
+.L_reg_alloc_init_ok:
+    cmpq    $8, %rdx
+    jae     .L_reg_align_ok
+    movq    $8, %rdx
+.L_reg_align_ok:
+    leaq    -1(%rdx), %rcx
+    addq    %rcx, %rax
+    notq    %rcx
+    andq    %rcx, %rax          # aligned ptr
+    leaq    (%rax, %rsi), %r8   # new_cur
+    cmpq    %rax, %r8
+    jb      .L_reg_alloc_grow   # overflow
+    cmpq    _fc_rt_reg_end(%rip), %r8
+    ja      .L_reg_alloc_grow
+    movq    %r8, _fc_rt_reg_cur(%rip)
+    movq    %rax, %r9           # save return ptr
+    movq    %rax, %rdi
+    movq    %rsi, %rcx
+    xorl    %eax, %eax
+    rep     stosb
+    movq    %r9, %rax
+    ret
+.L_reg_alloc_grow:
+    pushq   %rbx
+    pushq   %r12
+    movq    %rsi, %rbx          # req size
+    leaq    4127(%rbx), %r12    # size + 32 + 4095
+    andq    $-4096, %r12
+    cmpq    $1048576, %r12
+    jae     .L_reg_slab_sz_ok
+    movq    $1048576, %r12
+.L_reg_slab_sz_ok:
+    movq    $SYS_mmap, %rax
+    xorq    %rdi, %rdi
+    movq    %r12, %rsi
+    movq    $3, %rdx            # PROT_READ|PROT_WRITE
+    movq    $0x22, %r10         # MAP_PRIVATE|MAP_ANONYMOUS
+    movq    $-1, %r8
+    xorq    %r9, %r9
+    syscall
+    cmpq    $-4096, %rax
+    jae     .L_reg_oom
+    movq    _fc_rt_reg_slab(%rip), %rcx
+    movq    %rcx, 0(%rax)       # prev_slab
+    movq    %r12, 8(%rax)       # slab_size
+    movq    _fc_rt_reg_cur(%rip), %rcx
+    movq    %rcx, 16(%rax)      # prev_cur
+    movq    %rax, _fc_rt_reg_slab(%rip)
+    leaq    (%rax, %r12), %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    leaq    24(%rax), %rax      # ptr (zeroed by OS mmap)
+    leaq    (%rax, %rbx), %rcx
+    movq    %rcx, _fc_rt_reg_cur(%rip)
+    popq    %r12
+    popq    %rbx
+    ret
+.L_reg_oom:
+    leaq    .L_reg_oom_msg(%rip), %rdi
+    movq    $22, %rsi
+    call    _fc_rt_panic
+
+.global _fc_rt_region_exit
+# _fc_rt_region_exit(%rdi = mark) — O(1) rewind + munmap any overflow slabs
+_fc_rt_region_exit:
+    pushq   %rbx
+    pushq   %r12
+    movq    %rdi, %rbx          # target mark
+.L_reg_exit_loop:
+    movq    _fc_rt_reg_slab(%rip), %r12
+    testq   %r12, %r12
+    jz      .L_reg_exit_done
+    leaq    24(%r12), %rax
+    cmpq    %rax, %rbx
+    jb      .L_reg_exit_pop
+    cmpq    _fc_rt_reg_end(%rip), %rbx
+    jbe     .L_reg_exit_done
+.L_reg_exit_pop:
+    movq    0(%r12), %rax       # prev_slab
+    movq    8(%r12), %rsi       # slab_size
+    movq    %rax, _fc_rt_reg_slab(%rip)
+    testq   %rax, %rax
+    jnz     .L_reg_prev_slab
+    leaq    _fc_rt_reg_base(%rip), %rcx
+    addq    $65536, %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+    jmp     .L_reg_do_unmap
+.L_reg_prev_slab:
+    movq    8(%rax), %rcx
+    addq    %rax, %rcx
+    movq    %rcx, _fc_rt_reg_end(%rip)
+.L_reg_do_unmap:
+    movq    %r12, %rdi
+    movq    $SYS_munmap, %rax
+    syscall
+    jmp     .L_reg_exit_loop
+.L_reg_exit_done:
+    movq    %rbx, _fc_rt_reg_cur(%rip)
+    popq    %r12
+    popq    %rbx
+    ret
+.L_reg_oom_msg:
+    .ascii "panic: region mmap OOM"
+
 # _fc_rt_syscall6(%rdi = ptr to [7]u64 {num, a1, a2, a3, a4, a5, a6}) -> %rax (i64)
 # Minimal root OS syscall primitive enabling pure-FinCore std/os and std/net libraries.
 .global _fc_rt_syscall6
@@ -2900,3 +3030,9 @@ _fc_proc_table:    .skip 256
 .balign 16
 .global _fc_main_tls
 _fc_main_tls:      .skip 64
+.balign 8
+_fc_rt_reg_slab:   .skip 8
+_fc_rt_reg_cur:    .skip 8
+_fc_rt_reg_end:    .skip 8
+.balign 16
+_fc_rt_reg_base:   .skip 65536
