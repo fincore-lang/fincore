@@ -120,18 +120,25 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
 
 1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen`:**
    - Bring `fincore`'s own bootstrap (`finc2 == finc3`) onto `fmir` + `fcodegen/backend/x64` so `fincore/compiler/codegen/` can be retired alongside `zerogo/gocodegen/`.
-2. **Phase V2-B — Ergonomics Wave 1 (Immediate Joy):**
+2. **Phase V2-B — Ergonomics Wave 1 (Immediate Joy — *Shipped*):**
    - Automatic monotonic loop termination inference (`E4002` elimination for simple loops).
-   - Proof-checked indexing without `usize(...)` casts (`a[i]` when `0 <= i < len(a)`).
-   - Lexical `region r { ... }` blocks + `r.fmt("... ${x} ...")` interpolation.
-3. **Phase V2-C — Algebraic Types & Zero-GC Collections:**
+   - Proof-checked indexing without `usize(...)` casts (`a[i]` when `0 <= i < len(a)`) + lossless same-sign integer widening.
+   - Lexical `region r { ... }` blocks (`r.Bytes`, `r.Fmt`, `r.Alloc[T]`, `r.Slice[T]`) + zero-globals self-hosted `finc` & `zerogo`.
+3. **Phase V2-C — Algebraic Types & Zero-GC Collections (*In Progress*):**
+   - Region-scoped dynamically growing `DynVec[T]`, `DynU64Map[V]`, `DynStrMap[V]` (*shipped in `std/vec`, `std/maps`*).
    - First-class `enum` tagged unions + exhaustive `match` + `?T` non-null pointers.
-   - Zero-GC `Vec[T]` & `Map[K, V]` powered by Perceus `OpAllocLinear`/`OpIsUnique`.
+   - Perceus FBIP (`OpAllocLinear`/`OpIsUnique`) standalone owned `Vec[T]` & `Map[K, V]` for cross-region lifetimes.
 4. **Phase V2-D — First-Class Verification & Effects Showcase:**
    - Refinement type syntax (`where ...`), `requires`/`ensures`/`bounds(...)` contracts lowering directly to `OpAssume`/`OpAssert` + `fsolve` + `gamma-crown`.
    - Full `effect`/`handle`/`resume` lowering to `OpContStart`/`OpContYield`/`OpContResume`.
-   - Package-scoped `default handler` declarations for library effects, first-class `Exit` effect, granular `FsRead`/`FsWrite` sub-effects, and unified `func main() with ...` entry wiring in `_fc_entry`.
+   - Package-scoped `default handler` declarations for library effects, first-class `Exit` effect, granular `ReadFS`/`WriteFS` sub-effects, and unified `func main() with ...` entry wiring in `_fc_entry` (*shipped*).
    - First-class `linear type` typestate declarations and `gpu func` WGSL kernel emission.
+5. **Phase V2-E — Pragmatic 0/1-Truncated Homotopy Type Theory (HoTT) over `fMIR` + `fSolve` + `egraph`:**
+   *(Pragmatic systems-grade subset — strictly avoiding full ∞-groupoid/cubical `hcomp` complexity while capturing 95% of HoTT's value automatically via `fsolve` + `egraph` + `fverify`)*
+   - **Propositional Truncation (`Prop` / `‖A‖`, -1-types):** Formal 0-bit proof erasure for `where`/`requires`/`ensures`/`BoundsProven` witnesses (guaranteed 0 bytes & 0 instructions in `fMIR`) and information-flow secrecy (`Secret[T]` non-interference strengthening `finc audit` taint analysis).
+   - **Quotient Types (0-truncated HITs: `type Q = T / (~)`):** Canonical-by-construction security & algebra types (`NormPath = string / pathEquiv`, `Rational`, `UnorderedSet[T]`), where `fsolve`/`fverify` statically proves every consumer respects `x ~ y ⇒ f(x) == f(y)`. Directly unifies with `fcodegen/opt` e-graph e-classes.
+   - **Univalent Zero-Cost Representation Transport (`Equiv[A, B]`):** When `fsolve` proves a bijection (`to`/`from` round-trip) with compatible layout (e.g. newtypes `Meters ≃ f64`, `PackedRGBA ≃ [4]u8`, or AoS ↔ SoA GPU buffers), `transport` automatically lifts refinements & functions across representations with **0 runtime instructions** (`OpCopy`/`OpBitCast`).
+   - **Composable Proof Paths (`Id[IR](a, b)`) in `fmir-evidence-v1`:** Treat every optimization pass (`egraph`, LICM, strength reduction, ISLE, x64 RUP TV) as a composable equivalence path `p₁ · p₂ · ... · pₖ` emitted into an auditable whole-pipeline certificate.
 
 ---
 
