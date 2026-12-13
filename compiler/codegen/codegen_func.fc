@@ -1,18 +1,14 @@
 package codegen pure
 
 import (
-	"finc/pool"
-	"finc/syntax"
 	"finc/types"
 )
 
-// Per-function x86_64 frame layout, prologue/epilogue, and MIR dispatch
-// (100% Unified Typed MIR pipeline — legacy AST statement/expression emitters retired).
+// Shared per-function frame layout helpers used by embedded backends (RP2040 Thumb, AVR).
 
 const (
 	MaxFnVars  = 512
 	MaxFnLoops = 32
-	MaxGoLits  = 32
 )
 
 type LoopCtx struct {
@@ -31,23 +27,20 @@ scoped type FnGen struct {
 	targs   [16]u32
 	nTP     u32
 
-	frameUsed     u64 // bytes below saved %rbx/%r12 (-16(%rbp))
-	maxFrame      u64 // high-water mark of frameUsed
-	pinFrame      u64 // lowest frameUsed that cannot be rewound past
-	reuseOverflow bool
-	abi           CallABI
-	RecvType      u32
-	params        [32]u32
-	nParams       u32
-	results       [16]u32
-	nResults      u32
+	frameUsed u64
+	maxFrame  u64
+	pinFrame  u64
+	abi       CallABI
+	RecvType  u32
+	params    [32]u32
+	nParams   u32
+	results   [16]u32
+	nResults  u32
 
-	// Variable frame offsets (positive = incoming arg +off(%rbp), negative = local off(%rbp))
 	varSyms [MaxFnVars]u32
 	varOffs [MaxFnVars]i64
 	nVars   u32
 
-	// Captured outer variables inside closure env (%r12)
 	capSyms    [64]u32
 	capOffs    [64]i64
 	nCaps      u32
@@ -55,12 +48,6 @@ scoped type FnGen struct {
 	hasHandle  bool
 	envSaveOff i64
 
-	// Literals directly passed to Scope.Go / Scope.Spawn / ParScope.Go (value-captured)
-	goLits     [MaxGoLits]u32
-	goLitEnvSz [MaxGoLits]u64
-	nGoLits    u32
-
-	// Algebraic effect handle helper context (v0.3)
 	parentCtxID     u32
 	isHandleArm     bool
 	isHandleBody    bool
@@ -72,8 +59,6 @@ scoped type FnGen struct {
 
 	epilogueLbl u32
 	abortLbl    u32
-	isExportC   bool
-	cRetOff     i64
 }
 
 func (f *FnGen) subst(ty u32) u32 decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
@@ -85,17 +70,6 @@ func (f *FnGen) subst(ty u32) u32 decreases(MaxCodegenDepth - f.x.Cg.Asm.codegen
 
 func (f *FnGen) symType(s u32) u32 decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
 	return f.subst(f.x.T.Syms[s].TypeID)
-}
-
-// FrameSlot pairs a stack-frame offset with its statically known byte capacity
-// so callers cannot silently write an oversized value (e.g. a 24B slice into a 16B string slot).
-type FrameSlot struct {
-	Off  i64
-	Size u64
-}
-
-func (f *FnGen) allocSlot(size u64, align u64) FrameSlot {
-	return FrameSlot{Off: f.allocLocal(size, align), Size: size}
 }
 
 func (f *FnGen) allocLocal(size u64, align u64) i64 {
@@ -167,169 +141,4 @@ func (f *FnGen) findCapOff(sym u32) (i64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func (f *FnGen) isGoLitNode(litNode u32) bool {
-	for i := u32(0); i < f.nGoLits; i++ {
-		if f.goLits[i] == litNode {
-			return true
-		}
-	}
-	return f.x.isNodeGoLitGlobal(litNode)
-}
-
-func (f *FnGen) setGoLitEnvSize(litNode u32, sz u64) {
-	for i := u32(0); i < f.nGoLits; i++ {
-		if f.goLits[i] == litNode {
-			f.goLitEnvSz[i] = sz
-			return
-		}
-	}
-	if f.nGoLits < 32 {
-		f.goLits[f.nGoLits] = litNode
-		f.goLitEnvSz[f.nGoLits] = sz
-		f.nGoLits++
-	}
-}
-
-func (f *FnGen) getGoLitEnvSize(litNode u32) u64 {
-	for i := u32(0); i < f.nGoLits; i++ {
-		if f.goLits[i] == litNode {
-			return f.goLitEnvSz[i]
-		}
-	}
-	return 0
-}
-
-// isNodeGoLitGlobal checks whether litNode is a `send func()` literal or passed directly to Scope.Go / Scope.Spawn / ParScope.Go.
-func (cCtx *Ctx) isNodeGoLitGlobal(litNode u32) bool {
-	if litNode != 0 && (cCtx.T.NodeFlags[litNode]&types.NFSendLit) != 0 {
-		return true
-	}
-	nc := cCtx.S.NodeCount
-	for i := u32(1); i < nc; i++ {
-		if cCtx.S.Nodes[i].Kind == syntax.NKCall && cCtx.T.NodeCall[i] != 0 {
-			ci := cCtx.T.Calls[cCtx.T.NodeCall[i]]
-			if ci.Kind == types.CKBuiltinMeth && (ci.BuiltinID == types.BMScopeGo || ci.BuiltinID == types.BMScopeSpawn || ci.BuiltinID == types.BMParScopeGo) {
-				if cCtx.S.Nodes[i].C == 2 && cCtx.S.ListPool[cCtx.S.Nodes[i].B+1] == litNode {
-					return true
-				}
-				if cCtx.S.Nodes[i].C == 1 && cCtx.S.ListPool[cCtx.S.Nodes[i].B] == litNode {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// isNodeParForEachLitGlobal checks whether litNode is passed directly to ParScope.ForEachMut (runs on fiber stack!).
-func (cCtx *Ctx) isNodeParForEachLitGlobal(litNode u32) bool {
-	nc := cCtx.S.NodeCount
-	for i := u32(1); i < nc; i++ {
-		if cCtx.S.Nodes[i].Kind == syntax.NKCall && cCtx.T.NodeCall[i] != 0 {
-			ci := cCtx.T.Calls[cCtx.T.NodeCall[i]]
-			if ci.Kind == types.CKBuiltinMeth && ci.BuiltinID == types.BMParScopeForEachMut {
-				if cCtx.S.Nodes[i].C == 2 && cCtx.S.ListPool[cCtx.S.Nodes[i].B+1] == litNode {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func (cCtx *Ctx) emitMonoFunc(monoIdx u32) decreases(MaxCodegenDepth - cCtx.Cg.Asm.codegenRecDepth) {
-	cCtx.Cg.Asm.varOffCurGen++
-	if cCtx.x64TryEmitFromMIR(monoIdx) {
-		return
-	}
-	it := cCtx.Cg.Asm.MonoItems[monoIdx]
-	var errN u32 = it.LitNode
-	if errN == 0 && it.FuncSym != 0 && it.FuncSym < cCtx.T.SymCount {
-		errN = cCtx.T.Syms[it.FuncSym].DeclNode
-	}
-	if errN != 0 && errN < cCtx.S.NodeCount {
-		en := cCtx.S.Nodes[errN]
-		cCtx.P.AddDiagStr(pool.E4001, en.FileID, en.Off, "MIR lowering/verification failed for x86_64 function")
-	} else {
-		cCtx.P.AddDiagStr(pool.E4001, 0, 0, "MIR lowering/verification failed for x86_64 function")
-	}
-}
-
-func (cCtx *Ctx) isMonoItemFiber(it MonoItem) bool {
-	if it.LitNode != 0 && (cCtx.isNodeGoLitGlobal(it.LitNode) || cCtx.isNodeParForEachLitGlobal(it.LitNode)) {
-		return true
-	}
-	if it.FuncSym != 0 && it.FuncSym < cCtx.T.SymCount {
-		dn := cCtx.T.Syms[it.FuncSym].DeclNode
-		if dn != 0 && (cCtx.T.NodeFlags[dn]&types.NFSendLit) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (f *FnGen) emitFinishedFunc(cands []i64, fcands []i64) decreases(MaxCodegenDepth - f.x.Cg.Asm.codegenRecDepth) {
-	frameBytes := types.AlignUp64Safe(f.maxFrame, 16)
-	it := f.x.Cg.Asm.MonoItems[f.monoIdx]
-	isFiber := f.x.isMonoItemFiber(it)
-
-	if f.x.Cg.X64.DirectBinMode {
-		bodyInstLen := f.x.Cg.X64.mProgLen - f.x.Cg.X64.mCurStart
-		f.x.miLbl(f.epilogueLbl)
-		if f.isExportC && f.nResults >= 1 {
-			f.x.miMovFR(8, f.cRetOff, MRax)
-		}
-		f.x.mParQueueJob(f.isMain, isFiber, f.hasHandle || f.isExportC, MSymMono, f.monoIdx, f.monoIdx, frameBytes, f.envSaveOff, bodyInstLen, cands, fcands)
-		return
-	}
-
-	var promoPlan RegPromoPlan
-	var nFloatPromoted u32 = 0
-	if !f.hasHandle && !f.isExportC && len(cands) > 0 {
-		promoPlan = f.x.mOptPromoteSlotsEx(cands, f.envSaveOff)
-	}
-	nPromoted := promoPlan.nCalleePush
-	if !f.hasHandle && !f.isExportC && len(fcands) > 0 {
-		nFloatPromoted = f.x.mOptPromoteFloatSlots(fcands)
-	}
-	// Run peepholes on body first so dead/promoted stack slots are removed before trimming frameBytes!
-	f.x.mOptPeephole()
-	frameBytes = mTrimFrameBytes(f.x.Cg.X64.mInsts[:], 0, f.x.Cg.X64.mInstLen, frameBytes, f.envSaveOff, f.hasHandle || f.isExportC)
-
-	regSaveBytes := u64(nPromoted) * 8
-	if (nPromoted & 1) == 1 {
-		regSaveBytes += 8
-	}
-	f.x.memRecordFuncFrame(f.monoIdx, frameBytes+32+regSaveBytes, f.isMain, isFiber)
-
-	// Append epilogue directly to mInsts[] so all jumps to f.epilogueLbl resolve in O(1)!
-	f.x.miLbl(f.epilogueLbl)
-
-	if f.isExportC && f.nResults >= 1 {
-		f.x.miMovFR(8, f.cRetOff, MRax)
-	}
-
-	if (nPromoted & 1) == 1 {
-		f.x.miAluIR(0, 8, 8, MRsp)
-	}
-	if nPromoted >= 3 {
-		f.x.miPopR(MR15)
-	}
-	if nPromoted >= 2 {
-		f.x.miPopR(MR14)
-	}
-	if nPromoted >= 1 {
-		f.x.miPopR(MR13)
-	}
-	if frameBytes > 0 {
-		f.x.miAluIR(0, 8, i64(frameBytes), MRsp)
-	}
-	f.x.miPopR(MR12)
-	f.x.miPopR(MRbx)
-	f.x.miPopR(MRbp)
-	f.x.miRet()
-
-	f.x.mEmitFnWithProloguePlan(f.isMain, MSymMono, f.monoIdx, frameBytes, f.envSaveOff, &promoPlan, nFloatPromoted, true, f.hasHandle || f.isExportC)
 }

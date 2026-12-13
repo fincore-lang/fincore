@@ -118,13 +118,14 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
 
 ## 5. Phased Implementation Roadmap (Post-ZeroGo `fMIR` Unification)
 
-1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen` (*Complete — 100% of x86-64 & Win64 on `fMIR` in v0.57.0*):**
-   - O(1)-memory per-function streaming pipeline (`fmir v0.3.4` + `fcodegen v0.7.18` + `compiler/mir/fmir_stream.fc`, `fmir_effect.fc`, `fmir_os_rt.fc`, `fmir_reflect.fc`) now handles **100% of x86-64 & Win64 builds** with zero legacy x64 fallback in `finc build`:
-     - Static Linux ELF64 & Windows PE32+ binaries (3-stage bit-for-bit self-hosting `finc2 == finc3`).
+1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen` (*Complete — 100% of x86-64 & Win64 on `fMIR` in v0.57.0, 100% legacy x64 code deleted in v0.58.0*):**
+   - O(1)-memory per-function streaming pipeline (`fmir v0.3.4` + `fcodegen v0.7.19` + `compiler/mir/fmir_stream.fc`, `fmir_effect.fc`, `fmir_os_rt.fc`, `fmir_reflect.fc`) handles **100% of x86-64 & Win64 builds** with all ~19,500 lines of legacy x64 codegen/linkers (`x64_*.fc`, `elf_link.fc`, `pe_link.fc`, `hot.fc`, `codegen_{call,effect,expr}.fc`, `X64State`, `runtime/windows_amd64/*.s`) permanently deleted:
+     - Static Linux ELF64 & Windows PE32+ binaries (including native Win32 `CreateThread` OS threading and 3-stage bit-for-bit self-hosting `finc2 == finc3`).
      - Full DWARF v4 `-g` (`.debug_abbrev`, `.debug_info`, multi-file `.debug_line`, `.symtab` `st_size`).
      - Zero-toolchain Dynamic C FFI (`-l<lib>`, `extern "C"`, Linux `PT_DYNAMIC/PLT/GOT` + Win64 multi-DLL `.idata` IAT).
      - Live CPU & GPU Shader Hot-Reload (`--hot-reload` `.hotsym` + `--hot-patch` `.fcpatch`, pure-fMIR atomic patch loader).
      - Self-contained `--emit-asm` streaming GAS emitter & zero-runtime-asm rolling seed (`bootstrap/seed/finc_seed.s.gz`).
+     - Static WCSE memory analysis (`finc mem`, `finc graph --mem`, `finc studio`) runs directly on typed MIR (`AnalyzeProgramMIR`) with zero assembly generation.
 2. **Phase V2-B — Ergonomics Wave 1 (Immediate Joy — *Shipped*):**
    - Automatic monotonic loop termination inference (`E4002` elimination for simple loops).
    - Proof-checked indexing without `usize(...)` casts (`a[i]` when `0 <= i < len(a)`) + lossless same-sign integer widening.

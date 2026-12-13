@@ -1,6 +1,12 @@
 package codegen pure
 
-// Pure codegen memory/frame recording state (written by x64 & thumb codegen, read by analysis/mem).
+import (
+	"finc/syntax"
+	"finc/types"
+	"finc/mir"
+)
+
+// Pure codegen memory/frame recording state (written by MIR analyzer & thumb codegen, read by analysis/mem).
 
 const (
 	MaxMemEdges = 65536
@@ -100,4 +106,205 @@ func (cCtx *Ctx) memRecordIndirect(fromMi u32) {
 	if fromMi < MaxMonoItems {
 		cCtx.Cg.Asm.Mem.MonoHasIndirect[fromMi] = true
 	}
+}
+
+func (cCtx *Ctx) memIsNodeFiberLit(litNode u32) bool {
+	if litNode == 0 {
+		return false
+	}
+	if usize(litNode) < len(cCtx.T.NodeFlags) && (cCtx.T.NodeFlags[litNode]&types.NFSendLit) != 0 {
+		return true
+	}
+	nc := cCtx.S.NodeCount
+	for i := u32(1); i < nc; i++ {
+		if cCtx.S.Nodes[i].Kind == syntax.NKCall && cCtx.T.NodeCall[i] != 0 {
+			ci := cCtx.T.Calls[cCtx.T.NodeCall[i]]
+			if ci.Kind == types.CKBuiltinMeth && (ci.BuiltinID == types.BMScopeGo || ci.BuiltinID == types.BMScopeSpawn || ci.BuiltinID == types.BMParScopeGo || ci.BuiltinID == types.BMParScopeForEachMut) {
+				if cCtx.S.Nodes[i].C == 2 && cCtx.S.ListPool[cCtx.S.Nodes[i].B+1] == litNode {
+					return true
+				}
+				if cCtx.S.Nodes[i].C == 1 && cCtx.S.ListPool[cCtx.S.Nodes[i].B] == litNode {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// AnalyzeProgramMIR populates `MemState` and `MonoItems` directly from typed MIR
+// (`mir.LowerFunc` / `mir.LowerLitRaw`) without generating any target assembly.
+// Used by `finc mem`, `finc graph --mem`, `finc studio`, and `analysis/mem_test.fc`.
+func (cCtx *Ctx) AnalyzeProgramMIR() bool {
+	if cCtx.T.MainFuncSym == 0 {
+		return false
+	}
+	cCtx.codegenInit()
+	cCtx.memInit()
+
+	// 1. Static .bss / .data size from package-level variables across all packages.
+	for po := u32(0); po < cCtx.T.PkgOrderCount; po++ {
+		pid := cCtx.T.PkgOrder[po]
+		for si := u32(1); si < cCtx.T.SymCount; si++ {
+			sym := cCtx.T.Syms[si]
+			if sym.PkgID != pid || sym.Kind != types.SymVar {
+				continue
+			}
+			ty := sym.TypeID
+			if ty == 0 || cCtx.T.Types[cCtx.T.Under(ty)].Kind == types.TKindCode {
+				continue
+			}
+			sz, _ := cCtx.T.LayoutOf(ty)
+			if sz == 0 {
+				sz = 1
+			}
+			if sym.ValID == 0 || cCtx.isZeroVal(sym.ValID) {
+				cCtx.Cg.Asm.Mem.BssBytes += sz
+			} else {
+				cCtx.Cg.Asm.Mem.DataBytes += sz
+			}
+		}
+	}
+
+	// 2. Seed reachable worklist with init() functions and main().
+	var noTargs [0]u32
+	for po := u32(0); po < cCtx.T.PkgOrderCount; po++ {
+		pid := cCtx.T.PkgOrder[po]
+		for si := u32(1); si < cCtx.T.SymCount; si++ {
+			sym := cCtx.T.Syms[si]
+			if sym.PkgID == pid && sym.Kind == types.SymFunc && sym.DeclNode != 0 {
+				ns := cCtx.P.StrSlice(sym.NameStr)
+				if len(ns) == 4 && ns[0] == 'i' && ns[1] == 'n' && ns[2] == 'i' && ns[3] == 't' {
+					_ = cCtx.requestFunc(si, noTargs[:])
+				}
+			}
+		}
+	}
+	_ = cCtx.requestFunc(cCtx.T.MainFuncSym, noTargs[:])
+
+	mcfg := mir.ConfigForArch(cCtx.T.TargetArch)
+
+	// 3. Lower each reachable mono item to MIR, record frame + call graph + rodata.
+	for mi := u32(0); mi < cCtx.Cg.Asm.MonoCount && mi < MaxMonoItems; mi++ {
+		it := cCtx.Cg.Asm.MonoItems[mi]
+		var tpSyms [8]u32
+		var taArr [8]u32
+		nTp := usize(it.TpCount)
+		if nTp > 8 {
+			nTp = 8
+		}
+		for k := usize(0); k < nTp; k++ {
+			tpSyms[k] = cCtx.T.TypeList[it.TpStart+u32(k)]
+			if k < usize(it.TaCount) {
+				taArr[k] = cCtx.T.TypeList[it.TaStart+u32(k)]
+			}
+		}
+		mf := &cCtx.Cg.Asm.mirCurFunc
+		if it.LitNode != 0 {
+			byVal := usize(it.LitNode) < len(cCtx.T.NodeFlags) && (cCtx.T.NodeFlags[it.LitNode]&types.NFSendLit) != 0
+			_ = mir.LowerLitRaw(cCtx.P, cCtx.S, cCtx.T, it.LitNode, byVal, tpSyms[:nTp], taArr[:nTp], mcfg, mf)
+		} else if it.FuncSym != 0 && it.FuncSym < cCtx.T.SymCount {
+			_ = mir.LowerFunc(cCtx.P, cCtx.S, cCtx.T, it.FuncSym, tpSyms[:nTp], taArr[:nTp], mcfg, mf)
+		} else {
+			continue
+		}
+
+		// Compute local stack frame bytes (16-byte aligned + 32B frame/call overhead).
+		var frameBytes u64 = 0
+		for lid := u16(1); lid < mf.NumLocals && lid < mir.MaxLocals; lid++ {
+			loc := mf.Locals[lid]
+			if (loc.Flags&mir.LocParam) != 0 || (loc.Flags&mir.LocDead) != 0 {
+				continue
+			}
+			al := u64(loc.Align)
+			if al == 0 {
+				al = 1
+			}
+			frameBytes = types.AlignUp64Safe(frameBytes, al)
+			frameBytes += u64(loc.Size)
+		}
+		frameBytes = types.AlignUp64Safe(frameBytes, 16) + 32
+		isMain := it.LitNode == 0 && it.FuncSym == cCtx.T.MainFuncSym
+		isFiber := false
+		if it.LitNode != 0 {
+			isFiber = cCtx.memIsNodeFiberLit(it.LitNode)
+		} else if it.FuncSym != 0 && it.FuncSym < cCtx.T.SymCount {
+			dn := cCtx.T.Syms[it.FuncSym].DeclNode
+			if dn != 0 && usize(dn) < len(cCtx.T.NodeFlags) && (cCtx.T.NodeFlags[dn]&types.NFSendLit) != 0 {
+				isFiber = true
+			}
+		}
+		cCtx.memRecordFuncFrame(mi, frameBytes, isMain, isFiber)
+
+		// Scan MIR instructions for string rodata, direct/mono calls, closures, indirect calls.
+		for ii := u32(0); ii < mf.NumInsts && ii < mir.MaxInsts; ii++ {
+			ins := mf.Insts[ii]
+			if ins.Op == mir.Opcode.ConstStr {
+				if ins.Aux != 0 && ins.Aux < cCtx.P.StrCount {
+					cCtx.Cg.Asm.Mem.RodataBytes += u64(len(cCtx.P.StrSlice(ins.Aux)) + 1)
+				}
+			} else if ins.Op == mir.Opcode.Call {
+				if ins.SubOp == mir.CallDirect || ins.SubOp == mir.CallMono {
+					csym := ins.Aux
+					if csym == 0 || csym >= cCtx.T.SymCount {
+						continue
+					}
+					cdn := cCtx.T.Syms[csym].DeclNode
+					if cdn == 0 || (cCtx.S.Nodes[cdn].Flags&1) != 0 {
+						continue // skip extern declarations
+					}
+					var ctargs [8]u32
+					var cnt usize = 0
+					if ins.SubOp == mir.CallMono {
+						callEn := u32(ins.Imm)
+						if callEn != 0 && usize(callEn) < len(cCtx.T.NodeCall) && cCtx.T.NodeCall[callEn] != 0 {
+							ci := cCtx.T.Calls[cCtx.T.NodeCall[callEn]]
+							if ci.Kind == types.CKTraitMethod {
+								baseTy := cCtx.T.SubstType(ci.VarType, tpSyms[:nTp], taArr[:nTp])
+								if baseTy != 0 && baseTy < cCtx.T.TypeCount && cCtx.T.Types[baseTy].Kind == types.TKindNamed && cCtx.T.Types[baseTy].D > 0 {
+									for ti := u32(0); ti < cCtx.T.Types[baseTy].D && cnt < 8; ti++ {
+										ctargs[cnt] = cCtx.T.SubstType(cCtx.T.TypeList[cCtx.T.Types[baseTy].C+ti], tpSyms[:nTp], taArr[:nTp])
+										cnt++
+									}
+								}
+							} else {
+								nt := ci.TargCount
+								tStart := ci.TargStart
+								if nt == 0 && usize(callEn) < len(cCtx.T.NodeInstCount) {
+									nt = cCtx.T.NodeInstCount[callEn]
+									tStart = cCtx.T.NodeInstStart[callEn]
+								}
+								for ti := u32(0); ti < nt && cnt < 8; ti++ {
+									ctargs[cnt] = cCtx.T.SubstType(cCtx.T.TypeList[tStart+ti], tpSyms[:nTp], taArr[:nTp])
+									cnt++
+								}
+							}
+						}
+					}
+					cmi := cCtx.requestFunc(csym, ctargs[:cnt])
+					var argBytes u64 = 0
+					for ai := u32(0); ai < u32(ins.B); ai++ {
+						aloc := mf.Args[u32(ins.A)+ai]
+						if aloc != 0 && aloc < mf.NumLocals {
+							argBytes += types.AlignUp64Safe(u64(mf.Locals[aloc].Size), 8)
+						}
+					}
+					cCtx.memRecordCallEdge(mi, cmi, argBytes)
+				} else if ins.SubOp == mir.CallIndirect {
+					cCtx.memRecordIndirect(mi)
+				} else if ins.SubOp == mir.CallBuiltin && ins.Aux == 901 {
+					fnEn := u32(ins.Imm)
+					if fnEn != 0 && fnEn < cCtx.S.NodeCount {
+						if cCtx.S.Nodes[fnEn].Kind == syntax.NKFuncLit {
+							_ = cCtx.requestLit(fnEn, tpSyms[:nTp], taArr[:nTp])
+						} else if usize(fnEn) < len(cCtx.T.NodeSym) && cCtx.T.NodeSym[fnEn] != 0 {
+							fsym := cCtx.T.NodeSym[fnEn]
+							_ = cCtx.requestFunc(fsym, noTargs[:])
+						}
+					}
+				}
+			}
+		}
+	}
+	return cCtx.Cg.Asm.Mem.HasMain
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Deterministic zero-dependency bundler for FinCore's embedded runtime/*.s and std/*.fc.
+# Deterministic zero-dependency bundler for FinCore's embedded MCU runtime/*.s and std/*.fc.
 # Produces:
-#   compiler/bundle/runtime.bin  (keys: "linux_amd64/sys.s", "windows_amd64/sys.s", ...)
+#   compiler/bundle/runtime.bin  (keys: "avr/effect.s", "thumb/effect.s")
 #   compiler/bundle/std.bin      (keys: "std/http/http.fc", "std/crypto/tls/tls.fc", ...)
 #
 # Binary format (little-endian):
@@ -53,7 +53,7 @@ pack_archive() {
 	fi
 }
 
-mapfile -t rt_files < <(cd "$ROOT_DIR/runtime" && find . -type f -name '*.s' | sed 's|^\./||' | LC_ALL=C sort)
+mapfile -t rt_files < <(cd "$ROOT_DIR/runtime" && find avr thumb -type f -name '*.s' | LC_ALL=C sort)
 mapfile -t std_files < <(cd "$ROOT_DIR/std" && find . -type f -name '*.fc' ! -name '*_test.fc' | sed 's|^\./||' | LC_ALL=C sort)
 
 pack_archive "$OUT_DIR/runtime.bin" "$ROOT_DIR/runtime" "" "${rt_files[@]}"
