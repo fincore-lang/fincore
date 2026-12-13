@@ -132,3 +132,16 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
    - Full `effect`/`handle`/`resume` lowering to `OpContStart`/`OpContYield`/`OpContResume`.
    - Package-scoped `default handler` declarations for library effects, first-class `Exit` effect, granular `FsRead`/`FsWrite` sub-effects, and unified `func main() with ...` entry wiring in `_fc_entry`.
    - First-class `linear type` typestate declarations and `gpu func` WGSL kernel emission.
+
+---
+
+## 6. Self-Hosting & Ecosystem Migration Strategy (`finc` + `zerogo` + Shared Crates)
+
+Because `finc` is self-hosted (`finc_seed → finc1 → finc2 == finc3`) and the entire ecosystem (`fmir`, `fsolve`, `fverify`, `fcodegen`, `zerogo`, plus peripheral repos) is written in FinCore, every syntax change must follow a **strict 3-step zero-breakage migration**:
+
+1. **Additive implementation in `finc`:** Land each v2.0 feature (`E1`–`E7`) while keeping the existing v0.52 syntax accepted so `finc1`/`finc2`/`finc3` and all downstream repos continue compiling unchanged.
+2. **Topological rewrite across the ecosystem:** After `make bootstrap` (`finc2 == finc3`) and `make update-seed` lock in the new compiler:
+   - Rewrite `finc/compiler/` itself first (largest immediate payoff: removing `usize(...)` index casts, `for step < Max` termination boilerplate, manual format buffers, and legacy capability threading).
+   - Rewrite the shared compiler stack in topological order: `fmir` → `fsolve` → `fverify` → `fcodegen` → `zerogo` (including migrating `zerogo/main.fc` to `func main() with Stdio, FS, Env, Exit`).
+   - Update remaining ecosystem packages (`audio`, `vulkan`, `window`, `pg`, `kafka`, `protobuf`, `streams`, `edit`, `tetris`, etc.).
+3. **Legacy pruning (optional v2.0 cut):** Only once `finc`, `zerogo`, and all ecosystem CI pipelines are green on the v2.0 syntax, deprecate and remove redundant legacy forms (such as explicit `main(io Stdio, ...)` capability parameter lists).
