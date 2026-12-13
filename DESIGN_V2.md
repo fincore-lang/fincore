@@ -56,6 +56,19 @@ These are concrete friction points observed while writing thousands of lines of 
 - Three clear, lightweight modifiers (`own`, `mut`, `ref`) + lexical `region` blocks.
 - `fverify`'s Andersen points-to + RustHorn prophecy checker (`prophecy.fc`) verifies alias exclusivity and escape safety automatically without lifetime annotations.
 
+### E7. Effect-Oriented `main`: User `default handler`, `Exit` Effect & Granular OS Effects
+*(Inspired by Flix's evolution of `main` — `def main(): Unit \ { ... }` with default handlers)*
+- **Current friction:**
+  - `_fc_entry` (`emitInitMainCapParam`) only auto-injects built-in OS capabilities (`Stdio`, `FS`, `Env`, `Net`, ...); user/library effects (`effect Logger`, `effect Http`, `effect Metrics`) cannot declare a `default handler` for `main`.
+  - `main` has a special `error` return path that can only signal exit status `0` or `1`, while arbitrary exit codes require `sys.Exit(code)` (which terminates the process and cannot be intercepted in unit tests).
+  - `FS` bundles read and write/delete permissions into one coarse capability, weakening supply-chain audit granularity.
+  - Two styles coexist for `main`: explicit capability parameters `func main(io Stdio, fs FS, env Env)` and effect clauses `func main() with Stdio, FS, Env`.
+- **v2.0 design:**
+  1. **Package-scoped `default handler` for library effects:** Any `effect E` may declare a single `default handler` in the same package (no orphan ambiguity). `func main() with Logger, Http, Stdio` automatically wires each effect's default handler in `_fc_entry`, while tests override any of them cleanly with `handle`.
+  2. **`Exit` as a first-class effect:** Replace ad-hoc exit-code plumbing with `effect Exit { exit(code i32) -> ! }` backed by a default handler (`SYS_exit_group` / `ExitProcess`). `main` returns `void` (or `error` sugar), can exit with any status code, and unit tests intercept `Exit` via `handle` without killing the test runner.
+  3. **Granular OS sub-effects (`FsRead` / `FsWrite`):** Split coarse `FS` into `FsRead` and `FsWrite` (with `FS` as an effect alias `{FsRead, FsWrite}`), so `package ... with FsRead` / `func main() with FsRead` statically proves read-only filesystem access for supply-chain auditing.
+  4. **Unified `with`-effect `main`:** Converge on `func main() with ...` as the idiomatic entry signature, eliminating boilerplate capability threading while keeping `_fc_entry` as the single uniform injection point.
+
 ---
 
 ## 3. Static Guarantees: Showcasing Every Superpower of `fMIR`
@@ -117,4 +130,5 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
 4. **Phase V2-D — First-Class Verification & Effects Showcase:**
    - Refinement type syntax (`where ...`), `requires`/`ensures`/`bounds(...)` contracts lowering directly to `OpAssume`/`OpAssert` + `fsolve` + `gamma-crown`.
    - Full `effect`/`handle`/`resume` lowering to `OpContStart`/`OpContYield`/`OpContResume`.
+   - Package-scoped `default handler` declarations for library effects, first-class `Exit` effect, granular `FsRead`/`FsWrite` sub-effects, and unified `func main() with ...` entry wiring in `_fc_entry`.
    - First-class `linear type` typestate declarations and `gpu func` WGSL kernel emission.
