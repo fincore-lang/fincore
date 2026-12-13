@@ -18,6 +18,7 @@ import (
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fverify/verify"
 	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fcodegen/backend/aarch64"
 	"github.com/fincore-lang/fcodegen/backend/riscv64"
 )
@@ -39,6 +40,7 @@ type BuildConfig struct {
 	EmitMirBuf   [512]byte
 	EmitMirLen   usize
 	HotTmpSeq    u64
+	UseFMIR      bool
 }
 
 func (cfg const *BuildConfig) maxStackLimit() u64 {
@@ -518,8 +520,10 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 		_ = io.WriteStdout(sb[:sn])
 		return nil
 	}
-	if st.T.TargetArch == types.TargetArm64 || st.T.TargetArch == types.TargetRiscV64 {
-		mcfg := mir.ConfigForArch(types.TargetX86_64)
+	if st.T.TargetArch == types.TargetArm64 || st.T.TargetArch == types.TargetRiscV64 ||
+		(cfg.UseFMIR && (st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64)) {
+		mcfg := mir.ConfigForArch(st.T.TargetArch)
+		mcfg.EmitLoc = st.Cg.Asm.EmitDebugInfo
 		var empty [0]u32
 		region fmirR {
 			bFMirMod := fmirR.Alloc[mir.Module]()
@@ -530,26 +534,42 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 			bFVR := fmirR.Alloc[verify.VRangeState]()
 			bFOpt := fmirR.Alloc[opt.OptState]()
 			bFMirMod.Reset()
-			rootPkg := st.T.RootPkgID
-			for sid := u32(1); sid < st.T.SymCount; sid++ {
-				sym := st.T.Syms[sid]
-				if sym.Kind != types.SymFunc || sym.PkgID != rootPkg || sym.DeclNode == 0 || (sym.Flags&types.SymFlagFFI) != 0 {
-					continue
-				}
-				if mir.LowerFunc(&st.P, &st.S, &st.T, sid, empty[:], empty[:], mcfg, bFMirFn) {
-					mir.OptimizeFunc(&st.T, bFMirFn, mcfg)
-					_, _ = bFMirMod.AddFunc(bFMirFn)
-				}
-			}
-			_ = mir.LowerModuleToFMIR(&st.P, &st.T, bFMirMod, bFMod, bFBridge, string(outPath), ir.LayoutX64())
+			mir.CollectAndLowerAllFuncs(&st.P, &st.S, &st.T, mcfg, bFMirMod, bFMirFn, bFBridge)
+			_ = mir.LowerModuleToFMIRWithSema(&st.P, &st.T, &st.Sem, bFMirMod, bFMod, bFBridge, string(outPath), ir.LayoutX64())
 			if !ir.ValidateModule(bFMod).OK {
 				_ = io.WriteStderr(const []byte("finc build: fMIR kernel validation failed\n"))
+				for di := u32(0); di < bFMod.Strings.DiagCount && di < 8; di++ {
+					dg := bFMod.Strings.Diags[di]
+					_ = io.WriteStderr(bFMod.Strings.DiagBuf[dg.MsgOff : dg.MsgOff+u32(dg.MsgLen)])
+					_ = io.WriteStderr(const []byte("\n"))
+				}
 				return ErrIO
 			}
 			verify.RunAll(bFMod, bFAnd, bFVR)
 			opt.OptimizeModule(bFMod, bFOpt)
 			_ = fs.RemoveAll(string(outPath))
-			if st.T.TargetArch == types.TargetArm64 {
+			if st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64 {
+				isWin := st.T.TargetArch == types.TargetWin64
+				bFX64 := fmirR.Alloc[x64.State]()
+				bFLC := fmirR.Alloc[x64.LowerCtx]()
+				if !x64.CompileModule(bFMod, bFX64, bFLC, isWin) {
+					_ = io.WriteStderr(const []byte("finc build --fmir: x64 codegen failed\n"))
+					return ErrIO
+				}
+				var linked bool = false
+				if isWin {
+					linked = x64.LinkPE32Plus(bFX64)
+				} else {
+					linked = x64.LinkELF64WithSymbols(bFX64, bFMod)
+				}
+				if !linked {
+					_ = io.WriteStderr(const []byte("finc build --fmir: x64 binary link failed\n"))
+					return ErrIO
+				}
+				if werr := fs.WriteFile(string(outPath), bFX64.OutBuf[:bFX64.OutLen]); werr != nil {
+					return werr
+				}
+			} else if st.T.TargetArch == types.TargetArm64 {
 				bFArm64 := fmirR.Alloc[aarch64.State]()
 				if !aarch64.CompileModule(bFMod, bFArm64) || !aarch64.LinkELF64(bFArm64) {
 					_ = io.WriteStderr(const []byte("finc build --target=linux_arm64: failed to emit AArch64 ELF64\n"))
@@ -569,7 +589,7 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 				}
 			}
 		}
-		if len(outPath) > 0 {
+		if len(outPath) > 0 && st.T.TargetArch != types.TargetWin64 {
 			rtFsChmodExec(&outPath[0], len(outPath))
 		}
 		return nil
@@ -1002,6 +1022,7 @@ type buildCliOpts struct {
 	Overrides    [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
 	EmitMir      [512]byte     `flag:"emit-mir" usage:"emit unified typed MIR dump to path (or '-' for stdout)"`
 	WasmShared   bool          `flag:"wasm-shared" usage:"emit WebAssembly Threads shared memory + SMP worker entry"`
+	UseFMIR      bool          `flag:"fmir" usage:"compile x86-64/Win64 via universal fMIR + fcodegen backend"`
 }
 
 
@@ -1241,6 +1262,7 @@ func CmdBuild(st *store.State, io Stdio, env Env, fs FS) error {
 	cfg.DenyWarnings = opts.DenyWarnings
 	cfg.MaxStack = opts.MaxStack
 	cfg.MaxStackSet = true
+	cfg.UseFMIR = opts.UseFMIR
 	st.Cg.Wasm.WasmSharedMem = opts.WasmShared
 
 	st.Sem.ComptimeFuelBudget = opts.ComptimeFuel
