@@ -80,13 +80,9 @@ _start:
     movq    %rax, %rdi
     call    .L_parse_cmdline
 
-    # Call FinCore main (reserve 16 bytes for optional error return slot at 0(%rsp))
-    subq    $16, %rsp
-    movq    $0, 0(%rsp)
-    xorq    %r12, %r12
-    call    _fc_main
-    movq    0(%rsp), %rbx           # error sentinel (0 = nil)
-    addq    $16, %rsp
+    # Call _fc_entry (initializes capability parameters, invokes _fc_main, returns error in %rax)
+    call    _fc_entry
+    movq    %rax, %rbx              # error sentinel (0 = nil)
 
     testq   %rbx, %rbx
     jz      .L_st_ok
