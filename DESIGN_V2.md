@@ -118,10 +118,13 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
 
 ## 5. Phased Implementation Roadmap (Post-ZeroGo `fMIR` Unification)
 
-1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen` (*Shipped — Default on x86-64 & Win64 in v0.56.0*):**
-   - O(1)-memory per-function streaming pipeline (`fmir v0.3.4` + `fcodegen v0.7.14` + `compiler/mir/fmir_stream.fc`, `fmir_effect.fc`, `fmir_os_rt.fc`, `fmir_reflect.fc`) is now the **default** x86-64 Linux ELF64 & Windows x64 PE32+ backend for static zero-dependency builds (`--legacy-x64` / `FINC_FMIR=0` retained for dynamic C FFI `-l`/`extern`, DWARF `-g`, `--emit-asm`, and `--hot-reload`/`--hot-patch`).
-   - Verified **100% bit-for-bit 3-stage self-hosting (`finc_s1 == finc_s2 == finc_s3`)**, Win64 PE32+ cross-build (`finc build --target=windows ./compiler`), pure-fMIR Tier 1/2/3 algebraic effects & LIFO abort unwinding, TCP/Scope.Go/SimClock/Atomics runtime helpers, all 11/11 `compiler/*` test packages, all 66/66 `std/*` test packages, all 20/20 `examples/*`, and the full Go integration test suite.
-   - Follow-up cleanup: direct fMIR DWARF/dynamic-FFI support and retiring legacy `fincore/compiler/codegen/`.
+1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen` (*Complete — 100% of x86-64 & Win64 on `fMIR` in v0.57.0*):**
+   - O(1)-memory per-function streaming pipeline (`fmir v0.3.4` + `fcodegen v0.7.18` + `compiler/mir/fmir_stream.fc`, `fmir_effect.fc`, `fmir_os_rt.fc`, `fmir_reflect.fc`) now handles **100% of x86-64 & Win64 builds** with zero legacy x64 fallback in `finc build`:
+     - Static Linux ELF64 & Windows PE32+ binaries (3-stage bit-for-bit self-hosting `finc2 == finc3`).
+     - Full DWARF v4 `-g` (`.debug_abbrev`, `.debug_info`, multi-file `.debug_line`, `.symtab` `st_size`).
+     - Zero-toolchain Dynamic C FFI (`-l<lib>`, `extern "C"`, Linux `PT_DYNAMIC/PLT/GOT` + Win64 multi-DLL `.idata` IAT).
+     - Live CPU & GPU Shader Hot-Reload (`--hot-reload` `.hotsym` + `--hot-patch` `.fcpatch`, pure-fMIR atomic patch loader).
+     - Self-contained `--emit-asm` streaming GAS emitter & zero-runtime-asm rolling seed (`bootstrap/seed/finc_seed.s.gz`).
 2. **Phase V2-B — Ergonomics Wave 1 (Immediate Joy — *Shipped*):**
    - Automatic monotonic loop termination inference (`E4002` elimination for simple loops).
    - Proof-checked indexing without `usize(...)` casts (`a[i]` when `0 <= i < len(a)`) + lossless same-sign integer widening.

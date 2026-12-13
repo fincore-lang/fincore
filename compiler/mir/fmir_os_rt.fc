@@ -13,7 +13,7 @@ import (
 	"github.com/fincore-lang/fmir/ir"
 )
 
-const NumLazyOSHelpers u32 = 31
+const NumLazyOSHelpers u32 = 32
 
 func addOSFunc(dst *ir.Module, sc const *StreamFMIRCtx, name string, ps const []u32, ret u32) u32 {
 	if sc.PerFuncStream {
@@ -1095,6 +1095,135 @@ func streamEmitExternCall(p *pool.State, st *syntax.State, ts *types.State, fn c
 		res := dst.EmitCall(curBlk, sc.RtFSListEntriesFid-1, ca[:], ir.TyU64)
 		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
 		return
+	}
+	if pool.SliceEq(cname, const []byte("_fc_rt_hot_apply_patch")) && ins.B >= 1 {
+		if sc.RtHotApplyPatchFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyRawPtr
+			ps[1] = ir.TyU64
+			sc.RtHotApplyPatchFid = addOSFunc(dst, sc, "__fc_fmir_hot_apply_patch", ps[:], ir.TyI64) + 1
+		}
+		// Signature is `func(sys Syscall, data const []byte) i64` or `func(dataPtr, dataLen) i64`
+		sigU0 := ts.Under(ts.Syms[csym].TypeID)
+		sig0 := ts.Types[sigU0]
+		var ca [2]u32
+		foundSl := false
+		for ai := u32(0); ai < u32(ins.B) && ai < sig0.B; ai++ {
+			pu := ts.Under(ts.TypeList[sig0.A+ai])
+			if ts.Types[pu].Kind == types.TKindEffect { continue }
+			av := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+ai])
+			if ts.Types[pu].Kind == types.TKindSlice || pu == types.TYString {
+				ca[0] = dst.NewVal(ir.TyRawPtr)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpFatData, Dst: ca[0], TypeID: ir.TyRawPtr, A: av})
+				ca[1] = dst.NewVal(ir.TyU64)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMeta, Dst: ca[1], TypeID: ir.TyU64, A: av})
+				foundSl = true
+				break
+			}
+		}
+		if !foundSl && ins.B >= 2 {
+			ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+			ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+		}
+		res := dst.EmitCall(curBlk, sc.RtHotApplyPatchFid-1, ca[:], ir.TyI64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		return
+	}
+
+	// General external C FFI call (`extern "C"` / `extern "sym"`):
+	// Lower directly into an `ir.Func` with `CallConv = 1` so `fcodegen/backend/x64`
+	// emits full System V AMD64 / Win64 C ABI calls (int/ptr/float XMM + PLT/GOT or Win64 IAT).
+	sigU := ts.Under(ts.Syms[csym].TypeID)
+	sig := ts.Types[sigU]
+	var flatVals [24]u32
+	var flatTys [24]u32
+	var nFlat usize = 0
+	for ai := u32(0); ai < u32(ins.B) && ai < sig.B && nFlat < 24; ai++ {
+		pty := ts.TypeList[sig.A+ai]
+		pu := ts.Under(pty)
+		pk := ts.Types[pu].Kind
+		if pk == types.TKindEffect {
+			continue
+		}
+		av := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+ai])
+		if pk == types.TKindSlice || pu == types.TYString {
+			if nFlat+2 <= 24 {
+				dp := dst.NewVal(ir.TyRawPtr)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: av})
+				dl := dst.NewVal(ir.TyU64)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: av})
+				flatVals[nFlat] = dp
+				flatTys[nFlat] = ir.TyRawPtr
+				nFlat++
+				flatVals[nFlat] = dl
+				flatTys[nFlat] = ir.TyU64
+				nFlat++
+			}
+			continue
+		}
+		if pk == types.TKindPtr && (ts.Types[pu].Flags&1) != 0 && ts.Under(ts.Types[pu].A) == types.TYFD {
+			fdv := dst.NewVal(ir.TyI64)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: fdv, TypeID: ir.TyI64, A: av})
+			flatVals[nFlat] = fdv
+			flatTys[nFlat] = ir.TyI64
+			nFlat++
+			continue
+		}
+		ft := sc.LocType[fn.Args[u32(ins.A)+ai]]
+		if ft == ir.TyI8 || ft == ir.TyI16 || ft == ir.TyI32 {
+			w := dst.NewVal(ir.TyI64)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastSExt, Dst: w, TypeID: ir.TyI64, A: av})
+			av = w
+			ft = ir.TyI64
+		} else if ft == ir.TyU8 || ft == ir.TyU16 || ft == ir.TyU32 || ft == ir.TyBool {
+			w := dst.NewVal(ir.TyU64)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: w, TypeID: ir.TyU64, A: av})
+			av = w
+			ft = ir.TyU64
+		} else if ft == ir.TyVoid {
+			ft = ir.TyU64
+		}
+		flatVals[nFlat] = av
+		flatTys[nFlat] = ft
+		nFlat++
+	}
+
+	var retFty u32 = ir.TyVoid
+	if sig.D > 0 {
+		retFty = mapFincType(ts, dst, ts.TypeList[sig.C])
+		if retFty == ir.TyVoid { retFty = ir.TyI64 }
+	}
+	var efid u32 = 0
+	foundE := false
+	for k := u32(0); k < dst.FuncCount; k++ {
+		if dst.Funcs[k].CallConv == 1 && pool.SliceEq(dst.Strings.Slice(dst.Funcs[k].NameStr), cname) {
+			efid = k
+			foundE = true
+			break
+		}
+	}
+	if !foundE {
+		efid = dst.AddFuncDecl("", flatTys[:nFlat], retFty)
+		dst.Funcs[efid].NameStr = dst.Strings.Intern(cname)
+		dst.Funcs[efid].CallConv = 1
+	}
+	argStart := dst.ArgCount
+	for k := usize(0); k < nFlat; k++ {
+		dst.AddArg(flatVals[k])
+	}
+	var res u32 = 0
+	var rc u8 = 0
+	if retFty != ir.TyVoid {
+		res = dst.NewVal(retFty)
+		rc = 1
+	}
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: rc, Dst: res, TypeID: retFty, A: efid, B: argStart, C: u32(nFlat)})
+	sc.LastCallVal = res
+	sc.LastCallSym = 0
+	sc.LastCallIsMono = false
+	sc.LastCallBuiltin = 0
+	if ins.Dst != 0 && res != 0 {
+		streamStoreLocal(dst, sc, curBlk, ins.Dst, res)
 	}
 }
 
@@ -3193,6 +3322,158 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		dst.Emit(bNext, ir.Inst{Op: ir.OpBr, A: bLoop})
 
 		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		return fid, true
+	}
+	// 32. __fc_fmir_hot_apply_patch(dataPtr *u8, dataLen u64) -> i64 (numPatched or -1)
+	// Pure-fMIR atomic `.fcpatch` ("FCHP") loader supporting 32-bit PC-rel (kinds 1..3)
+	// and 64-bit absolute (kinds 4..6) relocations + atomic jump-table pointer swaps.
+	if idx == 31 && sc.RtHotApplyPatchFid != 0 {
+		fid := sc.RtHotApplyPatchFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bHdr := dst.AddBlock(fid, ir.HintNone)
+		bMap := dst.AddBlock(fid, ir.HintNone)
+		bCopy := dst.AddBlock(fid, ir.HintNone)
+		bRelLoop := dst.AddBlock(fid, ir.HintLoopHeader)
+		bRelBody := dst.AddBlock(fid, ir.HintNone)
+		bRelAbs := dst.AddBlock(fid, ir.HintNone)
+		bRelPc := dst.AddBlock(fid, ir.HintNone)
+		bRelNext := dst.AddBlock(fid, ir.HintNone)
+		bExpLoop := dst.AddBlock(fid, ir.HintLoopHeader)
+		bExpBody := dst.AddBlock(fid, ir.HintNone)
+		bDone := dst.AddBlock(fid, ir.HintNone)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+
+		dataPtr := dst.FuncParamVal(fid, 0)
+		dataLen := dst.FuncParamVal(fid, 1)
+
+		okLen := dst.EmitCmp(b0, ir.CmpUGe, dataLen, dst.EmitConstInt(b0, ir.TyU64, 24))
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okLen, B: bHdr, C: bFail})
+
+		// Check magic == 0x50484346 ("FCHP") and payload bounds
+		magic32 := streamEmitMemLoad(dst, bHdr, dataPtr, 0, ir.TyU32, 4)
+		okMag := dst.EmitCmp(bHdr, ir.CmpEq, magic32, dst.EmitConstInt(bHdr, ir.TyU32, 0x50484346))
+		codeSz32 := streamEmitMemLoad(dst, bHdr, dataPtr, 8, ir.TyU32, 4)
+		roSz32 := streamEmitMemLoad(dst, bHdr, dataPtr, 12, ir.TyU32, 4)
+		nRels32 := streamEmitMemLoad(dst, bHdr, dataPtr, 16, ir.TyU32, 4)
+		nExps32 := streamEmitMemLoad(dst, bHdr, dataPtr, 20, ir.TyU32, 4)
+		codeSz := dst.NewVal(ir.TyU64); dst.Emit(bHdr, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: codeSz, TypeID: ir.TyU64, A: codeSz32})
+		roSz := dst.NewVal(ir.TyU64); dst.Emit(bHdr, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: roSz, TypeID: ir.TyU64, A: roSz32})
+		nRels := dst.NewVal(ir.TyU64); dst.Emit(bHdr, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: nRels, TypeID: ir.TyU64, A: nRels32})
+		nExps := dst.NewVal(ir.TyU64); dst.Emit(bHdr, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: nExps, TypeID: ir.TyU64, A: nExps32})
+
+		nTot := dst.EmitBin(bHdr, ir.BinAdd, ir.TyU64, nRels, nExps)
+		metaSz := dst.EmitBin(bHdr, ir.BinShl, ir.TyU64, nTot, dst.EmitConstInt(bHdr, ir.TyU64, 4))
+		needSz := dst.EmitBin(bHdr, ir.BinAdd, ir.TyU64, dst.EmitBin(bHdr, ir.BinAdd, ir.TyU64, dst.EmitConstInt(bHdr, ir.TyU64, 24), dst.EmitBin(bHdr, ir.BinAdd, ir.TyU64, codeSz, roSz)), metaSz)
+		okSz := dst.EmitCmp(bHdr, ir.CmpUGe, dataLen, needSz)
+		okHdr := dst.EmitBin(bHdr, ir.BinAnd, ir.TyBool, okMag, okSz)
+		dst.Emit(bHdr, ir.Inst{Op: ir.OpCondBr, A: okHdr, B: bMap, C: bFail})
+
+		// roBase = max(4096, align4k(codeSz)), mapSz = roBase + align4k(roSz)
+		c4095 := dst.EmitConstInt(bMap, ir.TyU64, 4095)
+		mask4k := dst.EmitConstInt(bMap, ir.TyU64, -4096)
+		roA := dst.EmitBin(bMap, ir.BinAnd, ir.TyU64, dst.EmitBin(bMap, ir.BinAdd, ir.TyU64, codeSz, c4095), mask4k)
+		roZero := dst.EmitCmp(bMap, ir.CmpEq, roA, dst.EmitConstInt(bMap, ir.TyU64, 0))
+		roBase := dst.NewVal(ir.TyU64)
+		dst.Emit(bMap, ir.Inst{Op: ir.OpSelect, Dst: roBase, TypeID: ir.TyU64, A: roZero, B: dst.EmitConstInt(bMap, ir.TyU64, 4096), C: roA})
+		roPages := dst.EmitBin(bMap, ir.BinAnd, ir.TyU64, dst.EmitBin(bMap, ir.BinAdd, ir.TyU64, roSz, c4095), mask4k)
+		mapSz := dst.EmitBin(bMap, ir.BinAdd, ir.TyU64, roBase, roPages)
+
+		var ma [6]u32
+		ma[0] = dst.EmitConstInt(bMap, ir.TyU64, 0x20000000) // hint near .text so rel32 fits
+		ma[1] = mapSz
+		ma[2] = dst.EmitConstInt(bMap, ir.TyI64, 7)    // PROT_READ|PROT_WRITE|PROT_EXEC
+		ma[3] = dst.EmitConstInt(bMap, ir.TyI64, 0x22) // MAP_PRIVATE|MAP_ANONYMOUS
+		ma[4] = dst.EmitConstInt(bMap, ir.TyI64, -1)
+		ma[5] = dst.EmitConstInt(bMap, ir.TyI64, 0)
+		patchBaseI := emitSys(dst, bMap, 9, ma[:])
+		okMap := dst.EmitCmp(bMap, ir.CmpULt, patchBaseI, dst.EmitConstInt(bMap, ir.TyU64, -4095))
+		dst.Emit(bMap, ir.Inst{Op: ir.OpCondBr, A: okMap, B: bCopy, C: bFail})
+
+		// Copy code bytes & rodata bytes into RWX patchBase
+		patchBase := patchBaseI
+		codeSrc := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpFieldAddr, Dst: codeSrc, TypeID: ir.TyRawPtr, A: dataPtr, B: 24})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: patchBase, B: codeSrc, C: codeSz})
+		roDst := dst.EmitBin(bCopy, ir.BinAdd, ir.TyU64, patchBase, roBase)
+		roSrc := dst.EmitBin(bCopy, ir.BinAdd, ir.TyU64, codeSrc, codeSz)
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: roDst, B: roSrc, C: roSz})
+
+		relBase := dst.EmitBin(bCopy, ir.BinAdd, ir.TyU64, roSrc, roSz)
+		expBase := dst.EmitBin(bCopy, ir.BinAdd, ir.TyU64, relBase, dst.EmitBin(bCopy, ir.BinShl, ir.TyU64, nRels, dst.EmitConstInt(bCopy, ir.TyU64, 4)))
+
+		riSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpAlloca, Dst: riSlot, TypeID: ir.TyU64, A: 0})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: riSlot, B: dst.EmitConstInt(bCopy, ir.TyU64, 0)})
+		eiSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpAlloca, Dst: eiSlot, TypeID: ir.TyU64, A: 0})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: eiSlot, B: dst.EmitConstInt(bCopy, ir.TyU64, 0)})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpBr, A: bRelLoop})
+
+		// Relocation loop
+		ri := dst.NewVal(ir.TyU64)
+		dst.Emit(bRelLoop, ir.Inst{Op: ir.OpLoad, Dst: ri, TypeID: ir.TyU64, A: riSlot})
+		moreR := dst.EmitCmp(bRelLoop, ir.CmpULt, ri, nRels)
+		dst.Emit(bRelLoop, ir.Inst{Op: ir.OpCondBr, A: moreR, B: bRelBody, C: bExpLoop})
+
+		relOff := dst.EmitBin(bRelBody, ir.BinShl, ir.TyU64, ri, dst.EmitConstInt(bRelBody, ir.TyU64, 4))
+		relEnt := dst.EmitBin(bRelBody, ir.BinAdd, ir.TyU64, relBase, relOff)
+		pOff32 := streamEmitMemLoad(dst, bRelBody, relEnt, 0, ir.TyU32, 4)
+		rKind := streamEmitMemLoad(dst, bRelBody, relEnt, 4, ir.TyU32, 4)
+		rTgt := streamEmitMemLoad(dst, bRelBody, relEnt, 8, ir.TyU64, 8)
+		pOff := dst.NewVal(ir.TyU64); dst.Emit(bRelBody, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: pOff, TypeID: ir.TyU64, A: pOff32})
+		locAddr := dst.EmitBin(bRelBody, ir.BinAdd, ir.TyU64, patchBase, pOff)
+
+		// Compute resolved target address:
+		//   kind 1 or 4 -> rTgt (live abs)
+		//   kind 2 or 5 -> roDst + rTgt (patch rodata)
+		//   kind 3 or 6 -> patchBase + rTgt (patch code)
+		isRo := dst.EmitBin(bRelBody, ir.BinOr, ir.TyBool,
+			dst.EmitCmp(bRelBody, ir.CmpEq, rKind, dst.EmitConstInt(bRelBody, ir.TyU32, 2)),
+			dst.EmitCmp(bRelBody, ir.CmpEq, rKind, dst.EmitConstInt(bRelBody, ir.TyU32, 5)))
+		isCode := dst.EmitBin(bRelBody, ir.BinOr, ir.TyBool,
+			dst.EmitCmp(bRelBody, ir.CmpEq, rKind, dst.EmitConstInt(bRelBody, ir.TyU32, 3)),
+			dst.EmitCmp(bRelBody, ir.CmpEq, rKind, dst.EmitConstInt(bRelBody, ir.TyU32, 6)))
+		tRo := dst.EmitBin(bRelBody, ir.BinAdd, ir.TyU64, roDst, rTgt)
+		tCode := dst.EmitBin(bRelBody, ir.BinAdd, ir.TyU64, patchBase, rTgt)
+		t1 := dst.NewVal(ir.TyU64)
+		dst.Emit(bRelBody, ir.Inst{Op: ir.OpSelect, Dst: t1, TypeID: ir.TyU64, A: isRo, B: tRo, C: rTgt})
+		finalTgt := dst.NewVal(ir.TyU64)
+		dst.Emit(bRelBody, ir.Inst{Op: ir.OpSelect, Dst: finalTgt, TypeID: ir.TyU64, A: isCode, B: tCode, C: t1})
+
+		isAbs64 := dst.EmitCmp(bRelBody, ir.CmpUGe, rKind, dst.EmitConstInt(bRelBody, ir.TyU32, 4))
+		dst.Emit(bRelBody, ir.Inst{Op: ir.OpCondBr, A: isAbs64, B: bRelAbs, C: bRelPc})
+
+		dst.Emit(bRelAbs, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: locAddr, B: finalTgt})
+		dst.Emit(bRelAbs, ir.Inst{Op: ir.OpBr, A: bRelNext})
+
+		disp64 := dst.EmitBin(bRelPc, ir.BinSub, ir.TyU64, finalTgt, locAddr)
+		disp32 := dst.NewVal(ir.TyU32)
+		dst.Emit(bRelPc, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: disp32, TypeID: ir.TyU32, A: disp64})
+		dst.Emit(bRelPc, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU32, A: locAddr, B: disp32})
+		dst.Emit(bRelPc, ir.Inst{Op: ir.OpBr, A: bRelNext})
+
+		dst.Emit(bRelNext, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: riSlot, B: dst.EmitBin(bRelNext, ir.BinAdd, ir.TyU64, ri, dst.EmitConstInt(bRelNext, ir.TyU64, 1))})
+		dst.Emit(bRelNext, ir.Inst{Op: ir.OpBr, A: bRelLoop})
+
+		// Export loop: atomically swap jump-table slots in live process `.bss`
+		ei := dst.NewVal(ir.TyU64)
+		dst.Emit(bExpLoop, ir.Inst{Op: ir.OpLoad, Dst: ei, TypeID: ir.TyU64, A: eiSlot})
+		moreE := dst.EmitCmp(bExpLoop, ir.CmpULt, ei, nExps)
+		dst.Emit(bExpLoop, ir.Inst{Op: ir.OpCondBr, A: moreE, B: bExpBody, C: bDone})
+
+		expOff := dst.EmitBin(bExpBody, ir.BinShl, ir.TyU64, ei, dst.EmitConstInt(bExpBody, ir.TyU64, 4))
+		expEnt := dst.EmitBin(bExpBody, ir.BinAdd, ir.TyU64, expBase, expOff)
+		slotAddr := streamEmitMemLoad(dst, bExpBody, expEnt, 0, ir.TyRawPtr, 8)
+		fnOff32 := streamEmitMemLoad(dst, bExpBody, expEnt, 8, ir.TyU32, 4)
+		fnOff := dst.NewVal(ir.TyU64); dst.Emit(bExpBody, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: fnOff, TypeID: ir.TyU64, A: fnOff32})
+		newFnAddr := dst.EmitBin(bExpBody, ir.BinAdd, ir.TyU64, patchBase, fnOff)
+		dst.Emit(bExpBody, ir.Inst{Op: ir.OpAtomicStore, TypeID: ir.TyU64, A: slotAddr, B: newFnAddr})
+		dst.Emit(bExpBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: eiSlot, B: dst.EmitBin(bExpBody, ir.BinAdd, ir.TyU64, ei, dst.EmitConstInt(bExpBody, ir.TyU64, 1))})
+		dst.Emit(bExpBody, ir.Inst{Op: ir.OpBr, A: bExpLoop})
+
+		dst.EmitRet(bDone, nExps)
+		dst.EmitRet(bFail, dst.EmitConstInt(bFail, ir.TyI64, -1))
 		return fid, true
 	}
 	return 0, false
