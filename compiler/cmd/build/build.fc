@@ -41,6 +41,7 @@ type BuildConfig struct {
 	EmitMirLen   usize
 	HotTmpSeq    u64
 	UseFMIR      bool
+	LegacyX64    bool
 }
 
 func (cfg const *BuildConfig) maxStackLimit() u64 {
@@ -384,6 +385,13 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 	if mv, mok := env.GetEnv("FINC_MIR_STATS"); mok && len(mv) > 0 && mv[0] != '0' {
 		wantMirStats = true
 	}
+	if fv, fok := env.GetEnv("FINC_FMIR"); fok && len(fv) > 0 {
+		if fv[0] == '0' {
+			cfg.LegacyX64 = true
+		} else {
+			cfg.UseFMIR = true
+		}
+	}
 	var t0 u64 = 0
 	var tInit u64 = 0
 	var tLoad u64 = 0
@@ -520,8 +528,40 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 		_ = io.WriteStdout(sb[:sn])
 		return nil
 	}
-	if st.T.TargetArch == types.TargetArm64 || st.T.TargetArch == types.TargetRiscV64 ||
-		(cfg.UseFMIR && (st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64)) {
+	// Check if program uses dynamic C FFI linking (via finc.mod `link`, CLI `-l`, or `extern` funcs)
+	hasExtern := false
+	poc := st.T.PkgOrderCount
+	for pi := u32(0); pi < poc; pi++ {
+		p := st.T.Pkgs[st.T.PkgOrder[pi]]
+		for fi := u32(0); fi < p.FileCount; fi++ {
+			fid := st.T.PkgFiles[p.FileStart+fi]
+			fnode := st.S.Nodes[st.P.Files[fid].AstNode]
+			for di := u32(0); di < fnode.E; di++ {
+				dn := st.S.ListPool[fnode.D+di]
+				if st.S.Nodes[dn].Kind == syntax.NKFuncDecl && (st.S.Nodes[dn].Flags&1) != 0 {
+					cSym := st.S.Nodes[dn].E
+					if cSym == 0 || (!pool.BytesStartsWith(st.P.StrSlice(cSym), "_fc_rt_") && !pool.BytesStartsWith(st.P.StrSlice(cSym), "syscall:")) {
+						hasExtern = true
+					}
+				}
+			}
+		}
+	}
+	useDynLink := hasExtern || st.Sem.ModLinkCount > 0 || st.Sem.CliLinkCount > 0
+
+	// Phase V2-A Wave 4: Universal fMIR + fcodegen is the DEFAULT x86-64 / Win64 backend
+	// for static zero-dependency binaries. Dynamic C FFI (`-l`/`extern`), DWARF `-g`,
+	// `--emit-asm` (rolling seed), `--hot-reload`, `--hot-patch`, and `--legacy-x64`
+	// cleanly route through the legacy x64 backend.
+	wantFMIRX64 := (st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64) &&
+		!cfg.LegacyX64 && !useDynLink && !st.Cg.Asm.EmitDebugInfo && len(emitAsmPath) == 0 &&
+		!st.Cg.Asm.HotReloadMode && !st.Cg.Asm.HotPatchMode
+	if cfg.UseFMIR && (st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64) {
+		wantFMIRX64 = true
+	}
+
+	if st.T.TargetArch == types.TargetArm64 || st.T.TargetArch == types.TargetRiscV64 || wantFMIRX64 {
+		cCtx.PrecompileShaderEmbeds()
 		mcfg := mir.ConfigForArch(st.T.TargetArch)
 		mcfg.EmitLoc = st.Cg.Asm.EmitDebugInfo
 		region fmirR {
@@ -541,6 +581,45 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 						break
 					}
 					dfid := bFStream.StreamLowerOneItem(&st.P, &st.S, &st.T, &st.Sem, mcfg, bFMirFn, bFMod, wi)
+					if bFStream.Items[wi].Kind == mir.StreamKindFunc && bFStream.Items[wi].LitNode != 0 {
+						var frameBytes u64 = 0
+						for lid := u16(1); lid < bFMirFn.NumLocals; lid++ {
+							if (bFMirFn.Locals[lid].Flags & mir.LocDead) == 0 {
+								frameBytes += types.AlignUp64Safe(u64(bFMirFn.Locals[lid].Size), 8)
+							}
+						}
+						if frameBytes > analysis.FiberStackSafeLimit {
+							ln := bFStream.Items[wi].LitNode
+							isFib := false
+							for en := u32(1); en < st.S.NodeCount && usize(en) < len(st.T.NodeCall); en++ {
+								cid := st.T.NodeCall[en]
+								if cid == 0 || cid >= st.T.CallCount { continue }
+								ci := st.T.Calls[cid]
+								if ci.Kind == types.CKBuiltinMeth && (ci.BuiltinID == types.BMScopeGo || ci.BuiltinID == types.BMScopeSpawn) {
+									if st.S.Nodes[en].C >= 1 && st.S.ListPool[st.S.Nodes[en].B] == ln {
+										isFib = true
+										break
+									}
+								}
+							}
+							if isFib {
+								st.P.AddDiagStr(pool.E3013, st.S.Nodes[ln].FileID, st.S.Nodes[ln].Off, "fiber worst-case stack exceeds 32 KiB FiberScope stack limit")
+								_ = cli.PrintDiagsFS(&st.P, fs, io)
+								return ErrIO
+							}
+						}
+					}
+					if bFStream.Items[wi].Kind == mir.StreamKindFunc && !bFMirFn.LowerOK {
+						var lfb [256]byte
+						fnName := bFMod.Strings.Slice(bFMod.Funcs[dfid].NameStr)
+						var fk u32 = 0
+						if bFMirFn.FailNode != 0 && bFMirFn.FailNode < st.S.NodeCount {
+							fk = u32(st.S.Nodes[bFMirFn.FailNode].Kind)
+						}
+						lfn := formatTo(lfb[:], "finc build --fmir: LowerFunc failed on #%d (%s) failNode=%d kind=%d\n",
+							u64(dfid), string(fnName), u64(bFMirFn.FailNode), u64(fk))
+						_ = io.WriteStderr(lfb[:lfn])
+					}
 					if !ir.ValidateModule(bFMod).OK {
 						var stb [256]byte
 						fnName := bFMod.Strings.Slice(bFMod.Funcs[dfid].NameStr)
@@ -579,8 +658,8 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 						bFMod.EndStreamFunc(hfid)
 					}
 				}
-				if mainFid >= 0 && mainParamCnt > 0 {
-					efid := bFStream.StreamEmitEntryWrapper(bFMod, u32(mainFid), mainParamCnt, mainRetTy)
+				if mainFid >= 0 {
+					efid := bFStream.StreamEmitEntryWrapper(&st.P, &st.T, &st.Sem, bFMod, u32(mainFid), mainParamCnt, mainRetTy)
 					if !ir.ValidateModule(bFMod).OK {
 						_ = io.WriteStderr(const []byte("finc build: fMIR kernel validation failed on __fc_entry\n"))
 						return ErrIO
@@ -678,27 +757,6 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 		fs.WriteFile(string(outPath), st.Cg.Th.ThUF2Buf[:st.Cg.Th.ThUF2Len])?
 		return nil
 	}
-	// Check if program uses dynamic C FFI linking (via finc.mod `link`, CLI `-l`, or `extern` funcs)
-	hasExtern := false
-	poc := st.T.PkgOrderCount
-	for pi := u32(0); pi < poc; pi++ {
-		p := st.T.Pkgs[st.T.PkgOrder[pi]]
-		for fi := u32(0); fi < p.FileCount; fi++ {
-			fid := st.T.PkgFiles[p.FileStart+fi]
-			fnode := st.S.Nodes[st.P.Files[fid].AstNode]
-			for di := u32(0); di < fnode.E; di++ {
-				dn := st.S.ListPool[fnode.D+di]
-				if st.S.Nodes[dn].Kind == syntax.NKFuncDecl && (st.S.Nodes[dn].Flags&1) != 0 {
-					cSym := st.S.Nodes[dn].E
-					if cSym == 0 || (!pool.BytesStartsWith(st.P.StrSlice(cSym), "_fc_rt_") && !pool.BytesStartsWith(st.P.StrSlice(cSym), "syscall:")) {
-						hasExtern = true
-					}
-				}
-			}
-		}
-	}
-	useDynLink := hasExtern || st.Sem.ModLinkCount > 0 || st.Sem.CliLinkCount > 0
-
 	rtNames := [4]string{
 		"linux_amd64/sys.s",
 		"linux_amd64/net.s",
@@ -1086,7 +1144,8 @@ type buildCliOpts struct {
 	Overrides    [32][256]byte `flag:"override" usage:"override module locally (MOD=DIR)"`
 	EmitMir      [512]byte     `flag:"emit-mir" usage:"emit unified typed MIR dump to path (or '-' for stdout)"`
 	WasmShared   bool          `flag:"wasm-shared" usage:"emit WebAssembly Threads shared memory + SMP worker entry"`
-	UseFMIR      bool          `flag:"fmir" usage:"compile x86-64/Win64 via universal fMIR + fcodegen backend"`
+	UseFMIR      bool          `flag:"fmir" usage:"force universal fMIR + fcodegen backend on x86-64/Win64 (now default)"`
+	LegacyX64    bool          `flag:"legacy-x64" usage:"use legacy x86-64 codegen backend instead of default fMIR"`
 }
 
 
@@ -1327,6 +1386,7 @@ func CmdBuild(st *store.State, io Stdio, env Env, fs FS) error {
 	cfg.MaxStack = opts.MaxStack
 	cfg.MaxStackSet = true
 	cfg.UseFMIR = opts.UseFMIR
+	cfg.LegacyX64 = opts.LegacyX64
 	st.Cg.Wasm.WasmSharedMem = opts.WasmShared
 
 	st.Sem.ComptimeFuelBudget = opts.ComptimeFuel

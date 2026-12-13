@@ -1,0 +1,1004 @@
+// Pure-fMIR Algebraic Effects Lowering (`compiler/mir/fmir_effect.fc`).
+//
+// Lowers FinCore `handle` / `perform` / `resume` (Tier 1 tail-resumptive AND
+// Tier 2/3 abortive / one-shot delimited continuations) into 100% pure `fmir/ir`
+// using `OpAlloca`, `OpFuncAddr`, `OpFatMake`, `OpCallIndirect`, `OpClosureEnv`,
+// and `OpContStart/Yield/Resume (Aux=1)` — zero hand-written assembly, zero GC,
+// zero heap allocations, identical on Linux x64 ELF64 and Windows x64 PE32+.
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/sema"
+	"finc/syntax"
+	"finc/types"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	StreamKindFunc       u8 = 0
+	StreamKindHandleArm  u8 = 1 // Tier 1 tail-resumptive arm: (argsPtr, retPtr) -> void
+	StreamKindHandleWild u8 = 2 // Tier 1 wildcard forwarding stub
+	StreamKindHandleBody u8 = 3 // Handled body thunk: () -> void (writes res into env[2])
+	StreamKindHandleDisp u8 = 4 // Tier 2/3 dispatcher: (opTag u64) -> resTy
+	StreamKindHandleDArm u8 = 5 // Tier 2/3 arm helper: (argsPtr, retPtr) -> resTy
+
+	MaxStreamHandleEnvs = 128
+	MaxStreamEnvVars    = 128
+)
+
+type StreamHandleEnv struct {
+	ParentEnvID u32
+	NumVars     u32
+	VarSyms     [MaxStreamEnvVars]u32
+	NumRets     u32
+	RetTypes    [8]u32
+	RetOffs     [8]u32
+	RetBufSz    u32
+	HandleResTy u32
+	IsExpr      bool
+}
+
+func alignUp8U32(v u32) u32 {
+	return (v + 7) & ^u32(7)
+}
+
+func computePackOffsets(ts *types.State, tys const []u32, offs []u32) u32 {
+	var cur u32 = 0
+	for i := usize(0); i < len(tys) && i < len(offs); i++ {
+		sz, _ := ts.LayoutOf(tys[i])
+		if sz < 8 { sz = 8 }
+		offs[i] = cur
+		cur += alignUp8U32(u32(sz))
+	}
+	if cur < 16 { cur = 16 }
+	return cur
+}
+
+func streamEmitMemLoad(dst *ir.Module, blk u32, ptr u32, byteOff u32, fty u32, byteSz u64) u32 {
+	p := ptr
+	if byteOff != 0 {
+		p2 := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(blk, ir.Inst{Op: ir.OpFieldAddr, Dst: p2, TypeID: ir.TyRawPtr, A: ptr, B: byteOff})
+		p = p2
+	}
+	_ = byteSz
+	v := dst.NewVal(fty)
+	dst.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: fty, A: p})
+	return v
+}
+
+func streamEmitMemStore(dst *ir.Module, blk u32, ptr u32, byteOff u32, fty u32, val u32) {
+	p := ptr
+	if byteOff != 0 {
+		p2 := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(blk, ir.Inst{Op: ir.OpFieldAddr, Dst: p2, TypeID: ir.TyRawPtr, A: ptr, B: byteOff})
+		p = p2
+	}
+	dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: fty, A: p, B: val})
+}
+
+func (sc *StreamFMIRCtx) queueHandleItem(
+	dst *ir.Module,
+	kind u8,
+	name string,
+	params const []u32,
+	retTy u32,
+	hn u32,
+	armIdx u32,
+	envID u32,
+	dispFid u32,
+	isExpr bool,
+	resTy u32,
+	tpSyms const []u32,
+	targs const []u32,
+) u32 {
+	if usize(sc.ItemCount) >= MaxStreamMono {
+		return 0
+	}
+	var fid u32 = 0
+	if sc.PerFuncStream {
+		fid = dst.AddFuncDecl(name, params, retTy)
+	} else {
+		fid = dst.AddFunc(name, params, retTy)
+	}
+	idx := sc.ItemCount
+	sc.ItemCount++
+	var it StreamMonoItem
+	it.Kind = kind
+	it.HandleNode = hn
+	it.ArmIdx = armIdx
+	it.EnvID = envID
+	it.DispFid = dispFid
+	it.IsExpr = isExpr
+	it.ResType = resTy
+	it.FMirFid = fid
+	nt := len(targs)
+	if nt > 8 { nt = 8 }
+	if len(tpSyms) < nt { nt = len(tpSyms) }
+	it.TaCount = u8(nt)
+	for k := usize(0); k < nt; k++ {
+		it.TpSyms[k] = tpSyms[k]
+		it.Targs[k] = targs[k]
+	}
+	sc.Items[idx] = it
+	return fid
+}
+
+// streamEmitParentSymAddr implements MIR builtin `Aux: 905`: walks the nested
+// handler `envArr` chain starting from `sc.CurEnvPtr` to return `&parentLocal`.
+func streamEmitParentSymAddr(dst *ir.Module, sc const *StreamFMIRCtx, blk u32, sym u32) u32 {
+	if sc.CurEnvID == 0 || sc.CurEnvPtr == 0 {
+		return dst.EmitConstInt(blk, ir.TyRawPtr, 0)
+	}
+	eid := sc.CurEnvID
+	curPtr := sc.CurEnvPtr
+	for hop := u32(0); hop < 32; hop++ {
+		if eid == 0 || usize(eid-1) >= MaxStreamHandleEnvs {
+			break
+		}
+		env := sc.HandleEnvs[eid-1]
+		for k := u32(0); k < env.NumVars; k++ {
+			if env.VarSyms[k] == sym {
+				return streamEmitMemLoad(dst, blk, curPtr, (5+k)*8, ir.TyRawPtr, 8)
+			}
+		}
+		eid = env.ParentEnvID
+		if eid != 0 {
+			curPtr = streamEmitMemLoad(dst, blk, curPtr, 0, ir.TyRawPtr, 8)
+		}
+	}
+	return dst.EmitConstInt(blk, ir.TyRawPtr, 0)
+}
+
+// streamEmitHandleBegin lowers `Opcode.HandleBegin` into pure fMIR (Tier 1 & Tier 2/3).
+func streamEmitHandleBegin(
+	p *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	fn const *Func,
+	dst *ir.Module,
+	sc *StreamFMIRCtx,
+	dfid u32,
+	curBlk u32,
+	ins Inst,
+	tpSyms []u32,
+	taSlice []u32,
+) u32 {
+	_ = p
+	hn := ins.Aux
+	if hn == 0 || usize(hn) >= len(ts.NodeHandle) {
+		return curBlk
+	}
+	hid := ts.NodeHandle[hn]
+	if hid == 0 || hid >= ts.HandleCount {
+		return curBlk
+	}
+	hi := ts.Handles[hid]
+	n := st.Nodes[hn]
+	effTy := ts.Under(ts.SubstType(hi.EffType, tpSyms, taSlice))
+	esym := ts.Types[effTy].A
+	numOps := u32(0)
+	if esym != 0 && usize(esym) < len(ts.SymEffOpCount) {
+		numOps = ts.SymEffOpCount[esym]
+	}
+	for i := u32(0); i < n.C; i++ {
+		an := st.ListPool[n.B+i]
+		if (st.Nodes[an].Flags & 1) == 0 {
+			opIdx := ts.HandleArmOpIdx[an]
+			if opIdx+1 > numOps { numOps = opIdx + 1 }
+		}
+	}
+	if numOps == 0 { numOps = 1 }
+
+	isExpr := ins.Imm != 0
+	resTy := u32(0)
+	if isExpr {
+		resTy = ts.SubstType(hi.ResType, tpSyms, taSlice)
+		if resTy == 0 {
+			resTy = ins.TypeID
+		}
+	}
+	resFty := ir.TyVoid
+	var resSz u64 = 0
+	if isExpr && resTy != 0 {
+		resFty = mapFincType(ts, dst, resTy)
+		if resFty == ir.TyVoid { resFty = ir.TyI64 }
+		resSz, _ = ts.LayoutOf(resTy)
+		if resSz == 0 { resSz = 8 }
+	}
+
+	// 1. Register StreamHandleEnv capturing all named locals in current function + enclosing return ABI
+	if sc.HandleEnvCount >= MaxStreamHandleEnvs {
+		return curBlk
+	}
+	envIdx := sc.HandleEnvCount
+	sc.HandleEnvCount++
+	var he StreamHandleEnv
+	he.ParentEnvID = sc.CurEnvID
+	he.HandleResTy = resTy
+	he.IsExpr = isExpr
+	// Capture enclosing function's real return types (for Aux: 907 early return)
+	if sc.CurEnvID != 0 && usize(sc.CurEnvID-1) < MaxStreamHandleEnvs {
+		pe := sc.HandleEnvs[sc.CurEnvID-1]
+		he.NumRets = pe.NumRets
+		for k := u32(0); k < pe.NumRets && k < 8; k++ {
+			he.RetTypes[k] = pe.RetTypes[k]
+			he.RetOffs[k] = pe.RetOffs[k]
+		}
+		he.RetBufSz = pe.RetBufSz
+	} else if fn.FuncSym != 0 && fn.FuncSym < ts.SymCount {
+		sigU := ts.Under(ts.Syms[fn.FuncSym].TypeID)
+		if sigU != 0 && sigU < ts.TypeCount && ts.Types[sigU].Kind == types.TKindSig {
+			sig := ts.Types[sigU]
+			nr := sig.D
+			if nr > 8 { nr = 8 }
+			he.NumRets = nr
+			for k := u32(0); k < nr; k++ {
+				he.RetTypes[k] = ts.SubstType(ts.TypeList[sig.C+k], tpSyms, taSlice)
+			}
+			if nr > 0 {
+				he.RetBufSz = computePackOffsets(ts, he.RetTypes[:nr], he.RetOffs[:nr])
+			}
+		}
+	}
+	for l := u16(1); l < fn.NumLocals; l++ {
+		if fn.Locals[l].SymID != 0 && sc.LocSlot[l] != 0 && he.NumVars < MaxStreamEnvVars {
+			he.VarSyms[he.NumVars] = fn.Locals[l].SymID
+			he.NumVars++
+		}
+	}
+	sc.HandleEnvs[envIdx] = he
+	envID := envIdx + 1
+
+	// Allocate envArr: [5 + NumVars]u64
+	//   [0] = parentEnvPtr
+	//   [1] = &cont
+	//   [2] = &hResSlot
+	//   [3] = &earlyRetFlag
+	//   [4] = &earlyRetBuf
+	//   [5+k] = &local[k]
+	envWords := u32(5) + he.NumVars
+	envArrTy := dst.Types.InternArray(ir.TyRawPtr, envWords)
+	envArr := dst.NewVal(dst.Types.InternPtr(envArrTy, ir.AddrStack, true))
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: envArr, TypeID: envArrTy, A: 0})
+	parentPtr := sc.CurEnvPtr
+	if parentPtr == 0 {
+		parentPtr = dst.EmitConstInt(curBlk, ir.TyRawPtr, 0)
+	}
+	streamEmitMemStore(dst, curBlk, envArr, 0, ir.TyRawPtr, parentPtr)
+
+	// Allocate hResSlot, earlyRetFlag, earlyRetBuf
+	hResPtr := dst.EmitConstInt(curBlk, ir.TyRawPtr, 0)
+	if isExpr && resTy != 0 {
+		hResPtr = dst.NewVal(dst.Types.InternPtr(resFty, ir.AddrStack, true))
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: hResPtr, TypeID: resFty, A: 0})
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpZeroInit, A: hResPtr, B: u32(resSz)})
+	}
+	earlyFlagPtr := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: earlyFlagPtr, TypeID: ir.TyU64, A: 0})
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: earlyFlagPtr, B: dst.EmitConstInt(curBlk, ir.TyU64, 0)})
+
+	earlyBufPtr := dst.EmitConstInt(curBlk, ir.TyRawPtr, 0)
+	if he.NumRets > 0 {
+		ebTy := dst.Types.InternArray(ir.TyU8, he.RetBufSz)
+		earlyBufPtr = dst.NewVal(dst.Types.InternPtr(ebTy, ir.AddrStack, true))
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: earlyBufPtr, TypeID: ebTy, A: 0})
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpZeroInit, A: earlyBufPtr, B: he.RetBufSz})
+	}
+	streamEmitMemStore(dst, curBlk, envArr, 16, ir.TyRawPtr, hResPtr)
+	streamEmitMemStore(dst, curBlk, envArr, 24, ir.TyRawPtr, earlyFlagPtr)
+	streamEmitMemStore(dst, curBlk, envArr, 32, ir.TyRawPtr, earlyBufPtr)
+
+	// Populate &local[k] slots
+	var vi u32 = 0
+	for l := u16(1); l < fn.NumLocals; l++ {
+		if fn.Locals[l].SymID != 0 && sc.LocSlot[l] != 0 && vi < he.NumVars {
+			streamEmitMemStore(dst, curBlk, envArr, (5+vi)*8, ir.TyRawPtr, sc.LocSlot[l])
+			vi++
+		}
+	}
+
+	// Allocate Evidence buffer: [2 + numOps]u64
+	evArrTy := dst.Types.InternArray(ir.TyU64, 2+numOps)
+	evBuf := dst.NewVal(dst.Types.InternPtr(evArrTy, ir.AddrStack, true))
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: evBuf, TypeID: evArrTy, A: 0})
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpZeroInit, A: evBuf, B: (2 + numOps) * 8})
+	streamEmitMemStore(dst, curBlk, evBuf, 8, ir.TyRawPtr, envArr)
+
+	// Store &evBuf into hi.EvLocalSym's local slot!
+	if hi.EvLocalSym != 0 {
+		for l := u16(1); l < fn.NumLocals; l++ {
+			if fn.Locals[l].SymID == hi.EvLocalSym && sc.LocSlot[l] != 0 {
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: sc.LocSlot[l], B: evBuf})
+				break
+			}
+		}
+	}
+
+	var noP [0]u32
+	if hi.IsTailResump {
+		// TIER 1 FAST PATH: contPtr = 0; evBuf[2+opIdx] = &armFn; direct call to bodyFn
+		streamEmitMemStore(dst, curBlk, envArr, 8, ir.TyRawPtr, dst.EmitConstInt(curBlk, ir.TyRawPtr, 0))
+		streamEmitMemStore(dst, curBlk, evBuf, 0, ir.TyU64, dst.EmitConstInt(curBlk, ir.TyU64, 0))
+
+		var armParams [2]u32
+		armParams[0] = ir.TyRawPtr
+		armParams[1] = ir.TyRawPtr
+		var handledMask u64 = 0
+		for i := u32(0); i < n.C; i++ {
+			an := st.ListPool[n.B+i]
+			if (st.Nodes[an].Flags & 1) != 0 {
+				continue
+			}
+			opIdx := ts.HandleArmOpIdx[an]
+			if opIdx < 64 { handledMask |= (u64(1) << opIdx) }
+			afid := sc.queueHandleItem(dst, StreamKindHandleArm, "__fc_harm", armParams[:], ir.TyVoid, hn, i, envID, 0, false, 0, tpSyms, taSlice)
+			afPtr := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: afPtr, TypeID: ir.TyRawPtr, A: afid})
+			streamEmitMemStore(dst, curBlk, evBuf, (2+opIdx)*8, ir.TyRawPtr, afPtr)
+		}
+		if hi.HasWildcard {
+			for opIdx := u32(0); opIdx < numOps && opIdx < 64; opIdx++ {
+				if (handledMask & (u64(1) << opIdx)) != 0 { continue }
+				wfid := sc.queueHandleItem(dst, StreamKindHandleWild, "__fc_hwild", armParams[:], ir.TyVoid, hn, opIdx, envID, 0, false, 0, tpSyms, taSlice)
+				wfPtr := dst.NewVal(ir.TyRawPtr)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: wfPtr, TypeID: ir.TyRawPtr, A: wfid})
+				streamEmitMemStore(dst, curBlk, evBuf, (2+opIdx)*8, ir.TyRawPtr, wfPtr)
+			}
+		}
+
+		bodyFid := sc.queueHandleItem(dst, StreamKindHandleBody, "__fc_hbody", noP[:], ir.TyVoid, hn, 0, envID, 0, isExpr, resTy, tpSyms, taSlice)
+		bfPtr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: bfPtr, TypeID: ir.TyRawPtr, A: bodyFid})
+		bodyClos := dst.NewVal(ir.TyStr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMake, Dst: bodyClos, TypeID: ir.TyStr, A: bfPtr, B: envArr})
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: bodyClos, B: dst.ArgCount, C: 0})
+
+		if isExpr && resTy != 0 && ins.Dst != 0 {
+			rv := streamEmitMemLoad(dst, curBlk, hResPtr, 0, resFty, resSz)
+			streamStoreLocal(dst, sc, curBlk, ins.Dst, rv)
+		}
+		return curBlk
+	}
+
+	// TIER 2 / 3 GENERAL PATH: stack-allocated Cont (96B) + 64 KiB fiber stack + OpContStart(Aux=1) + Disp!
+	contTy := dst.Types.InternArray(ir.TyU64, 12)
+	contPtr := dst.NewVal(dst.Types.InternPtr(contTy, ir.AddrStack, true))
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: contPtr, TypeID: contTy, A: 0})
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpZeroInit, A: contPtr, B: 96})
+
+	fstackTy := dst.Types.InternArray(ir.TyU8, 65536)
+	fstackPtr := dst.NewVal(dst.Types.InternPtr(fstackTy, ir.AddrStack, true))
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: fstackPtr, TypeID: fstackTy, A: 0})
+	stackTop := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpFieldAddr, Dst: stackTop, TypeID: ir.TyRawPtr, A: fstackPtr, B: 65536})
+
+	streamEmitMemStore(dst, curBlk, envArr, 8, ir.TyRawPtr, contPtr)
+	streamEmitMemStore(dst, curBlk, evBuf, 0, ir.TyRawPtr, contPtr)
+	for opIdx := u32(0); opIdx < numOps; opIdx++ {
+		streamEmitMemStore(dst, curBlk, evBuf, (2+opIdx)*8, ir.TyU64, dst.EmitConstInt(curBlk, ir.TyU64, i64(opIdx+1)))
+	}
+
+	var dispParams [1]u32
+	dispParams[0] = ir.TyU64
+	dispFid := sc.queueHandleItem(dst, StreamKindHandleDisp, "__fc_hdisp", dispParams[:], resFty, hn, 0, envID, 0, isExpr, resTy, tpSyms, taSlice)
+	bodyFid := sc.queueHandleItem(dst, StreamKindHandleBody, "__fc_hbody", noP[:], ir.TyVoid, hn, 0, envID, dispFid, isExpr, resTy, tpSyms, taSlice)
+
+	bfPtr := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: bfPtr, TypeID: ir.TyRawPtr, A: bodyFid})
+	bodyClos := dst.NewVal(ir.TyStr)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMake, Dst: bodyClos, TypeID: ir.TyStr, A: bfPtr, B: envArr})
+
+	firstOp := dst.NewVal(ir.TyU64)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpContStart, Aux: 1, Dst: firstOp, TypeID: ir.TyU64, A: contPtr, B: stackTop, C: bodyClos})
+
+	dfPtr := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: dfPtr, TypeID: ir.TyRawPtr, A: dispFid})
+	dispClos := dst.NewVal(ir.TyStr)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMake, Dst: dispClos, TypeID: ir.TyStr, A: dfPtr, B: envArr})
+
+	das := dst.ArgCount
+	dst.AddArg(firstOp)
+	var hVal u32 = 0
+	if isExpr && resTy != 0 {
+		hVal = dst.NewVal(resFty)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCallIndirect, Aux: 1, Dst: hVal, TypeID: resFty, A: dispClos, B: das, C: 1})
+		if ins.Dst != 0 {
+			streamStoreLocal(dst, sc, curBlk, ins.Dst, hVal)
+		}
+	} else {
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: dispClos, B: das, C: 1})
+	}
+
+	// If the continuation is still suspended (state == 1), the handler aborted without
+	// resuming it to completion — trigger deterministic LIFO defer unwind on the child stack!
+	cState := streamEmitMemLoad(dst, curBlk, contPtr, 16, ir.TyU64, 8)
+	needUnw := dst.EmitCmp(curBlk, ir.CmpEq, cState, dst.EmitConstInt(curBlk, ir.TyU64, 1))
+	bUnw := dst.AddBlock(dfid, ir.HintNone)
+	bAfterUnw := dst.AddBlock(dfid, ir.HintNone)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpCondBr, A: needUnw, B: bUnw, C: bAfterUnw})
+	streamEmitMemStore(dst, bUnw, contPtr, 64, ir.TyU64, dst.EmitConstInt(bUnw, ir.TyU64, 1))
+	unwRes := dst.NewVal(ir.TyU64)
+	dst.Emit(bUnw, ir.Inst{Op: ir.OpContResume, Aux: 1, Dst: unwRes, TypeID: ir.TyU64, A: contPtr, B: dst.EmitConstInt(bUnw, ir.TyI64, 1)})
+	dst.Emit(bUnw, ir.Inst{Op: ir.OpBr, A: bAfterUnw})
+	curBlk = bAfterUnw
+
+	// Check if a handler arm executed an early `return` from the enclosing function (Aux: 907)!
+	efVal := dst.NewVal(ir.TyU64)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: efVal, TypeID: ir.TyU64, A: earlyFlagPtr})
+	didEarly := dst.EmitCmp(curBlk, ir.CmpNe, efVal, dst.EmitConstInt(curBlk, ir.TyU64, 0))
+	bEarly := dst.AddBlock(dfid, ir.HintNone)
+	bCont := dst.AddBlock(dfid, ir.HintNone)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpCondBr, A: didEarly, B: bEarly, C: bCont})
+
+	// bEarly: propagate early return values out of enclosing function (or propagate further if nested!)
+	if sc.CurEnvID != 0 {
+		// Propagate to outer handler's earlyRetFlag/earlyRetBuf
+		outerFlag := streamEmitMemLoad(dst, bEarly, sc.CurEnvPtr, 24, ir.TyRawPtr, 8)
+		dst.Emit(bEarly, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: outerFlag, B: dst.EmitConstInt(bEarly, ir.TyU64, 1)})
+		if he.NumRets > 0 {
+			outerBuf := streamEmitMemLoad(dst, bEarly, sc.CurEnvPtr, 32, ir.TyRawPtr, 8)
+			dst.Emit(bEarly, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: outerBuf, B: earlyBufPtr, C: dst.EmitConstInt(bEarly, ir.TyU64, i64(he.RetBufSz))})
+		}
+		outerResTy := sc.HandleEnvs[sc.CurEnvID-1].HandleResTy
+		if sc.HandleEnvs[sc.CurEnvID-1].IsExpr && outerResTy != 0 {
+			oFty := mapFincType(ts, dst, outerResTy)
+			if oFty == ir.TyVoid { oFty = ir.TyI64 }
+			dst.EmitRet(bEarly, dst.EmitConstInt(bEarly, oFty, 0))
+		} else {
+			dst.Emit(bEarly, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		}
+	} else if he.NumRets == 0 {
+		dst.Emit(bEarly, ir.Inst{Op: ir.OpReturn, Aux: 0})
+	} else if he.NumRets == 1 {
+		rFty := mapFincType(ts, dst, he.RetTypes[0])
+		if rFty == ir.TyVoid { rFty = ir.TyI64 }
+		rsz, _ := ts.LayoutOf(he.RetTypes[0])
+		rv := streamEmitMemLoad(dst, bEarly, earlyBufPtr, he.RetOffs[0], rFty, rsz)
+		dst.EmitRet(bEarly, rv)
+	} else {
+		var rVals [8]u32
+		for k := u32(0); k < he.NumRets && k < 8; k++ {
+			rFty := mapFincType(ts, dst, he.RetTypes[k])
+			if rFty == ir.TyVoid { rFty = ir.TyI64 }
+			rsz, _ := ts.LayoutOf(he.RetTypes[k])
+			rVals[k] = streamEmitMemLoad(dst, bEarly, earlyBufPtr, he.RetOffs[k], rFty, rsz)
+		}
+		ras := dst.ArgCount
+		for k := u32(0); k < he.NumRets && k < 8; k++ {
+			dst.AddArg(rVals[k])
+		}
+		dst.Emit(bEarly, ir.Inst{Op: ir.OpReturn, Aux: u8(he.NumRets), A: ras, B: he.NumRets})
+	}
+	return bCont
+}
+
+// streamEmitUserPerform lowers a non-OS `Opcode.Perform` (user algebraic effect operation).
+func streamEmitUserPerform(
+	ts *types.State,
+	fn const *Func,
+	dst *ir.Module,
+	sc *StreamFMIRCtx,
+	dfid u32,
+	curBlk u32,
+	ins Inst,
+	tpSyms []u32,
+	taSlice []u32,
+) u32 {
+	if ins.Aux == 0 || usize(ins.Aux) >= len(ts.NodeCall) || ins.B < 1 {
+		return curBlk
+	}
+	cid := ts.NodeCall[ins.Aux]
+	if cid == 0 || cid >= ts.CallCount {
+		return curBlk
+	}
+	ci := ts.Calls[cid]
+	sigTy := ts.SubstType(ci.SigType, tpSyms, taSlice)
+	sig := ts.Types[sigTy]
+
+	var pTypes [16]u32
+	var pOffs [16]u32
+	nP := sig.B
+	if nP > 16 { nP = 16 }
+	if u32(ins.B-1) < nP { nP = u32(ins.B - 1) }
+	for k := u32(0); k < nP; k++ {
+		pTypes[k] = ts.SubstType(ts.TypeList[sig.A+k], tpSyms, taSlice)
+	}
+	argPackSz := computePackOffsets(ts, pTypes[:nP], pOffs[:nP])
+
+	var rTypes [8]u32
+	var rOffs [8]u32
+	nR := sig.D
+	if nR > 8 { nR = 8 }
+	for k := u32(0); k < nR; k++ {
+		rTypes[k] = ts.SubstType(ts.TypeList[sig.C+k], tpSyms, taSlice)
+	}
+	retPackSz := computePackOffsets(ts, rTypes[:nR], rOffs[:nR])
+
+	// Allocate argPack and retPack on stack
+	argArrTy := dst.Types.InternArray(ir.TyU8, argPackSz)
+	argPack := dst.NewVal(dst.Types.InternPtr(argArrTy, ir.AddrStack, true))
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: argPack, TypeID: argArrTy, A: 0})
+	for k := u32(0); k < nP; k++ {
+		av := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1+k])
+		pFty := mapFincType(ts, dst, pTypes[k])
+		if pFty == ir.TyVoid { pFty = ir.TyI64 }
+		streamEmitMemStore(dst, curBlk, argPack, pOffs[k], pFty, av)
+	}
+
+	retArrTy := dst.Types.InternArray(ir.TyU8, retPackSz)
+	retPack := dst.NewVal(dst.Types.InternPtr(retArrTy, ir.AddrStack, true))
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: retPack, TypeID: retArrTy, A: 0})
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpZeroInit, A: retPack, B: retPackSz})
+
+	evVal := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+	contPtr := streamEmitMemLoad(dst, curBlk, evVal, 0, ir.TyRawPtr, 8)
+	isTier1 := dst.EmitCmp(curBlk, ir.CmpEq, contPtr, dst.EmitConstInt(curBlk, ir.TyRawPtr, 0))
+
+	bT1 := dst.AddBlock(dfid, ir.HintNone)
+	bT2 := dst.AddBlock(dfid, ir.HintNone)
+	bMerge := dst.AddBlock(dfid, ir.HintNone)
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpCondBr, A: isTier1, B: bT1, C: bT2})
+
+	// bT1: Tier 1 direct call through evBuf[2+opIdx] with env = evBuf[1]
+	envPtr := streamEmitMemLoad(dst, bT1, evVal, 8, ir.TyRawPtr, 8)
+	armFn := streamEmitMemLoad(dst, bT1, evVal, (2+ci.VarIdx)*8, ir.TyRawPtr, 8)
+	armClos := dst.NewVal(ir.TyStr)
+	dst.Emit(bT1, ir.Inst{Op: ir.OpFatMake, Dst: armClos, TypeID: ir.TyStr, A: armFn, B: envPtr})
+	as1 := dst.ArgCount
+	dst.AddArg(argPack)
+	dst.AddArg(retPack)
+	dst.Emit(bT1, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: armClos, B: as1, C: 2})
+	dst.Emit(bT1, ir.Inst{Op: ir.OpBr, A: bMerge})
+
+	// bT2: Tier 2/3 OpContYield(Aux=1, opTag, argPack, retPack)
+	opTag := streamEmitMemLoad(dst, bT2, evVal, (2+ci.VarIdx)*8, ir.TyU64, 8)
+	yRes := dst.NewVal(ir.TyI64)
+	dst.Emit(bT2, ir.Inst{Op: ir.OpContYield, Aux: 1, Dst: yRes, TypeID: ir.TyI64, A: opTag, B: argPack, C: retPack})
+	isAb := dst.EmitCmp(bT2, ir.CmpNe, yRes, dst.EmitConstInt(bT2, ir.TyI64, 0))
+	if sc.CurAbortBlk != 0 {
+		if sc.ActiveRegDepth > 0 {
+			bUnwReg := dst.AddBlock(dfid, ir.HintNone)
+			dst.Emit(bT2, ir.Inst{Op: ir.OpCondBr, A: isAb, B: bUnwReg, C: bMerge})
+			for ri := sc.ActiveRegDepth; ri > 0; ri-- {
+				dst.Emit(bUnwReg, ir.Inst{Op: ir.OpRegionExit, A: sc.ActiveRegToks[ri-1]})
+			}
+			dst.Emit(bUnwReg, ir.Inst{Op: ir.OpBr, A: sc.CurAbortBlk})
+		} else {
+			dst.Emit(bT2, ir.Inst{Op: ir.OpCondBr, A: isAb, B: sc.CurAbortBlk, C: bMerge})
+		}
+	} else {
+		bAbRet := dst.AddBlock(dfid, ir.HintNone)
+		dst.Emit(bT2, ir.Inst{Op: ir.OpCondBr, A: isAb, B: bAbRet, C: bMerge})
+		for ri := sc.ActiveRegDepth; ri > 0; ri-- {
+			dst.Emit(bAbRet, ir.Inst{Op: ir.OpRegionExit, A: sc.ActiveRegToks[ri-1]})
+		}
+		retFty := dst.Funcs[dfid].RetTypeID
+		if retFty == ir.TyVoid {
+			dst.Emit(bAbRet, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		} else {
+			rsz := dst.Types.SizeOf(retFty)
+			if rsz <= 8 {
+				dst.EmitRet(bAbRet, dst.EmitConstInt(bAbRet, retFty, 0))
+			} else {
+				zSlot := dst.NewVal(dst.Types.InternPtr(retFty, ir.AddrStack, true))
+				dst.Emit(bAbRet, ir.Inst{Op: ir.OpAlloca, Dst: zSlot, TypeID: retFty, A: 0})
+				dst.Emit(bAbRet, ir.Inst{Op: ir.OpZeroInit, A: zSlot, B: rsz})
+				zv := dst.NewVal(retFty)
+				dst.Emit(bAbRet, ir.Inst{Op: ir.OpLoad, Dst: zv, TypeID: retFty, A: zSlot})
+				dst.EmitRet(bAbRet, zv)
+			}
+		}
+	}
+
+	// bMerge: unpack return value(s) from retPack!
+	sc.LastPerformRetPack = 0
+	sc.LastPerformRetCount = 0
+	if nR >= 1 {
+		if ins.Dst != 0 {
+			r0Fty := mapFincType(ts, dst, rTypes[0])
+			if r0Fty == ir.TyVoid { r0Fty = ir.TyI64 }
+			r0Sz, _ := ts.LayoutOf(rTypes[0])
+			rv0 := streamEmitMemLoad(dst, bMerge, retPack, rOffs[0], r0Fty, r0Sz)
+			streamStoreLocal(dst, sc, bMerge, ins.Dst, rv0)
+		}
+		if nR >= 2 {
+			sc.LastPerformRetPack = retPack
+			sc.LastPerformRetCount = nR
+			for k := u32(0); k < nR && k < 8; k++ {
+				sc.LastPerformRetOffs[k] = rOffs[k]
+			}
+		}
+	}
+	sc.LastCallVal = 0
+	sc.LastCallBuiltin = 0
+	return bMerge
+}
+
+// streamLowerHandleItem lowers any queued `StreamKindHandle*` item into `dst`.
+func (sc *StreamFMIRCtx) streamLowerHandleItem(
+	p *pool.State,
+	st *syntax.State,
+	ts *types.State,
+	sem const *sema.State,
+	mcfg TargetConfig,
+	scratchFn *Func,
+	dst *ir.Module,
+	it StreamMonoItem,
+) u32 {
+	dfid := it.FMirFid
+	if sc.PerFuncStream {
+		dst.BeginStreamFunc(dfid)
+	}
+	hn := it.HandleNode
+	hid := ts.NodeHandle[hn]
+	hi := ts.Handles[hid]
+	n := st.Nodes[hn]
+	var tpSyms [8]u32
+	var taSlice [8]u32
+	nt := usize(it.TaCount)
+	if nt > 8 { nt = 8 }
+	for k := usize(0); k < nt; k++ {
+		tpSyms[k] = it.TpSyms[k]
+		taSlice[k] = it.Targs[k]
+	}
+	effTy := ts.SubstType(hi.EffType, tpSyms[:nt], taSlice[:nt])
+
+	entryBlk := dst.AddBlock(dfid, ir.HintNone)
+	envPtr := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(entryBlk, ir.Inst{Op: ir.OpClosureEnv, Dst: envPtr, TypeID: ir.TyRawPtr})
+
+	savedEnvID := sc.CurEnvID
+	savedEnvPtr := sc.CurEnvPtr
+	savedDispFid := sc.CurDispFid
+	savedFragKind := sc.CurFragKind
+	savedRetPack := sc.CurFragRetPack
+	savedRetCnt := sc.CurFragRetCount
+
+	sc.CurEnvID = it.EnvID
+	sc.CurEnvPtr = envPtr
+	sc.CurDispFid = it.DispFid
+	sc.CurFragKind = it.Kind
+	sc.CurFragRetPack = 0
+	sc.CurFragRetCount = 0
+
+	if it.Kind == StreamKindHandleWild {
+		// Wildcard `...` forwarding thunk: (argsPtr, retPtr) -> void
+		// 1. If enclosing OuterEvSym != 0: delegate to outer handler (Tier 1 call or Tier 2 yield).
+		// 2. Else if this is a Unified OS Effect: invoke live OS syscall directly.
+		// 3. Else: write safe default (ErrIDIO for TYError, 0 otherwise).
+		opIdx := it.ArmIdx
+		argsPtr := dst.FuncParamVal(dfid, 0)
+		retPtr := dst.FuncParamVal(dfid, 1)
+		_, opSig, _ := ts.EffectOpAt(effTy, opIdx)
+		sig := ts.Types[opSig]
+		var opTypes [16]u32
+		var opOffs [16]u32
+		nOpP := sig.B
+		if nOpP > 16 { nOpP = 16 }
+		for j := u32(0); j < nOpP; j++ {
+			opTypes[j] = ts.SubstType(ts.TypeList[sig.A+j], tpSyms[:nt], taSlice[:nt])
+		}
+		_ = computePackOffsets(ts, opTypes[:nOpP], opOffs[:nOpP])
+		var orTypes [8]u32
+		var orOffs [8]u32
+		nOpR := sig.D
+		if nOpR > 8 { nOpR = 8 }
+		for j := u32(0); j < nOpR; j++ {
+			orTypes[j] = ts.SubstType(ts.TypeList[sig.C+j], tpSyms[:nt], taSlice[:nt])
+		}
+		_ = computePackOffsets(ts, orTypes[:nOpR], orOffs[:nOpR])
+
+		bFall := entryBlk
+		bDone := dst.AddBlock(dfid, ir.HintNone)
+
+		if hi.OuterEvSym != 0 {
+			outerAddr := streamEmitParentSymAddr(dst, sc, entryBlk, hi.OuterEvSym)
+			outerEv := streamEmitMemLoad(dst, entryBlk, outerAddr, 0, ir.TyU64, 8)
+			hasOuter := dst.EmitCmp(entryBlk, ir.CmpNe, outerEv, dst.EmitConstInt(entryBlk, ir.TyU64, 0))
+			bOuter := dst.AddBlock(dfid, ir.HintNone)
+			bFall = dst.AddBlock(dfid, ir.HintNone)
+			dst.Emit(entryBlk, ir.Inst{Op: ir.OpCondBr, A: hasOuter, B: bOuter, C: bFall})
+
+			outerCont := streamEmitMemLoad(dst, bOuter, outerEv, 0, ir.TyRawPtr, 8)
+			isT1 := dst.EmitCmp(bOuter, ir.CmpEq, outerCont, dst.EmitConstInt(bOuter, ir.TyRawPtr, 0))
+			bOT1 := dst.AddBlock(dfid, ir.HintNone)
+			bOT2 := dst.AddBlock(dfid, ir.HintNone)
+			dst.Emit(bOuter, ir.Inst{Op: ir.OpCondBr, A: isT1, B: bOT1, C: bOT2})
+
+			outerEnv := streamEmitMemLoad(dst, bOT1, outerEv, 8, ir.TyRawPtr, 8)
+			outerFn := streamEmitMemLoad(dst, bOT1, outerEv, (2+opIdx)*8, ir.TyRawPtr, 8)
+			oClos := dst.NewVal(ir.TyStr)
+			dst.Emit(bOT1, ir.Inst{Op: ir.OpFatMake, Dst: oClos, TypeID: ir.TyStr, A: outerFn, B: outerEnv})
+			oas := dst.ArgCount
+			dst.AddArg(argsPtr)
+			dst.AddArg(retPtr)
+			dst.Emit(bOT1, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: oClos, B: oas, C: 2})
+			dst.Emit(bOT1, ir.Inst{Op: ir.OpBr, A: bDone})
+
+			outerTag := streamEmitMemLoad(dst, bOT2, outerEv, (2+opIdx)*8, ir.TyU64, 8)
+			oyRes := dst.NewVal(ir.TyI64)
+			dst.Emit(bOT2, ir.Inst{Op: ir.OpContYield, Aux: 1, Dst: oyRes, TypeID: ir.TyI64, A: outerTag, B: argsPtr, C: retPtr})
+			dst.Emit(bOT2, ir.Inst{Op: ir.OpBr, A: bDone})
+		}
+
+		osBM := ts.OSEffectOpBuiltinID(effTy, opIdx)
+		if osBM != types.BMNone {
+			var argVals [8]u32
+			nA := usize(nOpP)
+			if nA > 8 { nA = 8 }
+			for j := usize(0); j < nA; j++ {
+				pFty := mapFincType(ts, dst, opTypes[j])
+				if pFty == ir.TyVoid { pFty = ir.TyI64 }
+				psz, _ := ts.LayoutOf(opTypes[j])
+				argVals[j] = streamEmitMemLoad(dst, bFall, argsPtr, opOffs[j], pFty, psz)
+			}
+			if res0, okOS := streamEmitOSCoreVals(dst, sc, bFall, osBM, argVals[:nA]); okOS {
+				if nOpR >= 1 && res0 != 0 {
+					r0Fty := mapFincType(ts, dst, orTypes[0])
+					if r0Fty == ir.TyVoid { r0Fty = ir.TyI64 }
+					if osBM == types.BMExecRun && r0Fty == ir.TyI32 {
+						c32 := dst.NewVal(ir.TyI32)
+						dst.Emit(bFall, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: c32, TypeID: ir.TyI32, A: res0})
+						streamEmitMemStore(dst, bFall, retPtr, orOffs[0], r0Fty, c32)
+					} else {
+						streamEmitMemStore(dst, bFall, retPtr, orOffs[0], r0Fty, res0)
+					}
+				}
+				for rk := u32(1); rk < nOpR && rk < 8; rk++ {
+					rkFty := mapFincType(ts, dst, orTypes[rk])
+					if rkFty == ir.TyVoid { rkFty = ir.TyI64 }
+					if osBM == types.BMStdioReadStdin && rk == 1 && sc.LastCallVal != 0 {
+						neg := dst.EmitCmp(bFall, ir.CmpSLt, sc.LastCallVal, dst.EmitConstInt(bFall, ir.TyI64, 0))
+						errV := dst.NewVal(ir.TyU64)
+						dst.Emit(bFall, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bFall, ir.TyU64, 1), C: dst.EmitConstInt(bFall, ir.TyU64, 0)})
+						streamEmitMemStore(dst, bFall, retPtr, orOffs[rk], rkFty, errV)
+					} else if sc.LastCallVal != 0 {
+						wo := rk
+						if (osBM == types.BMEnvGetenv || osBM == types.BMFSMkdirTemp) && rk == 1 { wo = 2 }
+						mv := dst.NewVal(rkFty)
+						dst.Emit(bFall, ir.Inst{Op: ir.OpExtractField, Dst: mv, TypeID: rkFty, A: sc.LastCallVal, B: wo})
+						streamEmitMemStore(dst, bFall, retPtr, orOffs[rk], rkFty, mv)
+					}
+				}
+				sc.LastCallVal = 0
+			}
+		} else {
+			for rk := u32(0); rk < nOpR && rk < 8; rk++ {
+				if ts.Under(orTypes[rk]) == types.TYError {
+					streamEmitMemStore(dst, bFall, retPtr, orOffs[rk], ir.TyU64, dst.EmitConstInt(bFall, ir.TyU64, i64(types.ErrIDIO)))
+				}
+			}
+		}
+		dst.Emit(bFall, ir.Inst{Op: ir.OpBr, A: bDone})
+		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
+	} else if it.Kind == StreamKindHandleDisp {
+		// Tier 2/3 dispatcher: (opTag u64) -> resTy
+		opTag := dst.FuncParamVal(dfid, 0)
+		resFty := ir.TyVoid
+		var resSz u64 = 0
+		if it.IsExpr && it.ResType != 0 {
+			resFty = mapFincType(ts, dst, it.ResType)
+			if resFty == ir.TyVoid { resFty = ir.TyI64 }
+			resSz, _ = ts.LayoutOf(it.ResType)
+			if resSz == 0 { resSz = 8 }
+		}
+
+		bZero := dst.AddBlock(dfid, ir.HintNone)
+		bCheck := dst.AddBlock(dfid, ir.HintNone)
+		isZero := dst.EmitCmp(entryBlk, ir.CmpEq, opTag, dst.EmitConstInt(entryBlk, ir.TyU64, 0))
+		dst.Emit(entryBlk, ir.Inst{Op: ir.OpCondBr, A: isZero, B: bZero, C: bCheck})
+
+		// opTag == 0: body returned normally -> return *(env[2])
+		if it.IsExpr && it.ResType != 0 {
+			hResPtr := streamEmitMemLoad(dst, bZero, envPtr, 16, ir.TyRawPtr, 8)
+			rv := streamEmitMemLoad(dst, bZero, hResPtr, 0, resFty, resSz)
+			dst.EmitRet(bZero, rv)
+		} else {
+			dst.Emit(bZero, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		}
+
+		// Dispatch each arm i
+		contPtr := streamEmitMemLoad(dst, bCheck, envPtr, 8, ir.TyRawPtr, 8)
+		argsPtr := streamEmitMemLoad(dst, bCheck, contPtr, 32, ir.TyRawPtr, 8)
+		retPtr := streamEmitMemLoad(dst, bCheck, contPtr, 40, ir.TyRawPtr, 8)
+		var armParams [2]u32
+		armParams[0] = ir.TyRawPtr
+		armParams[1] = ir.TyRawPtr
+
+		curB := bCheck
+		var handledMask u64 = 0
+		for i := u32(0); i < n.C; i++ {
+			an := st.ListPool[n.B+i]
+			if (st.Nodes[an].Flags & 1) != 0 {
+				continue
+			}
+			opIdx := ts.HandleArmOpIdx[an]
+			if opIdx < 64 { handledMask |= (u64(1) << opIdx) }
+			darmFid := sc.queueHandleItem(dst, StreamKindHandleDArm, "__fc_hdarm", armParams[:], resFty, hn, i, it.EnvID, dfid, it.IsExpr, it.ResType, tpSyms[:nt], taSlice[:nt])
+			bMatch := dst.AddBlock(dfid, ir.HintNone)
+			bNext := dst.AddBlock(dfid, ir.HintNone)
+			eq := dst.EmitCmp(curB, ir.CmpEq, opTag, dst.EmitConstInt(curB, ir.TyU64, i64(opIdx+1)))
+			dst.Emit(curB, ir.Inst{Op: ir.OpCondBr, A: eq, B: bMatch, C: bNext})
+
+			ap := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(bMatch, ir.Inst{Op: ir.OpFuncAddr, Dst: ap, TypeID: ir.TyRawPtr, A: darmFid})
+			ac := dst.NewVal(ir.TyStr)
+			dst.Emit(bMatch, ir.Inst{Op: ir.OpFatMake, Dst: ac, TypeID: ir.TyStr, A: ap, B: envPtr})
+			as := dst.ArgCount
+			dst.AddArg(argsPtr)
+			dst.AddArg(retPtr)
+			if it.IsExpr && it.ResType != 0 {
+				rv := dst.NewVal(resFty)
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpCallIndirect, Aux: 1, Dst: rv, TypeID: resFty, A: ac, B: as, C: 2})
+				dst.EmitRet(bMatch, rv)
+			} else {
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: ac, B: as, C: 2})
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpReturn, Aux: 0})
+			}
+			curB = bNext
+		}
+		if hi.HasWildcard {
+			esym := ts.Types[ts.Under(effTy)].A
+			var numOps u32 = 0
+			if esym != 0 && usize(esym) < len(ts.SymEffOpCount) {
+				numOps = ts.SymEffOpCount[esym]
+			}
+			for opIdx := u32(0); opIdx < numOps && opIdx < 64; opIdx++ {
+				if (handledMask & (u64(1) << opIdx)) != 0 { continue }
+				wfid := sc.queueHandleItem(dst, StreamKindHandleWild, "__fc_hwild", armParams[:], ir.TyVoid, hn, opIdx, it.EnvID, 0, false, 0, tpSyms[:nt], taSlice[:nt])
+				bMatch := dst.AddBlock(dfid, ir.HintNone)
+				bNext := dst.AddBlock(dfid, ir.HintNone)
+				eq := dst.EmitCmp(curB, ir.CmpEq, opTag, dst.EmitConstInt(curB, ir.TyU64, i64(opIdx+1)))
+				dst.Emit(curB, ir.Inst{Op: ir.OpCondBr, A: eq, B: bMatch, C: bNext})
+
+				wp := dst.NewVal(ir.TyRawPtr)
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpFuncAddr, Dst: wp, TypeID: ir.TyRawPtr, A: wfid})
+				wc := dst.NewVal(ir.TyStr)
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpFatMake, Dst: wc, TypeID: ir.TyStr, A: wp, B: envPtr})
+				was := dst.ArgCount
+				dst.AddArg(argsPtr)
+				dst.AddArg(retPtr)
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: wc, B: was, C: 2})
+
+				nextOp := dst.NewVal(ir.TyU64)
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpContResume, Aux: 1, Dst: nextOp, TypeID: ir.TyU64, A: contPtr, B: dst.EmitConstInt(bMatch, ir.TyI64, 0)})
+				dfPtr := dst.NewVal(ir.TyRawPtr)
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpFuncAddr, Dst: dfPtr, TypeID: ir.TyRawPtr, A: dfid})
+				dClos := dst.NewVal(ir.TyStr)
+				dst.Emit(bMatch, ir.Inst{Op: ir.OpFatMake, Dst: dClos, TypeID: ir.TyStr, A: dfPtr, B: envPtr})
+				das := dst.ArgCount
+				dst.AddArg(nextOp)
+				if it.IsExpr && it.ResType != 0 {
+					rv := dst.NewVal(resFty)
+					dst.Emit(bMatch, ir.Inst{Op: ir.OpCallIndirect, Aux: 1, Dst: rv, TypeID: resFty, A: dClos, B: das, C: 1})
+					dst.EmitRet(bMatch, rv)
+				} else {
+					dst.Emit(bMatch, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: dClos, B: das, C: 1})
+					dst.Emit(bMatch, ir.Inst{Op: ir.OpReturn, Aux: 0})
+				}
+				curB = bNext
+			}
+		}
+		if it.IsExpr && it.ResType != 0 {
+			dst.EmitRet(curB, dst.EmitConstInt(curB, resFty, 0))
+		} else {
+			dst.Emit(curB, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		}
+	} else if it.Kind == StreamKindHandleBody {
+		// Handled body thunk (mode = 2)
+		var emptyU [0]u32
+		var dispRets [8]u32
+		var nDispRets u32 = 0
+		if it.EnvID != 0 && usize(it.EnvID-1) < MaxStreamHandleEnvs {
+			he := sc.HandleEnvs[it.EnvID-1]
+			nDispRets = he.NumRets
+			for k := u32(0); k < nDispRets && k < 8; k++ { dispRets[k] = he.RetTypes[k] }
+		}
+		isBlk := (n.Flags&1) != 0 && st.Nodes[n.A].Kind == syntax.NKBlock
+		ok := LowerHandleFragRaw(p, st, ts, 2, n.A, hn, isBlk, it.IsExpr, it.ResType, emptyU[:], emptyU[:], dispRets[:nDispRets], tpSyms[:nt], taSlice[:nt], mcfg, scratchFn)
+		if ok {
+			OptimizeFunc(ts, scratchFn, mcfg)
+			streamLowerFuncBody(p, st, ts, sem, scratchFn, dst, sc, dfid, entryBlk, tpSyms[:nt], taSlice[:nt])
+		} else {
+			dst.Emit(entryBlk, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		}
+	} else if it.Kind == StreamKindHandleArm || it.Kind == StreamKindHandleDArm {
+		// Arm thunk (mode = 1 for Tier 1, mode = 3 for Tier 2/3)
+		an := st.ListPool[n.B+it.ArmIdx]
+		arm := st.Nodes[an]
+		_, opSig, _ := ts.FindEffectOp(effTy, arm.A)
+		sig := ts.Types[opSig]
+		var opTypes [16]u32
+		var opOffs [16]u32
+		nOpP := sig.B
+		if nOpP > 16 { nOpP = 16 }
+		for j := u32(0); j < nOpP; j++ {
+			opTypes[j] = ts.SubstType(ts.TypeList[sig.A+j], tpSyms[:nt], taSlice[:nt])
+		}
+		_ = computePackOffsets(ts, opTypes[:nOpP], opOffs[:nOpP])
+
+		var orTypes [8]u32
+		var orOffs [8]u32
+		nOpR := sig.D
+		if nOpR > 8 { nOpR = 8 }
+		for j := u32(0); j < nOpR; j++ {
+			orTypes[j] = ts.SubstType(ts.TypeList[sig.C+j], tpSyms[:nt], taSlice[:nt])
+		}
+		_ = computePackOffsets(ts, orTypes[:nOpR], orOffs[:nOpR])
+
+		var pSyms [16]u32
+		nBind := arm.C
+		if nOpP < nBind { nBind = nOpP }
+		for j := u32(0); j < nBind; j++ {
+			bn := st.ListPool[arm.B+j]
+			if st.Nodes[bn].Kind == syntax.NKIdent && ts.NodeSym[bn] != 0 {
+				pSyms[j] = ts.NodeSym[bn]
+			}
+		}
+
+		var dispRets [8]u32
+		var nDispRets u32 = 0
+		if it.EnvID != 0 && usize(it.EnvID-1) < MaxStreamHandleEnvs {
+			he := sc.HandleEnvs[it.EnvID-1]
+			nDispRets = he.NumRets
+			for k := u32(0); k < nDispRets && k < 8; k++ { dispRets[k] = he.RetTypes[k] }
+		}
+
+		mode := u8(1)
+		fragIsExpr := false
+		fragResTy := u32(0)
+		if nOpR == 1 {
+			fragResTy = orTypes[0]
+		} else if nOpR >= 2 {
+			tsStart, tsCnt := ts.PushTypeList(orTypes[:nOpR])
+			fragResTy = ts.NewType(types.Type{Kind: types.TKindTuple, A: tsStart, B: tsCnt})
+		}
+		if it.Kind == StreamKindHandleDArm {
+			mode = 3
+			fragIsExpr = it.IsExpr
+			fragResTy = it.ResType
+		}
+
+		ok := LowerHandleFragRaw(
+			p, st, ts,
+			mode, arm.D, an, st.Nodes[arm.D].Kind == syntax.NKBlock, fragIsExpr, fragResTy,
+			pSyms[:nBind], opTypes[:nBind], dispRets[:nDispRets],
+			tpSyms[:nt], taSlice[:nt], mcfg, scratchFn,
+		)
+		if ok {
+			OptimizeFunc(ts, scratchFn, mcfg)
+			// Pre-configure parameter unpacking from argsPtr (param 0) + retPtr (param 1)
+			sc.CurFragArgsPtr = dst.FuncParamVal(dfid, 0)
+			sc.CurFragRetPack = dst.FuncParamVal(dfid, 1)
+			sc.CurFragParamCount = nBind
+			for j := u32(0); j < nBind && j < 16; j++ {
+				sc.CurFragParamOffs[j] = opOffs[j]
+			}
+			sc.CurFragRetCount = nOpR
+			for j := u32(0); j < nOpR && j < 8; j++ {
+				sc.CurFragRetOffs[j] = orOffs[j]
+			}
+			streamLowerFuncBody(p, st, ts, sem, scratchFn, dst, sc, dfid, entryBlk, tpSyms[:nt], taSlice[:nt])
+			sc.CurFragArgsPtr = 0
+			sc.CurFragParamCount = 0
+		} else {
+			if it.Kind == StreamKindHandleDArm && it.IsExpr && it.ResType != 0 {
+				rf := mapFincType(ts, dst, it.ResType)
+				if rf == ir.TyVoid { rf = ir.TyI64 }
+				dst.EmitRet(entryBlk, dst.EmitConstInt(entryBlk, rf, 0))
+			} else {
+				dst.Emit(entryBlk, ir.Inst{Op: ir.OpReturn, Aux: 0})
+			}
+		}
+	}
+
+	sc.CurEnvID = savedEnvID
+	sc.CurEnvPtr = savedEnvPtr
+	sc.CurDispFid = savedDispFid
+	sc.CurFragKind = savedFragKind
+	sc.CurFragRetPack = savedRetPack
+	sc.CurFragRetCount = savedRetCnt
+	return dfid
+}

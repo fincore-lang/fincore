@@ -118,9 +118,10 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
 
 ## 5. Phased Implementation Roadmap (Post-ZeroGo `fMIR` Unification)
 
-1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen` (*3-Stage Self-Hosting Verified*):**
-   - O(1)-memory per-function streaming pipeline (`fmir v0.3.3` + `fcodegen v0.7.9` + `compiler/mir/fmir_stream.fc`, `fmir_os_rt.fc`, `fmir_reflect.fc`) achieves **100% bit-for-bit 3-stage self-hosting (`finc_fmir_s1 == finc_fmir_s2 == finc_fmir_s3`)** on Linux x64 ELF64 plus Windows PE32+ cross-builds (`--fmir --target=windows`).
-   - Remaining Wave 4 cutover: Win64 `OpCont*` continuation stacks, TCP/Scope.Go OS helpers, making `--fmir` default on x64, and retiring legacy `fincore/compiler/codegen/`.
+1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen` (*Shipped — Default on x86-64 & Win64 in v0.56.0*):**
+   - O(1)-memory per-function streaming pipeline (`fmir v0.3.4` + `fcodegen v0.7.14` + `compiler/mir/fmir_stream.fc`, `fmir_effect.fc`, `fmir_os_rt.fc`, `fmir_reflect.fc`) is now the **default** x86-64 Linux ELF64 & Windows x64 PE32+ backend for static zero-dependency builds (`--legacy-x64` / `FINC_FMIR=0` retained for dynamic C FFI `-l`/`extern`, DWARF `-g`, `--emit-asm`, and `--hot-reload`/`--hot-patch`).
+   - Verified **100% bit-for-bit 3-stage self-hosting (`finc_s1 == finc_s2 == finc_s3`)**, Win64 PE32+ cross-build (`finc build --target=windows ./compiler`), pure-fMIR Tier 1/2/3 algebraic effects & LIFO abort unwinding, TCP/Scope.Go/SimClock/Atomics runtime helpers, all 11/11 `compiler/*` test packages, all 66/66 `std/*` test packages, all 20/20 `examples/*`, and the full Go integration test suite.
+   - Follow-up cleanup: direct fMIR DWARF/dynamic-FFI support and retiring legacy `fincore/compiler/codegen/`.
 2. **Phase V2-B — Ergonomics Wave 1 (Immediate Joy — *Shipped*):**
    - Automatic monotonic loop termination inference (`E4002` elimination for simple loops).
    - Proof-checked indexing without `usize(...)` casts (`a[i]` when `0 <= i < len(a)`) + lossless same-sign integer widening.
