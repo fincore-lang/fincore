@@ -1,0 +1,301 @@
+// Region-backed dynamically growing hash maps (`DynU64Map[V]`, `DynStrMap[V]`).
+//
+// Both maps preserve deterministic insertion order, grow & rehash automatically
+// in their lexical `region` (load factor <= 0.5), require zero `unsafe` and zero
+// GC, cannot escape their owning `region` (`E3002`), and work in `pure` code.
+package maps pure
+
+// ---------------------------------------------------------------------------
+// DynU64Map[V]: dynamically growing u64 -> V hash map
+
+scoped type DynU64Map[V any] struct {
+	reg   Region
+	slots []u32 // 1-based entry indices (0 = empty)
+	keys  []u64
+	vals  []V
+	n     usize
+}
+
+func NewDynU64Map[V any](r Region) DynU64Map[V] {
+	return DynU64Map[V]{
+		reg:   r,
+		slots: r.Slice[u32](16),
+		keys:  r.Slice[u64](8),
+		vals:  r.Slice[V](8),
+		n:     0,
+	}
+}
+
+func (m *DynU64Map[V]) growAndRehash() {
+	newCap := len(m.keys) * 2
+	if newCap < 8 {
+		newCap = 8
+	}
+	newSlotsLen := newCap * 2
+	nk := m.reg.Slice[u64](newCap)
+	nv := m.reg.Slice[V](newCap)
+	for i := usize(0); i < m.n; i++ {
+		nk[i] = m.keys[i]
+		nv[i] = m.vals[i]
+	}
+	ns := m.reg.Slice[u32](newSlotsLen)
+	mask := u64(newSlotsLen - 1)
+	for i := usize(0); i < m.n; i++ {
+		s := usize(HashU64(nk[i]) & mask)
+		for g := usize(0); g < newSlotsLen; g++ {
+			if ns[s] == 0 {
+				ns[s] = u32(i + 1)
+				break
+			}
+			s = (s + 1) & usize(mask)
+		}
+	}
+	m.keys = nk
+	m.vals = nv
+	m.slots = ns
+}
+
+func (m *DynU64Map[V]) Put(key u64, val V) {
+	if (m.n+1)*2 > len(m.slots) || m.n >= len(m.keys) {
+		m.growAndRehash()
+	}
+	nb := len(m.slots)
+	mask := u64(nb - 1)
+	s := usize(HashU64(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := m.slots[s]
+		if id == 0 {
+			idx := m.n
+			m.keys[idx] = key
+			m.vals[idx] = val
+			m.n++
+			m.slots[s] = u32(idx + 1)
+			return
+		}
+		idx := usize(id - 1)
+		if m.keys[idx] == key {
+			m.vals[idx] = val
+			return
+		}
+		s = (s + 1) & usize(mask)
+	}
+}
+
+func (m *DynU64Map[V]) Get(key u64) (V, bool) {
+	var z V
+	nb := len(m.slots)
+	if nb == 0 || m.n == 0 {
+		return z, false
+	}
+	mask := u64(nb - 1)
+	s := usize(HashU64(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := m.slots[s]
+		if id == 0 {
+			return z, false
+		}
+		idx := usize(id - 1)
+		if m.keys[idx] == key {
+			return m.vals[idx], true
+		}
+		s = (s + 1) & usize(mask)
+	}
+	return z, false
+}
+
+func (m *DynU64Map[V]) Has(key u64) bool {
+	_, ok := m.Get(key)
+	return ok
+}
+
+func (m *DynU64Map[V]) Len() usize {
+	return m.n
+}
+
+func (m *DynU64Map[V]) KeyAt(i usize) u64 {
+	return m.keys[i]
+}
+
+func (m *DynU64Map[V]) ValAt(i usize) V {
+	return m.vals[i]
+}
+
+func (m *DynU64Map[V]) Reset() {
+	for i := usize(0); i < len(m.slots); i++ {
+		m.slots[i] = 0
+	}
+	m.n = 0
+}
+
+// ---------------------------------------------------------------------------
+// DynStrMap[V]: dynamically growing byte-slice / string -> V hash map
+
+scoped type DynStrMap[V any] struct {
+	reg     Region
+	slots   []u32
+	keyOff  []usize
+	keyLen  []usize
+	vals    []V
+	keyBuf  []byte
+	keyUsed usize
+	n       usize
+}
+
+func NewDynStrMap[V any](r Region) DynStrMap[V] {
+	return DynStrMap[V]{
+		reg:     r,
+		slots:   r.Slice[u32](16),
+		keyOff:  r.Slice[usize](8),
+		keyLen:  r.Slice[usize](8),
+		vals:    r.Slice[V](8),
+		keyBuf:  r.Bytes(128),
+		keyUsed: 0,
+		n:       0,
+	}
+}
+
+func (m *DynStrMap[V]) reserveKeyBytes(extra usize) {
+	need := m.keyUsed + extra
+	if need <= len(m.keyBuf) {
+		return
+	}
+	nc := len(m.keyBuf)
+	if nc < 128 {
+		nc = 128
+	}
+	for step := u32(0); step < 64 && nc < need; step++ {
+		if nc > (usize(1) << 62) {
+			nc = need
+			break
+		}
+		nc = nc * 2
+	}
+	nb := m.reg.Bytes(nc)
+	for i := usize(0); i < m.keyUsed; i++ {
+		nb[i] = m.keyBuf[i]
+	}
+	m.keyBuf = nb
+}
+
+func (m *DynStrMap[V]) growAndRehash() {
+	newCap := len(m.keyOff) * 2
+	if newCap < 8 {
+		newCap = 8
+	}
+	newSlotsLen := newCap * 2
+	no := m.reg.Slice[usize](newCap)
+	nl := m.reg.Slice[usize](newCap)
+	nv := m.reg.Slice[V](newCap)
+	for i := usize(0); i < m.n; i++ {
+		no[i] = m.keyOff[i]
+		nl[i] = m.keyLen[i]
+		nv[i] = m.vals[i]
+	}
+	ns := m.reg.Slice[u32](newSlotsLen)
+	mask := u64(newSlotsLen - 1)
+	for i := usize(0); i < m.n; i++ {
+		kb := m.keyBuf[no[i] : no[i]+nl[i]]
+		s := usize(HashBytes(kb) & mask)
+		for g := usize(0); g < newSlotsLen; g++ {
+			if ns[s] == 0 {
+				ns[s] = u32(i + 1)
+				break
+			}
+			s = (s + 1) & usize(mask)
+		}
+	}
+	m.keyOff = no
+	m.keyLen = nl
+	m.vals = nv
+	m.slots = ns
+}
+
+func (m *DynStrMap[V]) Put(key const []byte, val V) {
+	if (m.n+1)*2 > len(m.slots) || m.n >= len(m.keyOff) {
+		m.growAndRehash()
+	}
+	nb := len(m.slots)
+	mask := u64(nb - 1)
+	s := usize(HashBytes(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := m.slots[s]
+		if id == 0 {
+			m.reserveKeyBytes(len(key))
+			off := m.keyUsed
+			for j := usize(0); j < len(key); j++ {
+				m.keyBuf[off+j] = key[j]
+			}
+			m.keyUsed += len(key)
+			idx := m.n
+			m.keyOff[idx] = off
+			m.keyLen[idx] = len(key)
+			m.vals[idx] = val
+			m.n++
+			m.slots[s] = u32(idx + 1)
+			return
+		}
+		idx := usize(id - 1)
+		existing := m.keyBuf[m.keyOff[idx] : m.keyOff[idx]+m.keyLen[idx]]
+		if bytesEqual(existing, key) {
+			m.vals[idx] = val
+			return
+		}
+		s = (s + 1) & usize(mask)
+	}
+}
+
+func (m *DynStrMap[V]) PutStr(key string, val V) {
+	m.Put(const []byte(key), val)
+}
+
+func (m *DynStrMap[V]) Get(key const []byte) (V, bool) {
+	var z V
+	nb := len(m.slots)
+	if nb == 0 || m.n == 0 {
+		return z, false
+	}
+	mask := u64(nb - 1)
+	s := usize(HashBytes(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := m.slots[s]
+		if id == 0 {
+			return z, false
+		}
+		idx := usize(id - 1)
+		existing := m.keyBuf[m.keyOff[idx] : m.keyOff[idx]+m.keyLen[idx]]
+		if bytesEqual(existing, key) {
+			return m.vals[idx], true
+		}
+		s = (s + 1) & usize(mask)
+	}
+	return z, false
+}
+
+func (m *DynStrMap[V]) GetStr(key string) (V, bool) {
+	return m.Get(const []byte(key))
+}
+
+func (m *DynStrMap[V]) Has(key const []byte) bool {
+	_, ok := m.Get(key)
+	return ok
+}
+
+func (m *DynStrMap[V]) Len() usize {
+	return m.n
+}
+
+func (m *DynStrMap[V]) KeyAt(i usize) const []byte {
+	return m.keyBuf[m.keyOff[i] : m.keyOff[i]+m.keyLen[i]]
+}
+
+func (m *DynStrMap[V]) ValAt(i usize) V {
+	return m.vals[i]
+}
+
+func (m *DynStrMap[V]) Reset() {
+	for i := usize(0); i < len(m.slots); i++ {
+		m.slots[i] = 0
+	}
+	m.keyUsed = 0
+	m.n = 0
+}
