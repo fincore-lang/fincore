@@ -85,6 +85,9 @@ func (c *Checker) checkCall(en u32, hint u32) u32 decreases(MaxCheckDepth - c.x.
 				if c.x.T.Syms[sym].Builtin == types.BFMemMapAsSlice {
 					return c.checkMemMapAsCall(en, targNode, true)
 				}
+				if c.x.T.Syms[sym].Builtin == types.BFIsoCast {
+					return c.checkIsoCastCall(en, targNode)
+				}
 			}
 		}
 	}
@@ -1063,6 +1066,92 @@ func (c *Checker) checkMemMapAsCall(en u32, targNode u32, isSlice bool) u32 decr
 		ConvType:  elemTy,
 	})
 	return retTy
+}
+
+// checkIsoCastCall checks FinCore's HoTT Univalent Zero-Cost Representation Transport:
+//   - Value isomorphism: `isoCast[B](x: A) -> B` (both padding-free bit-safe POD, size(A) == size(B))
+//   - Slice isomorphism: `isoCast[[]B](xs: []A) -> []B` (0-copy view, size(A) == size(B), align(A) >= align(B), const-preserving)
+// Strictly rejects relational quotients (source or target) and canonical quotients as targets so
+// quotient invariants can never be bypassed.
+func (c *Checker) checkIsoCastCall(en u32, targNode u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
+	n := c.x.S.Nodes[en]
+	dstTy := c.x.resolveExprAsType(c.PkgID, targNode)
+	if dstTy == 0 {
+		dstTy = c.x.resolveTypeNode(c.PkgID, targNode)
+	}
+	if dstTy == 0 || dstTy == types.TYInvalid {
+		c.x.P.AddDiagStr(pool.E2001, c.x.S.Nodes[targNode].FileID, c.x.S.Nodes[targNode].Off, "unknown target type in isoCast[T]")
+		return types.TYInvalid
+	}
+	if n.C != 1 {
+		c.x.P.AddDiagStr(pool.E2003, n.FileID, n.Off, "isoCast[T] requires exactly 1 argument")
+		return dstTy
+	}
+	arg := c.x.S.ListPool[n.B]
+	srcTy := c.checkExpr(arg, 0)
+	if srcTy == types.TYInvalid {
+		return dstTy
+	}
+	if types.IsUntyped(srcTy) {
+		srcTy = types.DefaultType(srcTy)
+	}
+	du := c.x.T.Under(dstTy)
+	su := c.x.T.Under(srcTy)
+	if c.x.T.Types[du].Kind == types.TKindSlice || c.x.T.Types[su].Kind == types.TKindSlice {
+		if c.x.T.Types[du].Kind != types.TKindSlice || c.x.T.Types[su].Kind != types.TKindSlice {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast slice transport requires both source and target to be slice types")
+			return dstTy
+		}
+		if c.x.T.IsConstView(srcTy) && !c.x.T.IsConstView(dstTy) {
+			c.x.P.AddDiagStr(pool.E2014, n.FileID, n.Off, "isoCast cannot strip const from a read-only slice view")
+			return dstTy
+		}
+		elemSrc := c.x.T.Types[su].A
+		elemDst := c.x.T.Types[du].A
+		if c.x.T.ContainsQuotKind(elemSrc, types.QuotKindRel) || c.x.T.ContainsQuotKind(elemDst, types.QuotKindRel) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast cannot transport relational quotient types")
+			return dstTy
+		}
+		if c.x.T.ContainsQuotKind(elemDst, types.QuotKindCanon) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast cannot construct canonical quotient type without running its normalizer")
+			return dstTy
+		}
+		if !c.x.T.IsBitSafePOD(elemSrc) || !c.x.T.IsBitSafePOD(elemDst) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast slice elements must be padding-free bit-safe POD value types")
+			return dstTy
+		}
+		szA, alA := c.x.T.LayoutOf(elemSrc)
+		szB, alB := c.x.T.LayoutOf(elemDst)
+		if szA == 0 || szA != szB || alA < alB {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast slice elements must have identical size and compatible alignment (align(src) >= align(dst))")
+			return dstTy
+		}
+	} else {
+		if c.x.T.ContainsQuotKind(srcTy, types.QuotKindRel) || c.x.T.ContainsQuotKind(dstTy, types.QuotKindRel) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast cannot transport relational quotient types")
+			return dstTy
+		}
+		if c.x.T.ContainsQuotKind(dstTy, types.QuotKindCanon) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast cannot construct canonical quotient type without running its normalizer")
+			return dstTy
+		}
+		if !c.x.T.IsBitSafePOD(srcTy) || !c.x.T.IsBitSafePOD(dstTy) {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast requires padding-free bit-safe POD value types (no pointers, bools, enums, handles, or padding)")
+			return dstTy
+		}
+		szA, _ := c.x.T.LayoutOf(srcTy)
+		szB, _ := c.x.T.LayoutOf(dstTy)
+		if szA == 0 || szA != szB {
+			c.x.P.AddDiagStr(pool.E2002, n.FileID, n.Off, "isoCast source and target types must have identical byte size")
+			return dstTy
+		}
+	}
+	c.x.T.NodeCall[en] = c.x.newCallInfo(types.CallInfo{
+		Kind:      types.CKBuiltin,
+		BuiltinID: types.BFIsoCast,
+		ConvType:  dstTy,
+	})
+	return dstTy
 }
 
 func (c *Checker) checkBuiltinCall(en u32, bid u16, hint u32) u32 decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {

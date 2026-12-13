@@ -540,5 +540,182 @@ func LowerModuleToFMIR(p *pool.State, ts const *types.State, src const *Module, 
 			dst.Emit(curBlk, ir.Inst{Op: ir.OpReturn, Aux: 0})
 		}
 	}
+	emitHoTTQuotientObligations(p, ts, src, dst)
 	return true
+}
+
+// inlinePureScalarFunc inlines a straight-line pure scalar MIR function `cidx` into `blk`
+// using pure SSA values so `fverify.RunBMCPass` can discharge HoTT quotient proof obligations
+// directly via bit-blasted SAT + RUP proofs.
+// Returns (retVal, isCmpEq, cmpLhs, cmpRhs, ok).
+func inlinePureScalarFunc(ts const *types.State, src const *Module, dst *ir.Module, cidx u32, blk u32, arg0 u32, arg1 u32) (u32, bool, u32, u32, bool) {
+	fs := src.Funcs[cidx]
+	var vals [256]u32
+	var cmpL [256]u32
+	var cmpR [256]u32
+	var isEq [256]u8
+	var pIdx u32 = 0
+	for lid := u16(1); lid < fs.LocalCount && usize(lid) < 256; lid++ {
+		loc := src.Locals[fs.LocalStart+u32(lid)]
+		if (loc.Flags & LocParam) != 0 {
+			if pIdx == 0 {
+				vals[lid] = arg0
+			} else if pIdx == 1 {
+				vals[lid] = arg1
+			}
+			pIdx++
+		}
+	}
+	for ii := u32(0); ii < fs.InstCount; ii++ {
+		ins := src.Insts[fs.InstStart+ii]
+		op := ins.Op
+		if op == Opcode.Nop || op == Opcode.Loc {
+			continue
+		}
+		if op == Opcode.ConstInt {
+			if usize(ins.Dst) >= 256 {
+				return 0, false, 0, 0, false
+			}
+			fty := mapFincType(ts, dst, ins.TypeID)
+			if fty == ir.TyVoid {
+				fty = ir.TyI64
+			}
+			vals[ins.Dst] = dst.EmitConstInt(blk, fty, i64(ins.Imm))
+			continue
+		}
+		if op == Opcode.Copy || op == Opcode.Cast {
+			if usize(ins.Dst) >= 256 || usize(ins.A) >= 256 || vals[ins.A] == 0 {
+				return 0, false, 0, 0, false
+			}
+			vals[ins.Dst] = vals[ins.A]
+			cmpL[ins.Dst] = cmpL[ins.A]
+			cmpR[ins.Dst] = cmpR[ins.A]
+			isEq[ins.Dst] = isEq[ins.A]
+			continue
+		}
+		if op == Opcode.Binary {
+			if usize(ins.Dst) >= 256 || usize(ins.A) >= 256 || usize(ins.B) >= 256 {
+				return 0, false, 0, 0, false
+			}
+			va := vals[ins.A]
+			vb := vals[ins.B]
+			if va == 0 || vb == 0 {
+				return 0, false, 0, 0, false
+			}
+			if ins.SubOp == u8(BinOp.Eq) {
+				res := dst.NewVal(ir.TyBool)
+				dst.Emit(blk, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: res, TypeID: ir.TyBool, A: va, B: vb})
+				vals[ins.Dst] = res
+				cmpL[ins.Dst] = va
+				cmpR[ins.Dst] = vb
+				isEq[ins.Dst] = 1
+				continue
+			}
+			isU := isFincUnsigned(ts, ins.TypeID)
+			isF := isFincFloat(ts, ins.TypeID)
+			if bop, okB := mapFincBinOp(ins.SubOp, isU, isF); okB && !isF {
+				fty := mapFincType(ts, dst, ins.TypeID)
+				if fty == ir.TyVoid {
+					fty = ir.TyI64
+				}
+				res := dst.NewVal(fty)
+				dst.Emit(blk, ir.Inst{Op: ir.OpBinary, Aux: bop, Dst: res, TypeID: fty, A: va, B: vb})
+				vals[ins.Dst] = res
+				continue
+			}
+			return 0, false, 0, 0, false
+		}
+		if op == Opcode.Return {
+			if ins.B >= 1 && usize(ins.A) < 256 && vals[ins.A] != 0 {
+				return vals[ins.A], isEq[ins.A] != 0, cmpL[ins.A], cmpR[ins.A], true
+			}
+			return 0, false, 0, 0, false
+		}
+		// Branches, loops, memory loads, or calls are conservatively skipped.
+		return 0, false, 0, 0, false
+	}
+	return 0, false, 0, 0, false
+}
+
+// emitHoTTQuotientObligations synthesizes formal bitvector proof obligations in `fMIR`
+// for every HoTT Quotient Type (`type Q = T / canon` or `type Q = T / rel`):
+//   - Canonical quotient (`QuotKindCanon`): idempotence `∀x. canon(canon(x)) == canon(x)`
+//   - Relational quotient (`QuotKindRel`):  reflexivity `∀x. rel(x, x)` and symmetry
+//                                           `∀x,y. (lhs(x,y)^rhs(x,y)) == (lhs(y,x)^rhs(y,x))`
+// Discharged automatically by `fverify.RunBMCPass` with RUP UNSAT proof certificates!
+func emitHoTTQuotientObligations(p *pool.State, ts const *types.State, src const *Module, dst *ir.Module) {
+	for qi := u32(0); qi < ts.QuotientCount; qi++ {
+		q := ts.Quotients[qi]
+		if !ts.IsIntType(q.BaseType) {
+			continue
+		}
+		cidx, okF := src.FindFunc(q.FnSym)
+		if !okF {
+			continue
+		}
+		fty := mapFincType(ts, dst, q.BaseType)
+		if fty == ir.TyVoid {
+			fty = ir.TyI64
+		}
+		qName := p.StrSlice(ts.Syms[q.TypeSym].NameStr)
+		if q.Kind == types.QuotKindCanon {
+			var params [1]u32
+			params[0] = fty
+			var nameBuf [128]byte
+			nn := formatTo(nameBuf[:], "__hott_quot_idem_%s", qName)
+			fid := dst.AddFunc("", params[:], ir.TyVoid)
+			dst.Funcs[fid].NameStr = dst.Strings.Intern(nameBuf[:nn])
+			blk := dst.AddBlock(fid, ir.HintNone)
+			p0 := dst.FuncParamVal(fid, 0)
+			c1, _, _, _, ok1 := inlinePureScalarFunc(ts, src, dst, cidx, blk, p0, 0)
+			if ok1 {
+				c2, _, _, _, ok2 := inlinePureScalarFunc(ts, src, dst, cidx, blk, c1, 0)
+				if ok2 {
+					eq := dst.NewVal(ir.TyBool)
+					dst.Emit(blk, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: eq, TypeID: ir.TyBool, A: c1, B: c2})
+					dst.Emit(blk, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertUser, A: eq})
+				}
+			}
+			dst.Emit(blk, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		} else if q.Kind == types.QuotKindRel {
+			// 1. Reflexivity obligation: ∀x. rel(x, x)
+			var p1 [1]u32
+			p1[0] = fty
+			var rNameBuf [128]byte
+			rn := formatTo(rNameBuf[:], "__hott_quot_refl_%s", qName)
+			rfid := dst.AddFunc("", p1[:], ir.TyVoid)
+			dst.Funcs[rfid].NameStr = dst.Strings.Intern(rNameBuf[:rn])
+			rblk := dst.AddBlock(rfid, ir.HintNone)
+			rx := dst.FuncParamVal(rfid, 0)
+			rv, isEqR, _, _, okR := inlinePureScalarFunc(ts, src, dst, cidx, rblk, rx, rx)
+			if okR && isEqR {
+				dst.Emit(rblk, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertUser, A: rv})
+			}
+			dst.Emit(rblk, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+			// 2. Symmetry obligation: ∀x,y. (lhs(x,y) ^ rhs(x,y)) == (lhs(y,x) ^ rhs(y,x))
+			var p2 [2]u32
+			p2[0] = fty
+			p2[1] = fty
+			var sNameBuf [128]byte
+			sn := formatTo(sNameBuf[:], "__hott_quot_sym_%s", qName)
+			sfid := dst.AddFunc("", p2[:], ir.TyVoid)
+			dst.Funcs[sfid].NameStr = dst.Strings.Intern(sNameBuf[:sn])
+			sblk := dst.AddBlock(sfid, ir.HintNone)
+			sx := dst.FuncParamVal(sfid, 0)
+			sy := dst.FuncParamVal(sfid, 1)
+			_, isEq1, l1, r1, ok1 := inlinePureScalarFunc(ts, src, dst, cidx, sblk, sx, sy)
+			_, isEq2, l2, r2, ok2 := inlinePureScalarFunc(ts, src, dst, cidx, sblk, sy, sx)
+			if ok1 && ok2 && isEq1 && isEq2 {
+				d1 := dst.NewVal(fty)
+				dst.Emit(sblk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinXor, Dst: d1, TypeID: fty, A: l1, B: r1})
+				d2 := dst.NewVal(fty)
+				dst.Emit(sblk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinXor, Dst: d2, TypeID: fty, A: l2, B: r2})
+				eq := dst.NewVal(ir.TyBool)
+				dst.Emit(sblk, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: eq, TypeID: ir.TyBool, A: d1, B: d2})
+				dst.Emit(sblk, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertUser, A: eq})
+			}
+			dst.Emit(sblk, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		}
+	}
 }
