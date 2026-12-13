@@ -524,20 +524,105 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 		(cfg.UseFMIR && (st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64)) {
 		mcfg := mir.ConfigForArch(st.T.TargetArch)
 		mcfg.EmitLoc = st.Cg.Asm.EmitDebugInfo
-		var empty [0]u32
 		region fmirR {
-			bFMirMod := fmirR.Alloc[mir.Module]()
 			bFMirFn := fmirR.Alloc[mir.Func]()
-			bFBridge := fmirR.Alloc[mir.FMIRBridgeCtx]()
+			bFStream := fmirR.Alloc[mir.StreamFMIRCtx]()
 			bFMod := fmirR.Alloc[ir.Module]()
+			bFOpt := fmirR.Alloc[opt.OptState]()
+			if st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64 {
+				isWin := st.T.TargetArch == types.TargetWin64
+				bFX64 := fmirR.Alloc[x64.State]()
+				bFLC := fmirR.Alloc[x64.LowerCtx]()
+				bFXStream := fmirR.Alloc[x64.StreamState]()
+				mainFid, mainParamCnt, mainRetTy := bFStream.StreamInit(&st.P, &st.S, &st.T, bFMod, string(outPath), ir.LayoutX64(), true)
+				x64.StreamBegin(bFMod, bFX64, bFXStream, isWin)
+				for wi := u32(0); wi < u32(mir.MaxStreamMono); wi++ {
+					if wi >= bFStream.ItemCount {
+						break
+					}
+					dfid := bFStream.StreamLowerOneItem(&st.P, &st.S, &st.T, &st.Sem, mcfg, bFMirFn, bFMod, wi)
+					if !ir.ValidateModule(bFMod).OK {
+						var stb [256]byte
+						fnName := bFMod.Strings.Slice(bFMod.Funcs[dfid].NameStr)
+						stn := formatTo(stb[:], "finc build: fMIR kernel validation failed on func #%d (%s) (blocks=%d insts=%d vals=%d)\n",
+							u64(dfid), string(fnName), u64(bFMod.BlockCount), u64(bFMod.InstCount), u64(bFMod.ValCount))
+						_ = io.WriteStderr(stb[:stn])
+						for di := u32(0); di < bFMod.Strings.DiagCount && di < 8; di++ {
+							dg := bFMod.Strings.Diags[di]
+							_ = io.WriteStderr(bFMod.Strings.DiagBuf[dg.MsgOff : dg.MsgOff+u32(dg.MsgLen)])
+							_ = io.WriteStderr(const []byte("\n"))
+						}
+						return ErrIO
+					}
+					opt.OptimizeModule(bFMod, bFOpt)
+					if !x64.StreamCompileFunc(bFMod, bFX64, bFLC, bFXStream, dfid) {
+						var stb [192]byte
+						fnName := bFMod.Strings.Slice(bFMod.Funcs[dfid].NameStr)
+						stn := formatTo(stb[:], "finc build --fmir: x64 stream codegen failed on func #%d (%s) (code=%d fixups=%d)\n",
+							u64(dfid), string(fnName), u64(bFX64.CodeLen), u64(bFX64.FixupCount))
+						_ = io.WriteStderr(stb[:stn])
+						return ErrIO
+					}
+					bFMod.EndStreamFunc(dfid)
+				}
+				for hi := u32(0); hi < mir.NumLazyOSHelpers; hi++ {
+					if hfid, okH := mir.StreamEmitOneLazyOSHelper(bFMod, bFStream, hi); okH {
+						if !ir.ValidateModule(bFMod).OK {
+							_ = io.WriteStderr(const []byte("finc build: fMIR kernel validation failed on OS helper\n"))
+							return ErrIO
+						}
+						opt.OptimizeModule(bFMod, bFOpt)
+						if !x64.StreamCompileFunc(bFMod, bFX64, bFLC, bFXStream, hfid) {
+							_ = io.WriteStderr(const []byte("finc build --fmir: x64 codegen failed on OS helper\n"))
+							return ErrIO
+						}
+						bFMod.EndStreamFunc(hfid)
+					}
+				}
+				if mainFid >= 0 && mainParamCnt > 0 {
+					efid := bFStream.StreamEmitEntryWrapper(bFMod, u32(mainFid), mainParamCnt, mainRetTy)
+					if !ir.ValidateModule(bFMod).OK {
+						_ = io.WriteStderr(const []byte("finc build: fMIR kernel validation failed on __fc_entry\n"))
+						return ErrIO
+					}
+					opt.OptimizeModule(bFMod, bFOpt)
+					if !x64.StreamCompileFunc(bFMod, bFX64, bFLC, bFXStream, efid) {
+						_ = io.WriteStderr(const []byte("finc build --fmir: x64 codegen failed on __fc_entry\n"))
+						return ErrIO
+					}
+					bFMod.EndStreamFunc(efid)
+				}
+				_ = x64.StreamFinish(bFMod, bFX64, bFXStream)
+				_ = fs.RemoveAll(string(outPath))
+				var linked bool = false
+				if isWin {
+					linked = x64.LinkPE32Plus(bFX64)
+				} else {
+					linked = x64.LinkELF64WithSymbols(bFX64, bFMod)
+				}
+				if !linked {
+					var stb [192]byte
+					stn := formatTo(stb[:], "finc build --fmir: x64 binary link failed (funcs=%d code=%d ro=%d fixups=%d out=%d)\n",
+						u64(bFMod.FuncCount), u64(bFX64.CodeLen), u64(bFX64.RoLen), u64(bFX64.FixupCount), u64(bFX64.OutLen))
+					_ = io.WriteStderr(stb[:stn])
+					return ErrIO
+				}
+				if werr := fs.WriteFile(string(outPath), bFX64.OutBuf[:bFX64.OutLen]); werr != nil {
+					return werr
+				}
+				if !isWin && len(outPath) > 0 {
+					rtFsChmodExec(&outPath[0], len(outPath))
+				}
+				return nil
+			}
 			bFAnd := fmirR.Alloc[verify.AndersenState]()
 			bFVR := fmirR.Alloc[verify.VRangeState]()
-			bFOpt := fmirR.Alloc[opt.OptState]()
-			bFMirMod.Reset()
-			mir.CollectAndLowerAllFuncs(&st.P, &st.S, &st.T, mcfg, bFMirMod, bFMirFn, bFBridge)
-			_ = mir.LowerModuleToFMIRWithSema(&st.P, &st.T, &st.Sem, bFMirMod, bFMod, bFBridge, string(outPath), ir.LayoutX64())
+			_ = mir.StreamLowerProgramToFMIR(&st.P, &st.S, &st.T, &st.Sem, mcfg, bFMirFn, bFMod, bFStream, string(outPath), ir.LayoutX64())
 			if !ir.ValidateModule(bFMod).OK {
-				_ = io.WriteStderr(const []byte("finc build: fMIR kernel validation failed\n"))
+				var stb [256]byte
+				stn := formatTo(stb[:], "finc build: fMIR kernel validation failed (funcs=%d blocks=%d insts=%d vals=%d args=%d allocs=%d types=%d)\n",
+					u64(bFMod.FuncCount), u64(bFMod.BlockCount), u64(bFMod.InstCount), u64(bFMod.ValCount), u64(bFMod.ArgCount), u64(bFMod.AllocCount), u64(bFMod.Types.TypeCount))
+				_ = io.WriteStderr(stb[:stn])
 				for di := u32(0); di < bFMod.Strings.DiagCount && di < 8; di++ {
 					dg := bFMod.Strings.Diags[di]
 					_ = io.WriteStderr(bFMod.Strings.DiagBuf[dg.MsgOff : dg.MsgOff+u32(dg.MsgLen)])
@@ -548,28 +633,7 @@ func BuildNativeBinaryWithCfg(st *store.State, cfg *BuildConfig, io Stdio, env E
 			verify.RunAll(bFMod, bFAnd, bFVR)
 			opt.OptimizeModule(bFMod, bFOpt)
 			_ = fs.RemoveAll(string(outPath))
-			if st.T.TargetArch == types.TargetX86_64 || st.T.TargetArch == types.TargetWin64 {
-				isWin := st.T.TargetArch == types.TargetWin64
-				bFX64 := fmirR.Alloc[x64.State]()
-				bFLC := fmirR.Alloc[x64.LowerCtx]()
-				if !x64.CompileModule(bFMod, bFX64, bFLC, isWin) {
-					_ = io.WriteStderr(const []byte("finc build --fmir: x64 codegen failed\n"))
-					return ErrIO
-				}
-				var linked bool = false
-				if isWin {
-					linked = x64.LinkPE32Plus(bFX64)
-				} else {
-					linked = x64.LinkELF64WithSymbols(bFX64, bFMod)
-				}
-				if !linked {
-					_ = io.WriteStderr(const []byte("finc build --fmir: x64 binary link failed\n"))
-					return ErrIO
-				}
-				if werr := fs.WriteFile(string(outPath), bFX64.OutBuf[:bFX64.OutLen]); werr != nil {
-					return werr
-				}
-			} else if st.T.TargetArch == types.TargetArm64 {
+			if st.T.TargetArch == types.TargetArm64 {
 				bFArm64 := fmirR.Alloc[aarch64.State]()
 				if !aarch64.CompileModule(bFMod, bFArm64) || !aarch64.LinkELF64(bFArm64) {
 					_ = io.WriteStderr(const []byte("finc build --target=linux_arm64: failed to emit AArch64 ELF64\n"))

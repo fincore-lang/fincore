@@ -1,0 +1,327 @@
+// Pure-fMIR Struct Reflection Builtin Lowering (`compiler/mir/fmir_reflect.fc`).
+//
+// Lowers FinCore's zero-GC struct field reflection builtins (`FieldGetBool`,
+// `FieldSetBool`, `FieldGetI64`, `FieldSetI64`, `FieldGetU64`, `FieldSetU64`,
+// `FieldGetF64`, `FieldSetF64`, `FieldReadBytes`, `FieldWriteBytes`, and their
+// array-element counterparts `Field*Elem*`) directly to type-safe `fmir/ir`.
+// Enables `std/flag`, `std/json`, and `std/encoding` natively on all fMIR targets.
+package mir pure
+
+import (
+	"finc/types"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func fkScalarIRType(fk u8) u32 {
+	if fk == 1 { return ir.TyBool }
+	if fk == 2 { return ir.TyI8 }
+	if fk == 3 { return ir.TyI16 }
+	if fk == 4 { return ir.TyI32 }
+	if fk == 5 { return ir.TyI64 }
+	if fk == 6 { return ir.TyU8 }
+	if fk == 7 { return ir.TyU16 }
+	if fk == 8 || fk == 10 { return ir.TyU32 }
+	if fk == 9 || fk == 11 { return ir.TyU64 }
+	if fk == 15 { return ir.TyF32 }
+	if fk == 16 { return ir.TyF64 }
+	return ir.TyInvalid
+}
+
+func emitCastToI64(dst *ir.Module, blk u32, val u32, srcTy u32, isSigned bool) u32 {
+	if srcTy == ir.TyI64 || srcTy == ir.TyU64 {
+		return val
+	}
+	res := dst.NewVal(ir.TyI64)
+	var cop u8 = ir.CastZExt
+	if isSigned { cop = ir.CastSExt }
+	dst.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: cop, Dst: res, TypeID: ir.TyI64, A: val})
+	return res
+}
+
+func emitCastFromI64(dst *ir.Module, blk u32, val u32, dstTy u32) u32 {
+	if dstTy == ir.TyI64 || dstTy == ir.TyU64 {
+		return val
+	}
+	res := dst.NewVal(dstTy)
+	dst.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: res, TypeID: dstTy, A: val})
+	return res
+}
+
+func emitReadBytesFromAddr(dst *ir.Module, dfid u32, blk u32, srcPtr u32, maxLen u32, nulTerm bool, dstSl u32) (u32, u32) {
+	dp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(blk, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dstSl})
+	dl := dst.NewVal(ir.TyU64)
+	dst.Emit(blk, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: dstSl})
+	lt := dst.EmitCmp(blk, ir.CmpULt, maxLen, dl)
+	lim := dst.NewVal(ir.TyU64)
+	dst.Emit(blk, ir.Inst{Op: ir.OpSelect, Dst: lim, TypeID: ir.TyU64, A: lt, B: maxLen, C: dl})
+	if !nulTerm {
+		dst.Emit(blk, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dp, B: srcPtr, C: lim})
+		return blk, lim
+	}
+	// Copy up to first NUL byte or `lim`
+	iSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(blk, ir.Inst{Op: ir.OpAlloca, Dst: iSlot, TypeID: ir.TyU64, A: 0})
+	dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: dst.EmitConstInt(blk, ir.TyU64, 0)})
+	bHdr := dst.AddBlock(dfid, ir.HintLoopHeader)
+	bChk := dst.AddBlock(dfid, ir.HintNone)
+	bCpy := dst.AddBlock(dfid, ir.HintNone)
+	bOut := dst.AddBlock(dfid, ir.HintNone)
+	dst.Emit(blk, ir.Inst{Op: ir.OpBr, A: bHdr})
+	curI := dst.NewVal(ir.TyU64)
+	dst.Emit(bHdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyU64, A: iSlot})
+	inB := dst.EmitCmp(bHdr, ir.CmpULt, curI, lim)
+	dst.Emit(bHdr, ir.Inst{Op: ir.OpCondBr, A: inB, B: bChk, C: bOut})
+	sp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bChk, ir.Inst{Op: ir.OpIndexAddr, Dst: sp, TypeID: ir.TyRawPtr, A: srcPtr, B: curI, C: 1})
+	ch := dst.NewVal(ir.TyU8)
+	dst.Emit(bChk, ir.Inst{Op: ir.OpLoad, Dst: ch, TypeID: ir.TyU8, A: sp})
+	nz := dst.EmitCmp(bChk, ir.CmpNe, ch, dst.EmitConstInt(bChk, ir.TyU8, 0))
+	dst.Emit(bChk, ir.Inst{Op: ir.OpCondBr, A: nz, B: bCpy, C: bOut})
+	dpI := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bCpy, ir.Inst{Op: ir.OpIndexAddr, Dst: dpI, TypeID: ir.TyRawPtr, A: dp, B: curI, C: 1})
+	dst.Emit(bCpy, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: dpI, B: ch})
+	ni := dst.EmitBin(bCpy, ir.BinAdd, ir.TyU64, curI, dst.EmitConstInt(bCpy, ir.TyU64, 1))
+	dst.Emit(bCpy, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: ni})
+	dst.Emit(bCpy, ir.Inst{Op: ir.OpBr, A: bHdr})
+	outN := dst.NewVal(ir.TyU64)
+	dst.Emit(bOut, ir.Inst{Op: ir.OpLoad, Dst: outN, TypeID: ir.TyU64, A: iSlot})
+	return bOut, outN
+}
+
+func emitWriteBytesToAddr(dst *ir.Module, blk u32, dstPtr u32, arrLen u64, fk u8, srcSl u32) {
+	sp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(blk, ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: srcSl})
+	sl := dst.NewVal(ir.TyU64)
+	dst.Emit(blk, ir.Inst{Op: ir.OpFatMeta, Dst: sl, TypeID: ir.TyU64, A: srcSl})
+	if fk == 14 {
+		if arrLen > 0 {
+			dst.Emit(blk, ir.Inst{Op: ir.OpZeroInit, A: dstPtr, B: u32(arrLen)})
+			alV := dst.EmitConstInt(blk, ir.TyU64, i64(arrLen))
+			lt := dst.EmitCmp(blk, ir.CmpULt, sl, alV)
+			nCpy := dst.NewVal(ir.TyU64)
+			dst.Emit(blk, ir.Inst{Op: ir.OpSelect, Dst: nCpy, TypeID: ir.TyU64, A: lt, B: sl, C: alV})
+			dst.Emit(blk, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstPtr, B: sp, C: nCpy})
+		}
+	} else if fk == 12 {
+		sv := dst.NewVal(ir.TyStr)
+		dst.Emit(blk, ir.Inst{Op: ir.OpFatMake, Dst: sv, TypeID: ir.TyStr, A: sp, B: sl})
+		dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: dstPtr, B: sv})
+	} else if fk == 13 {
+		dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: dst.Types.InternSlice(ir.TyU8), A: dstPtr, B: srcSl})
+	}
+}
+
+func streamEmitReflectFieldOp(ts *types.State, fn const *Func, dst *ir.Module, sc *StreamFMIRCtx, dfid u32, curBlk u32, ins Inst, bid u16) u32 {
+	st := u32(ins.Imm)
+	hasRet := ins.Dst != 0 && (bid == types.BFFieldGetBool || bid == types.BFFieldGetI64 || bid == types.BFFieldGetU64 ||
+		bid == types.BFFieldGetF64 || bid == types.BFFieldReadBytes || bid == types.BFFieldGetElemU64 ||
+		bid == types.BFFieldGetElemF64 || bid == types.BFFieldReadElemBytes)
+	retTy := ir.TyU64
+	if bid == types.BFFieldGetBool { retTy = ir.TyBool }
+	if bid == types.BFFieldGetI64 { retTy = ir.TyI64 }
+	if bid == types.BFFieldGetF64 || bid == types.BFFieldGetElemF64 { retTy = ir.TyF64 }
+
+	var resSlot u32 = 0
+	if hasRet {
+		resSlot = dst.NewVal(dst.Types.InternPtr(retTy, ir.AddrStack, true))
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: resSlot, TypeID: retTy, A: 0})
+		if retTy == ir.TyF64 {
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyF64, A: resSlot, B: dst.EmitConstFloat(curBlk, ir.TyF64, 0.0)})
+		} else {
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: retTy, A: resSlot, B: dst.EmitConstInt(curBlk, retTy, 0)})
+		}
+	}
+	if st == types.TYInvalid || st >= ts.TypeCount || ts.Types[st].Kind != types.TKindStruct || ins.B < 2 {
+		if hasRet {
+			zv := dst.NewVal(retTy)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: zv, TypeID: retTy, A: resSlot})
+			streamStoreLocal(dst, sc, curBlk, ins.Dst, zv)
+		}
+		return curBlk
+	}
+
+	ptrV := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+	idxV := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+	var arg2 u32 = 0
+	var arg3 u32 = 0
+	if ins.B >= 3 { arg2 = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+2]) }
+	if ins.B >= 4 { arg3 = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+3]) }
+
+	fstart := ts.Types[st].A
+	nf := ts.Types[st].B
+	doneBlk := dst.AddBlock(dfid, ir.HintIfMerge)
+
+	for fi := u32(0); fi < nf; fi++ {
+		fld := ts.Fields[fstart+fi]
+		fk := ts.StructFieldKindCode(fld.TypeID)
+		fu := ts.Under(fld.TypeID)
+		// Filter out incompatible fields so we only emit lean blocks for matching types!
+		matched := false
+		if (bid == types.BFFieldGetBool || bid == types.BFFieldSetBool) && fk == 1 {
+			matched = true
+		} else if (bid == types.BFFieldGetI64 || bid == types.BFFieldSetI64) && (fk >= 2 && fk <= 5) {
+			matched = true
+		} else if (bid == types.BFFieldGetU64 || bid == types.BFFieldSetU64) && (fk == 1 || (fk >= 6 && fk <= 11)) {
+			matched = true
+		} else if (bid == types.BFFieldGetF64 || bid == types.BFFieldSetF64) && (fk == 15 || fk == 16) {
+			matched = true
+		} else if (bid == types.BFFieldReadBytes || bid == types.BFFieldWriteBytes) && (fk == 12 || fk == 13 || fk == 14) {
+			matched = true
+		} else if (bid == types.BFFieldGetElemU64 || bid == types.BFFieldSetElemU64 ||
+			bid == types.BFFieldGetElemF64 || bid == types.BFFieldSetElemF64 ||
+			bid == types.BFFieldReadElemBytes || bid == types.BFFieldWriteElemBytes) &&
+			(ts.Types[fu].Kind == types.TKindArray || ts.Types[fu].Kind == types.TKindSlice) {
+			ek := ts.StructFieldKindCode(ts.Types[fu].A)
+			if (bid == types.BFFieldGetElemU64 || bid == types.BFFieldSetElemU64) && (ek >= 1 && ek <= 11) {
+				matched = true
+			} else if (bid == types.BFFieldGetElemF64 || bid == types.BFFieldSetElemF64) && (ek == 15 || ek == 16) {
+				matched = true
+			} else if (bid == types.BFFieldReadElemBytes || bid == types.BFFieldWriteElemBytes) && (ek == 12 || ek == 13 || ek == 14) {
+				matched = true
+			}
+		}
+		if !matched {
+			continue
+		}
+
+		foff := u32(ts.StructFieldOffset(st, fi))
+		eq := dst.EmitCmp(curBlk, ir.CmpEq, idxV, dst.EmitConstInt(curBlk, ir.TyU64, i64(fi)))
+		mBlk := dst.AddBlock(dfid, ir.HintNone)
+		nBlk := dst.AddBlock(dfid, ir.HintNone)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCondBr, A: eq, B: mBlk, C: nBlk})
+
+		fAddr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(mBlk, ir.Inst{Op: ir.OpFieldAddr, Dst: fAddr, TypeID: ir.TyRawPtr, A: ptrV, B: foff})
+		endBlk := mBlk
+
+		if bid == types.BFFieldGetBool {
+			v := dst.NewVal(ir.TyBool)
+			dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyBool, A: fAddr})
+			if hasRet { dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyBool, A: resSlot, B: v}) }
+		} else if bid == types.BFFieldSetBool {
+			bv := emitCastFromI64(dst, mBlk, arg2, ir.TyBool)
+			dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyBool, A: fAddr, B: bv})
+		} else if bid == types.BFFieldGetI64 || bid == types.BFFieldGetU64 {
+			sty := fkScalarIRType(fk)
+			v := dst.NewVal(sty)
+			dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: sty, A: fAddr})
+			v64 := emitCastToI64(dst, mBlk, v, sty, bid == types.BFFieldGetI64)
+			if hasRet { dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: retTy, A: resSlot, B: v64}) }
+		} else if bid == types.BFFieldSetI64 || bid == types.BFFieldSetU64 {
+			sty := fkScalarIRType(fk)
+			sv := emitCastFromI64(dst, mBlk, arg2, sty)
+			dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: sty, A: fAddr, B: sv})
+		} else if bid == types.BFFieldGetF64 {
+			sty := fkScalarIRType(fk)
+			v := dst.NewVal(sty)
+			dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: sty, A: fAddr})
+			fv := v
+			if sty == ir.TyF32 {
+				fv = dst.NewVal(ir.TyF64)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPExt, Dst: fv, TypeID: ir.TyF64, A: v})
+			}
+			if hasRet { dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyF64, A: resSlot, B: fv}) }
+		} else if bid == types.BFFieldSetF64 {
+			sty := fkScalarIRType(fk)
+			fv := arg2
+			if sty == ir.TyF32 {
+				fv = dst.NewVal(ir.TyF32)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPTrunc, Dst: fv, TypeID: ir.TyF32, A: arg2})
+			}
+			dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: sty, A: fAddr, B: fv})
+		} else if bid == types.BFFieldReadBytes {
+			var srcPtr u32 = fAddr
+			var maxL u32 = dst.EmitConstInt(mBlk, ir.TyU64, 0)
+			if fk == 14 {
+				maxL = dst.EmitConstInt(mBlk, ir.TyU64, i64(ts.Types[fu].LenVal))
+			} else {
+				srcPtr = dst.NewVal(ir.TyRawPtr)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: srcPtr, TypeID: ir.TyRawPtr, A: fAddr, B: 0})
+				maxL = dst.NewVal(ir.TyU64)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: maxL, TypeID: ir.TyU64, A: fAddr, B: 8})
+			}
+			bOut, nOut := emitReadBytesFromAddr(dst, dfid, mBlk, srcPtr, maxL, fk == 14, arg2)
+			endBlk = bOut
+			if hasRet { dst.Emit(endBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: resSlot, B: nOut}) }
+		} else if bid == types.BFFieldWriteBytes {
+			var alen u64 = 0
+			if fk == 14 { alen = ts.Types[fu].LenVal }
+			emitWriteBytesToAddr(dst, mBlk, fAddr, alen, fk, arg2)
+		} else {
+			// Array / Slice element reflection ops
+			elemTy := ts.Types[fu].A
+			ek := ts.StructFieldKindCode(elemTy)
+			es, ea := ts.LayoutOf(elemTy)
+			stride := u32(types.AlignUp64Safe(es, ea))
+			if stride == 0 { stride = 1 }
+			basePtr := fAddr
+			if ts.Types[fu].Kind == types.TKindSlice {
+				basePtr = dst.NewVal(ir.TyRawPtr)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: basePtr, TypeID: ir.TyRawPtr, A: fAddr, B: 0})
+			}
+			eAddr := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(mBlk, ir.Inst{Op: ir.OpIndexAddr, Dst: eAddr, TypeID: ir.TyRawPtr, A: basePtr, B: arg2, C: stride})
+			if bid == types.BFFieldGetElemU64 {
+				sty := fkScalarIRType(ek)
+				v := dst.NewVal(sty)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: sty, A: eAddr})
+				v64 := emitCastToI64(dst, mBlk, v, sty, ek >= 2 && ek <= 5)
+				if hasRet { dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: resSlot, B: v64}) }
+			} else if bid == types.BFFieldSetElemU64 {
+				sty := fkScalarIRType(ek)
+				sv := emitCastFromI64(dst, mBlk, arg3, sty)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: sty, A: eAddr, B: sv})
+			} else if bid == types.BFFieldGetElemF64 {
+				sty := fkScalarIRType(ek)
+				v := dst.NewVal(sty)
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: sty, A: eAddr})
+				fv := v
+				if sty == ir.TyF32 {
+					fv = dst.NewVal(ir.TyF64)
+					dst.Emit(mBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPExt, Dst: fv, TypeID: ir.TyF64, A: v})
+				}
+				if hasRet { dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyF64, A: resSlot, B: fv}) }
+			} else if bid == types.BFFieldSetElemF64 {
+				sty := fkScalarIRType(ek)
+				fv := arg3
+				if sty == ir.TyF32 {
+					fv = dst.NewVal(ir.TyF32)
+					dst.Emit(mBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPTrunc, Dst: fv, TypeID: ir.TyF32, A: arg3})
+				}
+				dst.Emit(mBlk, ir.Inst{Op: ir.OpStore, TypeID: sty, A: eAddr, B: fv})
+			} else if bid == types.BFFieldReadElemBytes {
+				eu := ts.Under(elemTy)
+				var srcPtr u32 = eAddr
+				var maxL u32 = dst.EmitConstInt(mBlk, ir.TyU64, 0)
+				if ek == 14 {
+					maxL = dst.EmitConstInt(mBlk, ir.TyU64, i64(ts.Types[eu].LenVal))
+				} else {
+					srcPtr = dst.NewVal(ir.TyRawPtr)
+					dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: srcPtr, TypeID: ir.TyRawPtr, A: eAddr, B: 0})
+					maxL = dst.NewVal(ir.TyU64)
+					dst.Emit(mBlk, ir.Inst{Op: ir.OpLoad, Dst: maxL, TypeID: ir.TyU64, A: eAddr, B: 8})
+				}
+				bOut, nOut := emitReadBytesFromAddr(dst, dfid, mBlk, srcPtr, maxL, ek == 14, arg3)
+				endBlk = bOut
+				if hasRet { dst.Emit(endBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: resSlot, B: nOut}) }
+			} else if bid == types.BFFieldWriteElemBytes {
+				eu := ts.Under(elemTy)
+				var alen u64 = 0
+				if ek == 14 { alen = ts.Types[eu].LenVal }
+				emitWriteBytesToAddr(dst, mBlk, eAddr, alen, ek, arg3)
+			}
+		}
+
+		dst.Emit(endBlk, ir.Inst{Op: ir.OpBr, A: doneBlk})
+		curBlk = nBlk
+	}
+
+	dst.Emit(curBlk, ir.Inst{Op: ir.OpBr, A: doneBlk})
+	if hasRet {
+		rv := dst.NewVal(retTy)
+		dst.Emit(doneBlk, ir.Inst{Op: ir.OpLoad, Dst: rv, TypeID: retTy, A: resSlot})
+		streamStoreLocal(dst, sc, doneBlk, ins.Dst, rv)
+	}
+	return doneBlk
+}

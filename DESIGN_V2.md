@@ -118,8 +118,9 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
 
 ## 5. Phased Implementation Roadmap (Post-ZeroGo `fMIR` Unification)
 
-1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen`:**
-   - Bring `fincore`'s own bootstrap (`finc2 == finc3`) onto `fmir` + `fcodegen/backend/x64` so `fincore/compiler/codegen/` can be retired alongside `zerogo/gocodegen/`.
+1. **Phase V2-A — Full `fincore` Backend Cutover to `fmir` + `fcodegen` (*3-Stage Self-Hosting Verified*):**
+   - O(1)-memory per-function streaming pipeline (`fmir v0.3.3` + `fcodegen v0.7.9` + `compiler/mir/fmir_stream.fc`, `fmir_os_rt.fc`, `fmir_reflect.fc`) achieves **100% bit-for-bit 3-stage self-hosting (`finc_fmir_s1 == finc_fmir_s2 == finc_fmir_s3`)** on Linux x64 ELF64 plus Windows PE32+ cross-builds (`--fmir --target=windows`).
+   - Remaining Wave 4 cutover: Win64 `OpCont*` continuation stacks, TCP/Scope.Go OS helpers, making `--fmir` default on x64, and retiring legacy `fincore/compiler/codegen/`.
 2. **Phase V2-B — Ergonomics Wave 1 (Immediate Joy — *Shipped*):**
    - Automatic monotonic loop termination inference (`E4002` elimination for simple loops).
    - Proof-checked indexing without `usize(...)` casts (`a[i]` when `0 <= i < len(a)`) + lossless same-sign integer widening.

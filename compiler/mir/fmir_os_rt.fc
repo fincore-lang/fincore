@@ -1,0 +1,1958 @@
+// Lazy Pure-fMIR OS Runtime Helpers (`compiler/mir/fmir_os_rt.fc`).
+//
+// Lowers FinCore OS capability effects (`Stdio`, `Exit`, `Env`, `Clock`, `FS`)
+// and compiler runtime externs (`_fc_rt_clock_now`, `_fc_rt_fs_chmod_exec`,
+// `_fc_rt_fs_rename`) into lean, lazily emitted `fmir/ir` functions backed
+// solely by `ir.OpSyscall` — zero hand-written assembly, zero GC, zero globals.
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"finc/types"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const NumLazyOSHelpers u32 = 22
+
+func addOSFunc(dst *ir.Module, sc const *StreamFMIRCtx, name string, ps const []u32, ret u32) u32 {
+	if sc.PerFuncStream {
+		return dst.AddFuncDecl(name, ps, ret)
+	}
+	return dst.AddFunc(name, ps, ret)
+}
+
+func emitSys(dst *ir.Module, blk u32, nr i64, args const []u32) u32 {
+	as := dst.ArgCount
+	for i := usize(0); i < len(args); i++ {
+		dst.AddArg(args[i])
+	}
+	res := dst.NewVal(ir.TyI64)
+	dst.Emit(blk, ir.Inst{
+		Op:     ir.OpSyscall,
+		Aux:    0,
+		Dst:    res,
+		TypeID: ir.TyI64,
+		A:      dst.EmitConstInt(blk, ir.TyI64, nr),
+		B:      as,
+		C:      u32(len(args)),
+	})
+	return res
+}
+
+// emitCopyStrToCPath copies a FinCore `string` (`TyStr`) into a 512-byte stack buffer
+// and NUL-terminates it (clamping length to 511 bytes) for OS path syscalls.
+func emitCopyStrToCPath(dst *ir.Module, fid u32, blk u32, strVal u32) u32 {
+	bufTy := dst.Types.InternArray(ir.TyU8, 512)
+	pbuf := dst.NewVal(dst.Types.InternPtr(bufTy, ir.AddrStack, true))
+	dst.Emit(blk, ir.Inst{Op: ir.OpAlloca, Dst: pbuf, TypeID: bufTy, A: 0})
+	sp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(blk, ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: strVal})
+	sl := dst.NewVal(ir.TyI64)
+	dst.Emit(blk, ir.Inst{Op: ir.OpFatMeta, Dst: sl, TypeID: ir.TyI64, A: strVal})
+	maxL := dst.EmitConstInt(blk, ir.TyI64, 511)
+	lt := dst.EmitCmp(blk, ir.CmpULt, sl, maxL)
+	cl := dst.NewVal(ir.TyI64)
+	dst.Emit(blk, ir.Inst{Op: ir.OpSelect, Dst: cl, TypeID: ir.TyI64, A: lt, B: sl, C: maxL})
+	dst.Emit(blk, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: pbuf, B: sp, C: cl})
+	endP := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(blk, ir.Inst{Op: ir.OpIndexAddr, Dst: endP, TypeID: ir.TyRawPtr, A: pbuf, B: cl, C: 1})
+	dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: endP, B: dst.EmitConstInt(blk, ir.TyU8, 0)})
+	return pbuf
+}
+
+func streamEmitOSMethod(dst *ir.Module, sc *StreamFMIRCtx, fn const *Func, curBlk u32, ins Inst, bm u16, argOff u32) bool {
+	// 1. Stdio.WriteStdout / Stdio.WriteStderr
+	if (bm == types.BMStdioWriteStdout || bm == types.BMStdioWriteStderr) && u32(ins.B) > argOff {
+		dataSl := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dataSl})
+		dl := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyI64, A: dataSl})
+		var fdVal i64 = 1
+		if bm == types.BMStdioWriteStderr { fdVal = 2 }
+		var sa [3]u32
+		sa[0] = dst.EmitConstInt(curBlk, ir.TyI64, fdVal)
+		sa[1] = dp
+		sa[2] = dl
+		sysRes := emitSys(dst, curBlk, 1, sa[:])
+		if ins.Dst != 0 {
+			neg := dst.EmitCmp(curBlk, ir.CmpSLt, sysRes, dst.EmitConstInt(curBlk, ir.TyI64, 0))
+			errV := dst.NewVal(ir.TyU64)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(curBlk, ir.TyU64, 1), C: dst.EmitConstInt(curBlk, ir.TyU64, 0)})
+			streamStoreLocal(dst, sc, curBlk, ins.Dst, errV)
+		}
+		sc.LastCallVal = sysRes
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 2. Stdio.ReadStdin
+	if bm == types.BMStdioReadStdin && u32(ins.B) > argOff {
+		dataSl := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dataSl})
+		dl := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyI64, A: dataSl})
+		var sa [3]u32
+		sa[0] = dst.EmitConstInt(curBlk, ir.TyI64, 0)
+		sa[1] = dp
+		sa[2] = dl
+		sysRes := emitSys(dst, curBlk, 0, sa[:])
+		if ins.Dst != 0 {
+			streamStoreLocal(dst, sc, curBlk, ins.Dst, sysRes)
+		}
+		sc.LastCallVal = sysRes
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 3. Exit.Exit
+	if bm == types.BMExitExit && u32(ins.B) > argOff {
+		codeV := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		var sa [1]u32
+		sa[0] = codeV
+		_ = emitSys(dst, curBlk, 231, sa[:])
+		sc.LastCallVal = 0
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 4. Clock.Now / Clock.UnixNs
+	if bm == types.BMClockNow || bm == types.BMClockUnixNs {
+		if sc.RtClockNowFid == 0 {
+			var noP [0]u32
+			sc.RtClockNowFid = addOSFunc(dst, sc, "__fc_fmir_clock_now", noP[:], ir.TyU64) + 1
+		}
+		var noA [0]u32
+		res := dst.EmitCall(curBlk, sc.RtClockNowFid-1, noA[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 5. Clock.Sleep(durNs u64) error
+	if bm == types.BMClockSleep && u32(ins.B) > argOff {
+		if sc.RtClockSleepFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyU64
+			sc.RtClockSleepFid = addOSFunc(dst, sc, "__fc_fmir_clock_sleep", ps[:], ir.TyU64) + 1
+		}
+		var ca [1]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		res := dst.EmitCall(curBlk, sc.RtClockSleepFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 6. Env.ArgsCount() usize
+	if bm == types.BMEnvArgsCount {
+		if sc.RtEnvArgcFid == 0 {
+			var noP [0]u32
+			sc.RtEnvArgcFid = addOSFunc(dst, sc, "__fc_fmir_env_argc", noP[:], ir.TyU64) + 1
+		}
+		var noA [0]u32
+		res := dst.EmitCall(curBlk, sc.RtEnvArgcFid-1, noA[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 7. Env.Arg(idx usize) string
+	if bm == types.BMEnvArg && u32(ins.B) > argOff {
+		if sc.RtEnvArgFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyU64
+			sc.RtEnvArgFid = addOSFunc(dst, sc, "__fc_fmir_env_arg", ps[:], ir.TyStr) + 1
+		}
+		var ca [1]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		res := dst.EmitCall(curBlk, sc.RtEnvArgFid-1, ca[:], ir.TyStr)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 8. Env.Getenv(key string) (string, bool)
+	if bm == types.BMEnvGetenv && u32(ins.B) > argOff {
+		if sc.RtEnvGetenvFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyStr
+			sc.RtEnvGetenvFid = addOSFunc(dst, sc, "__fc_fmir_env_getenv", ps[:], ir.TyStr) + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff]))
+		res := dst.NewVal(ir.TyStr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 3, Dst: res, TypeID: ir.TyStr, A: sc.RtEnvGetenvFid - 1, B: as, C: 1})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 9. FS.ReadFileInto(path string, dst []byte) (usize, error)
+	if bm == types.BMFSReadFileInto && u32(ins.B) > argOff+1 {
+		sliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtFSReadFileFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyStr
+			ps[1] = sliceTy
+			sc.RtFSReadFileFid = addOSFunc(dst, sc, "__fc_fmir_fs_readfile", ps[:], ir.TyU64) + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1]))
+		res := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 2, Dst: res, TypeID: ir.TyU64, A: sc.RtFSReadFileFid - 1, B: as, C: 2})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 10. FS.WriteFile(path string, data const []byte) error
+	if bm == types.BMFSWriteFile && u32(ins.B) > argOff+1 {
+		sliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtFSWriteFileFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyStr
+			ps[1] = sliceTy
+			sc.RtFSWriteFileFid = addOSFunc(dst, sc, "__fc_fmir_fs_writefile", ps[:], ir.TyU64) + 1
+		}
+		var ca [2]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1])
+		res := dst.EmitCall(curBlk, sc.RtFSWriteFileFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 11. FS.IsDir(path string) bool
+	if bm == types.BMFSIsDir && u32(ins.B) > argOff {
+		if sc.RtFSIsDirFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyStr
+			sc.RtFSIsDirFid = addOSFunc(dst, sc, "__fc_fmir_fs_isdir", ps[:], ir.TyBool) + 1
+		}
+		var ca [1]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		res := dst.EmitCall(curBlk, sc.RtFSIsDirFid-1, ca[:], ir.TyBool)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 12. FS.Exists(path string) bool
+	if bm == types.BMFSExists && u32(ins.B) > argOff {
+		if sc.RtFSExistsFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyStr
+			sc.RtFSExistsFid = addOSFunc(dst, sc, "__fc_fmir_fs_exists", ps[:], ir.TyBool) + 1
+		}
+		var ca [1]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		res := dst.EmitCall(curBlk, sc.RtFSExistsFid-1, ca[:], ir.TyBool)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 13. FS.FileSize(path string) (u64, error)
+	if bm == types.BMFSFileSize && u32(ins.B) > argOff {
+		if sc.RtFSFileSizeFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyStr
+			sc.RtFSFileSizeFid = addOSFunc(dst, sc, "__fc_fmir_fs_filesize", ps[:], ir.TyU64) + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff]))
+		res := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 2, Dst: res, TypeID: ir.TyU64, A: sc.RtFSFileSizeFid - 1, B: as, C: 1})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 14. FS.RemoveAll(path string) error
+	if bm == types.BMFSRemoveAll && u32(ins.B) > argOff {
+		if sc.RtFSRemoveAllFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyStr
+			sc.RtFSRemoveAllFid = addOSFunc(dst, sc, "__fc_fmir_fs_remove", ps[:], ir.TyU64) + 1
+		}
+		var ca [1]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		res := dst.EmitCall(curBlk, sc.RtFSRemoveAllFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 15. FS.MkdirAll(path string) error
+	if bm == types.BMFSMkdirAll && u32(ins.B) > argOff {
+		if sc.RtFSMkdirAllFid == 0 {
+			var ps [1]u32
+			ps[0] = ir.TyStr
+			sc.RtFSMkdirAllFid = addOSFunc(dst, sc, "__fc_fmir_fs_mkdir", ps[:], ir.TyU64) + 1
+		}
+		var ca [1]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		res := dst.EmitCall(curBlk, sc.RtFSMkdirAllFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 16. FS.Rename(oldPath, newPath string) error
+	if bm == types.BMFSRename && u32(ins.B) > argOff+1 {
+		if sc.RtFSRenameFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyStr
+			ps[1] = ir.TyStr
+			sc.RtFSRenameFid = addOSFunc(dst, sc, "__fc_fmir_fs_rename", ps[:], ir.TyU64) + 1
+		}
+		var ca [2]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1])
+		res := dst.EmitCall(curBlk, sc.RtFSRenameFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 17. FS.ReadFileAt(path string, offset u64, dst []byte) (usize, error)
+	if bm == types.BMFSReadFileAt && u32(ins.B) > argOff+2 {
+		sliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtFSReadFileAtFid == 0 {
+			var ps [3]u32
+			ps[0] = ir.TyStr
+			ps[1] = ir.TyU64
+			ps[2] = sliceTy
+			sc.RtFSReadFileAtFid = addOSFunc(dst, sc, "__fc_fmir_fs_readfile_at", ps[:], ir.TyU64) + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+2]))
+		res := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 2, Dst: res, TypeID: ir.TyU64, A: sc.RtFSReadFileAtFid - 1, B: as, C: 3})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 18. FS.AppendFile(path string, data const []byte) error
+	if bm == types.BMFSAppendFile && u32(ins.B) > argOff+1 {
+		sliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtFSAppendFileFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyStr
+			ps[1] = sliceTy
+			sc.RtFSAppendFileFid = addOSFunc(dst, sc, "__fc_fmir_fs_appendfile", ps[:], ir.TyU64) + 1
+		}
+		var ca [2]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1])
+		res := dst.EmitCall(curBlk, sc.RtFSAppendFileFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 19. FS.WriteFile2(path string, part1 const []byte, part2 const []byte) error
+	if bm == types.BMFSWriteFile2 && u32(ins.B) > argOff+2 {
+		sliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtFSWriteFile2Fid == 0 {
+			var ps [3]u32
+			ps[0] = ir.TyStr
+			ps[1] = sliceTy
+			ps[2] = sliceTy
+			sc.RtFSWriteFile2Fid = addOSFunc(dst, sc, "__fc_fmir_fs_writefile2", ps[:], ir.TyU64) + 1
+		}
+		var ca [3]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1])
+		ca[2] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+2])
+		res := dst.EmitCall(curBlk, sc.RtFSWriteFile2Fid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 20. FS.ListSourceFiles(dir string, names []string, nameBuf []byte) (usize, error)
+	if bm == types.BMFSListSourceFiles && u32(ins.B) > argOff+2 {
+		strSliceTy := dst.Types.InternSlice(ir.TyStr)
+		byteSliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtFSListSrcFid == 0 {
+			var ps [3]u32
+			ps[0] = ir.TyStr
+			ps[1] = strSliceTy
+			ps[2] = byteSliceTy
+			sc.RtFSListSrcFid = addOSFunc(dst, sc, "__fc_fmir_fs_list_fc", ps[:], ir.TyU64) + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+2]))
+		res := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 2, Dst: res, TypeID: ir.TyU64, A: sc.RtFSListSrcFid - 1, B: as, C: 3})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 21. FS.MkdirTemp(prefix string, dst []byte) (string, error)
+	if bm == types.BMFSMkdirTemp && u32(ins.B) > argOff+1 {
+		byteSliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtFSMkdirTempFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyStr
+			ps[1] = byteSliceTy
+			sc.RtFSMkdirTempFid = addOSFunc(dst, sc, "__fc_fmir_fs_mkdir_temp", ps[:], ir.TyStr) + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1]))
+		res := dst.NewVal(ir.TyStr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 3, Dst: res, TypeID: ir.TyStr, A: sc.RtFSMkdirTempFid - 1, B: as, C: 2})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 22. Env.Getwd(dst []byte) (usize, error)
+	if bm == types.BMEnvGetwd && u32(ins.B) > argOff {
+		byteSliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtEnvGetwdFid == 0 {
+			var ps [1]u32
+			ps[0] = byteSliceTy
+			sc.RtEnvGetwdFid = addOSFunc(dst, sc, "__fc_fmir_env_getwd", ps[:], ir.TyU64) + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff]))
+		res := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 2, Dst: res, TypeID: ir.TyU64, A: sc.RtEnvGetwdFid - 1, B: as, C: 1})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// 23. Exec.Run([ctx,] bin string, args []string, env []string, workdir string, errBuf []byte) (i32, usize, error)
+	if bm == types.BMExecRun && u32(ins.B) >= argOff+5 {
+		strSliceTy := dst.Types.InternSlice(ir.TyStr)
+		byteSliceTy := dst.Types.InternSlice(ir.TyU8)
+		if sc.RtExecRunFid == 0 {
+			var ps [5]u32
+			ps[0] = ir.TyStr
+			ps[1] = strSliceTy
+			ps[2] = strSliceTy
+			ps[3] = ir.TyStr
+			ps[4] = byteSliceTy
+			sc.RtExecRunFid = addOSFunc(dst, sc, "__fc_fmir_exec_run", ps[:], ir.TyI64) + 1
+		}
+		base := argOff
+		if u32(ins.B) >= argOff+6 {
+			base = argOff + 1
+		}
+		as := dst.ArgCount
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+base]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+base+1]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+base+2]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+base+3]))
+		dst.AddArg(streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+base+4]))
+		res := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCall, Aux: 3, Dst: res, TypeID: ir.TyI64, A: sc.RtExecRunFid - 1, B: as, C: 5})
+		if ins.Dst != 0 {
+			if sc.LocType[ins.Dst] == ir.TyI32 {
+				c32 := dst.NewVal(ir.TyI32)
+				dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: c32, TypeID: ir.TyI32, A: res})
+				streamStoreLocal(dst, sc, curBlk, ins.Dst, c32)
+			} else {
+				streamStoreLocal(dst, sc, curBlk, ins.Dst, res)
+			}
+		}
+		sc.LastCallVal = res
+		sc.LastCallSym = 0
+		sc.LastCallIsMono = false
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	return false
+}
+
+func streamEmitExternCall(p *pool.State, st *syntax.State, ts *types.State, fn const *Func, dst *ir.Module, sc *StreamFMIRCtx, curBlk u32, ins Inst, csym u32) {
+	dn := ts.Syms[csym].DeclNode
+	cSymStr := st.Nodes[dn].E
+	if cSymStr == 0 { cSymStr = ts.Syms[csym].NameStr }
+	cname := p.StrSlice(cSymStr)
+	if pool.SliceEq(cname, const []byte("_fc_rt_clock_now")) {
+		if sc.RtClockNowFid == 0 {
+			var noP [0]u32
+			sc.RtClockNowFid = addOSFunc(dst, sc, "__fc_fmir_clock_now", noP[:], ir.TyU64) + 1
+		}
+		var noA [0]u32
+		res := dst.EmitCall(curBlk, sc.RtClockNowFid-1, noA[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		return
+	}
+	if pool.SliceEq(cname, const []byte("_fc_rt_fs_chmod_exec")) && ins.B >= 2 {
+		if sc.RtFSChmodExecFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyRawPtr
+			ps[1] = ir.TyU64
+			sc.RtFSChmodExecFid = addOSFunc(dst, sc, "__fc_fmir_fs_chmod_exec", ps[:], ir.TyVoid) + 1
+		}
+		var ca [2]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+		_ = dst.EmitCall(curBlk, sc.RtFSChmodExecFid-1, ca[:], ir.TyVoid)
+		return
+	}
+	if pool.SliceEq(cname, const []byte("_fc_rt_fs_rename")) && ins.B >= 4 {
+		if sc.RtFSRenameFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyStr
+			ps[1] = ir.TyStr
+			sc.RtFSRenameFid = addOSFunc(dst, sc, "__fc_fmir_fs_rename", ps[:], ir.TyU64) + 1
+		}
+		p1 := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+		l1 := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+		p2 := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+2])
+		l2 := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+3])
+		s1 := dst.NewVal(ir.TyStr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMake, Dst: s1, TypeID: ir.TyStr, A: p1, B: l1})
+		s2 := dst.NewVal(ir.TyStr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMake, Dst: s2, TypeID: ir.TyStr, A: p2, B: l2})
+		var ca [2]u32
+		ca[0] = s1
+		ca[1] = s2
+		res := dst.EmitCall(curBlk, sc.RtFSRenameFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		return
+	}
+	if pool.SliceEq(cname, const []byte("_fc_rt_fs_list_entries")) && ins.B >= 4 {
+		if sc.RtFSListEntriesFid == 0 {
+			var ps [4]u32
+			ps[0] = ir.TyRawPtr
+			ps[1] = ir.TyU64
+			ps[2] = ir.TyRawPtr
+			ps[3] = ir.TyU64
+			sc.RtFSListEntriesFid = addOSFunc(dst, sc, "__fc_fmir_fs_list_entries", ps[:], ir.TyU64) + 1
+		}
+		var ca [4]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+		ca[2] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+2])
+		ca[3] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+3])
+		res := dst.EmitCall(curBlk, sc.RtFSListEntriesFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, res) }
+		return
+	}
+}
+
+// streamEmitLazyOSHelpers emits all referenced OS runtime helpers (whole-module mode).
+func streamEmitLazyOSHelpers(dst *ir.Module, sc *StreamFMIRCtx) {
+	for idx := u32(0); idx < NumLazyOSHelpers; idx++ {
+		_, _ = StreamEmitOneLazyOSHelper(dst, sc, idx)
+	}
+}
+
+// StreamEmitOneLazyOSHelper emits helper `idx` (0..NumLazyOSHelpers-1) if it was
+// referenced during lowering, preparing fresh per-function arenas when `sc.PerFuncStream` is true.
+func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32, bool) {
+	// 1. __fc_fmir_clock_now() -> u64 (clock_gettime(CLOCK_MONOTONIC=1, &ts))
+	if idx == 0 && sc.RtClockNowFid != 0 {
+		fid := sc.RtClockNowFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		blk := dst.AddBlock(fid, ir.HintNone)
+		tsTy := dst.Types.InternArray(ir.TyU8, 16)
+		tsPtr := dst.NewVal(dst.Types.InternPtr(tsTy, ir.AddrStack, true))
+		dst.Emit(blk, ir.Inst{Op: ir.OpAlloca, Dst: tsPtr, TypeID: tsTy, A: 0})
+		var sa [2]u32
+		sa[0] = dst.EmitConstInt(blk, ir.TyI64, 1) // CLOCK_MONOTONIC
+		sa[1] = tsPtr
+		_ = emitSys(dst, blk, 228, sa[:])
+		sec := dst.NewVal(ir.TyU64)
+		dst.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: sec, TypeID: ir.TyU64, A: tsPtr, B: 0})
+		nsec := dst.NewVal(ir.TyU64)
+		dst.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: nsec, TypeID: ir.TyU64, A: tsPtr, B: 8})
+		mul := dst.EmitBin(blk, ir.BinMul, ir.TyU64, sec, dst.EmitConstInt(blk, ir.TyU64, 1000000000))
+		tot := dst.EmitBin(blk, ir.BinAdd, ir.TyU64, mul, nsec)
+		dst.EmitRet(blk, tot)
+		return fid, true
+	}
+
+	// 2. __fc_fmir_clock_sleep(durNs u64) -> error
+	if idx == 1 && sc.RtClockSleepFid != 0 {
+		fid := sc.RtClockSleepFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		blk := dst.AddBlock(fid, ir.HintNone)
+		dur := dst.FuncParamVal(fid, 0)
+		tsTy := dst.Types.InternArray(ir.TyU8, 16)
+		tsPtr := dst.NewVal(dst.Types.InternPtr(tsTy, ir.AddrStack, true))
+		dst.Emit(blk, ir.Inst{Op: ir.OpAlloca, Dst: tsPtr, TypeID: tsTy, A: 0})
+		bil := dst.EmitConstInt(blk, ir.TyU64, 1000000000)
+		sec := dst.EmitBin(blk, ir.BinUDiv, ir.TyU64, dur, bil)
+		nsec := dst.EmitBin(blk, ir.BinURem, ir.TyU64, dur, bil)
+		dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: tsPtr, B: sec, C: 0})
+		dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: tsPtr, B: nsec, C: 8})
+		var sa [2]u32
+		sa[0] = tsPtr
+		sa[1] = dst.EmitConstInt(blk, ir.TyRawPtr, 0)
+		_ = emitSys(dst, blk, 35, sa[:])
+		dst.EmitRet(blk, dst.EmitConstInt(blk, ir.TyU64, 0))
+		return fid, true
+	}
+
+	// 3. __fc_fmir_env_argc() -> u64
+	if idx == 2 && sc.RtEnvArgcFid != 0 {
+		fid := sc.RtEnvArgcFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		blk := dst.AddBlock(fid, ir.HintNone)
+		argc := dst.NewVal(ir.TyU64)
+		dst.Emit(blk, ir.Inst{Op: ir.OpSyscall, Aux: 1, Dst: argc, TypeID: ir.TyU64})
+		dst.EmitRet(blk, argc)
+		return fid, true
+	}
+
+	// 4. __fc_fmir_env_arg(idx u64) -> string (zero-copy over process argv)
+	if idx == 3 && sc.RtEnvArgFid != 0 {
+		fid := sc.RtEnvArgFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bOk := dst.AddBlock(fid, ir.HintNone)
+		bLoop := dst.AddBlock(fid, ir.HintLoopHeader)
+		bBody := dst.AddBlock(fid, ir.HintNone)
+		bRet := dst.AddBlock(fid, ir.HintNone)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+		idxP := dst.FuncParamVal(fid, 0)
+		argc := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpSyscall, Aux: 1, Dst: argc, TypeID: ir.TyU64})
+		argv := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpExtractField, Dst: argv, TypeID: ir.TyRawPtr, A: argc, B: 1})
+		inB := dst.EmitCmp(b0, ir.CmpULt, idxP, argc)
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: inB, B: bOk, C: bFail})
+		// bOk: load argv[idx] -> cstrPtr, compute strlen into lenSlot
+		slotP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bOk, ir.Inst{Op: ir.OpIndexAddr, Dst: slotP, TypeID: ir.TyRawPtr, A: argv, B: idxP, C: 8})
+		cstr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bOk, ir.Inst{Op: ir.OpLoad, Dst: cstr, TypeID: ir.TyRawPtr, A: slotP})
+		lSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(bOk, ir.Inst{Op: ir.OpAlloca, Dst: lSlot, TypeID: ir.TyU64, A: 0})
+		dst.Emit(bOk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: lSlot, B: dst.EmitConstInt(bOk, ir.TyU64, 0)})
+		dst.Emit(bOk, ir.Inst{Op: ir.OpBr, A: bLoop})
+		curL := dst.NewVal(ir.TyU64)
+		dst.Emit(bLoop, ir.Inst{Op: ir.OpLoad, Dst: curL, TypeID: ir.TyU64, A: lSlot})
+		chP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bLoop, ir.Inst{Op: ir.OpIndexAddr, Dst: chP, TypeID: ir.TyRawPtr, A: cstr, B: curL, C: 1})
+		ch := dst.NewVal(ir.TyU8)
+		dst.Emit(bLoop, ir.Inst{Op: ir.OpLoad, Dst: ch, TypeID: ir.TyU8, A: chP})
+		nz := dst.EmitCmp(bLoop, ir.CmpNe, ch, dst.EmitConstInt(bLoop, ir.TyU8, 0))
+		dst.Emit(bLoop, ir.Inst{Op: ir.OpCondBr, A: nz, B: bBody, C: bRet})
+		nxtL := dst.EmitBin(bBody, ir.BinAdd, ir.TyU64, curL, dst.EmitConstInt(bBody, ir.TyU64, 1))
+		dst.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: lSlot, B: nxtL})
+		dst.Emit(bBody, ir.Inst{Op: ir.OpBr, A: bLoop})
+		// bRet: return string(cstr, curL)
+		sv := dst.NewVal(ir.TyStr)
+		dst.Emit(bRet, ir.Inst{Op: ir.OpFatMake, Dst: sv, TypeID: ir.TyStr, A: cstr, B: curL})
+		dst.EmitRet(bRet, sv)
+		// bFail: return ""
+		esv := dst.NewVal(ir.TyStr)
+		dst.Emit(bFail, ir.Inst{Op: ir.OpFatMake, Dst: esv, TypeID: ir.TyStr, A: dst.EmitConstInt(bFail, ir.TyRawPtr, 0), B: dst.EmitConstInt(bFail, ir.TyU64, 0)})
+		dst.EmitRet(bFail, esv)
+		return fid, true
+	}
+
+	// 5. __fc_fmir_env_getenv(name string) -> (string, bool) (zero-copy over process envp)
+	if idx == 4 && sc.RtEnvGetenvFid != 0 {
+		fid := sc.RtEnvGetenvFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bOuter := dst.AddBlock(fid, ir.HintLoopHeader)
+		bCheck := dst.AddBlock(fid, ir.HintNone)
+		bCmpHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bCmpByte := dst.AddBlock(fid, ir.HintNone)
+		bCheckEq := dst.AddBlock(fid, ir.HintNone)
+		bFound := dst.AddBlock(fid, ir.HintNone)
+		bLenHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bLenInc := dst.AddBlock(fid, ir.HintNone)
+		bDone := dst.AddBlock(fid, ir.HintNone)
+		bNext := dst.AddBlock(fid, ir.HintNone)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+		nameStr := dst.FuncParamVal(fid, 0)
+		np := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: np, TypeID: ir.TyRawPtr, A: nameStr})
+		nl := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: nl, TypeID: ir.TyU64, A: nameStr})
+		argc := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpSyscall, Aux: 1, Dst: argc, TypeID: ir.TyU64})
+		envp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpExtractField, Dst: envp, TypeID: ir.TyRawPtr, A: argc, B: 2})
+		eiSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: eiSlot, TypeID: ir.TyU64, A: 0})
+		kSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: kSlot, TypeID: ir.TyU64, A: 0})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: eiSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpBr, A: bOuter})
+		// bOuter: entry = envp[ei]; if entry == 0 -> bFail
+		curE := dst.NewVal(ir.TyU64)
+		dst.Emit(bOuter, ir.Inst{Op: ir.OpLoad, Dst: curE, TypeID: ir.TyU64, A: eiSlot})
+		epAddr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bOuter, ir.Inst{Op: ir.OpIndexAddr, Dst: epAddr, TypeID: ir.TyRawPtr, A: envp, B: curE, C: 8})
+		entry := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bOuter, ir.Inst{Op: ir.OpLoad, Dst: entry, TypeID: ir.TyRawPtr, A: epAddr})
+		hasE := dst.EmitCmp(bOuter, ir.CmpNe, entry, dst.EmitConstInt(bOuter, ir.TyRawPtr, 0))
+		dst.Emit(bOuter, ir.Inst{Op: ir.OpCondBr, A: hasE, B: bCheck, C: bFail})
+		// bCheck: k = 0
+		dst.Emit(bCheck, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: kSlot, B: dst.EmitConstInt(bCheck, ir.TyU64, 0)})
+		dst.Emit(bCheck, ir.Inst{Op: ir.OpBr, A: bCmpHdr})
+		curK := dst.NewVal(ir.TyU64)
+		dst.Emit(bCmpHdr, ir.Inst{Op: ir.OpLoad, Dst: curK, TypeID: ir.TyU64, A: kSlot})
+		kLt := dst.EmitCmp(bCmpHdr, ir.CmpULt, curK, nl)
+		dst.Emit(bCmpHdr, ir.Inst{Op: ir.OpCondBr, A: kLt, B: bCmpByte, C: bCheckEq})
+		p1 := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpIndexAddr, Dst: p1, TypeID: ir.TyRawPtr, A: entry, B: curK, C: 1})
+		p2 := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpIndexAddr, Dst: p2, TypeID: ir.TyRawPtr, A: np, B: curK, C: 1})
+		c1 := dst.NewVal(ir.TyU8)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpLoad, Dst: c1, TypeID: ir.TyU8, A: p1})
+		c2 := dst.NewVal(ir.TyU8)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpLoad, Dst: c2, TypeID: ir.TyU8, A: p2})
+		eqC := dst.EmitCmp(bCmpByte, ir.CmpEq, c1, c2)
+		nk := dst.EmitBin(bCmpByte, ir.BinAdd, ir.TyU64, curK, dst.EmitConstInt(bCmpByte, ir.TyU64, 1))
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: kSlot, B: nk})
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpCondBr, A: eqC, B: bCmpHdr, C: bNext})
+		// bCheckEq: entry[nl] == '='
+		eqP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCheckEq, ir.Inst{Op: ir.OpIndexAddr, Dst: eqP, TypeID: ir.TyRawPtr, A: entry, B: nl, C: 1})
+		eqCh := dst.NewVal(ir.TyU8)
+		dst.Emit(bCheckEq, ir.Inst{Op: ir.OpLoad, Dst: eqCh, TypeID: ir.TyU8, A: eqP})
+		isEq := dst.EmitCmp(bCheckEq, ir.CmpEq, eqCh, dst.EmitConstInt(bCheckEq, ir.TyU8, '='))
+		dst.Emit(bCheckEq, ir.Inst{Op: ir.OpCondBr, A: isEq, B: bFound, C: bNext})
+		// bFound: valPtr = entry + nl + 1; k = 0
+		valStart := dst.EmitBin(bFound, ir.BinAdd, ir.TyU64, nl, dst.EmitConstInt(bFound, ir.TyU64, 1))
+		valPtr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bFound, ir.Inst{Op: ir.OpIndexAddr, Dst: valPtr, TypeID: ir.TyRawPtr, A: entry, B: valStart, C: 1})
+		dst.Emit(bFound, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: kSlot, B: dst.EmitConstInt(bFound, ir.TyU64, 0)})
+		dst.Emit(bFound, ir.Inst{Op: ir.OpBr, A: bLenHdr})
+		vl := dst.NewVal(ir.TyU64)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpLoad, Dst: vl, TypeID: ir.TyU64, A: kSlot})
+		vp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpIndexAddr, Dst: vp, TypeID: ir.TyRawPtr, A: valPtr, B: vl, C: 1})
+		vc := dst.NewVal(ir.TyU8)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpLoad, Dst: vc, TypeID: ir.TyU8, A: vp})
+		vnz := dst.EmitCmp(bLenHdr, ir.CmpNe, vc, dst.EmitConstInt(bLenHdr, ir.TyU8, 0))
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpCondBr, A: vnz, B: bLenInc, C: bDone})
+		nvl := dst.EmitBin(bLenInc, ir.BinAdd, ir.TyU64, vl, dst.EmitConstInt(bLenInc, ir.TyU64, 1))
+		dst.Emit(bLenInc, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: kSlot, B: nvl})
+		dst.Emit(bLenInc, ir.Inst{Op: ir.OpBr, A: bLenHdr})
+		// bDone: return (string(valPtr, vl), true)
+		sv := dst.NewVal(ir.TyStr)
+		dst.Emit(bDone, ir.Inst{Op: ir.OpFatMake, Dst: sv, TypeID: ir.TyStr, A: valPtr, B: vl})
+		as1 := dst.ArgCount
+		dst.AddArg(sv)
+		dst.AddArg(dst.EmitConstInt(bDone, ir.TyBool, 1))
+		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
+		// bNext: ei++
+		nei := dst.EmitBin(bNext, ir.BinAdd, ir.TyU64, curE, dst.EmitConstInt(bNext, ir.TyU64, 1))
+		dst.Emit(bNext, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: eiSlot, B: nei})
+		dst.Emit(bNext, ir.Inst{Op: ir.OpBr, A: bOuter})
+		// bFail: return ("", false)
+		esv := dst.NewVal(ir.TyStr)
+		dst.Emit(bFail, ir.Inst{Op: ir.OpFatMake, Dst: esv, TypeID: ir.TyStr, A: dst.EmitConstInt(bFail, ir.TyRawPtr, 0), B: dst.EmitConstInt(bFail, ir.TyU64, 0)})
+		as0 := dst.ArgCount
+		dst.AddArg(esv)
+		dst.AddArg(dst.EmitConstInt(bFail, ir.TyBool, 0))
+		dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
+		return fid, true
+	}
+
+	// 6. __fc_fmir_fs_readfile(path string, dst []byte) -> (usize, error)
+	if idx == 5 && sc.RtFSReadFileFid != 0 {
+		fid := sc.RtFSReadFileFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bLoop := dst.AddBlock(fid, ir.HintLoopHeader)
+		bRead := dst.AddBlock(fid, ir.HintNone)
+		bDone := dst.AddBlock(fid, ir.HintNone)
+		bErr := dst.AddBlock(fid, ir.HintNone)
+		pathStr := dst.FuncParamVal(fid, 0)
+		dstSl := dst.FuncParamVal(fid, 1)
+		cpath := emitCopyStrToCPath(dst, fid, b0, pathStr)
+		var oa [3]u32
+		oa[0] = cpath
+		oa[1] = dst.EmitConstInt(b0, ir.TyI64, 0) // O_RDONLY
+		oa[2] = dst.EmitConstInt(b0, ir.TyI64, 0)
+		fd := emitSys(dst, b0, 2, oa[:])
+		okOpen := dst.EmitCmp(b0, ir.CmpSGe, fd, dst.EmitConstInt(b0, ir.TyI64, 0))
+		tSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: tSlot, TypeID: ir.TyU64, A: 0})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: tSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dstSl})
+		dl := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: dstSl})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okOpen, B: bLoop, C: bErr})
+		tot := dst.NewVal(ir.TyU64)
+		dst.Emit(bLoop, ir.Inst{Op: ir.OpLoad, Dst: tot, TypeID: ir.TyU64, A: tSlot})
+		hasRoom := dst.EmitCmp(bLoop, ir.CmpULt, tot, dl)
+		dst.Emit(bLoop, ir.Inst{Op: ir.OpCondBr, A: hasRoom, B: bRead, C: bDone})
+		curP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bRead, ir.Inst{Op: ir.OpIndexAddr, Dst: curP, TypeID: ir.TyRawPtr, A: dp, B: tot, C: 1})
+		rem := dst.EmitBin(bRead, ir.BinSub, ir.TyU64, dl, tot)
+		var ra [3]u32
+		ra[0] = fd
+		ra[1] = curP
+		ra[2] = rem
+		nr := emitSys(dst, bRead, 0, ra[:])
+		gotPos := dst.EmitCmp(bRead, ir.CmpSGt, nr, dst.EmitConstInt(bRead, ir.TyI64, 0))
+		ntot := dst.EmitBin(bRead, ir.BinAdd, ir.TyU64, tot, nr)
+		dst.Emit(bRead, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: tSlot, B: ntot})
+		dst.Emit(bRead, ir.Inst{Op: ir.OpCondBr, A: gotPos, B: bLoop, C: bDone})
+		// bDone: close(fd), return (tot, 0)
+		var ca [1]u32
+		ca[0] = fd
+		_ = emitSys(dst, bDone, 3, ca[:])
+		finalN := dst.NewVal(ir.TyU64)
+		dst.Emit(bDone, ir.Inst{Op: ir.OpLoad, Dst: finalN, TypeID: ir.TyU64, A: tSlot})
+		as1 := dst.ArgCount
+		dst.AddArg(finalN)
+		dst.AddArg(dst.EmitConstInt(bDone, ir.TyU64, 0))
+		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
+		// bErr: return (0, ErrIO=1)
+		as0 := dst.ArgCount
+		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 0))
+		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 1))
+		dst.Emit(bErr, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
+		return fid, true
+	}
+
+	// 7. __fc_fmir_fs_writefile(path string, data const []byte) -> error
+	if idx == 6 && sc.RtFSWriteFileFid != 0 {
+		fid := sc.RtFSWriteFileFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bWr := dst.AddBlock(fid, ir.HintNone)
+		bErr := dst.AddBlock(fid, ir.HintNone)
+		pathStr := dst.FuncParamVal(fid, 0)
+		dataSl := dst.FuncParamVal(fid, 1)
+		cpath := emitCopyStrToCPath(dst, fid, b0, pathStr)
+		var oa [3]u32
+		oa[0] = cpath
+		oa[1] = dst.EmitConstInt(b0, ir.TyI64, 0x241) // O_WRONLY|O_CREAT|O_TRUNC
+		oa[2] = dst.EmitConstInt(b0, ir.TyI64, 0x1a4) // 0644
+		fd := emitSys(dst, b0, 2, oa[:])
+		okOpen := dst.EmitCmp(b0, ir.CmpSGe, fd, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okOpen, B: bWr, C: bErr})
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dataSl})
+		dl := dst.NewVal(ir.TyU64)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: dataSl})
+		var wa [3]u32
+		wa[0] = fd
+		wa[1] = dp
+		wa[2] = dl
+		wr := emitSys(dst, bWr, 1, wa[:])
+		var ca [1]u32
+		ca[0] = fd
+		_ = emitSys(dst, bWr, 3, ca[:])
+		neg := dst.EmitCmp(bWr, ir.CmpSLt, wr, dst.EmitConstInt(bWr, ir.TyI64, 0))
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bWr, ir.TyU64, 1), C: dst.EmitConstInt(bWr, ir.TyU64, 0)})
+		dst.EmitRet(bWr, errV)
+		dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, 1))
+		return fid, true
+	}
+
+	// 8. __fc_fmir_fs_isdir(path string) -> bool (stat: st_mode at +24, (mode & 0xf000) == 0x4000)
+	if idx == 7 && sc.RtFSIsDirFid != 0 {
+		fid := sc.RtFSIsDirFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bOk := dst.AddBlock(fid, ir.HintNone)
+		bNo := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		stTy := dst.Types.InternArray(ir.TyU8, 144)
+		stPtr := dst.NewVal(dst.Types.InternPtr(stTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: stPtr, TypeID: stTy, A: 0})
+		var sa [2]u32
+		sa[0] = cpath
+		sa[1] = stPtr
+		sr := emitSys(dst, b0, 4, sa[:])
+		okS := dst.EmitCmp(b0, ir.CmpEq, sr, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okS, B: bOk, C: bNo})
+		mode := dst.NewVal(ir.TyU32)
+		dst.Emit(bOk, ir.Inst{Op: ir.OpLoad, Dst: mode, TypeID: ir.TyU32, A: stPtr, B: 24})
+		masked := dst.EmitBin(bOk, ir.BinAnd, ir.TyU32, mode, dst.EmitConstInt(bOk, ir.TyU32, 0xf000))
+		isD := dst.EmitCmp(bOk, ir.CmpEq, masked, dst.EmitConstInt(bOk, ir.TyU32, 0x4000))
+		dst.EmitRet(bOk, isD)
+		dst.EmitRet(bNo, dst.EmitConstInt(bNo, ir.TyBool, 0))
+		return fid, true
+	}
+
+	// 9. __fc_fmir_fs_exists(path string) -> bool
+	if idx == 8 && sc.RtFSExistsFid != 0 {
+		fid := sc.RtFSExistsFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		stTy := dst.Types.InternArray(ir.TyU8, 144)
+		stPtr := dst.NewVal(dst.Types.InternPtr(stTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: stPtr, TypeID: stTy, A: 0})
+		var sa [2]u32
+		sa[0] = cpath
+		sa[1] = stPtr
+		sr := emitSys(dst, b0, 4, sa[:])
+		ex := dst.EmitCmp(b0, ir.CmpEq, sr, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dst.EmitRet(b0, ex)
+		return fid, true
+	}
+
+	// 10. __fc_fmir_fs_filesize(path string) -> (u64, error) (stat: st_size at +48)
+	if idx == 9 && sc.RtFSFileSizeFid != 0 {
+		fid := sc.RtFSFileSizeFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bOk := dst.AddBlock(fid, ir.HintNone)
+		bNo := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		stTy := dst.Types.InternArray(ir.TyU8, 144)
+		stPtr := dst.NewVal(dst.Types.InternPtr(stTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: stPtr, TypeID: stTy, A: 0})
+		var sa [2]u32
+		sa[0] = cpath
+		sa[1] = stPtr
+		sr := emitSys(dst, b0, 4, sa[:])
+		okS := dst.EmitCmp(b0, ir.CmpEq, sr, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okS, B: bOk, C: bNo})
+		sz := dst.NewVal(ir.TyU64)
+		dst.Emit(bOk, ir.Inst{Op: ir.OpLoad, Dst: sz, TypeID: ir.TyU64, A: stPtr, B: 48})
+		as1 := dst.ArgCount
+		dst.AddArg(sz)
+		dst.AddArg(dst.EmitConstInt(bOk, ir.TyU64, 0))
+		dst.Emit(bOk, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
+		as0 := dst.ArgCount
+		dst.AddArg(dst.EmitConstInt(bNo, ir.TyU64, 0))
+		dst.AddArg(dst.EmitConstInt(bNo, ir.TyU64, 1))
+		dst.Emit(bNo, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
+		return fid, true
+	}
+
+	// 11. __fc_fmir_fs_remove(path string) -> error (unlink then rmdir)
+	if idx == 10 && sc.RtFSRemoveAllFid != 0 {
+		fid := sc.RtFSRemoveAllFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		var sa [1]u32
+		sa[0] = cpath
+		_ = emitSys(dst, b0, 87, sa[:]) // unlink
+		_ = emitSys(dst, b0, 84, sa[:]) // rmdir
+		dst.EmitRet(b0, dst.EmitConstInt(b0, ir.TyU64, 0))
+		return fid, true
+	}
+
+	// 12. __fc_fmir_fs_mkdir(path string) -> error
+	if idx == 11 && sc.RtFSMkdirAllFid != 0 {
+		fid := sc.RtFSMkdirAllFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		var sa [2]u32
+		sa[0] = cpath
+		sa[1] = dst.EmitConstInt(b0, ir.TyI64, 0x1ed) // 0755
+		_ = emitSys(dst, b0, 83, sa[:])
+		dst.EmitRet(b0, dst.EmitConstInt(b0, ir.TyU64, 0))
+		return fid, true
+	}
+
+	// 13. __fc_fmir_fs_rename(oldPath, newPath string) -> error
+	if idx == 12 && sc.RtFSRenameFid != 0 {
+		fid := sc.RtFSRenameFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		p1 := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		p2 := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 1))
+		var sa [2]u32
+		sa[0] = p1
+		sa[1] = p2
+		rr := emitSys(dst, b0, 82, sa[:])
+		neg := dst.EmitCmp(b0, ir.CmpSLt, rr, dst.EmitConstInt(b0, ir.TyI64, 0))
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(b0, ir.TyU64, 1), C: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.EmitRet(b0, errV)
+		return fid, true
+	}
+
+	// 14. __fc_fmir_fs_chmod_exec(ptr *byte, n usize)
+	if idx == 13 && sc.RtFSChmodExecFid != 0 {
+		fid := sc.RtFSChmodExecFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		sv := dst.NewVal(ir.TyStr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMake, Dst: sv, TypeID: ir.TyStr, A: dst.FuncParamVal(fid, 0), B: dst.FuncParamVal(fid, 1)})
+		cpath := emitCopyStrToCPath(dst, fid, b0, sv)
+		var sa [2]u32
+		sa[0] = cpath
+		sa[1] = dst.EmitConstInt(b0, ir.TyI64, 0x1ed) // 0755
+		_ = emitSys(dst, b0, 90, sa[:])
+		dst.Emit(b0, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		return fid, true
+	}
+
+	// 15. __fc_fmir_fs_readfile_at(path string, offset u64, dst []byte) -> (usize, error)
+	if idx == 14 && sc.RtFSReadFileAtFid != 0 {
+		fid := sc.RtFSReadFileAtFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bRd := dst.AddBlock(fid, ir.HintNone)
+		bErr := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		offV := dst.FuncParamVal(fid, 1)
+		dstSl := dst.FuncParamVal(fid, 2)
+		var oa [3]u32
+		oa[0] = cpath
+		oa[1] = dst.EmitConstInt(b0, ir.TyI64, 0) // O_RDONLY
+		oa[2] = dst.EmitConstInt(b0, ir.TyI64, 0)
+		fd := emitSys(dst, b0, 2, oa[:])
+		okO := dst.EmitCmp(b0, ir.CmpSGe, fd, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okO, B: bRd, C: bErr})
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bRd, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dstSl})
+		dl := dst.NewVal(ir.TyU64)
+		dst.Emit(bRd, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: dstSl})
+		var pa [4]u32
+		pa[0] = fd
+		pa[1] = dp
+		pa[2] = dl
+		pa[3] = offV
+		nr := emitSys(dst, bRd, 17, pa[:]) // SYS_pread64
+		var ca [1]u32
+		ca[0] = fd
+		_ = emitSys(dst, bRd, 3, ca[:])
+		neg := dst.EmitCmp(bRd, ir.CmpSLt, nr, dst.EmitConstInt(bRd, ir.TyI64, 0))
+		nOut := dst.NewVal(ir.TyU64)
+		dst.Emit(bRd, ir.Inst{Op: ir.OpSelect, Dst: nOut, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bRd, ir.TyU64, 0), C: nr})
+		eOut := dst.NewVal(ir.TyU64)
+		dst.Emit(bRd, ir.Inst{Op: ir.OpSelect, Dst: eOut, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bRd, ir.TyU64, 1), C: dst.EmitConstInt(bRd, ir.TyU64, 0)})
+		as1 := dst.ArgCount
+		dst.AddArg(nOut)
+		dst.AddArg(eOut)
+		dst.Emit(bRd, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
+		as0 := dst.ArgCount
+		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 0))
+		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 1))
+		dst.Emit(bErr, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
+		return fid, true
+	}
+
+	// 16. __fc_fmir_fs_appendfile(path string, data const []byte) -> error
+	if idx == 15 && sc.RtFSAppendFileFid != 0 {
+		fid := sc.RtFSAppendFileFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bWr := dst.AddBlock(fid, ir.HintNone)
+		bErr := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		dataSl := dst.FuncParamVal(fid, 1)
+		var oa [3]u32
+		oa[0] = cpath
+		oa[1] = dst.EmitConstInt(b0, ir.TyI64, 0x441) // O_WRONLY|O_CREAT|O_APPEND
+		oa[2] = dst.EmitConstInt(b0, ir.TyI64, 0x1a4) // 0644
+		fd := emitSys(dst, b0, 2, oa[:])
+		okO := dst.EmitCmp(b0, ir.CmpSGe, fd, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okO, B: bWr, C: bErr})
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dataSl})
+		dl := dst.NewVal(ir.TyU64)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: dataSl})
+		var wa [3]u32
+		wa[0] = fd
+		wa[1] = dp
+		wa[2] = dl
+		wr := emitSys(dst, bWr, 1, wa[:])
+		var ca [1]u32
+		ca[0] = fd
+		_ = emitSys(dst, bWr, 3, ca[:])
+		neg := dst.EmitCmp(bWr, ir.CmpSLt, wr, dst.EmitConstInt(bWr, ir.TyI64, 0))
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bWr, ir.TyU64, 1), C: dst.EmitConstInt(bWr, ir.TyU64, 0)})
+		dst.EmitRet(bWr, errV)
+		dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, 1))
+		return fid, true
+	}
+
+	// 17. __fc_fmir_fs_writefile2(path string, part1, part2 const []byte) -> error
+	if idx == 16 && sc.RtFSWriteFile2Fid != 0 {
+		fid := sc.RtFSWriteFile2Fid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bWr := dst.AddBlock(fid, ir.HintNone)
+		bErr := dst.AddBlock(fid, ir.HintNone)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dst.FuncParamVal(fid, 0))
+		p1Sl := dst.FuncParamVal(fid, 1)
+		p2Sl := dst.FuncParamVal(fid, 2)
+		var oa [3]u32
+		oa[0] = cpath
+		oa[1] = dst.EmitConstInt(b0, ir.TyI64, 0x241) // O_WRONLY|O_CREAT|O_TRUNC
+		oa[2] = dst.EmitConstInt(b0, ir.TyI64, 0x1a4)
+		fd := emitSys(dst, b0, 2, oa[:])
+		okO := dst.EmitCmp(b0, ir.CmpSGe, fd, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okO, B: bWr, C: bErr})
+		dp1 := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatData, Dst: dp1, TypeID: ir.TyRawPtr, A: p1Sl})
+		dl1 := dst.NewVal(ir.TyU64)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatMeta, Dst: dl1, TypeID: ir.TyU64, A: p1Sl})
+		var wa1 [3]u32
+		wa1[0] = fd
+		wa1[1] = dp1
+		wa1[2] = dl1
+		_ = emitSys(dst, bWr, 1, wa1[:])
+		dp2 := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatData, Dst: dp2, TypeID: ir.TyRawPtr, A: p2Sl})
+		dl2 := dst.NewVal(ir.TyU64)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpFatMeta, Dst: dl2, TypeID: ir.TyU64, A: p2Sl})
+		var wa2 [3]u32
+		wa2[0] = fd
+		wa2[1] = dp2
+		wa2[2] = dl2
+		wr2 := emitSys(dst, bWr, 1, wa2[:])
+		var ca [1]u32
+		ca[0] = fd
+		_ = emitSys(dst, bWr, 3, ca[:])
+		neg := dst.EmitCmp(bWr, ir.CmpSLt, wr2, dst.EmitConstInt(bWr, ir.TyI64, 0))
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(bWr, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bWr, ir.TyU64, 1), C: dst.EmitConstInt(bWr, ir.TyU64, 0)})
+		dst.EmitRet(bWr, errV)
+		dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, 1))
+		return fid, true
+	}
+
+	// 18. __fc_fmir_env_getwd(dst []byte) -> (usize, error) (SYS_getcwd = 79)
+	if idx == 17 && sc.RtEnvGetwdFid != 0 {
+		fid := sc.RtEnvGetwdFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		dstSl := dst.FuncParamVal(fid, 0)
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dstSl})
+		dl := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: dstSl})
+		var ga [2]u32
+		ga[0] = dp
+		ga[1] = dl
+		gr := emitSys(dst, b0, 79, ga[:])
+		okG := dst.EmitCmp(b0, ir.CmpSGt, gr, dst.EmitConstInt(b0, ir.TyI64, 0))
+		nMinus1 := dst.EmitBin(b0, ir.BinSub, ir.TyU64, gr, dst.EmitConstInt(b0, ir.TyU64, 1))
+		nOut := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: nOut, TypeID: ir.TyU64, A: okG, B: nMinus1, C: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		eOut := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: eOut, TypeID: ir.TyU64, A: okG, B: dst.EmitConstInt(b0, ir.TyU64, 0), C: dst.EmitConstInt(b0, ir.TyU64, 1)})
+		as := dst.ArgCount
+		dst.AddArg(nOut)
+		dst.AddArg(eOut)
+		dst.Emit(b0, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as, B: 2})
+		return fid, true
+	}
+
+	// 19. __fc_fmir_fs_mkdir_temp(prefix string, dst []byte) -> (string, error)
+	if idx == 18 && sc.RtFSMkdirTempFid != 0 {
+		fid := sc.RtFSMkdirTempFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		pref := dst.FuncParamVal(fid, 0)
+		dstSl := dst.FuncParamVal(fid, 1)
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: dstSl})
+		pp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: pp, TypeID: ir.TyRawPtr, A: pref})
+		pl := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: pl, TypeID: ir.TyU64, A: pref})
+		// Write "/tmp/" + prefix + 8 hex chars of (pid ^ rdtsc/clock) + NUL into dst
+		tmpSid := dst.Strings.Intern(const []byte("/tmp/"))
+		tmpS := dst.NewVal(ir.TyStr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: tmpS, TypeID: ir.TyStr, A: tmpSid})
+		tmpP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: tmpP, TypeID: ir.TyRawPtr, A: tmpS})
+		dst.Emit(b0, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dp, B: tmpP, C: dst.EmitConstInt(b0, ir.TyU64, 5)})
+		pAfterTmp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFieldAddr, Dst: pAfterTmp, TypeID: ir.TyRawPtr, A: dp, B: 5})
+		dst.Emit(b0, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: pAfterTmp, B: pp, C: pl})
+		var noA [0]u32
+		pid := emitSys(dst, b0, 39, noA[:]) // SYS_getpid
+		// Use monotonic clock nanoseconds XOR pid for uniqueness across calls in same process
+		tsTy := dst.Types.InternArray(ir.TyU8, 16)
+		tsPtr := dst.NewVal(dst.Types.InternPtr(tsTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: tsPtr, TypeID: tsTy, A: 0})
+		var ca [2]u32
+		ca[0] = dst.EmitConstInt(b0, ir.TyI64, 1)
+		ca[1] = tsPtr
+		_ = emitSys(dst, b0, 228, ca[:])
+		nsec := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpLoad, Dst: nsec, TypeID: ir.TyU64, A: tsPtr, B: 8})
+		uniq := dst.EmitBin(b0, ir.BinXor, ir.TyU64, nsec, dst.EmitBin(b0, ir.BinShl, ir.TyU64, pid, dst.EmitConstInt(b0, ir.TyU64, 16)))
+		baseOff := dst.EmitBin(b0, ir.BinAdd, ir.TyU64, pl, dst.EmitConstInt(b0, ir.TyU64, 5))
+		// Format 8 lowercase hex digits at dp[baseOff .. baseOff+7]
+		for hi := u32(0); hi < 8; hi++ {
+			sh := dst.EmitConstInt(b0, ir.TyU64, i64((7-hi)*4))
+			nib := dst.EmitBin(b0, ir.BinAnd, ir.TyU64, dst.EmitBin(b0, ir.BinLShr, ir.TyU64, uniq, sh), dst.EmitConstInt(b0, ir.TyU64, 15))
+			isDig := dst.EmitCmp(b0, ir.CmpULt, nib, dst.EmitConstInt(b0, ir.TyU64, 10))
+			cDig := dst.EmitBin(b0, ir.BinAdd, ir.TyU64, nib, dst.EmitConstInt(b0, ir.TyU64, '0'))
+			cHex := dst.EmitBin(b0, ir.BinAdd, ir.TyU64, nib, dst.EmitConstInt(b0, ir.TyU64, 'a'-10))
+			ch64 := dst.NewVal(ir.TyU64)
+			dst.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: ch64, TypeID: ir.TyU64, A: isDig, B: cDig, C: cHex})
+			ch8 := dst.NewVal(ir.TyU8)
+			dst.Emit(b0, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: ch8, TypeID: ir.TyU8, A: ch64})
+			pos := dst.EmitBin(b0, ir.BinAdd, ir.TyU64, baseOff, dst.EmitConstInt(b0, ir.TyU64, i64(hi)))
+			ep := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(b0, ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: dp, B: pos, C: 1})
+			dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: ep, B: ch8})
+		}
+		totLen := dst.EmitBin(b0, ir.BinAdd, ir.TyU64, baseOff, dst.EmitConstInt(b0, ir.TyU64, 8))
+		nulP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpIndexAddr, Dst: nulP, TypeID: ir.TyRawPtr, A: dp, B: totLen, C: 1})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: nulP, B: dst.EmitConstInt(b0, ir.TyU8, 0)})
+		var ma [2]u32
+		ma[0] = dp
+		ma[1] = dst.EmitConstInt(b0, ir.TyI64, 0x1c0) // 0700
+		mr := emitSys(dst, b0, 83, ma[:])
+		neg := dst.EmitCmp(b0, ir.CmpSLt, mr, dst.EmitConstInt(b0, ir.TyI64, 0))
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(b0, ir.TyU64, 1), C: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		outStr := dst.NewVal(ir.TyStr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMake, Dst: outStr, TypeID: ir.TyStr, A: dp, B: totLen})
+		as := dst.ArgCount
+		dst.AddArg(outStr)
+		dst.AddArg(errV)
+		dst.Emit(b0, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as, B: 2})
+		return fid, true
+	}
+
+	// 20. __fc_fmir_fs_list_entries(dirPtr, dirLen, dstPtr, dstCap) -> usize
+	if idx == 19 && sc.RtFSListEntriesFid != 0 {
+		fid := sc.RtFSListEntriesFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bRead := dst.AddBlock(fid, ir.HintLoopHeader)
+		bEnt := dst.AddBlock(fid, ir.HintLoopHeader)
+		bLenHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bLenInc := dst.AddBlock(fid, ir.HintNone)
+		bChkDot := dst.AddBlock(fid, ir.HintNone)
+		bCopy := dst.AddBlock(fid, ir.HintNone)
+		bNextEnt := dst.AddBlock(fid, ir.HintNone)
+		bClose := dst.AddBlock(fid, ir.HintNone)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+
+		dirStr := dst.NewVal(ir.TyStr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMake, Dst: dirStr, TypeID: ir.TyStr, A: dst.FuncParamVal(fid, 0), B: dst.FuncParamVal(fid, 1)})
+		dstPtr := dst.FuncParamVal(fid, 2)
+		dstCap := dst.FuncParamVal(fid, 3)
+		cpath := emitCopyStrToCPath(dst, fid, b0, dirStr)
+		var oa [4]u32
+		oa[0] = dst.EmitConstInt(b0, ir.TyI64, -100) // AT_FDCWD
+		oa[1] = cpath
+		oa[2] = dst.EmitConstInt(b0, ir.TyI64, 0x10000) // O_RDONLY|O_DIRECTORY
+		oa[3] = dst.EmitConstInt(b0, ir.TyI64, 0)
+		fd := emitSys(dst, b0, 257, oa[:]) // SYS_openat
+		okO := dst.EmitCmp(b0, ir.CmpSGe, fd, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dbTy := dst.Types.InternArray(ir.TyU8, 4096)
+		dirBuf := dst.NewVal(dst.Types.InternPtr(dbTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: dirBuf, TypeID: dbTy, A: 0})
+		wSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: wSlot, TypeID: ir.TyU64, A: 0})
+		posSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: posSlot, TypeID: ir.TyU64, A: 0})
+		nReadSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: nReadSlot, TypeID: ir.TyU64, A: 0})
+		nlSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: nlSlot, TypeID: ir.TyU64, A: 0})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: wSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okO, B: bRead, C: bFail})
+
+		// bRead: getdents64(fd, dirBuf, 4096)
+		var ga [3]u32
+		ga[0] = fd
+		ga[1] = dirBuf
+		ga[2] = dst.EmitConstInt(bRead, ir.TyI64, 4096)
+		nread := emitSys(dst, bRead, 217, ga[:])
+		dst.Emit(bRead, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: nReadSlot, B: nread})
+		dst.Emit(bRead, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: posSlot, B: dst.EmitConstInt(bRead, ir.TyU64, 0)})
+		hasMore := dst.EmitCmp(bRead, ir.CmpSGt, nread, dst.EmitConstInt(bRead, ir.TyI64, 0))
+		dst.Emit(bRead, ir.Inst{Op: ir.OpCondBr, A: hasMore, B: bEnt, C: bClose})
+
+		// bEnt: while pos < nread
+		pos := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpLoad, Dst: pos, TypeID: ir.TyU64, A: posSlot})
+		nrVal := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpLoad, Dst: nrVal, TypeID: ir.TyU64, A: nReadSlot})
+		entP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpIndexAddr, Dst: entP, TypeID: ir.TyRawPtr, A: dirBuf, B: pos, C: 1})
+		nameP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpFieldAddr, Dst: nameP, TypeID: ir.TyRawPtr, A: entP, B: 19})
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: nlSlot, B: dst.EmitConstInt(bEnt, ir.TyU64, 0)})
+		inB := dst.EmitCmp(bEnt, ir.CmpULt, pos, nrVal)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpCondBr, A: inB, B: bLenHdr, C: bRead})
+
+		// bLenHdr: strlen(nameP)
+		curNL := dst.NewVal(ir.TyU64)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpLoad, Dst: curNL, TypeID: ir.TyU64, A: nlSlot})
+		chP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpIndexAddr, Dst: chP, TypeID: ir.TyRawPtr, A: nameP, B: curNL, C: 1})
+		ch := dst.NewVal(ir.TyU8)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpLoad, Dst: ch, TypeID: ir.TyU8, A: chP})
+		nz := dst.EmitCmp(bLenHdr, ir.CmpNe, ch, dst.EmitConstInt(bLenHdr, ir.TyU8, 0))
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpCondBr, A: nz, B: bLenInc, C: bChkDot})
+		dst.Emit(bLenInc, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: nlSlot, B: dst.EmitBin(bLenInc, ir.BinAdd, ir.TyU64, curNL, dst.EmitConstInt(bLenInc, ir.TyU64, 1))})
+		dst.Emit(bLenInc, ir.Inst{Op: ir.OpBr, A: bLenHdr})
+
+		// bChkDot: skip hidden entries starting with '.' or empty
+		c0 := dst.NewVal(ir.TyU8)
+		dst.Emit(bChkDot, ir.Inst{Op: ir.OpLoad, Dst: c0, TypeID: ir.TyU8, A: nameP})
+		notDot := dst.EmitCmp(bChkDot, ir.CmpNe, c0, dst.EmitConstInt(bChkDot, ir.TyU8, '.'))
+		wCur := dst.NewVal(ir.TyU64)
+		dst.Emit(bChkDot, ir.Inst{Op: ir.OpLoad, Dst: wCur, TypeID: ir.TyU64, A: wSlot})
+		needW := dst.EmitBin(bChkDot, ir.BinAdd, ir.TyU64, dst.EmitBin(bChkDot, ir.BinAdd, ir.TyU64, wCur, curNL), dst.EmitConstInt(bChkDot, ir.TyU64, 1))
+		fits := dst.EmitCmp(bChkDot, ir.CmpULe, needW, dstCap)
+		doCpy := dst.EmitBin(bChkDot, ir.BinAnd, ir.TyBool, notDot, fits)
+		dst.Emit(bChkDot, ir.Inst{Op: ir.OpCondBr, A: doCpy, B: bCopy, C: bNextEnt})
+
+		// bCopy: dst[wCur..wCur+curNL] = nameP; dst[wCur+curNL] = '\n'; wSlot = needW
+		outP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpIndexAddr, Dst: outP, TypeID: ir.TyRawPtr, A: dstPtr, B: wCur, C: 1})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: outP, B: nameP, C: curNL})
+		nlP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpIndexAddr, Dst: nlP, TypeID: ir.TyRawPtr, A: outP, B: curNL, C: 1})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: nlP, B: dst.EmitConstInt(bCopy, ir.TyU8, '\n')})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: wSlot, B: needW})
+		dst.Emit(bCopy, ir.Inst{Op: ir.OpBr, A: bNextEnt})
+
+		// bNextEnt: pos += d_reclen (u16 at entP+16)
+		rec16 := dst.NewVal(ir.TyU16)
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpLoad, Dst: rec16, TypeID: ir.TyU16, A: entP, B: 16})
+		rec64 := dst.NewVal(ir.TyU64)
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: rec64, TypeID: ir.TyU64, A: rec16})
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: posSlot, B: dst.EmitBin(bNextEnt, ir.BinAdd, ir.TyU64, pos, rec64)})
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpBr, A: bEnt})
+
+		// bClose
+		var ca [1]u32
+		ca[0] = fd
+		_ = emitSys(dst, bClose, 3, ca[:])
+		wFinal := dst.NewVal(ir.TyU64)
+		dst.Emit(bClose, ir.Inst{Op: ir.OpLoad, Dst: wFinal, TypeID: ir.TyU64, A: wSlot})
+		dst.EmitRet(bClose, wFinal)
+		dst.EmitRet(bFail, dst.EmitConstInt(bFail, ir.TyU64, 0))
+		return fid, true
+	}
+
+	// 21. __fc_fmir_fs_list_fc(dir string, names []string, nameBuf []byte) -> (usize, error)
+	if idx == 20 && sc.RtFSListSrcFid != 0 {
+		fid := sc.RtFSListSrcFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bRead := dst.AddBlock(fid, ir.HintLoopHeader)
+		bEnt := dst.AddBlock(fid, ir.HintLoopHeader)
+		bLenHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bLenInc := dst.AddBlock(fid, ir.HintNone)
+		bChkFc := dst.AddBlock(fid, ir.HintNone)
+		bChkExt := dst.AddBlock(fid, ir.HintNone)
+		bAdd := dst.AddBlock(fid, ir.HintNone)
+		bNextEnt := dst.AddBlock(fid, ir.HintNone)
+		bSortInit := dst.AddBlock(fid, ir.HintNone)
+		bSortOut := dst.AddBlock(fid, ir.HintLoopHeader)
+		bSortIn := dst.AddBlock(fid, ir.HintLoopHeader)
+		bCmpHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bCmpByte := dst.AddBlock(fid, ir.HintNone)
+		bCmpDiff := dst.AddBlock(fid, ir.HintNone)
+		bCmpLen := dst.AddBlock(fid, ir.HintNone)
+		bSwap := dst.AddBlock(fid, ir.HintNone)
+		bSortInNext := dst.AddBlock(fid, ir.HintNone)
+		bSortOutNext := dst.AddBlock(fid, ir.HintNone)
+		bDone := dst.AddBlock(fid, ir.HintNone)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+
+		dirStr := dst.FuncParamVal(fid, 0)
+		namesSl := dst.FuncParamVal(fid, 1)
+		nbSl := dst.FuncParamVal(fid, 2)
+		namesP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: namesP, TypeID: ir.TyRawPtr, A: namesSl})
+		namesCap := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: namesCap, TypeID: ir.TyU64, A: namesSl})
+		nbP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: nbP, TypeID: ir.TyRawPtr, A: nbSl})
+		nbCap := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: nbCap, TypeID: ir.TyU64, A: nbSl})
+
+		cpath := emitCopyStrToCPath(dst, fid, b0, dirStr)
+		var oa [4]u32
+		oa[0] = dst.EmitConstInt(b0, ir.TyI64, -100) // AT_FDCWD
+		oa[1] = cpath
+		oa[2] = dst.EmitConstInt(b0, ir.TyI64, 0x10000) // O_RDONLY|O_DIRECTORY
+		oa[3] = dst.EmitConstInt(b0, ir.TyI64, 0)
+		fd := emitSys(dst, b0, 257, oa[:])
+		okO := dst.EmitCmp(b0, ir.CmpSGe, fd, dst.EmitConstInt(b0, ir.TyI64, 0))
+		dbTy := dst.Types.InternArray(ir.TyU8, 4096)
+		dirBuf := dst.NewVal(dst.Types.InternPtr(dbTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: dirBuf, TypeID: dbTy, A: 0})
+		cntSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: cntSlot, TypeID: ir.TyU64, A: 0})
+		usedSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: usedSlot, TypeID: ir.TyU64, A: 0})
+		posSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: posSlot, TypeID: ir.TyU64, A: 0})
+		nrSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: nrSlot, TypeID: ir.TyU64, A: 0})
+		nlSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: nlSlot, TypeID: ir.TyU64, A: 0})
+		siSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: siSlot, TypeID: ir.TyU64, A: 0})
+		sjSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: sjSlot, TypeID: ir.TyU64, A: 0})
+		skSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: skSlot, TypeID: ir.TyU64, A: 0})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: cntSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: usedSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: okO, B: bRead, C: bFail})
+
+		// bRead
+		var ga [3]u32
+		ga[0] = fd
+		ga[1] = dirBuf
+		ga[2] = dst.EmitConstInt(bRead, ir.TyI64, 4096)
+		nread := emitSys(dst, bRead, 217, ga[:])
+		dst.Emit(bRead, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: nrSlot, B: nread})
+		dst.Emit(bRead, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: posSlot, B: dst.EmitConstInt(bRead, ir.TyU64, 0)})
+		hasMore := dst.EmitCmp(bRead, ir.CmpSGt, nread, dst.EmitConstInt(bRead, ir.TyI64, 0))
+		dst.Emit(bRead, ir.Inst{Op: ir.OpCondBr, A: hasMore, B: bEnt, C: bSortInit})
+
+		// bEnt
+		pos := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpLoad, Dst: pos, TypeID: ir.TyU64, A: posSlot})
+		nrV := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpLoad, Dst: nrV, TypeID: ir.TyU64, A: nrSlot})
+		entP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpIndexAddr, Dst: entP, TypeID: ir.TyRawPtr, A: dirBuf, B: pos, C: 1})
+		nameP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpFieldAddr, Dst: nameP, TypeID: ir.TyRawPtr, A: entP, B: 19})
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: nlSlot, B: dst.EmitConstInt(bEnt, ir.TyU64, 0)})
+		inB := dst.EmitCmp(bEnt, ir.CmpULt, pos, nrV)
+		dst.Emit(bEnt, ir.Inst{Op: ir.OpCondBr, A: inB, B: bLenHdr, C: bRead})
+
+		// bLenHdr: strlen(nameP)
+		curNL := dst.NewVal(ir.TyU64)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpLoad, Dst: curNL, TypeID: ir.TyU64, A: nlSlot})
+		chP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpIndexAddr, Dst: chP, TypeID: ir.TyRawPtr, A: nameP, B: curNL, C: 1})
+		ch := dst.NewVal(ir.TyU8)
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpLoad, Dst: ch, TypeID: ir.TyU8, A: chP})
+		nz := dst.EmitCmp(bLenHdr, ir.CmpNe, ch, dst.EmitConstInt(bLenHdr, ir.TyU8, 0))
+		dst.Emit(bLenHdr, ir.Inst{Op: ir.OpCondBr, A: nz, B: bLenInc, C: bChkFc})
+		dst.Emit(bLenInc, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: nlSlot, B: dst.EmitBin(bLenInc, ir.BinAdd, ir.TyU64, curNL, dst.EmitConstInt(bLenInc, ir.TyU64, 1))})
+		dst.Emit(bLenInc, ir.Inst{Op: ir.OpBr, A: bLenHdr})
+
+		// bChkFc: curNL > 3 && nameP[0] != '.'
+		lenOk := dst.EmitCmp(bChkFc, ir.CmpUGt, curNL, dst.EmitConstInt(bChkFc, ir.TyU64, 3))
+		c0 := dst.NewVal(ir.TyU8)
+		dst.Emit(bChkFc, ir.Inst{Op: ir.OpLoad, Dst: c0, TypeID: ir.TyU8, A: nameP})
+		notDot := dst.EmitCmp(bChkFc, ir.CmpNe, c0, dst.EmitConstInt(bChkFc, ir.TyU8, '.'))
+		preOk := dst.EmitBin(bChkFc, ir.BinAnd, ir.TyBool, lenOk, notDot)
+		dst.Emit(bChkFc, ir.Inst{Op: ir.OpCondBr, A: preOk, B: bChkExt, C: bNextEnt})
+
+		// bChkExt: ends with ".fc"
+		e3 := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bChkExt, ir.Inst{Op: ir.OpIndexAddr, Dst: e3, TypeID: ir.TyRawPtr, A: nameP, B: dst.EmitBin(bChkExt, ir.BinSub, ir.TyU64, curNL, dst.EmitConstInt(bChkExt, ir.TyU64, 3)), C: 1})
+		bDot := dst.NewVal(ir.TyU8)
+		dst.Emit(bChkExt, ir.Inst{Op: ir.OpLoad, Dst: bDot, TypeID: ir.TyU8, A: e3, B: 0})
+		bF := dst.NewVal(ir.TyU8)
+		dst.Emit(bChkExt, ir.Inst{Op: ir.OpLoad, Dst: bF, TypeID: ir.TyU8, A: e3, B: 1})
+		bC := dst.NewVal(ir.TyU8)
+		dst.Emit(bChkExt, ir.Inst{Op: ir.OpLoad, Dst: bC, TypeID: ir.TyU8, A: e3, B: 2})
+		isDot := dst.EmitCmp(bChkExt, ir.CmpEq, bDot, dst.EmitConstInt(bChkExt, ir.TyU8, '.'))
+		isF := dst.EmitCmp(bChkExt, ir.CmpEq, bF, dst.EmitConstInt(bChkExt, ir.TyU8, 'f'))
+		isC := dst.EmitCmp(bChkExt, ir.CmpEq, bC, dst.EmitConstInt(bChkExt, ir.TyU8, 'c'))
+		isFc := dst.EmitBin(bChkExt, ir.BinAnd, ir.TyBool, isDot, dst.EmitBin(bChkExt, ir.BinAnd, ir.TyBool, isF, isC))
+		cntV := dst.NewVal(ir.TyU64)
+		dst.Emit(bChkExt, ir.Inst{Op: ir.OpLoad, Dst: cntV, TypeID: ir.TyU64, A: cntSlot})
+		usedV := dst.NewVal(ir.TyU64)
+		dst.Emit(bChkExt, ir.Inst{Op: ir.OpLoad, Dst: usedV, TypeID: ir.TyU64, A: usedSlot})
+		fitN := dst.EmitCmp(bChkExt, ir.CmpULt, cntV, namesCap)
+		fitB := dst.EmitCmp(bChkExt, ir.CmpULe, dst.EmitBin(bChkExt, ir.BinAdd, ir.TyU64, usedV, curNL), nbCap)
+		doAdd := dst.EmitBin(bChkExt, ir.BinAnd, ir.TyBool, isFc, dst.EmitBin(bChkExt, ir.BinAnd, ir.TyBool, fitN, fitB))
+		dst.Emit(bChkExt, ir.Inst{Op: ir.OpCondBr, A: doAdd, B: bAdd, C: bNextEnt})
+
+		// bAdd: copy name into nbP[usedV..], record string into namesP[cntV]
+		dstP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpIndexAddr, Dst: dstP, TypeID: ir.TyRawPtr, A: nbP, B: usedV, C: 1})
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstP, B: nameP, C: curNL})
+		sv := dst.NewVal(ir.TyStr)
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpFatMake, Dst: sv, TypeID: ir.TyStr, A: dstP, B: curNL})
+		slotP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpIndexAddr, Dst: slotP, TypeID: ir.TyRawPtr, A: namesP, B: cntV, C: 16})
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: slotP, B: sv})
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: usedSlot, B: dst.EmitBin(bAdd, ir.BinAdd, ir.TyU64, usedV, curNL)})
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: cntSlot, B: dst.EmitBin(bAdd, ir.BinAdd, ir.TyU64, cntV, dst.EmitConstInt(bAdd, ir.TyU64, 1))})
+		dst.Emit(bAdd, ir.Inst{Op: ir.OpBr, A: bNextEnt})
+
+		// bNextEnt
+		rec16 := dst.NewVal(ir.TyU16)
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpLoad, Dst: rec16, TypeID: ir.TyU16, A: entP, B: 16})
+		rec64 := dst.NewVal(ir.TyU64)
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: rec64, TypeID: ir.TyU64, A: rec16})
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: posSlot, B: dst.EmitBin(bNextEnt, ir.BinAdd, ir.TyU64, pos, rec64)})
+		dst.Emit(bNextEnt, ir.Inst{Op: ir.OpBr, A: bEnt})
+
+		// bSortInit: close(fd), bubble/selection sort names[0..cnt-1] lexicographically for deterministic builds
+		var ca [1]u32
+		ca[0] = fd
+		_ = emitSys(dst, bSortInit, 3, ca[:])
+		totCnt := dst.NewVal(ir.TyU64)
+		dst.Emit(bSortInit, ir.Inst{Op: ir.OpLoad, Dst: totCnt, TypeID: ir.TyU64, A: cntSlot})
+		dst.Emit(bSortInit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: siSlot, B: dst.EmitConstInt(bSortInit, ir.TyU64, 0)})
+		dst.Emit(bSortInit, ir.Inst{Op: ir.OpBr, A: bSortOut})
+
+		// bSortOut: for i = 0; i < totCnt; i++
+		si := dst.NewVal(ir.TyU64)
+		dst.Emit(bSortOut, ir.Inst{Op: ir.OpLoad, Dst: si, TypeID: ir.TyU64, A: siSlot})
+		dst.Emit(bSortOut, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: sjSlot, B: dst.EmitBin(bSortOut, ir.BinAdd, ir.TyU64, si, dst.EmitConstInt(bSortOut, ir.TyU64, 1))})
+		iLt := dst.EmitCmp(bSortOut, ir.CmpULt, si, totCnt)
+		dst.Emit(bSortOut, ir.Inst{Op: ir.OpCondBr, A: iLt, B: bSortIn, C: bDone})
+
+		// bSortIn: for j = i+1; j < totCnt; j++
+		sj := dst.NewVal(ir.TyU64)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpLoad, Dst: sj, TypeID: ir.TyU64, A: sjSlot})
+		aAddr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpIndexAddr, Dst: aAddr, TypeID: ir.TyRawPtr, A: namesP, B: si, C: 16})
+		bAddr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpIndexAddr, Dst: bAddr, TypeID: ir.TyRawPtr, A: namesP, B: sj, C: 16})
+		aStr := dst.NewVal(ir.TyStr)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpLoad, Dst: aStr, TypeID: ir.TyStr, A: aAddr})
+		bStr := dst.NewVal(ir.TyStr)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpLoad, Dst: bStr, TypeID: ir.TyStr, A: bAddr})
+		ap := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpFatData, Dst: ap, TypeID: ir.TyRawPtr, A: aStr})
+		al := dst.NewVal(ir.TyU64)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpFatMeta, Dst: al, TypeID: ir.TyU64, A: aStr})
+		bp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpFatData, Dst: bp, TypeID: ir.TyRawPtr, A: bStr})
+		bl := dst.NewVal(ir.TyU64)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpFatMeta, Dst: bl, TypeID: ir.TyU64, A: bStr})
+		alLtBl := dst.EmitCmp(bSortIn, ir.CmpULt, al, bl)
+		minL := dst.NewVal(ir.TyU64)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpSelect, Dst: minL, TypeID: ir.TyU64, A: alLtBl, B: al, C: bl})
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: skSlot, B: dst.EmitConstInt(bSortIn, ir.TyU64, 0)})
+		jLt := dst.EmitCmp(bSortIn, ir.CmpULt, sj, totCnt)
+		dst.Emit(bSortIn, ir.Inst{Op: ir.OpCondBr, A: jLt, B: bCmpHdr, C: bSortOutNext})
+
+		// bCmpHdr
+		sk := dst.NewVal(ir.TyU64)
+		dst.Emit(bCmpHdr, ir.Inst{Op: ir.OpLoad, Dst: sk, TypeID: ir.TyU64, A: skSlot})
+		kLt := dst.EmitCmp(bCmpHdr, ir.CmpULt, sk, minL)
+		dst.Emit(bCmpHdr, ir.Inst{Op: ir.OpCondBr, A: kLt, B: bCmpByte, C: bCmpLen})
+
+		// bCmpByte
+		pa := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpIndexAddr, Dst: pa, TypeID: ir.TyRawPtr, A: ap, B: sk, C: 1})
+		pb := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpIndexAddr, Dst: pb, TypeID: ir.TyRawPtr, A: bp, B: sk, C: 1})
+		ca1 := dst.NewVal(ir.TyU8)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpLoad, Dst: ca1, TypeID: ir.TyU8, A: pa})
+		cb1 := dst.NewVal(ir.TyU8)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpLoad, Dst: cb1, TypeID: ir.TyU8, A: pb})
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: skSlot, B: dst.EmitBin(bCmpByte, ir.BinAdd, ir.TyU64, sk, dst.EmitConstInt(bCmpByte, ir.TyU64, 1))})
+		sameB := dst.EmitCmp(bCmpByte, ir.CmpEq, ca1, cb1)
+		dst.Emit(bCmpByte, ir.Inst{Op: ir.OpCondBr, A: sameB, B: bCmpHdr, C: bCmpDiff})
+
+		// bCmpDiff: if ca1 > cb1 -> bSwap else bSortInNext
+		gtB := dst.EmitCmp(bCmpDiff, ir.CmpUGt, ca1, cb1)
+		dst.Emit(bCmpDiff, ir.Inst{Op: ir.OpCondBr, A: gtB, B: bSwap, C: bSortInNext})
+
+		// bCmpLen: if al > bl -> bSwap else bSortInNext
+		gtL := dst.EmitCmp(bCmpLen, ir.CmpUGt, al, bl)
+		dst.Emit(bCmpLen, ir.Inst{Op: ir.OpCondBr, A: gtL, B: bSwap, C: bSortInNext})
+
+		// bSwap: names[i] = bStr; names[j] = aStr
+		dst.Emit(bSwap, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: aAddr, B: bStr})
+		dst.Emit(bSwap, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: bAddr, B: aStr})
+		dst.Emit(bSwap, ir.Inst{Op: ir.OpBr, A: bSortInNext})
+
+		// bSortInNext
+		dst.Emit(bSortInNext, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: sjSlot, B: dst.EmitBin(bSortInNext, ir.BinAdd, ir.TyU64, sj, dst.EmitConstInt(bSortInNext, ir.TyU64, 1))})
+		dst.Emit(bSortInNext, ir.Inst{Op: ir.OpBr, A: bSortIn})
+
+		// bSortOutNext
+		dst.Emit(bSortOutNext, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: siSlot, B: dst.EmitBin(bSortOutNext, ir.BinAdd, ir.TyU64, si, dst.EmitConstInt(bSortOutNext, ir.TyU64, 1))})
+		dst.Emit(bSortOutNext, ir.Inst{Op: ir.OpBr, A: bSortOut})
+
+		// bDone: return (totCnt, 0)
+		as1 := dst.ArgCount
+		dst.AddArg(totCnt)
+		dst.AddArg(dst.EmitConstInt(bDone, ir.TyU64, 0))
+		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
+
+		// bFail: return (0, 1)
+		as0 := dst.ArgCount
+		dst.AddArg(dst.EmitConstInt(bFail, ir.TyU64, 0))
+		dst.AddArg(dst.EmitConstInt(bFail, ir.TyU64, 1))
+		dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
+		return fid, true
+	}
+
+	// 22. __fc_fmir_exec_run(bin string, args []string, env []string, workdir string, errBuf []byte) -> (i64, u64, u64)
+	if idx == 21 && sc.RtExecRunFid != 0 {
+		fid := sc.RtExecRunFid - 1
+		if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bArgHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bArgBody := dst.AddBlock(fid, ir.HintNone)
+		bArgDone := dst.AddBlock(fid, ir.HintNone)
+		bEnvHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bEnvBody := dst.AddBlock(fid, ir.HintNone)
+		bEnvDone := dst.AddBlock(fid, ir.HintNone)
+		bPipe := dst.AddBlock(fid, ir.HintNone)
+		bDoPipe := dst.AddBlock(fid, ir.HintNone)
+		bFork := dst.AddBlock(fid, ir.HintNone)
+		bChild := dst.AddBlock(fid, ir.HintNone)
+		bChildDup := dst.AddBlock(fid, ir.HintNone)
+		bChildWd := dst.AddBlock(fid, ir.HintNone)
+		bChildChdir := dst.AddBlock(fid, ir.HintNone)
+		bChildExec := dst.AddBlock(fid, ir.HintNone)
+		bParent := dst.AddBlock(fid, ir.HintNone)
+		bReadInit := dst.AddBlock(fid, ir.HintNone)
+		bCloseWfd := dst.AddBlock(fid, ir.HintNone)
+		bReadHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+		bReadBody := dst.AddBlock(fid, ir.HintNone)
+		bReadDone := dst.AddBlock(fid, ir.HintNone)
+		bWait := dst.AddBlock(fid, ir.HintNone)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+
+		binStr := dst.FuncParamVal(fid, 0)
+		argsSl := dst.FuncParamVal(fid, 1)
+		envSl := dst.FuncParamVal(fid, 2)
+		wdStr := dst.FuncParamVal(fid, 3)
+		errSl := dst.FuncParamVal(fid, 4)
+
+		binC := emitCopyStrToCPath(dst, fid, b0, binStr)
+		wdC := emitCopyStrToCPath(dst, fid, b0, wdStr)
+		wdLen := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: wdLen, TypeID: ir.TyU64, A: wdStr})
+
+		argsP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: argsP, TypeID: ir.TyRawPtr, A: argsSl})
+		argsLen := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: argsLen, TypeID: ir.TyU64, A: argsSl})
+
+		envP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: envP, TypeID: ir.TyRawPtr, A: envSl})
+		envLen := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: envLen, TypeID: ir.TyU64, A: envSl})
+
+		errP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: errP, TypeID: ir.TyRawPtr, A: errSl})
+		errLen := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: errLen, TypeID: ir.TyU64, A: errSl})
+
+		// Process environ from OpSyscall(Aux:1)
+		procArgc := dst.NewVal(ir.TyU64)
+		dst.Emit(b0, ir.Inst{Op: ir.OpSyscall, Aux: 1, Dst: procArgc, TypeID: ir.TyU64})
+		procEnvp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(b0, ir.Inst{Op: ir.OpExtractField, Dst: procEnvp, TypeID: ir.TyRawPtr, A: procArgc, B: 2})
+
+		ptrArrTy := dst.Types.InternArray(ir.TyRawPtr, 64)
+		arenaTy := dst.Types.InternArray(ir.TyU8, 4096)
+		argvArr := dst.NewVal(dst.Types.InternPtr(ptrArrTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: argvArr, TypeID: ptrArrTy, A: 0})
+		argArena := dst.NewVal(dst.Types.InternPtr(arenaTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: argArena, TypeID: arenaTy, A: 0})
+		envArr := dst.NewVal(dst.Types.InternPtr(ptrArrTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: envArr, TypeID: ptrArrTy, A: 0})
+		envArena := dst.NewVal(dst.Types.InternPtr(arenaTy, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: envArena, TypeID: arenaTy, A: 0})
+
+		iSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: iSlot, TypeID: ir.TyU64, A: 0})
+		offSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: offSlot, TypeID: ir.TyU64, A: 0})
+		useEnvSlot := dst.NewVal(dst.Types.InternPtr(ir.TyRawPtr, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: useEnvSlot, TypeID: ir.TyRawPtr, A: 0})
+		fdsSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: fdsSlot, TypeID: ir.TyU64, A: 0})
+		hasPipeSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: hasPipeSlot, TypeID: ir.TyU64, A: 0})
+		totSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: totSlot, TypeID: ir.TyU64, A: 0})
+		statSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: statSlot, TypeID: ir.TyU64, A: 0})
+
+		// argv[0] = binC
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: argvArr, B: binC})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: useEnvSlot, B: procEnvp})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: hasPipeSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: totSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: statSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpBr, A: bArgHdr})
+
+		// bArgHdr: pack args[0..min(argsLen, 62)] into argv[1..]
+		ai := dst.NewVal(ir.TyU64)
+		dst.Emit(bArgHdr, ir.Inst{Op: ir.OpLoad, Dst: ai, TypeID: ir.TyU64, A: iSlot})
+		aOff := dst.NewVal(ir.TyU64)
+		dst.Emit(bArgHdr, ir.Inst{Op: ir.OpLoad, Dst: aOff, TypeID: ir.TyU64, A: offSlot})
+		aOk1 := dst.EmitCmp(bArgHdr, ir.CmpULt, ai, argsLen)
+		aOk2 := dst.EmitCmp(bArgHdr, ir.CmpULt, ai, dst.EmitConstInt(bArgHdr, ir.TyU64, 62))
+		aOk3 := dst.EmitCmp(bArgHdr, ir.CmpULt, aOff, dst.EmitConstInt(bArgHdr, ir.TyU64, 4095))
+		aOk := dst.EmitBin(bArgHdr, ir.BinAnd, ir.TyBool, dst.EmitBin(bArgHdr, ir.BinAnd, ir.TyBool, aOk1, aOk2), aOk3)
+		dst.Emit(bArgHdr, ir.Inst{Op: ir.OpCondBr, A: aOk, B: bArgBody, C: bArgDone})
+
+		// bArgBody
+		asAddr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: asAddr, TypeID: ir.TyRawPtr, A: argsP, B: ai, C: 16})
+		asVal := dst.NewVal(ir.TyStr)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpLoad, Dst: asVal, TypeID: ir.TyStr, A: asAddr})
+		sp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: asVal})
+		sl := dst.NewVal(ir.TyU64)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpFatMeta, Dst: sl, TypeID: ir.TyU64, A: asVal})
+		rem := dst.EmitBin(bArgBody, ir.BinSub, ir.TyU64, dst.EmitConstInt(bArgBody, ir.TyU64, 4095), aOff)
+		slLt := dst.EmitCmp(bArgBody, ir.CmpULt, sl, rem)
+		cl := dst.NewVal(ir.TyU64)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpSelect, Dst: cl, TypeID: ir.TyU64, A: slLt, B: sl, C: rem})
+		dstP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: dstP, TypeID: ir.TyRawPtr, A: argArena, B: aOff, C: 1})
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstP, B: sp, C: cl})
+		nulP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: nulP, TypeID: ir.TyRawPtr, A: dstP, B: cl, C: 1})
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: nulP, B: dst.EmitConstInt(bArgBody, ir.TyU8, 0)})
+		slotIdx := dst.EmitBin(bArgBody, ir.BinAdd, ir.TyU64, ai, dst.EmitConstInt(bArgBody, ir.TyU64, 1))
+		avSlot := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: avSlot, TypeID: ir.TyRawPtr, A: argvArr, B: slotIdx, C: 8})
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: avSlot, B: dstP})
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: slotIdx})
+		newOff := dst.EmitBin(bArgBody, ir.BinAdd, ir.TyU64, dst.EmitBin(bArgBody, ir.BinAdd, ir.TyU64, aOff, cl), dst.EmitConstInt(bArgBody, ir.TyU64, 1))
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: newOff})
+		dst.Emit(bArgBody, ir.Inst{Op: ir.OpBr, A: bArgHdr})
+
+		// bArgDone: argv[ai+1] = NULL; check if custom env provided
+		avEndIdx := dst.EmitBin(bArgDone, ir.BinAdd, ir.TyU64, ai, dst.EmitConstInt(bArgDone, ir.TyU64, 1))
+		avEnd := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bArgDone, ir.Inst{Op: ir.OpIndexAddr, Dst: avEnd, TypeID: ir.TyRawPtr, A: argvArr, B: avEndIdx, C: 8})
+		dst.Emit(bArgDone, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: avEnd, B: dst.EmitConstInt(bArgDone, ir.TyRawPtr, 0)})
+		dst.Emit(bArgDone, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: dst.EmitConstInt(bArgDone, ir.TyU64, 0)})
+		dst.Emit(bArgDone, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: dst.EmitConstInt(bArgDone, ir.TyU64, 0)})
+		hasCustomEnv := dst.EmitCmp(bArgDone, ir.CmpUGt, envLen, dst.EmitConstInt(bArgDone, ir.TyU64, 0))
+		dst.Emit(bArgDone, ir.Inst{Op: ir.OpCondBr, A: hasCustomEnv, B: bEnvHdr, C: bPipe})
+
+		// bEnvHdr
+		ei := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnvHdr, ir.Inst{Op: ir.OpLoad, Dst: ei, TypeID: ir.TyU64, A: iSlot})
+		eOff := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnvHdr, ir.Inst{Op: ir.OpLoad, Dst: eOff, TypeID: ir.TyU64, A: offSlot})
+		eOk1 := dst.EmitCmp(bEnvHdr, ir.CmpULt, ei, envLen)
+		eOk2 := dst.EmitCmp(bEnvHdr, ir.CmpULt, ei, dst.EmitConstInt(bEnvHdr, ir.TyU64, 63))
+		eOk3 := dst.EmitCmp(bEnvHdr, ir.CmpULt, eOff, dst.EmitConstInt(bEnvHdr, ir.TyU64, 4095))
+		eOk := dst.EmitBin(bEnvHdr, ir.BinAnd, ir.TyBool, dst.EmitBin(bEnvHdr, ir.BinAnd, ir.TyBool, eOk1, eOk2), eOk3)
+		dst.Emit(bEnvHdr, ir.Inst{Op: ir.OpCondBr, A: eOk, B: bEnvBody, C: bEnvDone})
+
+		// bEnvBody
+		esAddr := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpIndexAddr, Dst: esAddr, TypeID: ir.TyRawPtr, A: envP, B: ei, C: 16})
+		esVal := dst.NewVal(ir.TyStr)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpLoad, Dst: esVal, TypeID: ir.TyStr, A: esAddr})
+		esp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpFatData, Dst: esp, TypeID: ir.TyRawPtr, A: esVal})
+		esl := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpFatMeta, Dst: esl, TypeID: ir.TyU64, A: esVal})
+		erem := dst.EmitBin(bEnvBody, ir.BinSub, ir.TyU64, dst.EmitConstInt(bEnvBody, ir.TyU64, 4095), eOff)
+		eslLt := dst.EmitCmp(bEnvBody, ir.CmpULt, esl, erem)
+		ecl := dst.NewVal(ir.TyU64)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpSelect, Dst: ecl, TypeID: ir.TyU64, A: eslLt, B: esl, C: erem})
+		edstP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpIndexAddr, Dst: edstP, TypeID: ir.TyRawPtr, A: envArena, B: eOff, C: 1})
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: edstP, B: esp, C: ecl})
+		enulP := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpIndexAddr, Dst: enulP, TypeID: ir.TyRawPtr, A: edstP, B: ecl, C: 1})
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: enulP, B: dst.EmitConstInt(bEnvBody, ir.TyU8, 0)})
+		evSlot := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpIndexAddr, Dst: evSlot, TypeID: ir.TyRawPtr, A: envArr, B: ei, C: 8})
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: evSlot, B: edstP})
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: dst.EmitBin(bEnvBody, ir.BinAdd, ir.TyU64, ei, dst.EmitConstInt(bEnvBody, ir.TyU64, 1))})
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: dst.EmitBin(bEnvBody, ir.BinAdd, ir.TyU64, dst.EmitBin(bEnvBody, ir.BinAdd, ir.TyU64, eOff, ecl), dst.EmitConstInt(bEnvBody, ir.TyU64, 1))})
+		dst.Emit(bEnvBody, ir.Inst{Op: ir.OpBr, A: bEnvHdr})
+
+		// bEnvDone
+		evEnd := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bEnvDone, ir.Inst{Op: ir.OpIndexAddr, Dst: evEnd, TypeID: ir.TyRawPtr, A: envArr, B: ei, C: 8})
+		dst.Emit(bEnvDone, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: evEnd, B: dst.EmitConstInt(bEnvDone, ir.TyRawPtr, 0)})
+		dst.Emit(bEnvDone, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: useEnvSlot, B: envArr})
+		dst.Emit(bEnvDone, ir.Inst{Op: ir.OpBr, A: bPipe})
+
+		// bPipe: if errLen > 0 -> bDoPipe else bFork
+		wantPipe := dst.EmitCmp(bPipe, ir.CmpUGt, errLen, dst.EmitConstInt(bPipe, ir.TyU64, 0))
+		dst.Emit(bPipe, ir.Inst{Op: ir.OpCondBr, A: wantPipe, B: bDoPipe, C: bFork})
+
+		// bDoPipe: SYS_pipe2(fdsSlot, 0) (nr=293)
+		var pa [2]u32
+		pa[0] = fdsSlot
+		pa[1] = dst.EmitConstInt(bDoPipe, ir.TyI64, 0)
+		pipeRes := emitSys(dst, bDoPipe, 293, pa[:])
+		pipeOk := dst.EmitCmp(bDoPipe, ir.CmpSGe, pipeRes, dst.EmitConstInt(bDoPipe, ir.TyI64, 0))
+		hpVal := dst.NewVal(ir.TyU64)
+		dst.Emit(bDoPipe, ir.Inst{Op: ir.OpSelect, Dst: hpVal, TypeID: ir.TyU64, A: pipeOk, B: dst.EmitConstInt(bDoPipe, ir.TyU64, 1), C: dst.EmitConstInt(bDoPipe, ir.TyU64, 0)})
+		dst.Emit(bDoPipe, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: hasPipeSlot, B: hpVal})
+		dst.Emit(bDoPipe, ir.Inst{Op: ir.OpBr, A: bFork})
+
+		// bFork: SYS_fork() (nr=57)
+		var noA [0]u32
+		pid := emitSys(dst, bFork, 57, noA[:])
+		isChild := dst.EmitCmp(bFork, ir.CmpEq, pid, dst.EmitConstInt(bFork, ir.TyI64, 0))
+		dst.Emit(bFork, ir.Inst{Op: ir.OpCondBr, A: isChild, B: bChild, C: bParent})
+
+		// bChild: check pipe
+		hpC := dst.NewVal(ir.TyU64)
+		dst.Emit(bChild, ir.Inst{Op: ir.OpLoad, Dst: hpC, TypeID: ir.TyU64, A: hasPipeSlot})
+		dst.Emit(bChild, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bChild, ir.CmpNe, hpC, dst.EmitConstInt(bChild, ir.TyU64, 0)), B: bChildDup, C: bChildWd})
+
+		// bChildDup: close(rfd), dup2(wfd, 2), close(wfd)
+		rfd32C := dst.NewVal(ir.TyU32)
+		dst.Emit(bChildDup, ir.Inst{Op: ir.OpLoad, Dst: rfd32C, TypeID: ir.TyU32, A: fdsSlot, B: 0})
+		rfdC := dst.NewVal(ir.TyI64)
+		dst.Emit(bChildDup, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: rfdC, TypeID: ir.TyI64, A: rfd32C})
+		wfd32C := dst.NewVal(ir.TyU32)
+		dst.Emit(bChildDup, ir.Inst{Op: ir.OpLoad, Dst: wfd32C, TypeID: ir.TyU32, A: fdsSlot, B: 4})
+		wfdC := dst.NewVal(ir.TyI64)
+		dst.Emit(bChildDup, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: wfdC, TypeID: ir.TyI64, A: wfd32C})
+		var clA [1]u32
+		clA[0] = rfdC
+		_ = emitSys(dst, bChildDup, 3, clA[:])
+		var dupA [2]u32
+		dupA[0] = wfdC
+		dupA[1] = dst.EmitConstInt(bChildDup, ir.TyI64, 2)
+		_ = emitSys(dst, bChildDup, 33, dupA[:])
+		clA[0] = wfdC
+		_ = emitSys(dst, bChildDup, 3, clA[:])
+		dst.Emit(bChildDup, ir.Inst{Op: ir.OpBr, A: bChildWd})
+
+		// bChildWd: if wdLen > 0 -> chdir
+		dst.Emit(bChildWd, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bChildWd, ir.CmpUGt, wdLen, dst.EmitConstInt(bChildWd, ir.TyU64, 0)), B: bChildChdir, C: bChildExec})
+
+		// bChildChdir: SYS_chdir(wdC) (nr=80)
+		var wdA [1]u32
+		wdA[0] = wdC
+		_ = emitSys(dst, bChildChdir, 80, wdA[:])
+		dst.Emit(bChildChdir, ir.Inst{Op: ir.OpBr, A: bChildExec})
+
+		// bChildExec: SYS_execve(binC, argvArr, useEnvp) (nr=59); SYS_exit_group(127) (nr=231)
+		useEnvC := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bChildExec, ir.Inst{Op: ir.OpLoad, Dst: useEnvC, TypeID: ir.TyRawPtr, A: useEnvSlot})
+		var exA [3]u32
+		exA[0] = binC
+		exA[1] = argvArr
+		exA[2] = useEnvC
+		_ = emitSys(dst, bChildExec, 59, exA[:])
+		var exitA [1]u32
+		exitA[0] = dst.EmitConstInt(bChildExec, ir.TyI64, 127)
+		_ = emitSys(dst, bChildExec, 231, exitA[:])
+		dst.Emit(bChildExec, ir.Inst{Op: ir.OpBr, A: bFail})
+
+		// bParent: check pid < 0
+		pidFail := dst.EmitCmp(bParent, ir.CmpSLt, pid, dst.EmitConstInt(bParent, ir.TyI64, 0))
+		dst.Emit(bParent, ir.Inst{Op: ir.OpCondBr, A: pidFail, B: bFail, C: bReadInit})
+
+		// bReadInit: if hasPipe -> close(wfd) and read stderr loop
+		hpP := dst.NewVal(ir.TyU64)
+		dst.Emit(bReadInit, ir.Inst{Op: ir.OpLoad, Dst: hpP, TypeID: ir.TyU64, A: hasPipeSlot})
+		rfd32P := dst.NewVal(ir.TyU32)
+		dst.Emit(bReadInit, ir.Inst{Op: ir.OpLoad, Dst: rfd32P, TypeID: ir.TyU32, A: fdsSlot, B: 0})
+		rfdP := dst.NewVal(ir.TyI64)
+		dst.Emit(bReadInit, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: rfdP, TypeID: ir.TyI64, A: rfd32P})
+		wfd32P := dst.NewVal(ir.TyU32)
+		dst.Emit(bReadInit, ir.Inst{Op: ir.OpLoad, Dst: wfd32P, TypeID: ir.TyU32, A: fdsSlot, B: 4})
+		wfdP := dst.NewVal(ir.TyI64)
+		dst.Emit(bReadInit, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: wfdP, TypeID: ir.TyI64, A: wfd32P})
+		dst.Emit(bReadInit, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bReadInit, ir.CmpNe, hpP, dst.EmitConstInt(bReadInit, ir.TyU64, 0)), B: bCloseWfd, C: bWait})
+
+		// bCloseWfd: close(wfd) in parent before reading from rfd so EOF arrives when child exits
+		var clW [1]u32
+		clW[0] = wfdP
+		_ = emitSys(dst, bCloseWfd, 3, clW[:])
+		dst.Emit(bCloseWfd, ir.Inst{Op: ir.OpBr, A: bReadHdr})
+
+		// bReadHdr: while tot < errLen read stderr
+		totCur := dst.NewVal(ir.TyU64)
+		dst.Emit(bReadHdr, ir.Inst{Op: ir.OpLoad, Dst: totCur, TypeID: ir.TyU64, A: totSlot})
+		hasSpace := dst.EmitCmp(bReadHdr, ir.CmpULt, totCur, errLen)
+		dst.Emit(bReadHdr, ir.Inst{Op: ir.OpCondBr, A: hasSpace, B: bReadBody, C: bReadDone})
+
+		// bReadBody
+		rp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bReadBody, ir.Inst{Op: ir.OpIndexAddr, Dst: rp, TypeID: ir.TyRawPtr, A: errP, B: totCur, C: 1})
+		rrem := dst.EmitBin(bReadBody, ir.BinSub, ir.TyU64, errLen, totCur)
+		var rdA [3]u32
+		rdA[0] = rfdP
+		rdA[1] = rp
+		rdA[2] = rrem
+		rn := emitSys(dst, bReadBody, 0, rdA[:])
+		gotBytes := dst.EmitCmp(bReadBody, ir.CmpSGt, rn, dst.EmitConstInt(bReadBody, ir.TyI64, 0))
+		rnPos := dst.NewVal(ir.TyI64)
+		dst.Emit(bReadBody, ir.Inst{Op: ir.OpSelect, Dst: rnPos, TypeID: ir.TyI64, A: gotBytes, B: rn, C: dst.EmitConstInt(bReadBody, ir.TyI64, 0)})
+		rnU := dst.NewVal(ir.TyU64)
+		dst.Emit(bReadBody, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, Dst: rnU, TypeID: ir.TyU64, A: rnPos})
+		dst.Emit(bReadBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: totSlot, B: dst.EmitBin(bReadBody, ir.BinAdd, ir.TyU64, totCur, rnU)})
+		dst.Emit(bReadBody, ir.Inst{Op: ir.OpCondBr, A: gotBytes, B: bReadHdr, C: bReadDone})
+
+		// bReadDone: close(rfd)
+		var clR [1]u32
+		clR[0] = rfdP
+		_ = emitSys(dst, bReadDone, 3, clR[:])
+		dst.Emit(bReadDone, ir.Inst{Op: ir.OpBr, A: bWait})
+
+		// bWait: SYS_wait4(pid, statSlot, 0, 0) (nr=61)
+		var wtA [4]u32
+		wtA[0] = pid
+		wtA[1] = statSlot
+		wtA[2] = dst.EmitConstInt(bWait, ir.TyI64, 0)
+		wtA[3] = dst.EmitConstInt(bWait, ir.TyI64, 0)
+		_ = emitSys(dst, bWait, 61, wtA[:])
+		st32 := dst.NewVal(ir.TyU32)
+		dst.Emit(bWait, ir.Inst{Op: ir.OpLoad, Dst: st32, TypeID: ir.TyU32, A: statSlot})
+		st64 := dst.NewVal(ir.TyU64)
+		dst.Emit(bWait, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: st64, TypeID: ir.TyU64, A: st32})
+		sig := dst.EmitBin(bWait, ir.BinAnd, ir.TyU64, st64, dst.EmitConstInt(bWait, ir.TyU64, 0x7f))
+		exCode := dst.EmitBin(bWait, ir.BinAnd, ir.TyU64, dst.EmitBin(bWait, ir.BinLShr, ir.TyU64, st64, dst.EmitConstInt(bWait, ir.TyU64, 8)), dst.EmitConstInt(bWait, ir.TyU64, 0xff))
+		sigCode := dst.EmitBin(bWait, ir.BinAdd, ir.TyU64, dst.EmitConstInt(bWait, ir.TyU64, 128), sig)
+		normExit := dst.EmitCmp(bWait, ir.CmpEq, sig, dst.EmitConstInt(bWait, ir.TyU64, 0))
+		finalCodeU := dst.NewVal(ir.TyU64)
+		dst.Emit(bWait, ir.Inst{Op: ir.OpSelect, Dst: finalCodeU, TypeID: ir.TyU64, A: normExit, B: exCode, C: sigCode})
+		finalCode := dst.NewVal(ir.TyI64)
+		dst.Emit(bWait, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, Dst: finalCode, TypeID: ir.TyI64, A: finalCodeU})
+		totFinal := dst.NewVal(ir.TyU64)
+		dst.Emit(bWait, ir.Inst{Op: ir.OpLoad, Dst: totFinal, TypeID: ir.TyU64, A: totSlot})
+		as1 := dst.ArgCount
+		dst.AddArg(finalCode)
+		dst.AddArg(totFinal)
+		dst.AddArg(dst.EmitConstInt(bWait, ir.TyU64, 0))
+		dst.Emit(bWait, ir.Inst{Op: ir.OpReturn, Aux: 3, A: as1, B: 3})
+
+		// bFail: return (-1, 0, 1)
+		as0 := dst.ArgCount
+		dst.AddArg(dst.EmitConstInt(bFail, ir.TyI64, -1))
+		dst.AddArg(dst.EmitConstInt(bFail, ir.TyU64, 0))
+		dst.AddArg(dst.EmitConstInt(bFail, ir.TyU64, 1))
+		dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: 3, A: as0, B: 3})
+		return fid, true
+	}
+	return 0, false
+}
