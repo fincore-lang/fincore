@@ -31,8 +31,9 @@ import (
 )
 
 // FinCore Native Self-Hosting Compiler.
-// Written 100% in FinCore — compiles directly to static native machine code
-// with zero libc and zero GC.
+// Written 100% in FinCore — zero libc, zero GC, zero global variables.
+// All compiler arenas and per-command states are allocated on-demand inside
+// lexical `region` blocks and released in O(1) on exit.
 
 extern "_fc_rt_fs_list_entries" func rtMainListEntries(dir const []byte, dst []byte) usize
 
@@ -66,7 +67,7 @@ func mainJoin2(dst []byte, a const []byte, b const []byte) usize {
 	return pos
 }
 
-func scanDiscoverDir(fs FS, baseDir const []byte, relDir const []byte) {
+func scanDiscoverDir(st *store.State, fs FS, baseDir const []byte, relDir const []byte) {
 	var scanDir [512]byte
 	sl := mainJoin2(scanDir[:], baseDir, relDir)
 	if sl == 0 {
@@ -76,7 +77,7 @@ func scanDiscoverDir(fs FS, baseDir const []byte, relDir const []byte) {
 	if !fs.IsDir(string(scanDir[:sl])) {
 		return
 	}
-	en := mainListDirEntries(scanDir[:sl], store.Sem.DiscoverEntriesBuf[:])
+	en := mainListDirEntries(scanDir[:sl], st.Sem.DiscoverEntriesBuf[:])
 	if en == 0 {
 		return
 	}
@@ -90,12 +91,12 @@ func scanDiscoverDir(fs FS, baseDir const []byte, relDir const []byte) {
 		}
 		le := en
 		for j := pos; j < en; j++ {
-			if store.Sem.DiscoverEntriesBuf[j] == '\n' {
+			if st.Sem.DiscoverEntriesBuf[j] == '\n' {
 				le = j
 				break
 			}
 		}
-		entry := store.Sem.DiscoverEntriesBuf[pos:le]
+		entry := st.Sem.DiscoverEntriesBuf[pos:le]
 		pos = le + 1
 		if len(entry) == 0 || entry[0] == '.' {
 			continue
@@ -108,19 +109,19 @@ func scanDiscoverDir(fs FS, baseDir const []byte, relDir const []byte) {
 		if fs.IsDir(string(subMod[:sml])) {
 			continue
 		}
-		mn, err := fs.ReadFileInto(string(subMod[:sml]), store.Sem.DiscoverModBuf[:])
+		mn, err := fs.ReadFileInto(string(subMod[:sml]), st.Sem.DiscoverModBuf[:])
 		if err != nil {
 			continue
 		}
-		if nl, ok := sema.ExtractModNameFromBytes(store.Sem.DiscoverModBuf[:mn], mName[:]); ok {
-			sCtx := store.SemaCtx()
+		if nl, ok := sema.ExtractModNameFromBytes(st.Sem.DiscoverModBuf[:mn], mName[:]); ok {
+			sCtx := st.SemaCtx()
 			sCtx.AddDiscoveredMod(mName[:nl], subDir[:sdl])
 		}
 	}
 }
 
-func preloadLocalDiscover(fs FS) {
-	sCtx := store.SemaCtx()
+func preloadLocalDiscover(st *store.State, fs FS) {
+	sCtx := st.SemaCtx()
 	sCtx.ResetDiscoveredMods()
 	var dirBuf [64]byte
 	var cand [128]byte
@@ -138,7 +139,7 @@ func preloadLocalDiscover(fs FS) {
 		if fs.IsDir(string(cand[:cl])) {
 			continue
 		}
-		n, err := fs.ReadFileInto(string(cand[:cl]), store.Sem.LocalFileBuf[:])
+		n, err := fs.ReadFileInto(string(cand[:cl]), st.Sem.LocalFileBuf[:])
 		if err != nil {
 			continue
 		}
@@ -149,12 +150,12 @@ func preloadLocalDiscover(fs FS) {
 			}
 			le := n
 			for j := pos; j < n; j++ {
-				if store.Sem.LocalFileBuf[j] == '\n' {
+				if st.Sem.LocalFileBuf[j] == '\n' {
 					le = j
 					break
 				}
 			}
-			line := sema.TrimModLine(store.Sem.LocalFileBuf[pos:le])
+			line := sema.TrimModLine(st.Sem.LocalFileBuf[pos:le])
 			pos = le + 1
 			if len(line) == 0 {
 				continue
@@ -163,9 +164,9 @@ func preloadLocalDiscover(fs FS) {
 			if pool.SliceEq(line[t0s:t0e], const []byte("discover")) {
 				t1s, t1e, _ := sema.NextModToken(line, p1)
 				if t1e > t1s {
-					scanDiscoverDir(fs, dirBuf[:dl], line[t1s:t1e])
+					scanDiscoverDir(st, fs, dirBuf[:dl], line[t1s:t1e])
 				} else {
-					scanDiscoverDir(fs, dirBuf[:dl], const []byte("."))
+					scanDiscoverDir(st, fs, dirBuf[:dl], const []byte("."))
 				}
 			}
 		}
@@ -173,20 +174,13 @@ func preloadLocalDiscover(fs FS) {
 	}
 }
 
-var chkRecBuf [32768]byte
-var chkRecOff [128]usize
-var chkRecLen [128]usize
-var chkRecCnt usize
-var chkScanEntries [8][8192]byte
-
-// Shared upper-stage analysis/watch workspaces owned by main (eliminates duplicate .bss copies across cmd/*)
-var mainMemAn analysis.MemAnalyzer
-var mainGraphG analysis.GraphState
-var mainWatchS watch.State
-var mainLspS lsp.State
-var mainQueryS query.State
-var mainAuditS audit.State
-var mainVerifyS verifycmd.State
+type chkRecScanner struct {
+	buf         [32768]byte
+	off         [128]usize
+	ln          [128]usize
+	cnt         usize
+	scanEntries [8][8192]byte
+}
 
 func chkDirHasSource(fs FS, dir const []byte) bool {
 	var names [64]string
@@ -205,20 +199,20 @@ func chkDirHasSource(fs FS, dir const []byte) bool {
 	return false
 }
 
-func chkCollectDirs(fs FS, dir const []byte, bpos *usize, depth u32) decreases(8 - depth) {
-	if depth >= 8 || chkRecCnt >= 128 || !fs.IsDir(string(dir)) {
+func (cs *chkRecScanner) collectDirs(fs FS, dir const []byte, bpos *usize, depth u32) decreases(8 - depth) {
+	if depth >= 8 || cs.cnt >= 128 || !fs.IsDir(string(dir)) {
 		return
 	}
 	if chkDirHasSource(fs, dir) {
 		bp := *bpos
-		if bp+len(dir) <= len(chkRecBuf) {
-			chkRecOff[chkRecCnt] = bp
-			chkRecLen[chkRecCnt] = copy(chkRecBuf[bp:], dir)
-			*bpos = bp + chkRecLen[chkRecCnt]
-			chkRecCnt++
+		if bp+len(dir) <= len(cs.buf) {
+			cs.off[cs.cnt] = bp
+			cs.ln[cs.cnt] = copy(cs.buf[bp:], dir)
+			*bpos = bp + cs.ln[cs.cnt]
+			cs.cnt++
 		}
 	}
-	en := mainListDirEntries(dir, chkScanEntries[usize(depth)][:])
+	en := mainListDirEntries(dir, cs.scanEntries[depth][:])
 	if en == 0 {
 		return
 	}
@@ -230,12 +224,12 @@ func chkCollectDirs(fs FS, dir const []byte, bpos *usize, depth u32) decreases(8
 		}
 		le := en
 		for j := pos; j < en; j++ {
-			if chkScanEntries[usize(depth)][j] == '\n' {
+			if cs.scanEntries[depth][j] == '\n' {
 				le = j
 				break
 			}
 		}
-		entry := chkScanEntries[usize(depth)][pos:le]
+		entry := cs.scanEntries[depth][pos:le]
 		pos = le + 1
 		if len(entry) == 0 || entry[0] == '.' ||
 			pool.SliceEq(entry, const []byte("bin")) ||
@@ -254,15 +248,15 @@ func chkCollectDirs(fs FS, dir const []byte, bpos *usize, depth u32) decreases(8
 			cl = mainJoin2(child[:], dir, entry)
 		}
 		if fs.IsDir(string(child[:cl])) {
-			chkCollectDirs(fs, child[:cl], bpos, depth+1)
+			cs.collectDirs(fs, child[:cl], bpos, depth+1)
 		}
 	}
 }
 
-func runCheckCmd(io Stdio, env Env, fs FS) error {
+func runCheckCmd(st *store.State, io Stdio, env Env, fs FS) error {
 	var opts check.CheckCliOpts
 	var res flag.ParseResult
-	help, err := check.ParseCheckOpts(&store.P, &store.S, &store.T, &store.Sem, io, env, &opts, &res)
+	help, err := check.ParseCheckOpts(&st.P, &st.S, &st.T, &st.Sem, io, env, &opts, &res)
 	if err != nil {
 		return err
 	}
@@ -289,25 +283,27 @@ func runCheckCmd(io Stdio, env Env, fs FS) error {
 	arch := core.ByteArrayTrimNul(opts.Target[:])
 	cacheFile := core.ByteArrayTrimNul(opts.CacheFile[:])
 	if !isRec {
-		return check.CheckTargetCached(&store.P, &store.S, &store.T, &store.Sem, io, env, fs, tSlice, opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, arch, opts.Ceilings, opts.Unused, opts.Cached, cacheFile)
+		return check.CheckTargetCached(&st.P, &st.S, &st.T, &st.Sem, io, env, fs, tSlice, opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, arch, opts.Ceilings, opts.Unused, opts.Cached, cacheFile)
 	}
-	chkRecCnt = 0
-	var bpos usize = 0
-	chkCollectDirs(fs, base, &bpos, 0)
 	var okCnt u32 = 0
 	var failCnt u32 = 0
-	for i := usize(0); i < chkRecCnt; i++ {
-		pdir := chkRecBuf[chkRecOff[i] : chkRecOff[i]+chkRecLen[i]]
-		if cerr := check.CheckTargetCached(&store.P, &store.S, &store.T, &store.Sem, io, env, fs, pdir, opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, arch, opts.Ceilings, opts.Unused, opts.Cached, cacheFile); cerr != nil {
-			failCnt++
-		} else {
-			okCnt++
+	region recR {
+		cs := recR.Alloc[chkRecScanner]()
+		var bpos usize = 0
+		cs.collectDirs(fs, base, &bpos, 0)
+		for i := usize(0); i < cs.cnt; i++ {
+			pdir := cs.buf[cs.off[i] : cs.off[i]+cs.ln[i]]
+			if cerr := check.CheckTargetCached(&st.P, &st.S, &st.T, &st.Sem, io, env, fs, pdir, opts.Pretty, opts.DenyWarnings, opts.JSON, opts.ComptimeFuel, arch, opts.Ceilings, opts.Unused, opts.Cached, cacheFile); cerr != nil {
+				failCnt++
+			} else {
+				okCnt++
+			}
 		}
 	}
 	if !opts.JSON {
-		var sb [256]byte
-		sn := formatTo(sb[:], "finc check ./...: %d packages ok, %d failed\n", okCnt, failCnt)
-		_ = io.WriteStdout(sb[:sn])
+		region msg {
+			_ = io.WriteStdout(msg.Fmt("finc check ./...: %d packages ok, %d failed\n", okCnt, failCnt))
+		}
 	}
 	if failCnt > 0 {
 		return ErrIO
@@ -328,16 +324,16 @@ func runVersionCmd(io Stdio, env Env) error {
 		} else if pool.SliceEq(arg, const []byte("-h")) || pool.SliceEq(arg, const []byte("--help")) {
 			return io.WriteStdout(const []byte("usage: finc version [--full] [--json]\n"))
 		} else {
-			var eb [128]byte
-			en := formatTo(eb[:], "finc version: unknown flag '%s' (expected --full or --json)\n", arg)
-			_ = io.WriteStderr(eb[:en])
+			region msg {
+				_ = io.WriteStderr(msg.Fmt("finc version: unknown flag '%s' (expected --full or --json)\n", arg))
+			}
 			return ErrIO
 		}
 	}
 	if !full && !asJSON {
-		var vb [128]byte
-		vn := formatTo(vb[:], "finc language v%s\n", version.Current)
-		return io.WriteStdout(vb[:vn])
+		region msg {
+			return io.WriteStdout(msg.Fmt("finc language v%s\n", version.Current))
+		}
 	}
 	rt := bundle.RuntimeInfo()
 	st := bundle.StdInfo()
@@ -390,27 +386,23 @@ func runVersionCmd(io Stdio, env Env) error {
 	)
 	io.WriteStdout(out[:n])?
 	if dr, ok := env.GetEnv("FINC_DEV_ROOT"); ok && len(dr) > 0 {
-		var db [512]byte
-		dn := formatTo(db[:], "dev_root: %s\n", dr)
-		return io.WriteStdout(db[:dn])
+		region msg {
+			return io.WriteStdout(msg.Fmt("dev_root: %s\n", dr))
+		}
 	}
 	return nil
 }
 
 func main(io Stdio, env Env, fs FS, ex Exec, clock Clock, sys Syscall) error with Guarded {
-	_ = ex
-	preloadLocalDiscover(fs)
 	argc := env.ArgsCount()
 	if argc < 2 {
 		_ = io.WriteStderr(const []byte("usage: finc <init|get|mod|parse|check|audit|verify|doc|explain|graph|query|diff|studio|mem|build|run|test|watch|fmt|lsp|version> [args...]\n"))
 		return ErrIO
 	}
 	cmd := const []byte(env.Arg(1))
+	// Fast zero-allocation commands (never touch store.State)
 	if pool.SliceEq(cmd, const []byte("version")) || pool.SliceEq(cmd, const []byte("--version")) {
 		return runVersionCmd(io, env)
-	}
-	if pool.SliceEq(cmd, const []byte("doc")) {
-		return doc.CmdDoc(&store.P, &store.S, io, env, fs)
 	}
 	if pool.SliceEq(cmd, const []byte("explain")) {
 		return explain.CmdExplain(io, env)
@@ -418,58 +410,91 @@ func main(io Stdio, env Env, fs FS, ex Exec, clock Clock, sys Syscall) error wit
 	if pool.SliceEq(cmd, const []byte("init")) {
 		return init.CmdInit(io, env, fs, ex)
 	}
-	if pool.SliceEq(cmd, const []byte("get")) {
-		return get.CmdGet(&store.P, &store.S, &store.T, &store.Sem, io, env, fs, ex)
-	}
-	if pool.SliceEq(cmd, const []byte("mod")) {
-		return get.CmdMod(&store.P, &store.S, &store.T, &store.Sem, io, env, fs, ex)
-	}
-	if pool.SliceEq(cmd, const []byte("lsp")) {
-		return lsp.CmdLsp(&store.P, &store.S, &store.T, &store.Sem, &mainLspS, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("parse")) {
-		return parse.CmdParse(&store.P, &store.S, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("check")) {
-		return runCheckCmd(io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("audit")) {
-		return audit.CmdAudit(&store.P, &store.S, &store.T, &store.Sem, &mainGraphG, &mainAuditS, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("verify")) {
-		return verifycmd.CmdVerify(&store.P, &store.S, &store.T, &store.Sem, &mainVerifyS, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("graph")) {
-		return graph.CmdGraph(&store.P, &store.S, &store.T, &store.Sem, &store.Cg, &mainGraphG, &mainMemAn, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("query")) {
-		return query.CmdQuery(&store.P, &store.S, &store.T, &store.Sem, &mainQueryS, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("diff")) {
-		return query.CmdDiff(&store.P, &store.S, &store.T, &store.Sem, &mainQueryS, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("studio")) {
-		return studio.CmdStudio(io, env, fs, clock, sys)
-	}
-	if pool.SliceEq(cmd, const []byte("mem")) {
-		return mem.CmdMem(&store.P, &store.S, &store.T, &store.Sem, &store.Cg, &mainMemAn, io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("build")) {
-		return build.CmdBuild(io, env, fs)
-	}
-	if pool.SliceEq(cmd, const []byte("run")) {
-		return run.CmdRun(io, env, fs, ex)
-	}
-	if pool.SliceEq(cmd, const []byte("test")) {
-		return test.CmdTest(io, env, fs, ex)
-	}
-	if pool.SliceEq(cmd, const []byte("watch")) {
-		return watch.CmdWatch(&store.P, &store.S, &store.T, &store.Sem, &store.Cg, &mainWatchS, io, env, fs, clock)
-	}
 	if pool.SliceEq(cmd, const []byte("fmt")) {
 		return fmt.CmdFmt(io, env, fs)
 	}
-	_ = io.WriteStderr(const []byte("usage: finc <init|get|mod|parse|check|doc|explain|graph|query|diff|studio|mem|build|run|test|watch|fmt|lsp|version> [args...]\n"))
+
+	region comp {
+		st := comp.Alloc[store.State]()
+		preloadLocalDiscover(st, fs)
+		if pool.SliceEq(cmd, const []byte("doc")) {
+			return doc.CmdDoc(&st.P, &st.S, io, env, fs)
+		}
+		if pool.SliceEq(cmd, const []byte("get")) {
+			return get.CmdGet(&st.P, &st.S, &st.T, &st.Sem, io, env, fs, ex)
+		}
+		if pool.SliceEq(cmd, const []byte("mod")) {
+			return get.CmdMod(&st.P, &st.S, &st.T, &st.Sem, io, env, fs, ex)
+		}
+		if pool.SliceEq(cmd, const []byte("lsp")) {
+			region sub {
+				lspS := sub.Alloc[lsp.State]()
+				return lsp.CmdLsp(&st.P, &st.S, &st.T, &st.Sem, lspS, io, env, fs)
+			}
+		}
+		if pool.SliceEq(cmd, const []byte("parse")) {
+			return parse.CmdParse(&st.P, &st.S, io, env, fs)
+		}
+		if pool.SliceEq(cmd, const []byte("check")) {
+			return runCheckCmd(st, io, env, fs)
+		}
+		if pool.SliceEq(cmd, const []byte("audit")) {
+			region sub {
+				graphG := sub.Alloc[analysis.GraphState]()
+				auditS := sub.Alloc[audit.State]()
+				return audit.CmdAudit(&st.P, &st.S, &st.T, &st.Sem, graphG, auditS, io, env, fs)
+			}
+		}
+		if pool.SliceEq(cmd, const []byte("verify")) {
+			region sub {
+				verifyS := sub.Alloc[verifycmd.State]()
+				return verifycmd.CmdVerify(&st.P, &st.S, &st.T, &st.Sem, verifyS, io, env, fs)
+			}
+		}
+		if pool.SliceEq(cmd, const []byte("graph")) {
+			region sub {
+				graphG := sub.Alloc[analysis.GraphState]()
+				memAn := sub.Alloc[analysis.MemAnalyzer]()
+				return graph.CmdGraph(&st.P, &st.S, &st.T, &st.Sem, &st.Cg, graphG, memAn, io, env, fs)
+			}
+		}
+		if pool.SliceEq(cmd, const []byte("query")) {
+			region sub {
+				queryS := sub.Alloc[query.State]()
+				return query.CmdQuery(&st.P, &st.S, &st.T, &st.Sem, queryS, io, env, fs)
+			}
+		}
+		if pool.SliceEq(cmd, const []byte("diff")) {
+			region sub {
+				queryS := sub.Alloc[query.State]()
+				return query.CmdDiff(&st.P, &st.S, &st.T, &st.Sem, queryS, io, env, fs)
+			}
+		}
+		if pool.SliceEq(cmd, const []byte("studio")) {
+			return studio.CmdStudio(st, io, env, fs, clock, sys)
+		}
+		if pool.SliceEq(cmd, const []byte("mem")) {
+			region sub {
+				memAn := sub.Alloc[analysis.MemAnalyzer]()
+				return mem.CmdMem(&st.P, &st.S, &st.T, &st.Sem, &st.Cg, memAn, io, env, fs)
+			}
+		}
+		if pool.SliceEq(cmd, const []byte("build")) {
+			return build.CmdBuild(st, io, env, fs)
+		}
+		if pool.SliceEq(cmd, const []byte("run")) {
+			return run.CmdRun(st, io, env, fs, ex)
+		}
+		if pool.SliceEq(cmd, const []byte("test")) {
+			return test.CmdTest(st, io, env, fs, ex)
+		}
+		if pool.SliceEq(cmd, const []byte("watch")) {
+			region sub {
+				watchS := sub.Alloc[watch.State]()
+				return watch.CmdWatch(st, watchS, io, env, fs, clock)
+			}
+		}
+	}
+	_ = io.WriteStderr(const []byte("usage: finc <init|get|mod|parse|check|audit|verify|doc|explain|graph|query|diff|studio|mem|build|run|test|watch|fmt|lsp|version> [args...]\n"))
 	return ErrIO
 }
-
