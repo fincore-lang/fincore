@@ -133,12 +133,20 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
    - Full `effect`/`handle`/`resume` lowering to `OpContStart`/`OpContYield`/`OpContResume`.
    - Package-scoped `default handler` declarations for library effects, first-class `Exit` effect, granular `ReadFS`/`WriteFS` sub-effects, and unified `func main() with ...` entry wiring in `_fc_entry` (*shipped*).
    - First-class `linear type` typestate declarations and `gpu func` WGSL kernel emission.
-5. **Phase V2-E — Pragmatic 0/1-Truncated Homotopy Type Theory (HoTT) over `fMIR` + `fSolve` + `egraph`:**
+5. **Phase V2-E — Pragmatic 0/1-Truncated Homotopy Type Theory (HoTT) over `fMIR` + `fSolve` + `egraph` (*Part 1 Shipped*):**
    *(Pragmatic systems-grade subset — strictly avoiding full ∞-groupoid/cubical `hcomp` complexity while capturing 95% of HoTT's value automatically via `fsolve` + `egraph` + `fverify`)*
    - **Propositional Truncation (`Prop` / `‖A‖`, -1-types):** Formal 0-bit proof erasure for `where`/`requires`/`ensures`/`BoundsProven` witnesses (guaranteed 0 bytes & 0 instructions in `fMIR`) and information-flow secrecy (`Secret[T]` non-interference strengthening `finc audit` taint analysis).
-   - **Quotient Types (0-truncated HITs: `type Q = T / (~)`):** Canonical-by-construction security & algebra types (`NormPath = string / pathEquiv`, `Rational`, `UnorderedSet[T]`), where `fsolve`/`fverify` statically proves every consumer respects `x ~ y ⇒ f(x) == f(y)`. Directly unifies with `fcodegen/opt` e-graph e-classes.
+   - **Quotient Types (0-truncated HITs: `type Q = T / (~)` — *Part 1 Shipped*):** Canonical-by-construction security & algebra types (`NormPath = string / pathEquiv`, `Rational`, `UnorderedSet[T]`), where `fsolve`/`fverify` statically proves every consumer respects `x ~ y ⇒ f(x) == f(y)`. Directly unifies with `fcodegen/opt` e-graph e-classes.
    - **Univalent Zero-Cost Representation Transport (`Equiv[A, B]`):** When `fsolve` proves a bijection (`to`/`from` round-trip) with compatible layout (e.g. newtypes `Meters ≃ f64`, `PackedRGBA ≃ [4]u8`, or AoS ↔ SoA GPU buffers), `transport` automatically lifts refinements & functions across representations with **0 runtime instructions** (`OpCopy`/`OpBitCast`).
    - **Composable Proof Paths (`Id[IR](a, b)`) in `fmir-evidence-v1`:** Treat every optimization pass (`egraph`, LICM, strength reduction, ISLE, x64 RUP TV) as a composable equivalence path `p₁ · p₂ · ... · pₖ` emitted into an auditable whole-pipeline certificate.
+6. **Phase V2-F — Killer App Showcase: Port `alesha-pro/llm.asm` to ZeroGo (`--no-heap` Linux + Bare-Metal `--target=uefi-amd64`):**
+   *(Flagship end-to-end demonstration proving ZeroGo + `fMIR` + `fcodegen` can replace raw x86-64 NASM assembly on bare metal with zero GC, zero libc, and zero OS)*
+   - **New `uefi-amd64` Target in `fcodegen` + `zerogo`:** Extend the existing `PE32+` Windows x64 emitter (`fcodegen/link/pe_link.fc` + Microsoft x64 ABI) with `EFI_IMAGE_SUBSYSTEM_EFI_APPLICATION` (`Subsystem = 10`), `.reloc` base relocations, zero OS/DLL imports, `efi_main(ImageHandle, *EFI_SYSTEM_TABLE)` entry ABI, UEFI Boot/Console/FileSystem/GOP/MP-Services protocol bindings, and QEMU + OVMF automated boot tests in CI.
+   - **x86-64 SIMD Codegen (`AVX2` / `FMA` / `F16C`) in `fcodegen/backend/x64`:** First-class vector ops / auto-vectorized matmul & dequantization kernels (`Q8_0` dot product, `RMSNorm`, `RoPE`, `SwiGLU`, `Softmax`) so pure Go code matches hand-written NASM throughput.
+   - **New repository `fincore-lang/zero-llm` (port of `alesha-pro/llm.asm` to Pure ZeroGo):**
+     - **Stage 1 (Linux `--no-heap` static ELF64):** Standalone tiny (~20–40 KiB) zero-GC, zero-heap Qwen3-0.6B (`Q8_0`) inference engine with BPE tokenizer, KV cache, `mmap` weight loading, and interactive chat loop.
+     - **Stage 2 (Bootable Bare-Metal UEFI `.efi` App via `--target=uefi-amd64`):** Boot straight on QEMU/OVMF and real x86-64 hardware directly from UEFI — load GGUF/weights via UEFI Simple File System or physical memory, multi-core inference via UEFI MP Services / APIC, and direct UEFI console / GOP framebuffer chat UI with zero Linux/Windows kernel.
+     - **Stage 3 (Mini-GPT Trainer + Optional GPU/WGSL):** Port the from-scratch forward/backward AdamW trainer and live TUI, plus explore `fincore` `gpu func` / WGSL / Vulkan compute acceleration.
 
 ---
 
