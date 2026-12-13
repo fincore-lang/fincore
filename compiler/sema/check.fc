@@ -440,6 +440,8 @@ func (sCtx *Ctx) CheckProgram() decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth
 					} else {
 						sCtx.checkFuncDecl(pid, dn)
 					}
+				} else if sCtx.S.Nodes[dn].Kind == syntax.NKDefaultHandler {
+					sCtx.checkDefaultHandlerDecl(pid, dn)
 				}
 			}
 		}
@@ -520,6 +522,11 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 
 	// Validate main signature (E5002): main may be total (Layer 2) or declare 'with Guarded'/'with Unsafe' as needed;
 	// its parameters must be OS capabilities or zero-sized injectable capability wrappers (e.g. `net.Net`, `signals.Signals`).
+	// User effects in `main`'s `with` clause are allowed when their declaring package provides a `default handler`.
+	var mainLeafOS [32]u32
+	var nMainLeafOS u32 = 0
+	var mainOrdDH [32]u32
+	var nMainOrdDH u32 = 0
 	if sym == sCtx.T.MainFuncSym {
 		for i := u32(0); i < sig.B; i++ {
 			if !sCtx.T.IsInjectableCap(sCtx.T.TypeList[sig.A+i]) {
@@ -528,11 +535,10 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 		}
 		mec := sCtx.T.SigTypeEffCount[sigTy]
 		mes := sCtx.T.SigTypeEffStart[sigTy]
+		var vis [types.MaxDefaultHandlers]u8
 		for i := u32(0); i < mec; i++ {
 			et := sCtx.T.TypeList[mes+i]
-			if !types.IsCapabilityType(et) {
-				sCtx.P.AddDiagStr(pool.E5002, d.FileID, d.Off, "main cannot leave user-defined effect unhandled")
-			}
+			sCtx.expandMainDefaultHandlerEff(et, d.FileID, d.Off, vis[:], mainLeafOS[:], &nMainLeafOS, mainOrdDH[:], &nMainOrdDH, 0)
 		}
 	}
 
@@ -656,20 +662,25 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 		}
 	}
 
-	// Bind hidden effect capability evidence parameters from `with E1, E2`
-	ec := sCtx.T.SigTypeEffCount[sigTy]
-	if ec > 0 {
-		if d.Op == syntax.EffComptime {
-			sCtx.P.AddDiagStr(pool.E5001, d.FileID, d.Off, "comptime function cannot declare effects")
-		}
+	// Bind hidden effect capability evidence parameters from `with E1, E2`.
+	// When `main` uses package-scoped `default handler` effects, bind only the
+	// transitive leaf OS capabilities as incoming `_fc_entry` evidence params, and
+	// wrap `main`'s body in synthesized `NKHandleStmt` nodes for each default handler.
+	if sym == sCtx.T.MainFuncSym && nMainOrdDH > 0 {
 		var evSyms [16]u32
 		nev := usize(0)
-		_lim_i := ec
-		if 16 < _lim_i {
-			_lim_i = 16
-		}
-		for i := u32(0); i < _lim_i; i++ {
-			et := sCtx.T.TypeList[sCtx.T.SigTypeEffStart[sigTy]+i]
+		for i := u32(0); i < nMainLeafOS && nev < 16; i++ {
+			et := mainLeafOS[i]
+			alreadyActive := false
+			for ai := u32(0); ai < c.activeEffCount; ai++ {
+				if sCtx.T.TypeEqual(c.activeEffType[ai], et) {
+					alreadyActive = true
+					break
+				}
+			}
+			if alreadyActive {
+				continue
+			}
 			evSym := sCtx.addSym(types.Sym{Kind: types.SymParam, NameStr: 0, PkgID: pkgID, FileID: d.FileID, Off: d.Off, DeclNode: dn, TypeID: et})
 			c.pushLocal(0, evSym, et, 1)
 			if c.activeEffCount < 32 {
@@ -680,9 +691,63 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 			evSyms[nev] = evSym
 			nev++
 		}
-		es, ec2 := sCtx.T.PushEvSyms(evSyms[:nev])
-		sCtx.T.FnEvStart[dn] = es
-		sCtx.T.FnEvCount[dn] = ec2
+		if nev > 0 {
+			es, ec2 := sCtx.T.PushEvSyms(evSyms[:nev])
+			sCtx.T.FnEvStart[dn] = es
+			sCtx.T.FnEvCount[dn] = ec2
+		}
+		if d.D != 0 {
+			curBody := d.D
+			for step := u32(0); step < nMainOrdDH; step++ {
+				dhIdx := mainOrdDH[nMainOrdDH-1-step]
+				dh := sCtx.T.DefHandlers[dhIdx]
+				dhNode := sCtx.S.Nodes[dh.Node]
+				hn := sCtx.S.NewNode(sCtx.P, syntax.NKHandleStmt, d.FileID, d.Off)
+				sCtx.S.Nodes[hn].Flags = 1 // block body
+				sCtx.S.Nodes[hn].A = curBody
+				sCtx.S.Nodes[hn].B = dhNode.B
+				sCtx.S.Nodes[hn].C = dhNode.C
+				sCtx.S.Nodes[hn].D = dhNode.A
+				sCtx.T.RegisterSynthHandle(hn, dhIdx)
+				var stmts [1]u32
+				stmts[0] = hn
+				ls, lc := sCtx.S.PushList(stmts[:])
+				wrapBlk := sCtx.S.NewNode(sCtx.P, syntax.NKBlock, d.FileID, d.Off)
+				sCtx.S.Nodes[wrapBlk].A = ls
+				sCtx.S.Nodes[wrapBlk].B = lc
+				curBody = wrapBlk
+			}
+			sCtx.S.Nodes[dn].D = curBody
+			d = sCtx.S.Nodes[dn]
+		}
+	} else {
+		ec := sCtx.T.SigTypeEffCount[sigTy]
+		if ec > 0 {
+			if d.Op == syntax.EffComptime {
+				sCtx.P.AddDiagStr(pool.E5001, d.FileID, d.Off, "comptime function cannot declare effects")
+			}
+			var evSyms [16]u32
+			nev := usize(0)
+			_lim_i := ec
+			if 16 < _lim_i {
+				_lim_i = 16
+			}
+			for i := u32(0); i < _lim_i; i++ {
+				et := sCtx.T.TypeList[sCtx.T.SigTypeEffStart[sigTy]+i]
+				evSym := sCtx.addSym(types.Sym{Kind: types.SymParam, NameStr: 0, PkgID: pkgID, FileID: d.FileID, Off: d.Off, DeclNode: dn, TypeID: et})
+				c.pushLocal(0, evSym, et, 1)
+				if c.activeEffCount < 32 {
+					c.activeEffType[c.activeEffCount] = et
+					c.activeEffSym[c.activeEffCount] = evSym
+					c.activeEffCount++
+				}
+				evSyms[nev] = evSym
+				nev++
+			}
+			es, ec2 := sCtx.T.PushEvSyms(evSyms[:nev])
+			sCtx.T.FnEvStart[dn] = es
+			sCtx.T.FnEvCount[dn] = ec2
+		}
 	}
 
 	// Check parameter `where` refinement constraints and push them as active facts!
@@ -723,6 +788,170 @@ func (sCtx *Ctx) checkFuncDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx
 	}
 	c.recordDropsAndCheckLeaks(dn, 0)
 	sCtx.Sem.activeTPCount = savedTP
+}
+
+func (sCtx *Ctx) expandMainDefaultHandlerEff(et u32, fileID u32, off u32, vis []u8, leafOS []u32, nLeafOS *u32, ordDH []u32, nOrdDH *u32, depth u32) decreases(32 - depth) {
+	if et == 0 || depth >= 32 {
+		return
+	}
+	if types.IsCapabilityType(et) {
+		for k := u32(0); k < *nLeafOS; k++ {
+			if sCtx.T.TypeEqual(leafOS[k], et) {
+				return
+			}
+		}
+		if usize(*nLeafOS) < len(leafOS) {
+			leafOS[*nLeafOS] = et
+			*nLeafOS = *nLeafOS + 1
+		}
+		return
+	}
+	if sCtx.T.Types[et].Kind != types.TKindEffect || sCtx.T.Types[et].A == 0 {
+		sCtx.P.AddDiagStr(pool.E5002, fileID, off, "main cannot leave user-defined effect unhandled")
+		return
+	}
+	dhIdx, hasDH := sCtx.T.FindDefaultHandler(sCtx.T.Types[et].A)
+	if !hasDH {
+		sCtx.P.AddDiagStr(pool.E5002, fileID, off, "main cannot leave user-defined effect unhandled")
+		return
+	}
+	if usize(dhIdx) >= len(vis) {
+		return
+	}
+	if vis[dhIdx] == 2 {
+		return
+	}
+	if vis[dhIdx] == 1 {
+		sCtx.P.AddDiagStr(pool.E5002, fileID, off, "cyclic default handler dependency")
+		return
+	}
+	vis[dhIdx] = 1
+	dh := sCtx.T.DefHandlers[dhIdx]
+	for di := u32(0); di < dh.DepCount; di++ {
+		depTy := sCtx.T.TypeList[dh.DepStart+di]
+		sCtx.expandMainDefaultHandlerEff(depTy, fileID, off, vis, leafOS, nLeafOS, ordDH, nOrdDH, depth+1)
+	}
+	vis[dhIdx] = 2
+	if usize(*nOrdDH) < len(ordDH) {
+		ordDH[*nOrdDH] = dhIdx
+		*nOrdDH = *nOrdDH + 1
+	}
+}
+
+func (sCtx *Ctx) checkDefaultHandlerDecl(pkgID u32, dn u32) decreases(MaxCheckDepth - sCtx.Sem.checkRecDepth) {
+	var dhIdx u32 = 0
+	found := false
+	for i := u32(0); i < sCtx.T.DefHandlerCount; i++ {
+		if sCtx.T.DefHandlers[i].Node == dn {
+			dhIdx = i
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	dh := sCtx.T.DefHandlers[dhIdx]
+	d := sCtx.S.Nodes[dn]
+	// Enforce package capability ceiling on default handler's `with` dependencies
+	ceilFid, mode := sCtx.findPkgCeiling(pkgID, d.FileID)
+	for di := u32(0); di < dh.DepCount; di++ {
+		depTy := sCtx.T.TypeList[dh.DepStart+di]
+		var cname string
+		if types.IsCapabilityType(depTy) {
+			cname = types.GraphCapParamName(depTy)
+		} else if sCtx.T.Types[depTy].Kind == types.TKindEffect && sCtx.T.Types[depTy].A != 0 {
+			cname = string(sCtx.P.StrSlice(sCtx.T.Syms[sCtx.T.Types[depTy].A].NameStr))
+		}
+		if len(cname) > 0 {
+			sCtx.recordPkgCapUsed(pkgID, cname)
+		}
+		if mode == 1 {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "default handler effect exceeds 'pure' package capability ceiling")
+		} else if mode == 2 && len(cname) > 0 && !sCtx.pkgAllowListHas(ceilFid, const []byte(cname)) {
+			sCtx.P.AddDiagStr(pool.E5004, d.FileID, d.Off, "default handler effect exceeds package capability ceiling")
+		}
+	}
+	// Standalone validation of default handler arms so bugs in library packages are caught even without main
+	c := Checker{x: sCtx}
+	c.PkgID = pkgID
+	c.FileID = d.FileID
+	c.fnEff = syntax.EffTotal
+	c.blockDepth = 1
+	for di := u32(0); di < dh.DepCount && c.activeEffCount < 32; di++ {
+		depTy := sCtx.T.TypeList[dh.DepStart+di]
+		evSym := sCtx.addSym(types.Sym{Kind: types.SymLocal, NameStr: 0, PkgID: pkgID, FileID: d.FileID, Off: d.Off, DeclNode: dn, TypeID: depTy})
+		c.pushLocal(0, evSym, depTy, 1)
+		c.activeEffType[c.activeEffCount] = depTy
+		c.activeEffSym[c.activeEffCount] = evSym
+		c.activeEffCount++
+	}
+	var handledMask u64 = 0
+	for i := u32(0); i < d.C; i++ {
+		an := sCtx.S.ListPool[d.B+i]
+		arm := sCtx.S.Nodes[an]
+		if (arm.Flags & 1) != 0 {
+			sCtx.P.AddDiagStr(pool.E2002, arm.FileID, arm.Off, "default handler cannot use wildcard '...' delegation")
+			continue
+		}
+		opIdx, opSig, ok := sCtx.T.FindEffectOp(dh.EffType, arm.A)
+		if !ok {
+			sCtx.P.AddDiagStr(pool.E2001, arm.FileID, arm.Off, "unknown operation for default handler effect")
+			continue
+		}
+		if opIdx < 64 {
+			handledMask |= (u64(1) << opIdx)
+		}
+		sig := sCtx.T.Types[opSig]
+		if arm.C != sig.B {
+			sCtx.P.AddDiagStr(pool.E2003, arm.FileID, arm.Off, "default handler arm parameter count mismatch")
+		}
+		var opRetTy u32 = 0
+		if sig.D >= 1 {
+			opRetTy = sCtx.sigResultType(sig)
+		}
+		armSavedLoc := c.nLocals
+		c.blockDepth++
+		lim := arm.C
+		if sig.B < lim {
+			lim = sig.B
+		}
+		for j := u32(0); j < lim; j++ {
+			bn := sCtx.S.ListPool[arm.B+j]
+			pty := sCtx.T.TypeList[sig.A+j]
+			if sCtx.S.Nodes[bn].Kind == syntax.NKIdent && sCtx.S.Nodes[bn].A != sCtx.S.KwBlank {
+				bsym := sCtx.addSym(types.Sym{Kind: types.SymLocal, NameStr: sCtx.S.Nodes[bn].A, PkgID: pkgID, FileID: sCtx.S.Nodes[bn].FileID, Off: sCtx.S.Nodes[bn].Off, DeclNode: bn, TypeID: pty})
+				sCtx.T.NodeSym[bn] = bsym
+				sCtx.T.NodeType[bn] = pty
+				c.pushLocal(sCtx.S.Nodes[bn].A, bsym, pty, 1)
+			}
+		}
+		resumeTy := sCtx.T.NewType(types.Type{Kind: types.TKindResume, A: opRetTy, B: 0})
+		resSym := sCtx.addSym(types.Sym{Kind: types.SymLocal, NameStr: sCtx.S.KwResume, PkgID: pkgID, FileID: arm.FileID, Off: arm.Off, DeclNode: an, TypeID: resumeTy})
+		rIdx := c.pushLocal(sCtx.S.KwResume, resSym, resumeTy, c.blockDepth)
+		c.locals[rIdx].deferred = true
+		c.curHandleNode = dn
+		c.curHandleArm = i
+		c.curResumeSym = resSym
+		if sCtx.S.Nodes[arm.D].Kind == syntax.NKBlock {
+			c.checkBlock(arm.D)
+		} else {
+			c.checkStmt(arm.D)
+		}
+		c.recordDropsAndCheckLeaks(an, armSavedLoc)
+		c.nLocals = armSavedLoc
+		c.blockDepth--
+	}
+	oc := sCtx.T.SymEffOpCount[dh.EffSym]
+	_lim_i := oc
+	if 64 < _lim_i {
+		_lim_i = 64
+	}
+	for i := u32(0); i < _lim_i; i++ {
+		if (handledMask & (u64(1) << i)) == 0 {
+			sCtx.P.AddDiagStr(pool.E2012, d.FileID, d.Off, "non-exhaustive default handler: missing effect operation arm")
+		}
+	}
 }
 
 func (c *Checker) checkBlock(blkNode u32) decreases(MaxCheckDepth - c.x.Sem.checkRecDepth) {
