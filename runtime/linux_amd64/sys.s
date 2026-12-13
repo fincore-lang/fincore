@@ -369,6 +369,14 @@ _fc_rt_panic:
     movq    $SYS_exit_group, %rax
     syscall
 
+.global _fc_rt_exit
+# _fc_rt_exit(%rdi = code i32) — terminates process with exit status code
+_fc_rt_exit:
+    movl    %edi, %edi
+    movq    $SYS_exit_group, %rax
+    syscall
+    ud2
+
 # _fc_rt_syscall6(%rdi = ptr to [7]u64 {num, a1, a2, a3, a4, a5, a6}) -> %rax (i64)
 # Minimal root OS syscall primitive enabling pure-FinCore std/os and std/net libraries.
 .global _fc_rt_syscall6

@@ -675,6 +675,14 @@ _fc_rt_panic:
     call    *__imp_ExitProcess(%rip)
     ud2
 
+.global _fc_rt_exit
+# _fc_rt_exit(%rdi = code i32) — terminates process with Win32 ExitProcess(code)
+_fc_rt_exit:
+    movl    %edi, %ecx
+    subq    $40, %rsp
+    call    *__imp_ExitProcess(%rip)
+    ud2
+
 .global _fc_rt_panic_bounds
 _fc_rt_panic_bounds:
     leaq    .L_panic_bounds(%rip), %rdi
