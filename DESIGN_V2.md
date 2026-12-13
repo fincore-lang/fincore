@@ -130,10 +130,10 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
    - Automatic monotonic loop termination inference (`E4002` elimination for simple loops).
    - Proof-checked indexing without `usize(...)` casts (`a[i]` when `0 <= i < len(a)`) + lossless same-sign integer widening.
    - Lexical `region r { ... }` blocks (`r.Bytes`, `r.Fmt`, `r.Alloc[T]`, `r.Slice[T]`) + zero-globals self-hosted `finc` & `zerogo`.
-3. **Phase V2-C — Algebraic Types & Zero-GC Collections (*In Progress*):**
+3. **Phase V2-C — Algebraic Types & Zero-GC Collections (*Complete in v0.59.0*):**
    - Region-scoped dynamically growing `DynVec[T]`, `DynU64Map[V]`, `DynStrMap[V]` (*shipped in `std/vec`, `std/maps`*).
-   - First-class `enum` tagged unions + exhaustive `match` + `?T` non-null pointers.
-   - Perceus FBIP (`OpAllocLinear`/`OpIsUnique`) standalone owned `Vec[T]` & `Map[K, V]` for cross-region lifetimes.
+   - First-class `?T` optional type syntax (canonical 2-variant `None`/`Some(T)` sum type, `?*T` nullable pointers vs non-null `*T`, `??` lazy null-coalescing, `some(x)`/`none`, `?` propagation, `.IsSome()`/`.IsNone()`/`.UnwrapOr()`, `sizeOf[T]()`, and generic `Drop()` AutoDrop).
+   - Perceus FBIP (`OpAllocLinear`/`OpRetain`/`OpRelease`/`OpIsUnique`) standalone owned `OwnedVec[T]`, `OwnedU64Map[V]`, & `OwnedStrMap[V]` with deterministic `Drop()`, cross-region returns, and O(1) zero-copy `Share()` + copy-on-write mutation.
 4. **Phase V2-D — First-Class Verification & Effects Showcase:**
    - Refinement type syntax (`where ...`), `requires`/`ensures`/`bounds(...)` contracts lowering directly to `OpAssume`/`OpAssert` + `fsolve` + `gamma-crown`.
    - Full `effect`/`handle`/`resume` lowering to `OpContStart`/`OpContYield`/`OpContResume`.

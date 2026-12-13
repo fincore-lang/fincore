@@ -1,0 +1,553 @@
+// Perceus FBIP standalone owned growable hash maps (`OwnedU64Map[V]`, `OwnedStrMap[V]`).
+//
+// Cross-region, zero-GC, zero-`unsafe` linear hash maps backed by `fMIR` Perceus
+// refcounted linear allocations (`OpAllocLinear`/`OpRetain`/`OpRelease`/`OpIsUnique`):
+//   - Deterministic insertion order (`Len()`, `KeyAt(i)`, `ValAt(i)`).
+//   - Automatic 2x growth and rehash (load factor <= 0.5).
+//   - Deterministic `Drop()` cleanup on scope exit; can be returned from functions.
+//   - O(1) zero-copy `Share()` with Functional-But-In-Place (FBIP) copy-on-write
+//     mutation (`IsUnique()` checks `rc == 1`).
+//   - Ergonomic `?V` lookups via `Get(k) ?V`.
+package maps pure
+
+// ---------------------------------------------------------------------------
+// OwnedU64Map[V]: standalone Perceus FBIP u64 -> V hash map
+
+opaque linear type OwnedU64Map[V any] struct {
+	slotsBuf MemMap
+	keysBuf  MemMap
+	valsBuf  MemMap
+	nSlots   usize
+	cap      usize
+	n        usize
+}
+
+func NewOwnedU64Map[V any]() OwnedU64Map[V] {
+	return OwnedU64Map[V]{
+		slotsBuf: emptyMemMap(),
+		keysBuf:  emptyMemMap(),
+		valsBuf:  emptyMemMap(),
+		nSlots:   0,
+		cap:      0,
+		n:        0,
+	}
+}
+
+func (m *OwnedU64Map[V]) Drop() {
+	if m.slotsBuf.IsValid() {
+		memMapRelease(m.slotsBuf.Take())
+	}
+	if m.keysBuf.IsValid() {
+		memMapRelease(m.keysBuf.Take())
+	}
+	if m.valsBuf.IsValid() {
+		memMapRelease(m.valsBuf.Take())
+	}
+	m.nSlots = 0
+	m.cap = 0
+	m.n = 0
+}
+
+func (m const *OwnedU64Map[V]) IsUnique() bool {
+	if m.slotsBuf.IsValid() && !memMapIsUnique(&m.slotsBuf) {
+		return false
+	}
+	if m.keysBuf.IsValid() && !memMapIsUnique(&m.keysBuf) {
+		return false
+	}
+	if m.valsBuf.IsValid() && !memMapIsUnique(&m.valsBuf) {
+		return false
+	}
+	return true
+}
+
+func (m const *OwnedU64Map[V]) Share() OwnedU64Map[V] {
+	return OwnedU64Map[V]{
+		slotsBuf: memMapRetain(&m.slotsBuf),
+		keysBuf:  memMapRetain(&m.keysBuf),
+		valsBuf:  memMapRetain(&m.valsBuf),
+		nSlots:   m.nSlots,
+		cap:      m.cap,
+		n:        m.n,
+	}
+}
+
+func (m *OwnedU64Map[V]) rebuild(newCap usize) error {
+	if newCap < 8 {
+		newCap = 8
+	}
+	newSlotsLen := newCap * 2
+	vSz := sizeOf[V]()
+	if vSz == 0 {
+		vSz = 1
+	}
+	nsBuf, err1 := memMapAlloc(newSlotsLen * 4)
+	if err1 != nil {
+		return err1
+	}
+	nkBuf, err2 := memMapAlloc(newCap * 8)
+	if err2 != nil {
+		memMapRelease(nsBuf)
+		return err2
+	}
+	nvBuf, err3 := memMapAlloc(newCap * vSz)
+	if err3 != nil {
+		memMapRelease(nsBuf)
+		memMapRelease(nkBuf)
+		return err3
+	}
+	ns := memMapAsSlice[u32](&nsBuf)
+	nk := memMapAsSlice[u64](&nkBuf)
+	nv := memMapAsSlice[V](&nvBuf)
+	for i := usize(0); i < newSlotsLen && i < len(ns); i++ {
+		ns[i] = 0
+	}
+	if m.n > 0 && m.keysBuf.IsValid() && m.valsBuf.IsValid() {
+		ok := memMapAsSlice[u64](&m.keysBuf)
+		ov := memMapAsSlice[V](&m.valsBuf)
+		for i := usize(0); i < m.n && i < len(ok) && i < len(nk); i++ {
+			nk[i] = ok[i]
+			nv[i] = ov[i]
+		}
+		mask := u64(newSlotsLen - 1)
+		for i := usize(0); i < m.n && i < len(nk); i++ {
+			s := usize(HashU64(nk[i]) & mask)
+			for g := usize(0); g < newSlotsLen; g++ {
+				if ns[s] == 0 {
+					ns[s] = u32(i + 1)
+					break
+				}
+				s = (s + 1) & usize(mask)
+			}
+		}
+	}
+	if m.slotsBuf.IsValid() {
+		memMapRelease(m.slotsBuf.Take())
+	}
+	if m.keysBuf.IsValid() {
+		memMapRelease(m.keysBuf.Take())
+	}
+	if m.valsBuf.IsValid() {
+		memMapRelease(m.valsBuf.Take())
+	}
+	m.slotsBuf = nsBuf
+	m.keysBuf = nkBuf
+	m.valsBuf = nvBuf
+	m.nSlots = newSlotsLen
+	m.cap = newCap
+	return nil
+}
+
+func (m *OwnedU64Map[V]) Put(key u64, val V) error {
+	needGrow := m.nSlots == 0 || (m.n+1)*2 > m.nSlots || m.n >= m.cap
+	if needGrow {
+		nc := m.cap * 2
+		if nc < 8 {
+			nc = 8
+		}
+		if err := m.rebuild(nc); err != nil {
+			return err
+		}
+	} else if !m.IsUnique() {
+		if err := m.rebuild(m.cap); err != nil {
+			return err
+		}
+	}
+	slots := memMapAsSlice[u32](&m.slotsBuf)
+	keys := memMapAsSlice[u64](&m.keysBuf)
+	vals := memMapAsSlice[V](&m.valsBuf)
+	nb := m.nSlots
+	mask := u64(nb - 1)
+	s := usize(HashU64(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := slots[s]
+		if id == 0 {
+			idx := m.n
+			keys[idx] = key
+			vals[idx] = val
+			m.n++
+			slots[s] = u32(idx + 1)
+			return nil
+		}
+		idx := usize(id - 1)
+		if keys[idx] == key {
+			vals[idx] = val
+			return nil
+		}
+		s = (s + 1) & usize(mask)
+	}
+	return ErrIO
+}
+
+func (m const *OwnedU64Map[V]) Get(key u64) ?V {
+	if m.n == 0 || m.nSlots == 0 || !m.slotsBuf.IsValid() {
+		return none
+	}
+	slots := memMapAsSlice[u32](&m.slotsBuf)
+	keys := memMapAsSlice[u64](&m.keysBuf)
+	vals := memMapAsSlice[V](&m.valsBuf)
+	nb := m.nSlots
+	mask := u64(nb - 1)
+	s := usize(HashU64(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := slots[s]
+		if id == 0 {
+			return none
+		}
+		idx := usize(id - 1)
+		if keys[idx] == key {
+			return some(vals[idx])
+		}
+		s = (s + 1) & usize(mask)
+	}
+	return none
+}
+
+func (m const *OwnedU64Map[V]) Has(key u64) bool {
+	return m.Get(key).IsSome()
+}
+
+func (m const *OwnedU64Map[V]) Len() usize {
+	return m.n
+}
+
+func (m const *OwnedU64Map[V]) KeyAt(i usize) u64 {
+	if i >= m.n || !m.keysBuf.IsValid() {
+		return 0
+	}
+	keys := memMapAsSlice[u64](&m.keysBuf)
+	return keys[i]
+}
+
+func (m const *OwnedU64Map[V]) ValAt(i usize) V {
+	var z V
+	if i >= m.n || !m.valsBuf.IsValid() {
+		return z
+	}
+	vals := memMapAsSlice[V](&m.valsBuf)
+	return vals[i]
+}
+
+// ---------------------------------------------------------------------------
+// OwnedStrMap[V]: standalone Perceus FBIP byte-slice / string -> V hash map
+
+opaque linear type OwnedStrMap[V any] struct {
+	slotsBuf MemMap
+	offBuf   MemMap
+	lenBuf   MemMap
+	valsBuf  MemMap
+	keyBuf   MemMap
+	nSlots   usize
+	cap      usize
+	keyCap   usize
+	keyUsed  usize
+	n        usize
+}
+
+func NewOwnedStrMap[V any]() OwnedStrMap[V] {
+	return OwnedStrMap[V]{
+		slotsBuf: emptyMemMap(),
+		offBuf:   emptyMemMap(),
+		lenBuf:   emptyMemMap(),
+		valsBuf:  emptyMemMap(),
+		keyBuf:   emptyMemMap(),
+		nSlots:   0,
+		cap:      0,
+		keyCap:   0,
+		keyUsed:  0,
+		n:        0,
+	}
+}
+
+func (m *OwnedStrMap[V]) Drop() {
+	if m.slotsBuf.IsValid() {
+		memMapRelease(m.slotsBuf.Take())
+	}
+	if m.offBuf.IsValid() {
+		memMapRelease(m.offBuf.Take())
+	}
+	if m.lenBuf.IsValid() {
+		memMapRelease(m.lenBuf.Take())
+	}
+	if m.valsBuf.IsValid() {
+		memMapRelease(m.valsBuf.Take())
+	}
+	if m.keyBuf.IsValid() {
+		memMapRelease(m.keyBuf.Take())
+	}
+	m.nSlots = 0
+	m.cap = 0
+	m.keyCap = 0
+	m.keyUsed = 0
+	m.n = 0
+}
+
+func (m const *OwnedStrMap[V]) IsUnique() bool {
+	if m.slotsBuf.IsValid() && !memMapIsUnique(&m.slotsBuf) {
+		return false
+	}
+	if m.offBuf.IsValid() && !memMapIsUnique(&m.offBuf) {
+		return false
+	}
+	if m.lenBuf.IsValid() && !memMapIsUnique(&m.lenBuf) {
+		return false
+	}
+	if m.valsBuf.IsValid() && !memMapIsUnique(&m.valsBuf) {
+		return false
+	}
+	if m.keyBuf.IsValid() && !memMapIsUnique(&m.keyBuf) {
+		return false
+	}
+	return true
+}
+
+func (m const *OwnedStrMap[V]) Share() OwnedStrMap[V] {
+	return OwnedStrMap[V]{
+		slotsBuf: memMapRetain(&m.slotsBuf),
+		offBuf:   memMapRetain(&m.offBuf),
+		lenBuf:   memMapRetain(&m.lenBuf),
+		valsBuf:  memMapRetain(&m.valsBuf),
+		keyBuf:   memMapRetain(&m.keyBuf),
+		nSlots:   m.nSlots,
+		cap:      m.cap,
+		keyCap:   m.keyCap,
+		keyUsed:  m.keyUsed,
+		n:        m.n,
+	}
+}
+
+func (m *OwnedStrMap[V]) ensureKeyBytes(extra usize) error {
+	need := m.keyUsed + extra
+	if m.keyBuf.IsValid() && need <= m.keyCap && memMapIsUnique(&m.keyBuf) {
+		return nil
+	}
+	nc := m.keyCap
+	if nc < 128 {
+		nc = 128
+	}
+	for step := u32(0); step < 64 && nc < need; step++ {
+		if nc > (usize(1) << 62) {
+			nc = need
+			break
+		}
+		nc = nc * 2
+	}
+	nbuf, err := memMapAlloc(nc)
+	if err != nil {
+		return err
+	}
+	dst := memMapAsSlice[byte](&nbuf)
+	dstLen := len(dst)
+	if m.keyUsed > 0 && m.keyBuf.IsValid() {
+		src := memMapAsSlice[byte](&m.keyBuf)
+		for i := usize(0); i < m.keyUsed && i < len(src) && i < dstLen; i++ {
+			dst[i] = src[i]
+		}
+	}
+	if m.keyBuf.IsValid() {
+		memMapRelease(m.keyBuf.Take())
+	}
+	m.keyBuf = nbuf
+	m.keyCap = dstLen
+	return nil
+}
+
+func (m *OwnedStrMap[V]) rebuildEntries(newCap usize) error {
+	if newCap < 8 {
+		newCap = 8
+	}
+	newSlotsLen := newCap * 2
+	vSz := sizeOf[V]()
+	if vSz == 0 {
+		vSz = 1
+	}
+	nsBuf, err1 := memMapAlloc(newSlotsLen * 4)
+	if err1 != nil {
+		return err1
+	}
+	noBuf, err2 := memMapAlloc(newCap * 8)
+	if err2 != nil {
+		memMapRelease(nsBuf)
+		return err2
+	}
+	nlBuf, err3 := memMapAlloc(newCap * 8)
+	if err3 != nil {
+		memMapRelease(nsBuf)
+		memMapRelease(noBuf)
+		return err3
+	}
+	nvBuf, err4 := memMapAlloc(newCap * vSz)
+	if err4 != nil {
+		memMapRelease(nsBuf)
+		memMapRelease(noBuf)
+		memMapRelease(nlBuf)
+		return err4
+	}
+	ns := memMapAsSlice[u32](&nsBuf)
+	no := memMapAsSlice[usize](&noBuf)
+	nl := memMapAsSlice[usize](&nlBuf)
+	nv := memMapAsSlice[V](&nvBuf)
+	for i := usize(0); i < newSlotsLen && i < len(ns); i++ {
+		ns[i] = 0
+	}
+	if m.n > 0 && m.offBuf.IsValid() && m.lenBuf.IsValid() && m.valsBuf.IsValid() && m.keyBuf.IsValid() {
+		oo := memMapAsSlice[usize](&m.offBuf)
+		ol := memMapAsSlice[usize](&m.lenBuf)
+		ov := memMapAsSlice[V](&m.valsBuf)
+		kb := memMapAsSlice[byte](&m.keyBuf)
+		for i := usize(0); i < m.n; i++ {
+			no[i] = oo[i]
+			nl[i] = ol[i]
+			nv[i] = ov[i]
+		}
+		mask := u64(newSlotsLen - 1)
+		for i := usize(0); i < m.n; i++ {
+			k := kb[no[i] : no[i]+nl[i]]
+			s := usize(HashBytes(k) & mask)
+			for g := usize(0); g < newSlotsLen; g++ {
+				if ns[s] == 0 {
+					ns[s] = u32(i + 1)
+					break
+				}
+				s = (s + 1) & usize(mask)
+			}
+		}
+	}
+	if m.slotsBuf.IsValid() {
+		memMapRelease(m.slotsBuf.Take())
+	}
+	if m.offBuf.IsValid() {
+		memMapRelease(m.offBuf.Take())
+	}
+	if m.lenBuf.IsValid() {
+		memMapRelease(m.lenBuf.Take())
+	}
+	if m.valsBuf.IsValid() {
+		memMapRelease(m.valsBuf.Take())
+	}
+	m.slotsBuf = nsBuf
+	m.offBuf = noBuf
+	m.lenBuf = nlBuf
+	m.valsBuf = nvBuf
+	m.nSlots = newSlotsLen
+	m.cap = newCap
+	return nil
+}
+
+func (m *OwnedStrMap[V]) Put(key const []byte, val V) error {
+	needGrow := m.nSlots == 0 || (m.n+1)*2 > m.nSlots || m.n >= m.cap
+	if needGrow {
+		nc := m.cap * 2
+		if nc < 8 {
+			nc = 8
+		}
+		if err := m.rebuildEntries(nc); err != nil {
+			return err
+		}
+	} else if !m.IsUnique() {
+		if err := m.rebuildEntries(m.cap); err != nil {
+			return err
+		}
+	}
+	if err := m.ensureKeyBytes(len(key)); err != nil {
+		return err
+	}
+	slots := memMapAsSlice[u32](&m.slotsBuf)
+	offs := memMapAsSlice[usize](&m.offBuf)
+	lens := memMapAsSlice[usize](&m.lenBuf)
+	vals := memMapAsSlice[V](&m.valsBuf)
+	kb := memMapAsSlice[byte](&m.keyBuf)
+	nb := m.nSlots
+	mask := u64(nb - 1)
+	s := usize(HashBytes(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := slots[s]
+		if id == 0 {
+			off := m.keyUsed
+			for j := usize(0); j < len(key); j++ {
+				kb[off+j] = key[j]
+			}
+			m.keyUsed += len(key)
+			idx := m.n
+			offs[idx] = off
+			lens[idx] = len(key)
+			vals[idx] = val
+			m.n++
+			slots[s] = u32(idx + 1)
+			return nil
+		}
+		idx := usize(id - 1)
+		if bytesEqual(kb[offs[idx]:offs[idx]+lens[idx]], key) {
+			vals[idx] = val
+			return nil
+		}
+		s = (s + 1) & usize(mask)
+	}
+	return ErrIO
+}
+
+func (m *OwnedStrMap[V]) PutStr(key string, val V) error {
+	return m.Put(const []byte(key), val)
+}
+
+func (m const *OwnedStrMap[V]) Get(key const []byte) ?V {
+	if m.n == 0 || m.nSlots == 0 || !m.slotsBuf.IsValid() || !m.keyBuf.IsValid() {
+		return none
+	}
+	slots := memMapAsSlice[u32](&m.slotsBuf)
+	offs := memMapAsSlice[usize](&m.offBuf)
+	lens := memMapAsSlice[usize](&m.lenBuf)
+	vals := memMapAsSlice[V](&m.valsBuf)
+	kb := memMapAsSlice[byte](&m.keyBuf)
+	nb := m.nSlots
+	mask := u64(nb - 1)
+	s := usize(HashBytes(key) & mask)
+	for g := usize(0); g < nb; g++ {
+		id := slots[s]
+		if id == 0 {
+			return none
+		}
+		idx := usize(id - 1)
+		if bytesEqual(kb[offs[idx]:offs[idx]+lens[idx]], key) {
+			return some(vals[idx])
+		}
+		s = (s + 1) & usize(mask)
+	}
+	return none
+}
+
+func (m const *OwnedStrMap[V]) GetStr(key string) ?V {
+	return m.Get(const []byte(key))
+}
+
+func (m const *OwnedStrMap[V]) Has(key const []byte) bool {
+	return m.Get(key).IsSome()
+}
+
+func (m const *OwnedStrMap[V]) HasStr(key string) bool {
+	return m.GetStr(key).IsSome()
+}
+
+func (m const *OwnedStrMap[V]) Len() usize {
+	return m.n
+}
+
+func (m const *OwnedStrMap[V]) KeyAt(i usize) const []byte {
+	if i >= m.n || !m.offBuf.IsValid() || !m.keyBuf.IsValid() {
+		var empty const []byte
+		return empty
+	}
+	offs := memMapAsSlice[usize](&m.offBuf)
+	lens := memMapAsSlice[usize](&m.lenBuf)
+	kb := memMapAsSlice[byte](&m.keyBuf)
+	return kb[offs[i] : offs[i]+lens[i]]
+}
+
+func (m const *OwnedStrMap[V]) ValAt(i usize) V {
+	var z V
+	if i >= m.n || !m.valsBuf.IsValid() {
+		return z
+	}
+	vals := memMapAsSlice[V](&m.valsBuf)
+	return vals[i]
+}

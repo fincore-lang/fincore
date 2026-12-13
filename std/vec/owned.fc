@@ -1,0 +1,251 @@
+// Perceus FBIP standalone owned growable vector (`OwnedVec[T]`).
+//
+// `OwnedVec[T]` is a cross-region, zero-GC, zero-`unsafe` linear container backed
+// directly by `fMIR` Perceus linear allocations (`OpAllocLinear` / `OpRetain` /
+// `OpRelease` / `OpIsUnique`):
+//   - Can be returned from functions and outlive lexical `region` blocks.
+//   - Automatically released via deterministic `Drop()` when its owner exits scope.
+//   - Supports O(1) zero-copy `Share()` with Functional-But-In-Place (FBIP)
+//     copy-on-write mutation: when `IsUnique()` is true (`rc == 1`), mutations
+//     (`Push`, `Set`, `Reserve`, `AppendSlice`, `MutSlice`) happen strictly in
+//     place with zero allocation; when shared (`rc > 1`), mutation transparently
+//     detaches into a fresh unique buffer without affecting other handles.
+package vec pure
+
+opaque linear type OwnedVec[T any] struct {
+	buf MemMap
+	n   usize
+	cap usize
+}
+
+// NewOwned creates an empty zero-allocation OwnedVec[T].
+func NewOwned[T any]() OwnedVec[T] {
+	return OwnedVec[T]{buf: emptyMemMap(), n: 0, cap: 0}
+}
+
+// NewOwnedCap creates an empty OwnedVec[T] with capacity for at least `cap` elements.
+func NewOwnedCap[T any](cap usize) (OwnedVec[T], error) {
+	v := OwnedVec[T]{buf: emptyMemMap(), n: 0, cap: 0}
+	if cap == 0 {
+		return v, nil
+	}
+	if err := v.Reserve(cap); err != nil {
+		return v, err
+	}
+	return v, nil
+}
+
+// Drop releases the underlying Perceus reference deterministically on scope exit.
+func (v *OwnedVec[T]) Drop() {
+	if v.buf.IsValid() {
+		memMapRelease(v.buf.Take())
+	}
+	v.n = 0
+	v.cap = 0
+}
+
+// IsUnique reports whether this vector uniquely owns its backing buffer (`rc == 1` or empty).
+func (v const *OwnedVec[T]) IsUnique() bool {
+	if !v.buf.IsValid() {
+		return true
+	}
+	return memMapIsUnique(&v.buf)
+}
+
+// Share returns an O(1) zero-copy shared handle backed by the same Perceus refcounted buffer.
+// Subsequent mutations on either handle trigger transparent copy-on-write isolation.
+func (v const *OwnedVec[T]) Share() OwnedVec[T] {
+	if !v.buf.IsValid() {
+		return OwnedVec[T]{buf: emptyMemMap(), n: 0, cap: 0}
+	}
+	return OwnedVec[T]{
+		buf: memMapRetain(&v.buf),
+		n:   v.n,
+		cap: v.cap,
+	}
+}
+
+func (v *OwnedVec[T]) ensureUniqueCap(need usize) error {
+	if v.buf.IsValid() && v.cap >= need && memMapIsUnique(&v.buf) {
+		return nil
+	}
+	nc := v.cap
+	if nc < 8 {
+		nc = 8
+	}
+	for step := u32(0); step < 64 && nc < need; step++ {
+		if nc > (usize(1) << 62) {
+			nc = need
+			break
+		}
+		nc = nc * 2
+	}
+	elemSz := sizeOf[T]()
+	if elemSz == 0 {
+		elemSz = 1
+	}
+	nbuf, err := memMapAlloc(nc * elemSz)
+	if err != nil {
+		return err
+	}
+	dst := memMapAsSlice[T](&nbuf)
+	dstLen := len(dst)
+	if v.buf.IsValid() && v.n > 0 {
+		src := memMapAsSlice[T](&v.buf)
+		for i := usize(0); i < v.n && i < len(src) && i < dstLen; i++ {
+			dst[i] = src[i]
+		}
+	}
+	if v.buf.IsValid() {
+		memMapRelease(v.buf.Take())
+	}
+	v.buf = nbuf
+	v.cap = dstLen
+	return nil
+}
+
+// Reserve ensures unique ownership and capacity for at least `need` elements.
+func (v *OwnedVec[T]) Reserve(need usize) error {
+	if need == 0 {
+		return nil
+	}
+	return v.ensureUniqueCap(need)
+}
+
+// Push appends `x`, mutating in-place when unique or detaching CoW when shared.
+func (v *OwnedVec[T]) Push(x T) error {
+	if err := v.ensureUniqueCap(v.n + 1); err != nil {
+		return err
+	}
+	dst := memMapAsSlice[T](&v.buf)
+	if v.n >= len(dst) {
+		return ErrIO
+	}
+	dst[v.n] = x
+	v.n++
+	return nil
+}
+
+// AppendSlice appends all elements of `xs`, growing or detaching once if needed.
+func (v *OwnedVec[T]) AppendSlice(xs const []T) error {
+	if len(xs) == 0 {
+		return nil
+	}
+	if err := v.ensureUniqueCap(v.n + len(xs)); err != nil {
+		return err
+	}
+	dst := memMapAsSlice[T](&v.buf)
+	for i := usize(0); i < len(xs) && v.n+i < len(dst); i++ {
+		dst[v.n+i] = xs[i]
+	}
+	v.n += len(xs)
+	return nil
+}
+
+// Pop removes and returns the last element as `?T` (`none` when empty).
+func (v *OwnedVec[T]) Pop() ?T {
+	if v.n == 0 || !v.buf.IsValid() {
+		return none
+	}
+	src := memMapAsSlice[T](&v.buf)
+	if v.n > len(src) {
+		return none
+	}
+	v.n--
+	x := src[v.n]
+	if memMapIsUnique(&v.buf) {
+		var z T
+		src[v.n] = z
+	}
+	return some(x)
+}
+
+// Get returns element `i` as `?T` (`none` when out of bounds).
+func (v const *OwnedVec[T]) Get(i usize) ?T {
+	if i >= v.n || !v.buf.IsValid() {
+		return none
+	}
+	src := memMapAsSlice[T](&v.buf)
+	if i >= len(src) {
+		return none
+	}
+	return some(src[i])
+}
+
+// Last returns the last element as `?T` (`none` when empty).
+func (v const *OwnedVec[T]) Last() ?T {
+	if v.n == 0 {
+		return none
+	}
+	return v.Get(v.n - 1)
+}
+
+// Set replaces element `i`, mutating in-place when unique or detaching CoW when shared.
+func (v *OwnedVec[T]) Set(i usize, x T) (bool, error) {
+	if i >= v.n {
+		return false, nil
+	}
+	if err := v.ensureUniqueCap(v.n); err != nil {
+		return false, err
+	}
+	dst := memMapAsSlice[T](&v.buf)
+	if i >= len(dst) {
+		return false, nil
+	}
+	dst[i] = x
+	return true, nil
+}
+
+// Slice returns a read-only view of the live elements `[0:Len()]`.
+func (v const *OwnedVec[T]) Slice() const []T {
+	if v.n == 0 || !v.buf.IsValid() {
+		var empty const []T
+		return empty
+	}
+	src := memMapAsSlice[T](&v.buf)
+	if v.n > len(src) {
+		return src
+	}
+	return src[:v.n]
+}
+
+// MutSlice ensures unique ownership (CoW detach if shared) and returns a mutable view `[0:Len()]`.
+func (v *OwnedVec[T]) MutSlice() ([]T, error) {
+	if v.n == 0 {
+		var empty []T
+		return empty, nil
+	}
+	if err := v.ensureUniqueCap(v.n); err != nil {
+		var empty []T
+		return empty, err
+	}
+	dst := memMapAsSlice[T](&v.buf)
+	if v.n > len(dst) {
+		return dst, nil
+	}
+	return dst[:v.n], nil
+}
+
+func (v const *OwnedVec[T]) Len() usize {
+	return v.n
+}
+
+func (v const *OwnedVec[T]) Cap() usize {
+	return v.cap
+}
+
+func (v const *OwnedVec[T]) Empty() bool {
+	return v.n == 0
+}
+
+// Clear resets the length to 0, zeroing elements in place when unique.
+func (v *OwnedVec[T]) Clear() {
+	if v.n > 0 && v.buf.IsValid() && memMapIsUnique(&v.buf) {
+		dst := memMapAsSlice[T](&v.buf)
+		var z T
+		for i := usize(0); i < v.n && i < len(dst); i++ {
+			dst[i] = z
+		}
+	}
+	v.n = 0
+}
