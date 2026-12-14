@@ -17,6 +17,9 @@ import (
 
 const MaxStreamMono = 4096
 
+// monoHashSize is the bucket count of the (Sym, LitNode) index over Items.
+const monoHashSize = 4096
+
 type StreamMonoItem struct {
 	Kind       u8
 	Sym        u32
@@ -38,6 +41,11 @@ type StreamMonoItem struct {
 type StreamFMIRCtx struct {
 	Items               [MaxStreamMono]StreamMonoItem
 	ItemCount           u32
+	// MonoHead/MonoTail/MonoNext chain function and literal items (1-based
+	// indexes) by (Sym, LitNode) bucket in insertion order; see linkMonoItem.
+	MonoHead            [monoHashSize]u32
+	MonoTail            [monoHashSize]u32
+	MonoNext            [MaxStreamMono]u32
 	HandleEnvs          [MaxStreamHandleEnvs]StreamHandleEnv
 	HandleEnvCount      u32
 	CurEnvID            u32
@@ -424,6 +432,30 @@ func (sc *StreamFMIRCtx) declareItemInFMIR(p *pool.State, st *syntax.State, ts *
 	return fid, numRets, numRetWords
 }
 
+func monoBucket(sym u32, litNode u32) usize {
+	h := (u64(sym) * 0x9E3779B97F4A7C15) ^ (u64(litNode) * 0xC2B2AE3D27D4EB4F)
+	h ^= h >> 29
+	return usize(h) & (monoHashSize - 1)
+}
+
+// linkMonoItem appends item idx to the tail of its (Sym, LitNode) bucket.
+// Lookups only match items with LitNode == 0 by Sym or by a non-zero LitNode,
+// so effect items (Sym == 0, LitNode == 0) never need to be linked.
+func (sc *StreamFMIRCtx) linkMonoItem(idx u32) {
+	if usize(idx) >= MaxStreamMono {
+		return
+	}
+	b := monoBucket(sc.Items[idx].Sym, sc.Items[idx].LitNode)
+	sc.MonoNext[idx] = 0
+	tail := sc.MonoTail[b]
+	if tail == 0 {
+		sc.MonoHead[b] = idx + 1
+	} else {
+		sc.MonoNext[tail-1] = idx + 1
+	}
+	sc.MonoTail[b] = idx + 1
+}
+
 func (sc *StreamFMIRCtx) ensureMono(p *pool.State, st *syntax.State, ts *types.State, dst *ir.Module, sym u32, targs const []u32) (u32, bool) {
 	if sym == 0 || sym >= ts.SymCount {
 		return 0, false
@@ -433,14 +465,16 @@ func (sc *StreamFMIRCtx) ensureMono(p *pool.State, st *syntax.State, ts *types.S
 	}
 	nt := len(targs)
 	if nt > 8 { nt = 8 }
-	for i := u32(0); i < sc.ItemCount; i++ {
-		it := sc.Items[i]
-		if it.LitNode != 0 || it.Sym != sym || usize(it.TaCount) != nt {
+	cur := sc.MonoHead[monoBucket(sym, 0)]
+	for step := u32(0); step < sc.ItemCount && cur != 0 && cur <= sc.ItemCount; step++ {
+		i := cur - 1
+		cur = sc.MonoNext[i]
+		if sc.Items[i].LitNode != 0 || sc.Items[i].Sym != sym || usize(sc.Items[i].TaCount) != nt {
 			continue
 		}
 		same := true
 		for k := usize(0); k < nt; k++ {
-			if !ts.TypeEqual(it.Targs[k], targs[k]) {
+			if !ts.TypeEqual(sc.Items[i].Targs[k], targs[k]) {
 				same = false
 				break
 			}
@@ -465,6 +499,7 @@ func (sc *StreamFMIRCtx) ensureMono(p *pool.State, st *syntax.State, ts *types.S
 	item.NumRets = nRets
 	item.NumRetWords = nRetWords
 	sc.Items[idx] = item
+	sc.linkMonoItem(idx)
 	return idx, true
 }
 
@@ -474,14 +509,16 @@ func (sc *StreamFMIRCtx) ensureMonoLit(p *pool.State, st *syntax.State, ts *type
 	}
 	nt := len(targs)
 	if nt > 8 { nt = 8 }
-	for i := u32(0); i < sc.ItemCount; i++ {
-		it := sc.Items[i]
-		if it.LitNode != litNode || usize(it.TaCount) != nt {
+	cur := sc.MonoHead[monoBucket(0, litNode)]
+	for step := u32(0); step < sc.ItemCount && cur != 0 && cur <= sc.ItemCount; step++ {
+		i := cur - 1
+		cur = sc.MonoNext[i]
+		if sc.Items[i].LitNode != litNode || usize(sc.Items[i].TaCount) != nt {
 			continue
 		}
 		same := true
 		for k := usize(0); k < nt; k++ {
-			if !ts.TypeEqual(it.Targs[k], targs[k]) {
+			if !ts.TypeEqual(sc.Items[i].Targs[k], targs[k]) {
 				same = false
 				break
 			}
@@ -506,6 +543,7 @@ func (sc *StreamFMIRCtx) ensureMonoLit(p *pool.State, st *syntax.State, ts *type
 	item.NumRets = nRets
 	item.NumRetWords = nRetWords
 	sc.Items[idx] = item
+	sc.linkMonoItem(idx)
 	return idx, true
 }
 
@@ -686,6 +724,11 @@ func streamEmitFormatTo(p *pool.State, st *syntax.State, ts *types.State, fn con
 // (O(1) IR arena usage regardless of program size). Returns (mainFid, mainParamCnt, mainRetTy).
 func (sc *StreamFMIRCtx) StreamInit(p *pool.State, st *syntax.State, ts *types.State, dst *ir.Module, modName string, layout ir.TargetLayout, perFunc bool) (i32, u32, u32) {
 	dst.Reset(modName, layout)
+	for ii := u32(0); ii < sc.ItemCount && usize(ii) < MaxStreamMono; ii++ {
+		mb := monoBucket(sc.Items[ii].Sym, sc.Items[ii].LitNode)
+		sc.MonoHead[mb] = 0
+		sc.MonoTail[mb] = 0
+	}
 	sc.ItemCount = 0
 	sc.HandleEnvCount = 0
 	sc.CurEnvID = 0
