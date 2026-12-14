@@ -1761,6 +1761,101 @@ func (sCtx *Ctx) resolveTypeDeclSym(sym u32) decreases(MaxResolveDepth - sCtx.Se
 		if sCtx.S.ParamWhere[dn] != 0 && ty < types.MaxTypes {
 			sCtx.T.TypeRefine[ty] = sCtx.S.ParamWhere[dn]
 		}
+		if sCtx.S.TypeStateCount[dn] > 0 {
+			if (d.Flags & syntax.TypeDeclFlagLinear) == 0 {
+				sCtx.P.AddDiagStr(pool.E3018, d.FileID, d.Off, "typestate protocol declaration requires 'linear type'")
+			} else if sCtx.T.TypestateCount < 64 {
+				pIdx := sCtx.T.TypestateCount
+				sCtx.T.TypestateCount++
+				var pr types.TypestateProto
+				pr.BaseSym = sym
+				pr.InitState = 0
+				tsStart := sCtx.S.TypeStateStart[dn]
+				tsCnt := sCtx.S.TypeStateCount[dn]
+				// Helper closure to find or append state index
+				for ei := u32(0); ei < tsCnt; ei++ {
+					en := sCtx.S.ListPool[tsStart+ei]
+					ed := sCtx.S.Nodes[en]
+					fromStr := ed.A
+					toStr := ed.B
+					var fIdx u8 = 0
+					fFound := false
+					for si := u8(0); si < pr.StateCount; si++ {
+						if pr.StateNames[si] == fromStr {
+							fIdx = si
+							fFound = true
+							break
+						}
+					}
+					if !fFound && pr.StateCount < 16 {
+						fIdx = pr.StateCount
+						pr.StateNames[fIdx] = fromStr
+						pr.StateCount++
+					}
+					if toStr != 0 {
+						var tIdx u8 = 0
+						tFound := false
+						for si := u8(0); si < pr.StateCount; si++ {
+							if pr.StateNames[si] == toStr {
+								tIdx = si
+								tFound = true
+								break
+							}
+						}
+						if !tFound && pr.StateCount < 16 {
+							tIdx = pr.StateCount
+							pr.StateNames[tIdx] = toStr
+							pr.StateCount++
+						}
+						pr.StateOut[fIdx] = true
+						if pr.EdgeCount < 32 {
+							pr.EdgeFrom[pr.EdgeCount] = fIdx
+							pr.EdgeTo[pr.EdgeCount] = tIdx
+							pr.EdgeCount++
+						}
+					}
+				}
+				// Wire each state to its nominal SymType & TypeID sharing underlying struct `rhs`
+				baseName := sCtx.P.StrSlice(sCtx.T.Syms[sym].NameStr)
+				for si := u8(0); si < pr.StateCount; si++ {
+					if si == 0 {
+						pr.StateSyms[0] = sym
+						pr.StateTypes[0] = ty
+						if !pr.StateOut[0] {
+							sCtx.T.Syms[sym].Flags = sCtx.T.Syms[sym].Flags & ^types.SymFlagLinear
+						}
+					} else {
+						var nmBuf [128]byte
+						np := pool.BufAppend(nmBuf[:], 0, baseName)
+						np = pool.BufAppendByte(nmBuf[:], np, '@')
+						np = pool.BufAppend(nmBuf[:], np, sCtx.P.StrSlice(pr.StateNames[si]))
+						stNameStr := sCtx.P.InternBytes(nmBuf[:np])
+						var stFlags u8 = 4 // checked
+						if pr.StateOut[si] {
+							stFlags = stFlags | types.SymFlagLinear
+						}
+						if (d.Flags & syntax.TypeDeclFlagOpaque) != 0 {
+							stFlags = stFlags | types.SymFlagOpaque
+						}
+						stSym := sCtx.addSym(types.Sym{
+							Kind:     types.SymType,
+							Flags:    stFlags,
+							NameStr:  stNameStr,
+							PkgID:    pkgID,
+							FileID:   d.FileID,
+							Off:      d.Off,
+							DeclNode: dn,
+						})
+						stTy := sCtx.T.NewType(types.Type{Kind: types.TKindNamed, A: stSym, B: rhs})
+						sCtx.T.Types[stTy].Origin = stTy
+						sCtx.T.Syms[stSym].TypeID = stTy
+						pr.StateSyms[si] = stSym
+						pr.StateTypes[si] = stTy
+					}
+				}
+				sCtx.T.TypestateProtos[pIdx] = pr
+			}
+		}
 		// Back-patch any self-referential generic instantiations (e.g. `Expr[i64]` inside `type Expr[T Type] enum`)
 		if tpCnt > 0 {
 			var tpSyms [16]u32
@@ -2056,6 +2151,20 @@ func (sCtx *Ctx) resolveFuncDeclSig(pkgID u32, dn u32) decreases(MaxResolveDepth
 		if recvTypeSym == 0 || sCtx.T.Syms[recvTypeSym].Kind != types.SymType {
 			sCtx.P.AddDiagStr(pool.E2001, rn.FileID, rn.Off, "undefined receiver type")
 		} else {
+			if sCtx.S.TypeNameState[d.B] != 0 {
+				if sCtx.T.Syms[recvTypeSym].DeclNode != 0 {
+					sCtx.resolveTypeDeclSym(recvTypeSym)
+				}
+				if pIdx, hasP := sCtx.T.FindTypestateProtoByBaseSym(recvTypeSym); hasP {
+					if si, hasS := sCtx.T.TypestateFindState(pIdx, sCtx.S.TypeNameState[d.B]); hasS {
+						recvTypeSym = sCtx.T.TypestateProtos[pIdx].StateSyms[si]
+					} else {
+						sCtx.P.AddDiagStr(pool.E3018, rn.FileID, rn.Off, "unknown typestate in method receiver")
+					}
+				} else {
+					sCtx.P.AddDiagStr(pool.E3018, rn.FileID, rn.Off, "receiver type does not declare a typestate protocol")
+				}
+			}
 			sCtx.T.Syms[sym].Extra = recvTypeSym
 			isSpec := false
 			var rargs [16]u32
@@ -2453,11 +2562,25 @@ func (sCtx *Ctx) resolveTypeNode(pkgID u32, tn u32) u32 decreases(MaxResolveDept
 			sCtx.P.AddDiagStr(pool.E2001, n.FileID, n.Off, "undefined type")
 			return types.TYInvalid
 		}
-		if sCtx.T.Syms[sym].Kind == types.SymType && sCtx.T.Syms[sym].DeclNode != 0 && sCtx.T.Syms[sym].TypeID == 0 {
+		if sCtx.T.Syms[sym].Kind == types.SymType && sCtx.T.Syms[sym].DeclNode != 0 && (sCtx.T.Syms[sym].TypeID == 0 || sCtx.S.TypeNameState[tn] != 0) {
 			sCtx.resolveTypeDeclSym(sym)
 		}
 		sCtx.T.NodeSym[tn] = sym
 		res = sCtx.T.Syms[sym].TypeID
+		if sCtx.S.TypeNameState[tn] != 0 {
+			if pIdx, hasP := sCtx.T.FindTypestateProtoByBaseSym(sym); hasP {
+				if si, hasS := sCtx.T.TypestateFindState(pIdx, sCtx.S.TypeNameState[tn]); hasS {
+					res = sCtx.T.TypestateProtos[pIdx].StateTypes[si]
+					sCtx.T.NodeSym[tn] = sCtx.T.TypestateProtos[pIdx].StateSyms[si]
+				} else {
+					sCtx.P.AddDiagStr(pool.E3018, n.FileID, n.Off, "unknown typestate for linear type")
+					return types.TYInvalid
+				}
+			} else {
+				sCtx.P.AddDiagStr(pool.E3018, n.FileID, n.Off, "type does not declare a typestate protocol")
+				return types.TYInvalid
+			}
+		}
 		if n.D > 0 {
 			// Dimensional float type: `f64[units.Hz]` or `f32[units.Meter / units.Sec]`
 			if (res == types.TYF64 || res == types.TYF32) && n.D == 1 {

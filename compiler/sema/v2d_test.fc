@@ -1,0 +1,197 @@
+package sema
+
+import (
+	"std/testing"
+	"finc/pool"
+)
+
+func TestPhaseV2DContractsTypestateAndGpuFunc(t *testing.T) {
+	// 1. Function contracts (`requires` / `ensures`), linear typestate protocols
+	//    (`linear type Handle { open -> closed }`, payload structs, `@state` methods),
+	//    and ergonomic `gpu func` / `gpu(stage, wg)` kernel declarations.
+	okSrc := `package main
+
+type UVec3 struct { X u32; Y u32; Z u32 }
+type Vec4 struct { X f32; Y f32; Z f32; W f32 }
+
+linear type FileHandle {
+	open -> closed
+}
+
+linear type Conn struct {
+	fd i32
+} {
+	disconnected -> connected -> closed
+	connected -> closed
+}
+
+func openFile() FileHandle@open {
+	return FileHandle@open{}
+}
+
+func (h const *FileHandle@open) IsOpen() bool {
+	return true
+}
+
+func (h FileHandle@open) Close() FileHandle@closed {
+	return FileHandle@closed(h)
+}
+
+func newConn(fd i32) Conn@disconnected {
+	return Conn@disconnected{fd: fd}
+}
+
+func (c Conn@disconnected) Connect() Conn@connected {
+	return Conn@connected(c)
+}
+
+func (c const *Conn@connected) Fd() i32 {
+	return c.fd
+}
+
+func (c Conn@connected) Disconnect() Conn@closed {
+	return Conn@closed(c)
+}
+
+func clampPositive(x i64, hi i64) i64
+	requires x >= 0
+	requires hi >= x
+	ensures  result >= 0
+	ensures  result <= hi
+{
+	return x
+}
+
+func safeDiv(a i64, b i64) i64 requires b > 0 {
+	return a / b
+}
+
+gpu func saxpy(gid UVec3, out []u32) {
+	if gid.X < 64 {
+		out[gid.X] = gid.X * 2
+	}
+}
+
+gpu(compute, 128) func scale(gid UVec3, out []u32) {
+	if gid.X < 128 {
+		out[gid.X] = gid.X + 1
+	}
+}
+
+gpu(vertex) func vsMain(vidx i32) Vec4 {
+	return Vec4{X: 0.0, Y: 0.0, Z: 0.0, W: 1.0}
+}
+
+gpu(fragment) func fsMain() Vec4 {
+	return Vec4{X: 1.0, Y: 0.0, Z: 0.0, W: 1.0}
+}
+
+func main() {
+	h := openFile()
+	_ = h.IsOpen()
+	closed := h.Close()
+	_ = closed
+
+	c0 := newConn(7)
+	c1 := c0.Connect()
+	_ = c1.Fd()
+	c2 := c1.Disconnect()
+	_ = c2
+
+	v := clampPositive(5, 10)
+	_ = safeDiv(100, v+1)
+
+	_ = wgslSource(saxpy)
+	_ = wgslSource(scale)
+	_ = wgslSource(vsMain)
+	_ = wgslSource(fsMain)
+}
+`
+	runSnippetCheck("ok_v2d.fc", okSrc)
+	t.Assert(!testP.HasErrors(), "valid V2-D contracts, linear typestates, and gpu func typecheck cleanly")
+
+	// 2. Reject unproven `requires` precondition at call site (E2013)
+	badReqSrc := `package main
+func positive(x i64) i64 requires x > 0 {
+	return x
+}
+func main() {
+	_ = positive(0)
+}
+`
+	runSnippetCheck("bad_requires.fc", badReqSrc)
+	t.Assert(testP.HasErrors() && hasDiagCode(pool.E2013), "unproven requires precondition produces E2013")
+
+	// 3. Reject unproven `ensures` postcondition at return (E2013)
+	badEnsSrc := `package main
+func broken(x i64) i64 ensures result > 0 {
+	return x
+}
+func main() {
+	_ = broken(1)
+}
+`
+	runSnippetCheck("bad_ensures.fc", badEnsSrc)
+	t.Assert(testP.HasErrors() && hasDiagCode(pool.E2013), "unproven ensures postcondition produces E2013")
+
+	// 4. Reject direct construction of non-initial typestate (E3018)
+	badInitSrc := `package main
+linear type Handle { open -> closed }
+func main() {
+	h := Handle@closed{}
+	_ = h
+}
+`
+	runSnippetCheck("bad_ts_init.fc", badInitSrc)
+	t.Assert(testP.HasErrors() && hasDiagCode(pool.E3018), "direct construction of non-initial typestate produces E3018")
+
+	// 5. Reject invalid typestate transition (skipping connected: disconnected -> closed) (E3018)
+	badTransSrc := `package main
+linear type Conn { disconnected -> connected -> closed }
+func main() {
+	c := Conn@disconnected{}
+	d := Conn@closed(c)
+	_ = d
+}
+`
+	runSnippetCheck("bad_ts_trans.fc", badTransSrc)
+	t.Assert(testP.HasErrors() && hasDiagCode(pool.E3018), "disallowed typestate transition produces E3018")
+
+	// 6. Reject leaking a non-terminal linear typestate on scope exit (E3005)
+	badLeakSrc := `package main
+linear type Handle { open -> closed }
+func main() {
+	h := Handle@open{}
+	_ = &h
+}
+`
+	runSnippetCheck("bad_ts_leak.fc", badLeakSrc)
+	t.Assert(testP.HasErrors() && hasDiagCode(pool.E3005), "leaking non-terminal typestate Handle@open produces E3005")
+
+	// 7. Reject double-close / use-after-transition on linear typestate (E3003)
+	badDoubleSrc := `package main
+linear type Handle { open -> closed }
+func main() {
+	h := Handle@open{}
+	c1 := Handle@closed(h)
+	c2 := Handle@closed(h)
+	_ = c1
+	_ = c2
+}
+`
+	runSnippetCheck("bad_ts_double.fc", badDoubleSrc)
+	t.Assert(testP.HasErrors() && hasDiagCode(pool.E3003), "double transition on linear typestate produces E3003")
+
+	// 8. Reject calling @open method on @closed typestate (E2001)
+	badMethodSrc := `package main
+linear type Handle { open -> closed }
+func (h const *Handle@open) Read() i64 { return 1 }
+func main() {
+	h := Handle@open{}
+	c := Handle@closed(h)
+	_ = c.Read()
+}
+`
+	runSnippetCheck("bad_ts_method.fc", badMethodSrc)
+	t.Assert(testP.HasErrors() && hasDiagCode(pool.E2001), "calling @open method on @closed typestate produces E2001")
+}

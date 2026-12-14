@@ -337,6 +337,12 @@ func (st *State) ParseFile(ps *pool.State, fileID u32) u32 {
 				decls[nDecl] = d
 				nDecl++
 			}
+		} else if k == TKIdent && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), const []byte("gpu")) && (p.peek(1).Kind == TKFunc || p.peek(1).Kind == TKLParen) {
+			d := p.parseGpuFuncDecl()
+			if nDecl < len(decls) {
+				decls[nDecl] = d
+				nDecl++
+			}
 		} else if k == TKIdent && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), const []byte("exportc")) {
 			p.next() // consume contextual "exportc"
 			d := p.parseFuncDecl()
@@ -654,7 +660,22 @@ func (p *Parser) parseTypeSpec() u32 decreases(MaxParseDepth - p.depth) {
 		p.next() // consume 'effect'
 		return p.parseEffectBody(nt.Off, nt.StrID, p.st.Nodes[n].B, p.st.Nodes[n].C)
 	}
+	if p.st.Nodes[n].Flags == 0 && p.at(TKLBrace) {
+		// Shorthand linear typestate protocol: `linear type Handle { open -> closed }`
+		emptySt := p.st.newNode(p.ps, NKTypeStruct, p.FileID, p.cur().Off)
+		p.st.Nodes[n].D = emptySt
+		es, ec := p.parseTypestateBlock()
+		p.st.TypeStateStart[n] = es
+		p.st.TypeStateCount[n] = ec
+		return n
+	}
 	p.st.Nodes[n].D = p.parseType()
+	if p.st.Nodes[n].Flags == 0 && p.at(TKLBrace) {
+		// Typestate protocol with payload fields: `linear type Conn struct { fd i32 } { init -> open -> closed }`
+		es, ec := p.parseTypestateBlock()
+		p.st.TypeStateStart[n] = es
+		p.st.TypeStateCount[n] = ec
+	}
 	if p.eat(TKQuo) {
 		// HoTT 0-truncated HIT / Quotient Type: `type Q = BaseType / relOrCanon`
 		p.st.Nodes[n].E = p.parseExpr(1)
@@ -763,6 +784,99 @@ func (p *Parser) parseShaderFuncDecl() u32 decreases(MaxParseDepth - p.depth) {
 	return fn
 }
 
+func (p *Parser) parseTypestateBlock() (u32, u32) decreases(MaxParseDepth - p.depth) {
+	p.expect(TKLBrace, "expected '{' for typestate protocol")
+	var edges [64]u32
+	ne := usize(0)
+	for _lim := p.End - p.pos + 1; _lim > 0; _lim-- {
+		p.skipSemis()
+		if p.at(TKRBrace) || p.at(TKEof) {
+			break
+		}
+		curSt := p.expect(TKIdent, "expected typestate name")
+		if p.eat(TKArrow) {
+			nxtSt := p.expect(TKIdent, "expected target typestate name after '->'")
+			en := p.st.newNode(p.ps, NKBinary, p.FileID, curSt.Off)
+			p.st.Nodes[en].Op = TKArrow
+			p.st.Nodes[en].A = curSt.StrID
+			p.st.Nodes[en].B = nxtSt.StrID
+			if ne < len(edges) {
+				edges[ne] = en
+				ne++
+			}
+			// Allow chained transitions: `init -> connected -> closed`
+			prev := nxtSt
+			for _c := p.End - p.pos; _c > 0; _c-- {
+				if !p.eat(TKArrow) {
+					break
+				}
+				nx := p.expect(TKIdent, "expected target typestate name after '->'")
+				cn := p.st.newNode(p.ps, NKBinary, p.FileID, prev.Off)
+				p.st.Nodes[cn].Op = TKArrow
+				p.st.Nodes[cn].A = prev.StrID
+				p.st.Nodes[cn].B = nx.StrID
+				if ne < len(edges) {
+					edges[ne] = cn
+					ne++
+				}
+				prev = nx
+			}
+		} else {
+			// Single isolated terminal state declaration
+			en := p.st.newNode(p.ps, NKBinary, p.FileID, curSt.Off)
+			p.st.Nodes[en].Op = TKArrow
+			p.st.Nodes[en].A = curSt.StrID
+			p.st.Nodes[en].B = 0
+			if ne < len(edges) {
+				edges[ne] = en
+				ne++
+			}
+		}
+		if !p.eat(TKComma) {
+			p.skipSemis()
+		}
+	}
+	p.expect(TKRBrace, "expected '}' after typestate protocol")
+	return p.st.pushList(edges[:ne])
+}
+
+func (p *Parser) parseGpuFuncDecl() u32 decreases(MaxParseDepth - p.depth) {
+	p.next() // consume contextual "gpu"
+	var stage u8 = ShaderCompute
+	var wgSize u16 = 0
+	if p.eat(TKLParen) {
+		stTok := p.expect(TKIdent, "expected gpu stage (vertex, fragment, or compute)")
+		sn := p.ps.StrSlice(stTok.StrID)
+		if pool.SliceEq(sn, const []byte("vertex")) {
+			stage = ShaderVertex
+		} else if pool.SliceEq(sn, const []byte("fragment")) {
+			stage = ShaderFragment
+		} else if pool.SliceEq(sn, const []byte("compute")) {
+			stage = ShaderCompute
+		} else {
+			p.syntaxErr("unknown gpu stage (expected vertex, fragment, or compute)")
+		}
+		if stage == ShaderCompute && p.eat(TKComma) {
+			if p.at(TKInt) {
+				lt := p.next()
+				sz, _ := ParseIntLit(p.ps.StrSlice(lt.StrID))
+				if sz < 1 || sz > 1024 {
+					p.syntaxErr("gpu compute workgroup size must be between 1 and 1024")
+				} else {
+					wgSize = u16(sz)
+				}
+			} else {
+				p.syntaxErr("expected integer workgroup size after ',' in gpu(compute, N)")
+			}
+		}
+		p.expect(TKRParen, "expected ')' after gpu stage")
+	}
+	fn := p.parseFuncDecl()
+	p.st.FnShaderStage[fn] = stage
+	p.st.FnWorkgroupSize[fn] = wgSize
+	return fn
+}
+
 func (p *Parser) parseExternFuncDecl() u32 decreases(MaxParseDepth - p.depth) {
 	startOff := p.cur().Off
 	p.next() // consume "extern"
@@ -807,11 +921,63 @@ func (p *Parser) parseFuncDecl() u32 decreases(MaxParseDepth - p.depth) {
 	p.st.Nodes[fn].A = nt.StrID
 	p.st.Nodes[fn].C = p.parseFuncSig(true, false)
 
-	// Optional `decreases(expr)`
-	if p.eat(TKDecreases) {
-		p.expect(TKLParen, "expected '(' after decreases")
-		p.st.Nodes[fn].E = p.parseExpr(1)
-		p.expect(TKRParen, "expected ')' after decreases")
+	// Optional `decreases(expr)`, `requires <expr>`, and `ensures <expr>` contract clauses
+	var reqs [16]u32
+	nReq := usize(0)
+	var enss [16]u32
+	nEns := usize(0)
+	for _cl := usize(0); _cl < 32; _cl++ {
+		if p.at(TKSemi) {
+			nx := p.peek(1)
+			isClause := nx.Kind == TKDecreases || nx.Kind == TKLBrace ||
+				(nx.Kind == TKIdent && (pool.SliceEq(p.ps.StrSlice(nx.StrID), const []byte("requires")) || pool.SliceEq(p.ps.StrSlice(nx.StrID), const []byte("ensures"))))
+			if isClause {
+				p.next()
+			} else {
+				break
+			}
+		}
+		if p.eat(TKDecreases) {
+			p.expect(TKLParen, "expected '(' after decreases")
+			p.st.Nodes[fn].E = p.parseExpr(1)
+			p.expect(TKRParen, "expected ')' after decreases")
+			continue
+		}
+		if p.at(TKIdent) && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), const []byte("requires")) {
+			p.next()
+			savedNL := p.noLit
+			p.noLit = true
+			rx := p.parseExpr(1)
+			p.noLit = savedNL
+			if nReq < len(reqs) {
+				reqs[nReq] = rx
+				nReq++
+			}
+			continue
+		}
+		if p.at(TKIdent) && pool.SliceEq(p.ps.StrSlice(p.cur().StrID), const []byte("ensures")) {
+			p.next()
+			savedNL := p.noLit
+			p.noLit = true
+			ex := p.parseExpr(1)
+			p.noLit = savedNL
+			if nEns < len(enss) {
+				enss[nEns] = ex
+				nEns++
+			}
+			continue
+		}
+		break
+	}
+	if nReq > 0 {
+		rs, rc := p.st.pushList(reqs[:nReq])
+		p.st.FnReqStart[fn] = rs
+		p.st.FnReqCount[fn] = rc
+	}
+	if nEns > 0 {
+		es, ec := p.st.pushList(enss[:nEns])
+		p.st.FnEnsStart[fn] = es
+		p.st.FnEnsCount[fn] = ec
 	}
 
 	if p.at(TKLBrace) {
@@ -854,6 +1020,10 @@ func (p *Parser) parseReceiver() u32 decreases(MaxParseDepth - p.depth) {
 		rs, rc := p.st.pushList(rps[:nr])
 		p.st.Nodes[rn].C = rs
 		p.st.Nodes[rn].D = rc
+	}
+	if p.eat(TKAt) {
+		stTok := p.expect(TKIdent, "expected typestate name after '@' in receiver")
+		p.st.TypeNameState[rn] = stTok.StrID
 	}
 	p.expect(TKRParen, "expected ')'")
 	return rn
@@ -1356,6 +1526,10 @@ func (p *Parser) parseTypeInner(t Token) u32 decreases(MaxParseDepth - p.depth) 
 			ts, tc := p.st.pushList(targs[:nt])
 			p.st.Nodes[n].C = ts
 			p.st.Nodes[n].D = tc
+		}
+		if p.eat(TKAt) {
+			stTok := p.expect(TKIdent, "expected typestate name after '@'")
+			p.st.TypeNameState[n] = stTok.StrID
 		}
 		// Dependent type-level function application: `PoolType(1024, 4096)` or `pb.Message(schema, "Order")`
 		if !p.noTypeCall && p.at(TKLParen) {
@@ -3528,6 +3702,28 @@ func (p *Parser) parsePostfixExpr() u32 decreases(MaxParseDepth - p.depth) {
 			p.st.Nodes[ix].B = is
 			p.st.Nodes[ix].C = ic
 			x = ix
+			continue
+		}
+		if t.Kind == TKAt && p.canBeStructLitHead(x) {
+			_ = p.next()
+			stTok := p.expect(TKIdent, "expected typestate name after '@'")
+			tn := p.st.newNode(p.ps, NKTypeName, p.FileID, p.st.Nodes[x].Off)
+			base := x
+			if p.st.Nodes[base].Kind == NKIndex {
+				p.st.Nodes[tn].C = p.st.Nodes[base].B
+				p.st.Nodes[tn].D = p.st.Nodes[base].C
+				base = p.st.Nodes[base].A
+			}
+			if p.st.Nodes[base].Kind == NKSelector && p.st.Nodes[p.st.Nodes[base].A].Kind == NKIdent {
+				p.st.Nodes[tn].A = p.st.Nodes[p.st.Nodes[base].A].A
+				p.st.Nodes[tn].B = p.st.Nodes[base].B
+			} else if p.st.Nodes[base].Kind == NKIdent {
+				p.st.Nodes[tn].B = p.st.Nodes[base].A
+			}
+			p.st.TypeNameState[tn] = stTok.StrID
+			te := p.st.newNode(p.ps, NKTypeExpr, p.FileID, p.st.Nodes[x].Off)
+			p.st.Nodes[te].A = tn
+			x = te
 			continue
 		}
 		if t.Kind == TKLBrace && !p.noLit && p.canBeStructLitHead(x) {

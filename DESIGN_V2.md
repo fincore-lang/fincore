@@ -134,11 +134,12 @@ func loadConfig(path str) Result[Config, IOErr] with FS {
    - Region-scoped dynamically growing `DynVec[T]`, `DynU64Map[V]`, `DynStrMap[V]` (*shipped in `std/vec`, `std/maps`*).
    - First-class `?T` optional type syntax (canonical 2-variant `None`/`Some(T)` sum type, `?*T` nullable pointers vs non-null `*T`, `??` lazy null-coalescing, `some(x)`/`none`, `?` propagation, `.IsSome()`/`.IsNone()`/`.UnwrapOr()`, `sizeOf[T]()`, and generic `Drop()` AutoDrop).
    - Perceus FBIP (`OpAllocLinear`/`OpRetain`/`OpRelease`/`OpIsUnique`) standalone owned `OwnedVec[T]`, `OwnedU64Map[V]`, & `OwnedStrMap[V]` with deterministic `Drop()`, cross-region returns, and O(1) zero-copy `Share()` + copy-on-write mutation.
-4. **Phase V2-D — First-Class Verification & Effects Showcase:**
-   - Refinement type syntax (`where ...`), `requires`/`ensures`/`bounds(...)` contracts lowering directly to `OpAssume`/`OpAssert` + `fsolve` + `gamma-crown`.
+4. **Phase V2-D — First-Class Verification & Effects Showcase (*Complete in v0.61.0*):**
+   - Refinement types (`where ...`) and function-level formal contracts (`requires <expr>` / `ensures <expr>`, supporting `result`/`self`/named returns and overflow-safe arithmetic proofs) lowering directly to MIR `RefinFact` + `Opcode.Assume`/`Opcode.Assert` -> `fMIR` `OpAssume`/`OpAssert` + `fverify`/`fsolve`.
    - Full `effect`/`handle`/`resume` lowering to `OpContStart`/`OpContYield`/`OpContResume`.
-   - Package-scoped `default handler` declarations for library effects, first-class `Exit` effect, granular `ReadFS`/`WriteFS` sub-effects, and unified `func main() with ...` entry wiring in `_fc_entry` (*shipped*).
-   - First-class `linear type` typestate declarations and `gpu func` WGSL kernel emission.
+   - Package-scoped `default handler` declarations for library effects, first-class `Exit` effect, granular `ReadFS`/`WriteFS` sub-effects, and unified `func main() with ...` entry wiring in `_fc_entry`.
+   - First-class `linear type` typestate protocol declarations (`linear type Handle { open -> closed }` and payload-carrying `linear type Conn struct { ... } { a -> b -> c }`, `@state` nominal types and receivers, compile-time initial-state/transition/leak/double-use enforcement `E3018`/`E3005`/`E3003` with zero runtime overhead).
+   - Ergonomic `gpu func` / `gpu(compute|vertex|fragment[, wg]) func` WebGPU WGSL & Vulkan SPIR-V kernel emission (`--target=wgsl`, `--target=spirv`, `wgslSource`, `spirvBytes`).
 5. **Phase V2-E — Pragmatic 0/1-Truncated Homotopy Type Theory (HoTT) over `fMIR` + `fSolve` + `egraph` (*Core Shipped*):**
    *(Pragmatic systems-grade subset — strictly avoiding full ∞-groupoid/cubical `hcomp` complexity while capturing 95% of HoTT's value automatically via `fsolve` + `egraph` + `fverify`)*
    - **Propositional Truncation (`Prop` / `‖A‖`, -1-types — *Shipped in `std/hott`*):** Formal 0-bit proof erasure (`hott.Prop[T]`, `hott.Path[T]`, `hott.Equiv[A, B]`) and information-flow secrecy (`Secret[T]` non-interference strengthening `finc audit` taint analysis).
