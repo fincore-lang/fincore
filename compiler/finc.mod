@@ -6,5 +6,5 @@ require (
 	github.com/fincore-lang/fmir v0.3.9
 	github.com/fincore-lang/fsolve v0.2.3
 	github.com/fincore-lang/fverify v0.3.12
-	github.com/fincore-lang/fcodegen v0.7.29
+	github.com/fincore-lang/fcodegen v0.7.30
 )
