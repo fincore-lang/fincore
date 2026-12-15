@@ -693,6 +693,9 @@ func (sCtx *Ctx) LoadProgram(fs FS, target const []byte) error decreases(MaxReso
 		sCtx.P.AddDiagStr(pool.E2001, 0, 0, string(sCtx.Sem.modLockErrMsg[:sCtx.Sem.modLockErrLen]))
 		return nil
 	}
+	sCtx.Sem.IntTestPkg = 0
+	sCtx.Sem.ExtTestPkg = 0
+	sCtx.Sem.testRootDirLen = 0
 	pid := sCtx.loadPkg(fs, target, true, 0, 0)?
 	sCtx.T.RootPkgID = pid
 	sCtx.assignPkgPrefixes()
@@ -725,16 +728,32 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 			}
 		}
 	}
+	// In test mode, package p_test imports package p by its module path: use the root
+	// package instead of loading a second copy of the same directory.
+	if !isRoot && sCtx.Sem.TestMode && sCtx.Sem.IntTestPkg != 0 && sCtx.Sem.testRootDirLen > 0 && !IsStdImport(path) {
+		var rb [512]byte
+		if rl, okR := sCtx.resolveModuleImport(rb[:], path); okR {
+			if pool.SliceEq(normDir(rb[:rl]), normDir(sCtx.Sem.testRootDir[:sCtx.Sem.testRootDirLen])) {
+				return sCtx.Sem.IntTestPkg - 1, nil
+			}
+		}
+	}
 	if sCtx.T.PkgCount >= types.MaxPkgs {
 		return 0, ErrArenaFull
 	}
 	pid := sCtx.T.PkgCount
 	sCtx.T.PkgCount++
 	sCtx.T.Pkgs[pid] = types.Pkg{ImportPathStr: pathStr, State: 1}
+	if isRoot && sCtx.Sem.TestMode {
+		sCtx.Sem.IntTestPkg = pid + 1
+		sCtx.Sem.testRootDirLen = copy(sCtx.Sem.testRootDir[:], path)
+	}
 
 	// Load and parse source file(s) of this package
 	var localFids [64]u32
 	nf := usize(0)
+	var harnessFid u32 = 0
+	hasHarness := false
 
 	// Fast embedded path for standard library imports (`import "std/..."`) unless
 	// `FINC_DEV_ROOT` is explicitly set to override stdlib from disk.
@@ -868,6 +887,8 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 				hfid := sCtx.loadMemSource(const []byte("_finc_testmain.fc"), sCtx.Sem.TestHarnessBuf[:sCtx.Sem.TestHarnessLen])?
 				localFids[nf] = hfid
 				nf++
+				harnessFid = hfid
+				hasHarness = true
 			}
 			if nf > batchStart {
 				sCtx.S.LexFilesParallel(sCtx.P, localFids[batchStart:nf])
@@ -885,6 +906,17 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 		}
 	}
 
+	if isRoot && sCtx.Sem.TestMode {
+		return sCtx.splitTestPackages(fs, pid, pathStr, localFids[:nf], harnessFid, hasHarness)
+	}
+	err := sCtx.finishPkg(fs, pid, localFids[:nf])
+	return pid, err
+}
+
+// finishPkg records the files of package pid, loads the imports of each file and
+// appends pid to the topological package order.
+func (sCtx *Ctx) finishPkg(fs FS, pid u32, localFids const []u32) error decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
+	nf := len(localFids)
 	// Record files for this package (contiguously in pkgFiles)
 	fsStart := sCtx.T.PkgFileCount
 	for i := usize(0); i < nf; i++ {
@@ -908,7 +940,7 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 			impPath := sCtx.P.StrSlice(impNode.B)
 			depID, derr := sCtx.loadPkg(fs, impPath, false, fid, impNode.Off)
 			if derr != nil {
-				return pid, derr
+				return derr
 			}
 			alias := impNode.A
 			if alias == 0 {
@@ -926,7 +958,92 @@ func (sCtx *Ctx) loadPkg(fs FS, path const []byte, isRoot bool, impFileID u32, i
 		sCtx.T.PkgOrder[sCtx.T.PkgOrderCount] = pid
 		sCtx.T.PkgOrderCount++
 	}
-	return pid, nil
+	return nil
+}
+
+// normDir drops leading "./" and trailing "/" so two spellings of a directory compare equal.
+func normDir(d const []byte) const []byte {
+	s := d
+	for step := usize(0); step < 64; step++ {
+		if len(s) >= 2 && s[0] == '.' && s[1] == '/' {
+			s = s[2:]
+		} else {
+			break
+		}
+	}
+	for step := usize(0); step < 64; step++ {
+		if len(s) > 1 && s[len(s)-1] == '/' {
+			s = s[:len(s)-1]
+		} else {
+			break
+		}
+	}
+	if len(s) == 0 {
+		return const []byte(".")
+	}
+	return s
+}
+
+// splitTestPackages finishes the root package in test mode. Files with `package p_test`
+// form their own package p_test. When such files exist and the harness is loaded, the
+// harness becomes a third package that imports p (as __finc_int) and p_test (as
+// __finc_ext), and it is returned as the root package. Without p_test files the root
+// package keeps all files, the harness included.
+func (sCtx *Ctx) splitTestPackages(fs FS, pid u32, pathStr u32, fids const []u32, harnessFid u32, hasHarness bool) (u32, error) decreases(MaxResolveDepth - sCtx.Sem.resolveDepth) {
+	var intFids [64]u32
+	var extFids [64]u32
+	ni := usize(0)
+	ne := usize(0)
+	for i := usize(0); i < len(fids); i++ {
+		fid := fids[i]
+		if hasHarness && fid == harnessFid {
+			continue
+		}
+		if sCtx.fileIsExternalTest(fid) {
+			if ne < len(extFids) { extFids[ne] = fid; ne++ }
+		} else {
+			if ni < len(intFids) { intFids[ni] = fid; ni++ }
+		}
+	}
+	if ne == 0 {
+		err := sCtx.finishPkg(fs, pid, fids)
+		return pid, err
+	}
+	if e := sCtx.finishPkg(fs, pid, intFids[:ni]); e != nil {
+		return pid, e
+	}
+	if sCtx.T.PkgCount+2 > types.MaxPkgs {
+		return pid, ErrArenaFull
+	}
+	var nb [520]byte
+	n := pool.BufAppend(nb[:], 0, sCtx.P.StrSlice(pathStr))
+	n = pool.BufAppendStr(nb[:], n, "_test")
+	ext := sCtx.T.PkgCount
+	sCtx.T.PkgCount++
+	sCtx.T.Pkgs[ext] = types.Pkg{ImportPathStr: sCtx.P.InternBytes(nb[:n]), State: 1}
+	sCtx.Sem.ExtTestPkg = ext + 1
+	if e := sCtx.finishPkg(fs, ext, extFids[:ne]); e != nil {
+		return pid, e
+	}
+	if !hasHarness {
+		return pid, nil
+	}
+	n = pool.BufAppendStr(nb[:], 0, "_finc_testmain")
+	hp := sCtx.T.PkgCount
+	sCtx.T.PkgCount++
+	sCtx.T.Pkgs[hp] = types.Pkg{ImportPathStr: sCtx.P.InternBytes(nb[:n]), State: 1}
+	if sCtx.Sem.FileImportCount+2 <= MaxFileImps {
+		sCtx.Sem.fileImports[sCtx.Sem.FileImportCount] = FileImport{FileID: harnessFid, aliasStr: sCtx.P.InternStr("__finc_int"), PkgID: pid}
+		sCtx.Sem.FileImportCount++
+		sCtx.Sem.fileImports[sCtx.Sem.FileImportCount] = FileImport{FileID: harnessFid, aliasStr: sCtx.P.InternStr("__finc_ext"), PkgID: ext}
+		sCtx.Sem.FileImportCount++
+	}
+	var hf [1]u32
+	hf[0] = harnessFid
+	if e := sCtx.finishPkg(fs, hp, hf[:]); e != nil {
+		return pid, e
+	}
+	return hp, nil
 }
 
 func IsStdImport(path const []byte) bool {

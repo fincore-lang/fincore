@@ -1,0 +1,450 @@
+// Interactive child processes on the fMIR path (`compiler/mir/fmir_proc.fc`).
+//
+// Exec.Spawn starts a child with a pipe on its stdin (we write) and a
+// non-blocking pipe on its stdout (we read); its stderr is closed so it cannot
+// draw over a terminal UI. The Proc value is a handle that carries the two
+// descriptors and the pid: bits 0..19 = stdin write end, bits 20..39 = stdout
+// read end, bits 40..61 = pid. Proc is a linear type, so the compiler rejects any
+// use after Close and the handle needs no process table.
+// Reference: runtime/linux_amd64/sys.s (_fc_rt_exec_spawn, _fc_rt_proc_*).
+package mir pure
+
+import (
+	"finc/types"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	procFdMask   i64 = 0xFFFFF // 20 bits per descriptor
+	procOutShift i64 = 20
+	procPidShift i64 = 40
+
+	sysRead       i64 = 0
+	sysWrite      i64 = 1
+	sysClose      i64 = 3
+	sysPoll       i64 = 7
+	sysRtSigact   i64 = 13
+	sysDup2       i64 = 33
+	sysFork       i64 = 57
+	sysExecve     i64 = 59
+	sysWait4      i64 = 61
+	sysKill       i64 = 62
+	sysFcntl      i64 = 72
+	sysExitGroup  i64 = 231
+	sysPipe2      i64 = 293
+	oCloexec      i64 = 0x80000
+	oNonblock     i64 = 0x800
+	fSetfl        i64 = 4
+	sigPipe       i64 = 13
+	sigTerm       i64 = 15
+	sigIgn        i64 = 1
+	errnoAgain    i64 = -11
+	errnoIntr     i64 = -4
+	pollIn        i64 = 1
+	pollInOrHup   i64 = 0x11
+)
+
+// procFds decodes the handle h into (stdin write fd, stdout read fd, pid).
+func procFds(dst *ir.Module, blk u32, h u32) (u32, u32, u32) {
+	mask := dst.EmitConstInt(blk, ir.TyI64, procFdMask)
+	inFd := dst.EmitBin(blk, ir.BinAnd, ir.TyI64, h, mask)
+	outFd := dst.EmitBin(blk, ir.BinAnd, ir.TyI64, dst.EmitBin(blk, ir.BinLShr, ir.TyI64, h, dst.EmitConstInt(blk, ir.TyI64, procOutShift)), mask)
+	pid := dst.EmitBin(blk, ir.BinLShr, ir.TyI64, h, dst.EmitConstInt(blk, ir.TyI64, procPidShift))
+	return inFd, outFd, pid
+}
+
+func loadFd32(dst *ir.Module, blk u32, slot u32, off u32) u32 {
+	v32 := dst.NewVal(ir.TyU32)
+	dst.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: v32, TypeID: ir.TyU32, A: slot, B: off})
+	v := dst.NewVal(ir.TyI64)
+	dst.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: v, TypeID: ir.TyI64, A: v32})
+	return v
+}
+
+func sys1(dst *ir.Module, blk u32, nr i64, a u32) u32 {
+	var sa [1]u32
+	sa[0] = a
+	return emitSys(dst, blk, nr, sa[:])
+}
+
+// emitExecSpawnHelper builds __fc_fmir_exec_spawn(bin string, args []string) i64:
+// the Proc handle, or 0 when the child cannot be started.
+func emitExecSpawnHelper(dst *ir.Module, sc *StreamFMIRCtx) u32 {
+	fid := sc.RtExecSpawnFid - 1
+	if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+	b0 := dst.AddBlock(fid, ir.HintNone)
+	bArgHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+	bArgBody := dst.AddBlock(fid, ir.HintNone)
+	bArgDone := dst.AddBlock(fid, ir.HintNone)
+	bPipe2 := dst.AddBlock(fid, ir.HintNone)
+	bFork := dst.AddBlock(fid, ir.HintNone)
+	bForkChk := dst.AddBlock(fid, ir.HintNone)
+	bChild := dst.AddBlock(fid, ir.HintNone)
+	bParent := dst.AddBlock(fid, ir.HintNone)
+	bFailBoth := dst.AddBlock(fid, ir.HintNone)
+	bFailIn := dst.AddBlock(fid, ir.HintNone)
+	bFail := dst.AddBlock(fid, ir.HintNone)
+
+	binStr := dst.FuncParamVal(fid, 0)
+	argsSl := dst.FuncParamVal(fid, 1)
+	binC := emitCopyStrToCPath(dst, fid, b0, binStr)
+	argsP := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: argsP, TypeID: ir.TyRawPtr, A: argsSl})
+	argsLen := dst.NewVal(ir.TyU64)
+	dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: argsLen, TypeID: ir.TyU64, A: argsSl})
+
+	// The child inherits the process environment.
+	procArgc := dst.NewVal(ir.TyU64)
+	dst.Emit(b0, ir.Inst{Op: ir.OpSyscall, Aux: 1, Dst: procArgc, TypeID: ir.TyU64})
+	procEnvp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(b0, ir.Inst{Op: ir.OpExtractField, Dst: procEnvp, TypeID: ir.TyRawPtr, A: procArgc, B: 2})
+
+	ptrArrTy := dst.Types.InternArray(ir.TyRawPtr, 64)
+	arenaTy := dst.Types.InternArray(ir.TyU8, 4096)
+	sigTy := dst.Types.InternArray(ir.TyU64, 4)
+	argvArr := dst.NewVal(dst.Types.InternPtr(ptrArrTy, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: argvArr, TypeID: ptrArrTy, A: 0})
+	argArena := dst.NewVal(dst.Types.InternPtr(arenaTy, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: argArena, TypeID: arenaTy, A: 0})
+	sigAct := dst.NewVal(dst.Types.InternPtr(sigTy, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: sigAct, TypeID: sigTy, A: 0})
+	iSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: iSlot, TypeID: ir.TyU64, A: 0})
+	offSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: offSlot, TypeID: ir.TyU64, A: 0})
+	inFds := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: inFds, TypeID: ir.TyU64, A: 0})
+	outFds := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: outFds, TypeID: ir.TyU64, A: 0})
+
+	// Ignore SIGPIPE: a write to a child that exited returns EPIPE instead of killing us.
+	z := dst.EmitConstInt(b0, ir.TyU64, 0)
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: sigAct, B: dst.EmitConstInt(b0, ir.TyU64, sigIgn), C: 0})
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: sigAct, B: z, C: 8})
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: sigAct, B: z, C: 16})
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: sigAct, B: z, C: 24})
+	var saA [4]u32
+	saA[0] = dst.EmitConstInt(b0, ir.TyI64, sigPipe)
+	saA[1] = sigAct
+	saA[2] = dst.EmitConstInt(b0, ir.TyI64, 0)
+	saA[3] = dst.EmitConstInt(b0, ir.TyI64, 8)
+	_ = emitSys(dst, b0, sysRtSigact, saA[:])
+
+	// argv[0] = bin
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: argvArr, B: binC})
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+	dst.Emit(b0, ir.Inst{Op: ir.OpBr, A: bArgHdr})
+
+	// bArgHdr: pack args[0..min(argsLen, 62)] as NUL-terminated strings into argv[1..]
+	ai := dst.NewVal(ir.TyU64)
+	dst.Emit(bArgHdr, ir.Inst{Op: ir.OpLoad, Dst: ai, TypeID: ir.TyU64, A: iSlot})
+	aOff := dst.NewVal(ir.TyU64)
+	dst.Emit(bArgHdr, ir.Inst{Op: ir.OpLoad, Dst: aOff, TypeID: ir.TyU64, A: offSlot})
+	aOk1 := dst.EmitCmp(bArgHdr, ir.CmpULt, ai, argsLen)
+	aOk2 := dst.EmitCmp(bArgHdr, ir.CmpULt, ai, dst.EmitConstInt(bArgHdr, ir.TyU64, 62))
+	aOk3 := dst.EmitCmp(bArgHdr, ir.CmpULt, aOff, dst.EmitConstInt(bArgHdr, ir.TyU64, 4095))
+	aOk := dst.EmitBin(bArgHdr, ir.BinAnd, ir.TyBool, dst.EmitBin(bArgHdr, ir.BinAnd, ir.TyBool, aOk1, aOk2), aOk3)
+	dst.Emit(bArgHdr, ir.Inst{Op: ir.OpCondBr, A: aOk, B: bArgBody, C: bArgDone})
+
+	asAddr := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: asAddr, TypeID: ir.TyRawPtr, A: argsP, B: ai, C: 16})
+	asVal := dst.NewVal(ir.TyStr)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpLoad, Dst: asVal, TypeID: ir.TyStr, A: asAddr})
+	sp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: asVal})
+	sl := dst.NewVal(ir.TyU64)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpFatMeta, Dst: sl, TypeID: ir.TyU64, A: asVal})
+	rem := dst.EmitBin(bArgBody, ir.BinSub, ir.TyU64, dst.EmitConstInt(bArgBody, ir.TyU64, 4095), aOff)
+	slLt := dst.EmitCmp(bArgBody, ir.CmpULt, sl, rem)
+	cl := dst.NewVal(ir.TyU64)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpSelect, Dst: cl, TypeID: ir.TyU64, A: slLt, B: sl, C: rem})
+	dstP := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: dstP, TypeID: ir.TyRawPtr, A: argArena, B: aOff, C: 1})
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstP, B: sp, C: cl})
+	nulP := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: nulP, TypeID: ir.TyRawPtr, A: dstP, B: cl, C: 1})
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: nulP, B: dst.EmitConstInt(bArgBody, ir.TyU8, 0)})
+	slotIdx := dst.EmitBin(bArgBody, ir.BinAdd, ir.TyU64, ai, dst.EmitConstInt(bArgBody, ir.TyU64, 1))
+	avSlot := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpIndexAddr, Dst: avSlot, TypeID: ir.TyRawPtr, A: argvArr, B: slotIdx, C: 8})
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: avSlot, B: dstP})
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: iSlot, B: slotIdx})
+	newOff := dst.EmitBin(bArgBody, ir.BinAdd, ir.TyU64, dst.EmitBin(bArgBody, ir.BinAdd, ir.TyU64, aOff, cl), dst.EmitConstInt(bArgBody, ir.TyU64, 1))
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: newOff})
+	dst.Emit(bArgBody, ir.Inst{Op: ir.OpBr, A: bArgHdr})
+
+	// bArgDone: argv[n+1] = NULL; pipe2(inFds, O_CLOEXEC)
+	avEndIdx := dst.EmitBin(bArgDone, ir.BinAdd, ir.TyU64, ai, dst.EmitConstInt(bArgDone, ir.TyU64, 1))
+	avEnd := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bArgDone, ir.Inst{Op: ir.OpIndexAddr, Dst: avEnd, TypeID: ir.TyRawPtr, A: argvArr, B: avEndIdx, C: 8})
+	dst.Emit(bArgDone, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: avEnd, B: dst.EmitConstInt(bArgDone, ir.TyRawPtr, 0)})
+	var p1 [2]u32
+	p1[0] = inFds
+	p1[1] = dst.EmitConstInt(bArgDone, ir.TyI64, oCloexec)
+	r1 := emitSys(dst, bArgDone, sysPipe2, p1[:])
+	dst.Emit(bArgDone, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bArgDone, ir.CmpSGe, r1, dst.EmitConstInt(bArgDone, ir.TyI64, 0)), B: bPipe2, C: bFail})
+
+	// bPipe2: pipe2(outFds, O_CLOEXEC)
+	var p2 [2]u32
+	p2[0] = outFds
+	p2[1] = dst.EmitConstInt(bPipe2, ir.TyI64, oCloexec)
+	r2 := emitSys(dst, bPipe2, sysPipe2, p2[:])
+	dst.Emit(bPipe2, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bPipe2, ir.CmpSGe, r2, dst.EmitConstInt(bPipe2, ir.TyI64, 0)), B: bFork, C: bFailIn})
+
+	// bFork: fork()
+	var noA [0]u32
+	pid := emitSys(dst, bFork, sysFork, noA[:])
+	dst.Emit(bFork, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bFork, ir.CmpEq, pid, dst.EmitConstInt(bFork, ir.TyI64, 0)), B: bChild, C: bForkChk})
+	dst.Emit(bForkChk, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bForkChk, ir.CmpSLt, pid, dst.EmitConstInt(bForkChk, ir.TyI64, 0)), B: bFailBoth, C: bParent})
+
+	// bChild: stdin <- inFds[0], stdout <- outFds[1], close stderr, execve, exit_group(127)
+	var d2 [2]u32
+	d2[0] = loadFd32(dst, bChild, inFds, 0)
+	d2[1] = dst.EmitConstInt(bChild, ir.TyI64, 0)
+	_ = emitSys(dst, bChild, sysDup2, d2[:])
+	d2[0] = loadFd32(dst, bChild, outFds, 4)
+	d2[1] = dst.EmitConstInt(bChild, ir.TyI64, 1)
+	_ = emitSys(dst, bChild, sysDup2, d2[:])
+	_ = sys1(dst, bChild, sysClose, dst.EmitConstInt(bChild, ir.TyI64, 2))
+	var exA [3]u32
+	exA[0] = binC
+	exA[1] = argvArr
+	exA[2] = procEnvp
+	_ = emitSys(dst, bChild, sysExecve, exA[:])
+	_ = sys1(dst, bChild, sysExitGroup, dst.EmitConstInt(bChild, ir.TyI64, 127))
+	dst.Emit(bChild, ir.Inst{Op: ir.OpBr, A: bFail})
+
+	// bParent: close the child's ends, make stdout non-blocking, return the handle
+	inRdP := loadFd32(dst, bParent, inFds, 0)
+	inWrP := loadFd32(dst, bParent, inFds, 4)
+	outRdP := loadFd32(dst, bParent, outFds, 0)
+	outWrP := loadFd32(dst, bParent, outFds, 4)
+	_ = sys1(dst, bParent, sysClose, inRdP)
+	_ = sys1(dst, bParent, sysClose, outWrP)
+	var fc [3]u32
+	fc[0] = outRdP
+	fc[1] = dst.EmitConstInt(bParent, ir.TyI64, fSetfl)
+	fc[2] = dst.EmitConstInt(bParent, ir.TyI64, oNonblock)
+	_ = emitSys(dst, bParent, sysFcntl, fc[:])
+	h := dst.EmitBin(bParent, ir.BinOr, ir.TyI64, inWrP, dst.EmitBin(bParent, ir.BinShl, ir.TyI64, outRdP, dst.EmitConstInt(bParent, ir.TyI64, procOutShift)))
+	h = dst.EmitBin(bParent, ir.BinOr, ir.TyI64, h, dst.EmitBin(bParent, ir.BinShl, ir.TyI64, pid, dst.EmitConstInt(bParent, ir.TyI64, procPidShift)))
+	dst.EmitRet(bParent, h)
+
+	// Failure paths close what was opened and return 0.
+	_ = sys1(dst, bFailBoth, sysClose, loadFd32(dst, bFailBoth, outFds, 0))
+	_ = sys1(dst, bFailBoth, sysClose, loadFd32(dst, bFailBoth, outFds, 4))
+	dst.Emit(bFailBoth, ir.Inst{Op: ir.OpBr, A: bFailIn})
+	_ = sys1(dst, bFailIn, sysClose, loadFd32(dst, bFailIn, inFds, 0))
+	_ = sys1(dst, bFailIn, sysClose, loadFd32(dst, bFailIn, inFds, 4))
+	dst.Emit(bFailIn, ir.Inst{Op: ir.OpBr, A: bFail})
+	dst.EmitRet(bFail, dst.EmitConstInt(bFail, ir.TyI64, 0))
+	return fid
+}
+
+// emitProcWriteHelper builds __fc_fmir_proc_write(h i64, data []byte) error-id:
+// writes all bytes to the child's stdin, retrying partial writes and EINTR.
+func emitProcWriteHelper(dst *ir.Module, sc *StreamFMIRCtx) u32 {
+	fid := sc.RtProcWriteFid - 1
+	if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+	b0 := dst.AddBlock(fid, ir.HintNone)
+	bHdr := dst.AddBlock(fid, ir.HintLoopHeader)
+	bBody := dst.AddBlock(fid, ir.HintNone)
+	bChk := dst.AddBlock(fid, ir.HintNone)
+	bAdv := dst.AddBlock(fid, ir.HintNone)
+	bDone := dst.AddBlock(fid, ir.HintNone)
+	bErr := dst.AddBlock(fid, ir.HintNone)
+
+	h := dst.FuncParamVal(fid, 0)
+	data := dst.FuncParamVal(fid, 1)
+	inFd, _, _ := procFds(dst, b0, h)
+	dp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: data})
+	dl := dst.NewVal(ir.TyU64)
+	dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyU64, A: data})
+	offSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: offSlot, TypeID: ir.TyU64, A: 0})
+	dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: dst.EmitConstInt(b0, ir.TyU64, 0)})
+	dst.Emit(b0, ir.Inst{Op: ir.OpBr, A: bHdr})
+
+	off := dst.NewVal(ir.TyU64)
+	dst.Emit(bHdr, ir.Inst{Op: ir.OpLoad, Dst: off, TypeID: ir.TyU64, A: offSlot})
+	dst.Emit(bHdr, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bHdr, ir.CmpULt, off, dl), B: bBody, C: bDone})
+
+	wp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: wp, TypeID: ir.TyRawPtr, A: dp, B: off, C: 1})
+	var wa [3]u32
+	wa[0] = inFd
+	wa[1] = wp
+	wa[2] = dst.EmitBin(bBody, ir.BinSub, ir.TyU64, dl, off)
+	n := emitSys(dst, bBody, sysWrite, wa[:])
+	dst.Emit(bBody, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bBody, ir.CmpSGt, n, dst.EmitConstInt(bBody, ir.TyI64, 0)), B: bAdv, C: bChk})
+
+	nU := dst.NewVal(ir.TyU64)
+	dst.Emit(bAdv, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, Dst: nU, TypeID: ir.TyU64, A: n})
+	dst.Emit(bAdv, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: offSlot, B: dst.EmitBin(bAdv, ir.BinAdd, ir.TyU64, off, nU)})
+	dst.Emit(bAdv, ir.Inst{Op: ir.OpBr, A: bHdr})
+
+	// EINTR: retry; 0 bytes or any other error: the child is gone.
+	dst.Emit(bChk, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bChk, ir.CmpEq, n, dst.EmitConstInt(bChk, ir.TyI64, errnoIntr)), B: bHdr, C: bErr})
+	dst.EmitRet(bDone, dst.EmitConstInt(bDone, ir.TyU64, 0))
+	dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, i64(types.ErrIDClosed)))
+	return fid
+}
+
+// streamEmitProcMethod lowers Exec.Spawn and the Proc methods. It returns false for
+// any other builtin method.
+func streamEmitProcMethod(dst *ir.Module, sc *StreamFMIRCtx, fn const *Func, curBlk u32, ins Inst, bm u16, argOff u32) bool {
+	// Exec.Spawn(bin string, args []string) (Proc, error)
+	if bm == types.BMExecSpawn && u32(ins.B) >= argOff+2 {
+		if sc.RtExecSpawnFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyStr
+			ps[1] = dst.Types.InternSlice(ir.TyStr)
+			sc.RtExecSpawnFid = addOSFunc(dst, sc, "__fc_fmir_exec_spawn", ps[:], ir.TyI64) + 1
+		}
+		var ca [2]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1])
+		h := dst.EmitCall(curBlk, sc.RtExecSpawnFid-1, ca[:], ir.TyI64)
+		failed := dst.EmitCmp(curBlk, ir.CmpEq, h, dst.EmitConstInt(curBlk, ir.TyI64, 0))
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: failed, B: dst.EmitConstInt(curBlk, ir.TyU64, i64(types.ErrIDExec)), C: dst.EmitConstInt(curBlk, ir.TyU64, 0)})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, h) }
+		sc.LastPairFirstVal = h
+		sc.LastPairSecondVal = errV
+		sc.LastCallVal = 0
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// Proc.Write(data const []byte) error
+	if bm == types.BMProcWrite && ins.B >= 2 {
+		if sc.RtProcWriteFid == 0 {
+			var ps [2]u32
+			ps[0] = ir.TyI64
+			ps[1] = dst.Types.InternSlice(ir.TyU8)
+			sc.RtProcWriteFid = addOSFunc(dst, sc, "__fc_fmir_proc_write", ps[:], ir.TyU64) + 1
+		}
+		var ca [2]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+		ca[1] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+		errV := dst.EmitCall(curBlk, sc.RtProcWriteFid-1, ca[:], ir.TyU64)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, errV) }
+		sc.LastCallVal = errV
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// Proc.ReadNonBlock(dst []byte) (usize, error): (n, nil) with data, (0, nil) when
+	// nothing is ready, (0, EOF) when the child closed stdout.
+	if bm == types.BMProcReadNonBlock && ins.B >= 2 {
+		h := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+		slV := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+		_, outFd, _ := procFds(dst, curBlk, h)
+		dp := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: slV})
+		dl := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyI64, A: slV})
+		var ra [3]u32
+		ra[0] = outFd
+		ra[1] = dp
+		ra[2] = dl
+		n := emitSys(dst, curBlk, sysRead, ra[:])
+		got := dst.EmitCmp(curBlk, ir.CmpSGt, n, dst.EmitConstInt(curBlk, ir.TyI64, 0))
+		cnt := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: cnt, TypeID: ir.TyU64, A: got, B: n, C: dst.EmitConstInt(curBlk, ir.TyU64, 0)})
+		isEOF := dst.EmitCmp(curBlk, ir.CmpEq, n, dst.EmitConstInt(curBlk, ir.TyI64, 0))
+		retry := dst.EmitBin(curBlk, ir.BinOr, ir.TyBool,
+			dst.EmitCmp(curBlk, ir.CmpEq, n, dst.EmitConstInt(curBlk, ir.TyI64, errnoAgain)),
+			dst.EmitCmp(curBlk, ir.CmpEq, n, dst.EmitConstInt(curBlk, ir.TyI64, errnoIntr)))
+		okOrAgain := dst.EmitBin(curBlk, ir.BinOr, ir.TyBool, got, retry)
+		errIO := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: errIO, TypeID: ir.TyU64, A: okOrAgain, B: dst.EmitConstInt(curBlk, ir.TyU64, 0), C: dst.EmitConstInt(curBlk, ir.TyU64, i64(types.ErrIDIO))})
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: isEOF, B: dst.EmitConstInt(curBlk, ir.TyU64, i64(types.ErrIDEOF)), C: errIO})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, cnt) }
+		sc.LastPairFirstVal = cnt
+		sc.LastPairSecondVal = errV
+		sc.LastCallVal = 0
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// Proc.PollRead(timeoutMs u32) bool / Proc.PollWithStdin(timeoutMs u32) (stdinReady, procReady bool)
+	if (bm == types.BMProcPollRead || bm == types.BMProcPollWithStdin) && ins.B >= 2 {
+		h := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+		tmo := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+1])
+		_, outFd, _ := procFds(dst, curBlk, h)
+		pfdTy := dst.Types.InternArray(ir.TyU64, 2)
+		pfd := dst.NewVal(dst.Types.InternPtr(pfdTy, ir.AddrStack, true))
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: pfd, TypeID: pfdTy, A: 0})
+		// struct pollfd { i32 fd; i16 events; i16 revents } packed as one u64 per entry
+		evIn := dst.EmitConstInt(curBlk, ir.TyI64, pollIn<<32)
+		procEnt := dst.EmitBin(curBlk, ir.BinOr, ir.TyI64, outFd, evIn)
+		withStdin := bm == types.BMProcPollWithStdin
+		var nfds i64 = 1
+		procOff := u32(0)
+		if withStdin {
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: pfd, B: evIn, C: 0})
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: pfd, B: procEnt, C: 8})
+			nfds = 2
+			procOff = 8
+		} else {
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: pfd, B: procEnt, C: 0})
+		}
+		tmo64 := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: tmo64, TypeID: ir.TyI64, A: tmo})
+		var pa [3]u32
+		pa[0] = pfd
+		pa[1] = dst.EmitConstInt(curBlk, ir.TyI64, nfds)
+		pa[2] = tmo64
+		pr := emitSys(dst, curBlk, sysPoll, pa[:])
+		anyReady := dst.EmitCmp(curBlk, ir.CmpSGt, pr, dst.EmitConstInt(curBlk, ir.TyI64, 0))
+		procRev := dst.NewVal(ir.TyU16)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: procRev, TypeID: ir.TyU16, A: pfd, B: procOff + 6})
+		procRev64 := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: procRev64, TypeID: ir.TyI64, A: procRev})
+		procHit := dst.EmitCmp(curBlk, ir.CmpNe, dst.EmitBin(curBlk, ir.BinAnd, ir.TyI64, procRev64, dst.EmitConstInt(curBlk, ir.TyI64, pollInOrHup)), dst.EmitConstInt(curBlk, ir.TyI64, 0))
+		procReady := dst.EmitBin(curBlk, ir.BinAnd, ir.TyBool, anyReady, procHit)
+		if withStdin {
+			inRev := dst.NewVal(ir.TyU16)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: inRev, TypeID: ir.TyU16, A: pfd, B: 6})
+			inRev64 := dst.NewVal(ir.TyI64)
+			dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: inRev64, TypeID: ir.TyI64, A: inRev})
+			inHit := dst.EmitCmp(curBlk, ir.CmpNe, dst.EmitBin(curBlk, ir.BinAnd, ir.TyI64, inRev64, dst.EmitConstInt(curBlk, ir.TyI64, pollIn)), dst.EmitConstInt(curBlk, ir.TyI64, 0))
+			stdinReady := dst.EmitBin(curBlk, ir.BinAnd, ir.TyBool, anyReady, inHit)
+			if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, stdinReady) }
+			sc.LastPairFirstVal = stdinReady
+			sc.LastPairSecondVal = procReady
+			sc.LastCallVal = 0
+		} else {
+			if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, procReady) }
+			sc.LastCallVal = procReady
+		}
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	// Proc.Close() error: close both pipes, SIGTERM the child and reap it.
+	if bm == types.BMProcClose && ins.B >= 1 {
+		h := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)])
+		inFd, outFd, pid := procFds(dst, curBlk, h)
+		_ = sys1(dst, curBlk, sysClose, inFd)
+		_ = sys1(dst, curBlk, sysClose, outFd)
+		var ka [2]u32
+		ka[0] = pid
+		ka[1] = dst.EmitConstInt(curBlk, ir.TyI64, sigTerm)
+		_ = emitSys(dst, curBlk, sysKill, ka[:])
+		stSlot := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: stSlot, TypeID: ir.TyU64, A: 0})
+		var wa [4]u32
+		wa[0] = pid
+		wa[1] = stSlot
+		wa[2] = dst.EmitConstInt(curBlk, ir.TyI64, 0)
+		wa[3] = dst.EmitConstInt(curBlk, ir.TyI64, 0)
+		_ = emitSys(dst, curBlk, sysWait4, wa[:])
+		z := dst.EmitConstInt(curBlk, ir.TyU64, 0)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, z) }
+		sc.LastCallVal = z
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	return false
+}
