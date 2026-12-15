@@ -1,0 +1,214 @@
+// Terminal modes on the fMIR path (`compiler/mir/fmir_term.fc`).
+//
+// Stdio.EnableRawMode, Stdio.RestoreMode and Stdio.TermSize, after
+// runtime/linux_amd64/sys.s (_fc_rt_term_raw, _fc_rt_term_restore, _fc_rt_term_size).
+// The original termios of stdin is kept in the global __fc_term_orig
+// (64 bytes of termios, then a u64 flag at +64 that says it is saved).
+package mir pure
+
+import (
+	"finc/types"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	sysIoctl     i64 = 16
+	ioTCGETS     i64 = 0x5401
+	ioTCSETS     i64 = 0x5402
+	ioTIOCGWINSZ i64 = 0x5413
+)
+
+func termGlobal(dst *ir.Module, sc *StreamFMIRCtx, blk u32) u32 {
+	if sc.TermGlobID == 0 {
+		sc.TermGlobID = dst.AddGlobal("__fc_term_orig", dst.Types.InternArray(ir.TyU8, 72), ir.AddrGeneric, true, false) + 1
+	}
+	g := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(blk, ir.Inst{Op: ir.OpAddrGlobal, Dst: g, TypeID: ir.TyRawPtr, A: sc.TermGlobID - 1})
+	return g
+}
+
+func ioctl3(dst *ir.Module, blk u32, fd i64, req i64, arg u32) u32 {
+	var a [3]u32
+	a[0] = dst.EmitConstInt(blk, ir.TyI64, fd)
+	a[1] = dst.EmitConstInt(blk, ir.TyI64, req)
+	a[2] = arg
+	return emitSys(dst, blk, sysIoctl, a[:])
+}
+
+func updU32(dst *ir.Module, blk u32, p u32, off u32, op u8, mask i64) {
+	v := dst.NewVal(ir.TyU32)
+	dst.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyU32, A: p, B: off})
+	nv := dst.EmitBin(blk, op, ir.TyU32, v, dst.EmitConstInt(blk, ir.TyU32, mask))
+	dst.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU32, A: p, B: nv, C: off})
+}
+
+// streamEmitTermMethod lowers the Stdio terminal methods. It returns false for any
+// other builtin method. The code has no branches: when stdin is not a terminal,
+// TCGETS fails, TCSETS fails the same way and the error is ErrIO.
+// emitStdinReadTimeoutHelper builds __fc_fmir_stdin_read_timeout(dst []byte, timeoutMs i64) i64:
+// n > 0 bytes read, -1 timeout, -2 end of input, -3 I/O error (EINTR is retried).
+func emitStdinReadTimeoutHelper(dst *ir.Module, sc *StreamFMIRCtx) u32 {
+	fid := sc.RtStdinTimeoutFid - 1
+	if sc.PerFuncStream { dst.BeginStreamFunc(fid) }
+	b0 := dst.AddBlock(fid, ir.HintNone)
+	bPoll := dst.AddBlock(fid, ir.HintLoopHeader)
+	bPollChk := dst.AddBlock(fid, ir.HintNone)
+	bPollChk2 := dst.AddBlock(fid, ir.HintNone)
+	bRead := dst.AddBlock(fid, ir.HintLoopHeader)
+	bReadChk := dst.AddBlock(fid, ir.HintNone)
+	bReadChk2 := dst.AddBlock(fid, ir.HintNone)
+	bReadChk3 := dst.AddBlock(fid, ir.HintNone)
+	bTimeout := dst.AddBlock(fid, ir.HintNone)
+	bEOF := dst.AddBlock(fid, ir.HintNone)
+	bIO := dst.AddBlock(fid, ir.HintNone)
+	bOK := dst.AddBlock(fid, ir.HintNone)
+
+	buf := dst.FuncParamVal(fid, 0)
+	tmo := dst.FuncParamVal(fid, 1)
+	dp := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyRawPtr, A: buf})
+	dl := dst.NewVal(ir.TyI64)
+	dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: dl, TypeID: ir.TyI64, A: buf})
+	pfd := dst.NewVal(dst.Types.InternPtr(ir.TyU64, ir.AddrStack, true))
+	dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pfd, TypeID: ir.TyU64, A: 0})
+	dst.Emit(b0, ir.Inst{Op: ir.OpBr, A: bPoll})
+
+	// struct pollfd { fd = 0, events = POLLIN, revents = 0 }
+	dst.Emit(bPoll, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: pfd, B: dst.EmitConstInt(bPoll, ir.TyU64, 1<<32)})
+	var pa [3]u32
+	pa[0] = pfd
+	pa[1] = dst.EmitConstInt(bPoll, ir.TyI64, 1)
+	pa[2] = tmo
+	pr := emitSys(dst, bPoll, 7, pa[:])
+	dst.Emit(bPoll, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bPoll, ir.CmpEq, pr, dst.EmitConstInt(bPoll, ir.TyI64, -4)), B: bPoll, C: bPollChk})
+	dst.Emit(bPollChk, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bPollChk, ir.CmpSLt, pr, dst.EmitConstInt(bPollChk, ir.TyI64, 0)), B: bIO, C: bPollChk2})
+	dst.Emit(bPollChk2, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bPollChk2, ir.CmpEq, pr, dst.EmitConstInt(bPollChk2, ir.TyI64, 0)), B: bTimeout, C: bRead})
+
+	var ra [3]u32
+	ra[0] = dst.EmitConstInt(bRead, ir.TyI64, 0)
+	ra[1] = dp
+	ra[2] = dl
+	n := emitSys(dst, bRead, 0, ra[:])
+	dst.Emit(bRead, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bRead, ir.CmpEq, n, dst.EmitConstInt(bRead, ir.TyI64, -4)), B: bRead, C: bReadChk})
+	dst.Emit(bReadChk, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bReadChk, ir.CmpSLt, n, dst.EmitConstInt(bReadChk, ir.TyI64, 0)), B: bIO, C: bReadChk2})
+	dst.Emit(bReadChk2, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bReadChk2, ir.CmpEq, n, dst.EmitConstInt(bReadChk2, ir.TyI64, 0)), B: bEOF, C: bReadChk3})
+	dst.Emit(bReadChk3, ir.Inst{Op: ir.OpBr, A: bOK})
+	dst.EmitRet(bOK, n)
+	dst.EmitRet(bTimeout, dst.EmitConstInt(bTimeout, ir.TyI64, -1))
+	dst.EmitRet(bEOF, dst.EmitConstInt(bEOF, ir.TyI64, -2))
+	dst.EmitRet(bIO, dst.EmitConstInt(bIO, ir.TyI64, -3))
+	return fid
+}
+
+func streamEmitTermMethod(dst *ir.Module, sc *StreamFMIRCtx, fn const *Func, curBlk u32, ins Inst, bm u16, argOff u32) bool {
+	// Stdio.ReadStdinTimeout(dst []byte, timeoutMs u32) (usize, error)
+	if bm == types.BMStdioReadStdinTimeout && u32(ins.B) >= argOff+2 {
+		if sc.RtStdinTimeoutFid == 0 {
+			var ps [2]u32
+			ps[0] = dst.Types.InternSlice(ir.TyU8)
+			ps[1] = ir.TyI64
+			sc.RtStdinTimeoutFid = addOSFunc(dst, sc, "__fc_fmir_stdin_read_timeout", ps[:], ir.TyI64) + 1
+		}
+		var ca [2]u32
+		ca[0] = streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff])
+		t32 := streamLoadLocal(dst, sc, curBlk, fn.Args[u32(ins.A)+argOff+1])
+		t64 := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: t64, TypeID: ir.TyI64, A: t32})
+		ca[1] = t64
+		r := dst.EmitCall(curBlk, sc.RtStdinTimeoutFid-1, ca[:], ir.TyI64)
+		z := dst.EmitConstInt(curBlk, ir.TyU64, 0)
+		got := dst.EmitCmp(curBlk, ir.CmpSGt, r, dst.EmitConstInt(curBlk, ir.TyI64, 0))
+		cnt := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: cnt, TypeID: ir.TyU64, A: got, B: r, C: z})
+		e1 := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: e1, TypeID: ir.TyU64, A: dst.EmitCmp(curBlk, ir.CmpEq, r, dst.EmitConstInt(curBlk, ir.TyI64, -3)), B: dst.EmitConstInt(curBlk, ir.TyU64, i64(types.ErrIDIO)), C: z})
+		e2 := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: e2, TypeID: ir.TyU64, A: dst.EmitCmp(curBlk, ir.CmpEq, r, dst.EmitConstInt(curBlk, ir.TyI64, -2)), B: dst.EmitConstInt(curBlk, ir.TyU64, i64(types.ErrIDEOF)), C: e1})
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: dst.EmitCmp(curBlk, ir.CmpEq, r, dst.EmitConstInt(curBlk, ir.TyI64, -1)), B: dst.EmitConstInt(curBlk, ir.TyU64, i64(types.ErrIDTimeout)), C: e2})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, cnt) }
+		sc.LastPairFirstVal = cnt
+		sc.LastPairSecondVal = errV
+		sc.LastCallVal = 0
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	if bm == types.BMStdioEnableRawMode {
+		g := termGlobal(dst, sc, curBlk)
+		r1 := ioctl3(dst, curBlk, 0, ioTCGETS, g)
+		ok1 := dst.EmitCmp(curBlk, ir.CmpSGe, r1, dst.EmitConstInt(curBlk, ir.TyI64, 0))
+		saved := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: saved, TypeID: ir.TyU64, A: ok1})
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: g, B: saved, C: 64})
+		rawTy := dst.Types.InternArray(ir.TyU8, 64)
+		raw := dst.NewVal(dst.Types.InternPtr(rawTy, ir.AddrStack, true))
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: raw, TypeID: rawTy, A: 0})
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpMemCopy, Aux: 1, A: raw, B: g, C: 64})
+		updU32(dst, curBlk, raw, 0, ir.BinAnd, ^i64(0x532) & 0xFFFFFFFF)  // c_iflag &= ~(BRKINT|INPCK|ISTRIP|ICRNL|IXON)
+		updU32(dst, curBlk, raw, 4, ir.BinAnd, ^i64(1) & 0xFFFFFFFF)      // c_oflag &= ~OPOST
+		updU32(dst, curBlk, raw, 8, ir.BinOr, 0x30)                        // c_cflag |= CS8
+		updU32(dst, curBlk, raw, 12, ir.BinAnd, ^i64(0x800b) & 0xFFFFFFFF) // c_lflag &= ~(ISIG|ICANON|ECHO|IEXTEN)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: raw, B: dst.EmitConstInt(curBlk, ir.TyU8, 0), C: 22}) // VTIME
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: raw, B: dst.EmitConstInt(curBlk, ir.TyU8, 1), C: 23}) // VMIN
+		r2 := ioctl3(dst, curBlk, 0, ioTCSETS, raw)
+		bad := dst.EmitBin(curBlk, ir.BinOr, ir.TyBool,
+			dst.EmitCmp(curBlk, ir.CmpSLt, r1, dst.EmitConstInt(curBlk, ir.TyI64, 0)),
+			dst.EmitCmp(curBlk, ir.CmpSLt, r2, dst.EmitConstInt(curBlk, ir.TyI64, 0)))
+		errV := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: bad, B: dst.EmitConstInt(curBlk, ir.TyU64, i64(types.ErrIDIO)), C: dst.EmitConstInt(curBlk, ir.TyU64, 0)})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, errV) }
+		sc.LastCallVal = errV
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	if bm == types.BMStdioRestoreMode {
+		g := termGlobal(dst, sc, curBlk)
+		saved := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: saved, TypeID: ir.TyU64, A: g, B: 64})
+		// fd 0 when a termios is saved, else -1 (EBADF: nothing to restore)
+		isSaved := dst.EmitCmp(curBlk, ir.CmpNe, saved, dst.EmitConstInt(curBlk, ir.TyU64, 0))
+		fd := dst.NewVal(ir.TyI64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: fd, TypeID: ir.TyI64, A: isSaved, B: dst.EmitConstInt(curBlk, ir.TyI64, 0), C: dst.EmitConstInt(curBlk, ir.TyI64, -1)})
+		var a [3]u32
+		a[0] = fd
+		a[1] = dst.EmitConstInt(curBlk, ir.TyI64, ioTCSETS)
+		a[2] = g
+		_ = emitSys(dst, curBlk, sysIoctl, a[:])
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: g, B: dst.EmitConstInt(curBlk, ir.TyU64, 0), C: 64})
+		z := dst.EmitConstInt(curBlk, ir.TyU64, 0)
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, z) }
+		sc.LastCallVal = z
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	if bm == types.BMStdioTermSize {
+		wsTy := dst.Types.InternArray(ir.TyU8, 8)
+		ws := dst.NewVal(dst.Types.InternPtr(wsTy, ir.AddrStack, true))
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpAlloca, Dst: ws, TypeID: wsTy, A: 0})
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: ws, B: dst.EmitConstInt(curBlk, ir.TyU64, 0)})
+		r := ioctl3(dst, curBlk, 1, ioTIOCGWINSZ, ws)
+		row16 := dst.NewVal(ir.TyU16)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: row16, TypeID: ir.TyU16, A: ws, B: 0})
+		col16 := dst.NewVal(ir.TyU16)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpLoad, Dst: col16, TypeID: ir.TyU16, A: ws, B: 2})
+		rows := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: rows, TypeID: ir.TyU64, A: row16})
+		cols := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: cols, TypeID: ir.TyU64, A: col16})
+		z := dst.EmitConstInt(curBlk, ir.TyU64, 0)
+		ok := dst.EmitBin(curBlk, ir.BinAnd, ir.TyBool, dst.EmitCmp(curBlk, ir.CmpSGe, r, dst.EmitConstInt(curBlk, ir.TyI64, 0)),
+			dst.EmitBin(curBlk, ir.BinAnd, ir.TyBool, dst.EmitCmp(curBlk, ir.CmpNe, rows, z), dst.EmitCmp(curBlk, ir.CmpNe, cols, z)))
+		c := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: c, TypeID: ir.TyU64, A: ok, B: cols, C: z})
+		rr := dst.NewVal(ir.TyU64)
+		dst.Emit(curBlk, ir.Inst{Op: ir.OpSelect, Dst: rr, TypeID: ir.TyU64, A: ok, B: rows, C: z})
+		if ins.Dst != 0 { streamStoreLocal(dst, sc, curBlk, ins.Dst, c) }
+		sc.LastPairFirstVal = c
+		sc.LastPairSecondVal = rr
+		sc.LastPairThirdVal = ok
+		sc.LastCallVal = 0
+		sc.LastCallBuiltin = bm
+		return true
+	}
+	return false
+}

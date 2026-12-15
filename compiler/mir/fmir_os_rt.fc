@@ -13,7 +13,7 @@ import (
 	"github.com/fincore-lang/fmir/ir"
 )
 
-const NumLazyOSHelpers u32 = 35
+const NumLazyOSHelpers u32 = 36
 
 func addOSFunc(dst *ir.Module, sc const *StreamFMIRCtx, name string, ps const []u32, ret u32) u32 {
 	if sc.PerFuncStream {
@@ -545,6 +545,9 @@ func streamEmitOSCoreVals(dst *ir.Module, sc *StreamFMIRCtx, curBlk u32, bm u16,
 
 func streamEmitOSMethod(dst *ir.Module, sc *StreamFMIRCtx, fn const *Func, curBlk u32, ins Inst, bm u16, argOff u32) bool {
 	if streamEmitProcMethod(dst, sc, fn, curBlk, ins, bm, argOff) {
+		return true
+	}
+	if streamEmitTermMethod(dst, sc, fn, curBlk, ins, bm, argOff) {
 		return true
 	}
 	var vals [8]u32
@@ -1673,6 +1676,8 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		bRead := dst.AddBlock(fid, ir.HintNone)
 		bDone := dst.AddBlock(fid, ir.HintNone)
 		bErr := dst.AddBlock(fid, ir.HintNone)
+		bReadOk := dst.AddBlock(fid, ir.HintNone)
+		bReadErr := dst.AddBlock(fid, ir.HintNone)
 		pathStr := dst.FuncParamVal(fid, 0)
 		dstSl := dst.FuncParamVal(fid, 1)
 		cpath := emitCopyStrToCPath(dst, fid, b0, pathStr)
@@ -1702,10 +1707,20 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		ra[1] = curP
 		ra[2] = rem
 		nr := emitSys(dst, bRead, 0, ra[:])
-		gotPos := dst.EmitCmp(bRead, ir.CmpSGt, nr, dst.EmitConstInt(bRead, ir.TyI64, 0))
-		ntot := dst.EmitBin(bRead, ir.BinAdd, ir.TyU64, tot, nr)
-		dst.Emit(bRead, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: tSlot, B: ntot})
-		dst.Emit(bRead, ir.Inst{Op: ir.OpCondBr, A: gotPos, B: bLoop, C: bDone})
+		// A negative result is an error (for example EISDIR): never add it to the count.
+		dst.Emit(bRead, ir.Inst{Op: ir.OpCondBr, A: dst.EmitCmp(bRead, ir.CmpSLt, nr, dst.EmitConstInt(bRead, ir.TyI64, 0)), B: bReadErr, C: bReadOk})
+		gotPos := dst.EmitCmp(bReadOk, ir.CmpSGt, nr, dst.EmitConstInt(bReadOk, ir.TyI64, 0))
+		ntot := dst.EmitBin(bReadOk, ir.BinAdd, ir.TyU64, tot, nr)
+		dst.Emit(bReadOk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU64, A: tSlot, B: ntot})
+		dst.Emit(bReadOk, ir.Inst{Op: ir.OpCondBr, A: gotPos, B: bLoop, C: bDone})
+		// bReadErr: close(fd), return (0, ErrIO)
+		var ce [1]u32
+		ce[0] = fd
+		_ = emitSys(dst, bReadErr, 3, ce[:])
+		asE := dst.ArgCount
+		dst.AddArg(dst.EmitConstInt(bReadErr, ir.TyU64, 0))
+		dst.AddArg(dst.EmitConstInt(bReadErr, ir.TyU64, i64(types.ErrIDIO)))
+		dst.Emit(bReadErr, ir.Inst{Op: ir.OpReturn, Aux: 2, A: asE, B: 2})
 		// bDone: close(fd), return (tot, 0)
 		var ca [1]u32
 		ca[0] = fd
@@ -1716,10 +1731,13 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		dst.AddArg(finalN)
 		dst.AddArg(dst.EmitConstInt(bDone, ir.TyU64, 0))
 		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
-		// bErr: return (0, ErrIO=1)
+		// bErr: open failed -> (0, ErrNotFound) for ENOENT, else (0, ErrIO)
+		isNoEnt := dst.EmitCmp(bErr, ir.CmpEq, fd, dst.EmitConstInt(bErr, ir.TyI64, -2))
+		errOpen := dst.NewVal(ir.TyU64)
+		dst.Emit(bErr, ir.Inst{Op: ir.OpSelect, Dst: errOpen, TypeID: ir.TyU64, A: isNoEnt, B: dst.EmitConstInt(bErr, ir.TyU64, i64(types.ErrIDNotFound)), C: dst.EmitConstInt(bErr, ir.TyU64, i64(types.ErrIDIO))})
 		as0 := dst.ArgCount
 		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 0))
-		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 1))
+		dst.AddArg(errOpen)
 		dst.Emit(bErr, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
 		return fid, true
 	}
@@ -1757,7 +1775,7 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		errV := dst.NewVal(ir.TyU64)
 		dst.Emit(bWr, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bWr, ir.TyU64, 1), C: dst.EmitConstInt(bWr, ir.TyU64, 0)})
 		dst.EmitRet(bWr, errV)
-		dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, 1))
+		dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, i64(types.ErrIDIO)))
 		return fid, true
 	}
 
@@ -1830,7 +1848,10 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		dst.Emit(bOk, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
 		as0 := dst.ArgCount
 		dst.AddArg(dst.EmitConstInt(bNo, ir.TyU64, 0))
-		dst.AddArg(dst.EmitConstInt(bNo, ir.TyU64, 1))
+		noEnt := dst.EmitCmp(bNo, ir.CmpEq, sr, dst.EmitConstInt(bNo, ir.TyI64, -2))
+		errNo := dst.NewVal(ir.TyU64)
+		dst.Emit(bNo, ir.Inst{Op: ir.OpSelect, Dst: errNo, TypeID: ir.TyU64, A: noEnt, B: dst.EmitConstInt(bNo, ir.TyU64, i64(types.ErrIDNotFound)), C: dst.EmitConstInt(bNo, ir.TyU64, i64(types.ErrIDIO))})
+		dst.AddArg(errNo)
 		dst.Emit(bNo, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
 		return fid, true
 	}
@@ -1971,14 +1992,14 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		nOut := dst.NewVal(ir.TyU64)
 		dst.Emit(bRd, ir.Inst{Op: ir.OpSelect, Dst: nOut, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bRd, ir.TyU64, 0), C: nr})
 		eOut := dst.NewVal(ir.TyU64)
-		dst.Emit(bRd, ir.Inst{Op: ir.OpSelect, Dst: eOut, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bRd, ir.TyU64, 1), C: dst.EmitConstInt(bRd, ir.TyU64, 0)})
+		dst.Emit(bRd, ir.Inst{Op: ir.OpSelect, Dst: eOut, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bRd, ir.TyU64, i64(types.ErrIDIO)), C: dst.EmitConstInt(bRd, ir.TyU64, 0)})
 		as1 := dst.ArgCount
 		dst.AddArg(nOut)
 		dst.AddArg(eOut)
 		dst.Emit(bRd, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as1, B: 2})
 		as0 := dst.ArgCount
 		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 0))
-		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, 1))
+		dst.AddArg(dst.EmitConstInt(bErr, ir.TyU64, i64(types.ErrIDIO)))
 		dst.Emit(bErr, ir.Inst{Op: ir.OpReturn, Aux: 2, A: as0, B: 2})
 		return fid, true
 	}
@@ -2015,7 +2036,7 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 		errV := dst.NewVal(ir.TyU64)
 		dst.Emit(bWr, ir.Inst{Op: ir.OpSelect, Dst: errV, TypeID: ir.TyU64, A: neg, B: dst.EmitConstInt(bWr, ir.TyU64, 1), C: dst.EmitConstInt(bWr, ir.TyU64, 0)})
 		dst.EmitRet(bWr, errV)
-		dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, 1))
+		dst.EmitRet(bErr, dst.EmitConstInt(bErr, ir.TyU64, i64(types.ErrIDIO)))
 		return fid, true
 	}
 
@@ -3533,6 +3554,10 @@ func StreamEmitOneLazyOSHelper(dst *ir.Module, sc *StreamFMIRCtx, idx u32) (u32,
 	// 35. __fc_fmir_proc_write(h, data []byte) -> error id
 	if idx == 34 && sc.RtProcWriteFid != 0 {
 		return emitProcWriteHelper(dst, sc), true
+	}
+	// 36. __fc_fmir_stdin_read_timeout(dst []byte, timeoutMs) -> n, or -1/-2/-3
+	if idx == 35 && sc.RtStdinTimeoutFid != 0 {
+		return emitStdinReadTimeoutHelper(dst, sc), true
 	}
 	return 0, false
 }
