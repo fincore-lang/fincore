@@ -1,0 +1,389 @@
+package mir pure
+
+import (
+	"finc/pool"
+	"finc/syntax"
+	"std/crypto/sha256"
+)
+
+// Dependency key for `finc test --cached` (`compiler/mir/depkey.fc`).
+//
+// A cached pass is safe only if the key covers everything that the test can execute.
+// HashTable in hash.fc does not promise this: it follows the calls that MIR names and
+// stops at fixed limits. The key here is lexical. Every top-level declaration of every
+// loaded file is one chunk. A chunk depends on each chunk that declares a name which
+// occurs in it. A method belongs to the name of its receiver type, so a reachable type
+// brings all its methods, also those called through a trait or through formatTo.
+// Two declarations with one name are both dependencies. This adds false dependencies,
+// which cost a rerun, and never loses a real one.
+//
+// The loader keeps 1 MiB of source in memory. A larger program loses its oldest files,
+// but their content hash stays. Then Whole is true and the key covers every loaded file.
+//
+// When a table is full, Complete is false. The caller must then run the test and must not
+// store or reuse a result.
+
+const (
+	MaxDepChunks = 16384
+	MaxDepDecls  = 65536
+	MaxDepRefs   = 1048576
+	DepNameCap   = 131072 // power of 2
+)
+
+type depChunk struct {
+	File     u32
+	Off      u32 // byte range in the file
+	End      u32
+	RefStart u32
+	RefCount u32
+}
+
+type DepIndex struct {
+	Complete   bool
+	Whole      bool // one key for the whole program
+	ChunkLimit u32 // MaxDepChunks; tests use a smaller value
+
+	count      u32
+	chunks     [MaxDepChunks]depChunk
+	hash       [MaxDepChunks][32]byte
+	header     [pool.MaxFiles][32]byte // package clause, imports and other text outside declarations
+	fileUsed   [pool.MaxFiles]bool
+
+	nameID     [DepNameCap]u32 // StrID+1, 0 = free
+	nameHead   [DepNameCap]u32 // 1-based index in declChunk
+	nameSeen   [DepNameCap]u32 // last chunk+1 that referred to the name
+	declCount  u32
+	declChunk  [MaxDepDecls]u32
+	declNext   [MaxDepDecls]u32
+	refCount   u32
+	refs       [MaxDepRefs]u32 // name slots
+
+	mark       [MaxDepChunks]bool
+	stack      [MaxDepChunks]u32
+	top        u32
+}
+
+func (dx *DepIndex) nameSlot(strID u32, insert bool) (u32, bool) {
+	h := (strID * 2654435761) >> 7
+	for step := u32(0); step < DepNameCap; step++ {
+		s := (h + step) & (DepNameCap - 1)
+		if dx.nameID[s] == strID+1 {
+			return s, true
+		}
+		if dx.nameID[s] == 0 {
+			if insert {
+				dx.nameID[s] = strID + 1
+			}
+			return s, insert
+		}
+	}
+	if insert {
+		dx.Complete = false
+	}
+	return 0, false
+}
+
+func (dx *DepIndex) declare(strID u32, chunk u32) {
+	s, ok := dx.nameSlot(strID, true)
+	if !ok || dx.declCount >= MaxDepDecls {
+		dx.Complete = false
+		return
+	}
+	dx.declChunk[dx.declCount] = chunk
+	dx.declNext[dx.declCount] = dx.nameHead[s]
+	dx.declCount++
+	dx.nameHead[s] = dx.declCount
+}
+
+func depIsOpen(k u8) bool {
+	return k == syntax.TKLParen || k == syntax.TKLBrack || k == syntax.TKLBrace
+}
+
+func depIsClose(k u8) bool {
+	return k == syntax.TKRParen || k == syntax.TKRBrack || k == syntax.TKRBrace
+}
+
+// declareChunk registers the names that the tokens [a, b) declare. Returns false when the
+// tokens are not a declaration (package clause, import, top-level statement).
+func (dx *DepIndex) declareChunk(st const *syntax.State, a u32, b u32, chunk u32) bool {
+	kw := a
+	for kw < b {
+		k := st.Toks[kw].Kind
+		if k == syntax.TKPackage || k == syntax.TKImport || depIsOpen(k) {
+			return false
+		}
+		if k == syntax.TKFunc || k == syntax.TKType || k == syntax.TKVar || k == syntax.TKConst || k == syntax.TKEffect {
+			break
+		}
+		kw++
+	}
+	if kw+1 >= b {
+		return false
+	}
+	i := kw + 1
+	if st.Toks[kw].Kind == syntax.TKFunc {
+		if st.Toks[i].Kind == syntax.TKIdent {
+			dx.declare(st.Toks[i].StrID, chunk)
+			return true
+		}
+		if st.Toks[i].Kind != syntax.TKLParen {
+			return false
+		}
+		// Receiver: `(p *T)`, `(p const *T[K])` or `(T)`. Only the type name matters.
+		i++
+		if i+1 < b && st.Toks[i].Kind == syntax.TKIdent && st.Toks[i+1].Kind != syntax.TKRParen && st.Toks[i+1].Kind != syntax.TKLBrack && st.Toks[i+1].Kind != syntax.TKPeriod {
+			i++
+		}
+		for i < b && st.Toks[i].Kind != syntax.TKRParen {
+			if st.Toks[i].Kind == syntax.TKIdent {
+				dx.declare(st.Toks[i].StrID, chunk)
+				return true
+			}
+			i++
+		}
+		return false
+	}
+	if st.Toks[i].Kind == syntax.TKLParen {
+		// Group: every name outside nested brackets counts as declared.
+		depth := u32(0)
+		for i < b {
+			k := st.Toks[i].Kind
+			if depIsOpen(k) {
+				depth++
+			} else if depIsClose(k) && depth > 0 {
+				depth--
+			} else if k == syntax.TKIdent && depth == 1 {
+				dx.declare(st.Toks[i].StrID, chunk)
+			}
+			i++
+		}
+		return true
+	}
+	found := false
+	for i < b && st.Toks[i].Kind == syntax.TKIdent {
+		dx.declare(st.Toks[i].StrID, chunk)
+		found = true
+		if i+1 >= b || st.Toks[i+1].Kind != syntax.TKComma {
+			break
+		}
+		i += 2
+	}
+	return found
+}
+
+func depHashTokens(h *sha256.Hasher, ps const *pool.State, st const *syntax.State, fid u32, a u32, b u32) {
+	base := ps.Files[fid].SrcOff
+	var sep [2]byte
+	for i := a; i < b; i++ {
+		t := st.Toks[i]
+		sep[0] = t.Kind
+		h.Write(sep[:])
+		// An inserted semicolon has no text of its own; `\n` and `;` mean the same.
+		if t.Kind != syntax.TKSemi && t.End > t.Off {
+			h.Write(ps.SrcBuf[base+t.Off : base+t.End])
+		}
+	}
+}
+
+// buildWhole hashes the content of every loaded file.
+func (dx *DepIndex) buildWhole(ps *pool.State) {
+	dx.Whole = true
+	h := sha256.New()
+	hashStr(&h, "WHOLE:")
+	for fid := u32(0); fid < ps.FileCount; fid++ {
+		f := ps.Files[fid]
+		hashBytesLen(&h, ps.StrSlice(f.PathID))
+		if f.SrcEvicted {
+			hashU64(&h, f.SrcHash)
+		} else {
+			hashBytesLen(&h, ps.SrcBuf[f.SrcOff : f.SrcOff+f.SrcLen])
+		}
+	}
+	dx.header[0] = h.Sum()
+}
+
+// Build indexes all loaded files. Call it after the program is checked: it lexes the
+// files again, because the loader drops the tokens of a parsed package. `externalFiles`
+// says that the program embeds files: their content is not part of the source text.
+func (dx *DepIndex) Build(ps *pool.State, st *syntax.State, externalFiles bool) {
+	dx.Complete = !externalFiles
+	dx.Whole = false
+	dx.count = 0
+	dx.declCount = 0
+	dx.refCount = 0
+	for i := usize(0); i < DepNameCap; i++ {
+		dx.nameID[i] = 0
+		dx.nameHead[i] = 0
+		dx.nameSeen[i] = 0
+	}
+	limit := dx.ChunkLimit
+	if limit == 0 || limit > MaxDepChunks {
+		limit = MaxDepChunks
+	}
+	fc := ps.FileCount
+	if fc >= pool.MaxFiles {
+		dx.Complete = false
+	}
+	if !dx.Complete {
+		return
+	}
+	for fid := u32(0); fid < fc; fid++ {
+		if ps.Files[fid].SrcEvicted {
+			dx.buildWhole(ps)
+			return
+		}
+	}
+	// Pass 0 finds the declarations, pass 1 the references to them.
+	for pass := u32(0); pass < 2; pass++ {
+		chunk := u32(0)
+		for fid := u32(0); fid < fc; fid++ {
+			saved := ps.Files[fid]
+			st.TokCount = 0
+			st.LexFile(ps, fid)
+			n := st.TokCount
+			ps.Files[fid] = saved
+			if n >= syntax.MaxTokens {
+				dx.Complete = false
+				return
+			}
+			hh := sha256.New()
+			depth := u32(0)
+			a := u32(0)
+			for i := u32(0); i < n; i++ {
+				k := st.Toks[i].Kind
+				if depIsOpen(k) {
+					depth++
+				} else if depIsClose(k) && depth > 0 {
+					depth--
+				}
+				if i+1 < n && (depth > 0 || k != syntax.TKSemi) {
+					continue
+				}
+				b := i + 1
+				if pass == 0 {
+					if dx.declareChunk(st, a, b, chunk) {
+						if chunk >= limit {
+							dx.Complete = false
+							return
+						}
+						h := sha256.New()
+						depHashTokens(&h, ps, st, fid, a, b)
+						dx.hash[chunk] = h.Sum()
+						dx.chunks[chunk] = depChunk{File: fid, Off: st.Toks[a].Off, End: st.Toks[i].End}
+						chunk++
+					} else {
+						depHashTokens(&hh, ps, st, fid, a, b)
+					}
+				} else if chunk < dx.count && dx.chunks[chunk].File == fid && dx.chunks[chunk].Off == st.Toks[a].Off {
+					dx.chunks[chunk].RefStart = dx.refCount
+					for j := a; j < b; j++ {
+						if st.Toks[j].Kind != syntax.TKIdent {
+							continue
+						}
+						s, ok := dx.nameSlot(st.Toks[j].StrID, false)
+						if !ok || dx.nameHead[s] == 0 || dx.nameSeen[s] == chunk+1 {
+							continue
+						}
+						dx.nameSeen[s] = chunk + 1
+						if dx.refCount >= MaxDepRefs {
+							dx.Complete = false
+							return
+						}
+						dx.refs[dx.refCount] = s
+						dx.refCount++
+					}
+					dx.chunks[chunk].RefCount = dx.refCount - dx.chunks[chunk].RefStart
+					chunk++
+				}
+				a = b
+			}
+			if pass == 0 {
+				dx.header[fid] = hh.Sum()
+			}
+		}
+		if pass == 0 {
+			dx.count = chunk
+		} else if chunk != dx.count {
+			dx.Complete = false
+		}
+	}
+	st.TokCount = 0
+}
+
+func (dx *DepIndex) push(chunk u32) {
+	if !dx.mark[chunk] && dx.top < MaxDepChunks {
+		dx.mark[chunk] = true
+		dx.stack[dx.top] = chunk
+		dx.top++
+	}
+}
+
+func (dx *DepIndex) pushAt(fid u32, off u32) bool {
+	for c := u32(0); c < dx.count; c++ {
+		if dx.chunks[c].File == fid && off >= dx.chunks[c].Off && off < dx.chunks[c].End {
+			dx.push(c)
+			return true
+		}
+	}
+	return false
+}
+
+// Key writes the hash of everything that the declaration at (fid, off) can reach. `roots`
+// are extra declarations as (FileID, Off) pairs, for calls that only the compiler makes.
+// Returns false, and no key, when the dependencies are not complete.
+func (dx *DepIndex) Key(fid u32, off u32, roots const [][2]u32, out *[32]byte) bool {
+	if !dx.Complete {
+		return false
+	}
+	if dx.Whole {
+		h := sha256.New()
+		h.Write(dx.header[0][:])
+		hashU32(&h, fid)
+		hashU32(&h, off)
+		*out = h.Sum()
+		return true
+	}
+	for c := u32(0); c < dx.count; c++ {
+		dx.mark[c] = false
+	}
+	for f := usize(0); f < pool.MaxFiles; f++ {
+		dx.fileUsed[f] = false
+	}
+	dx.top = 0
+	if !dx.pushAt(fid, off) {
+		return false
+	}
+	for r := usize(0); r < len(roots); r++ {
+		if !dx.pushAt(roots[r][0], roots[r][1]) {
+			return false
+		}
+	}
+	// Each chunk enters the stack at most once.
+	for step := u32(0); step < dx.count && dx.top > 0; step++ {
+		dx.top--
+		ch := dx.chunks[dx.stack[dx.top]]
+		dx.fileUsed[ch.File] = true
+		for r := u32(0); r < ch.RefCount; r++ {
+			d := dx.nameHead[dx.refs[ch.RefStart+r]]
+			for dstep := u32(0); dstep < dx.declCount && d != 0; dstep++ {
+				dx.push(dx.declChunk[d-1])
+				d = dx.declNext[d-1]
+			}
+		}
+	}
+	h := sha256.New()
+	hashStr(&h, "DEPS-v1:")
+	for f := usize(0); f < pool.MaxFiles; f++ {
+		if dx.fileUsed[f] {
+			h.Write(dx.header[f][:])
+		}
+	}
+	hashStr(&h, "DECLS:")
+	for c := u32(0); c < dx.count; c++ {
+		if dx.mark[c] {
+			h.Write(dx.hash[c][:])
+		}
+	}
+	*out = h.Sum()
+	return true
+}

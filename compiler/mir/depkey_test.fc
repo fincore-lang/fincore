@@ -1,0 +1,134 @@
+package mir
+
+import (
+	"finc/types"
+	"std/testing"
+)
+
+// Stage A0, point 4: the key of the test cache. The end-to-end cases with `finc test
+// --cached` are in scripts/check_test_cache.sh.
+
+var depTestDX DepIndex
+
+// depTestKey checks `src`, builds the index and returns the key of function `name`.
+func depTestKey(env Env, src string, name string, limit u32, out *[32]byte) bool {
+	if !mirTestCheckSrc(env, src) {
+		return false
+	}
+	depTestDX.ChunkLimit = limit
+	depTestDX.Build(&mirTestP, &mirTestS, false)
+	s := mirTestT.Syms[mirTestFindFn(name)]
+	var none [0][2]u32
+	return depTestDX.Key(s.FileID, s.Off, none[:], out)
+}
+
+func TestDepKeySeesChangesBehindEveryKindOfReference(t *testing.T, env Env) {
+	base := "package main\n" +
+		"const K = 3\n" +
+		"var table = [2]u32{1, 2}\n" +
+		"type P struct { v u32 }\n" +
+		"func (p const *P) Get() u32 { return p.v }\n" +
+		"func id[T any](x T) T { return x }\n" +
+		"func leaf(x u32) u32 { return x + K }\n" +
+		"func far(x u32) u32 { return x - 1 }\n" +
+		"func mk(x u32) P { return P{v: x} }\n" +
+		"func root(x u32) u32 { p := mk(id[u32](leaf(x))); return p.Get() + table[0] }\n" +
+		"func main() { _ = root(1) + far(2) }\n"
+	var k0 [32]byte
+	t.Assert(depTestKey(env, base, "root", 0, &k0), "the base program has a complete key")
+
+	olds := [6]string{"K = 3", "{1, 2}", "return p.v ", "{ return x }", "x + K", "v u32 }"}
+	news := [6]string{"K = 4", "{1, 5}", "return p.v+1 ", "{ y := x; return y }", "x * K", "v u32; w u8 }"}
+	for i := usize(0); i < 6; i++ {
+		var buf [1024]byte
+		n := depTestReplace(buf[:], base, olds[i], news[i])
+		var k1 [32]byte
+		t.Assert(depTestKey(env, string(buf[:n]), "root", 0, &k1), "the changed program has a complete key")
+		t.Assert(!HashEq(&k0, &k1), "a change behind a reference must change the key")
+	}
+
+	// `far` is not reachable from `root`. A comment and spaces are not part of the key.
+	var buf2 [1024]byte
+	n2 := depTestReplace(buf2[:], base, "x - 1", "x  -  9 /* far */")
+	var k2 [32]byte
+	t.Assert(depTestKey(env, string(buf2[:n2]), "root", 0, &k2), "complete")
+	t.Assert(HashEq(&k0, &k2), "an unrelated change keeps the key")
+	n2 = depTestReplace(buf2[:], base, "func root(x", "// text\nfunc  root( x")
+	t.Assert(depTestKey(env, string(buf2[:n2]), "root", 0, &k2), "complete")
+	t.Assert(HashEq(&k0, &k2), "a comment and spaces keep the key")
+}
+
+func TestDepKeyAtLimitGivesNoKey(t *testing.T, env Env) {
+	src := "package main\n" +
+		"func leaf(x u32) u32 { return x + 1 }\n" +
+		"func root(x u32) u32 { return leaf(x) }\n" +
+		"func main() { _ = root(1) }\n"
+	var k [32]byte
+	t.Assert(depTestKey(env, src, "root", 0, &k), "complete without the limit")
+	n := depTestDX.count
+	t.Assert(depTestKey(env, src, "root", n, &k), "complete exactly at the limit")
+	t.Assert(!depTestKey(env, src, "root", n-1, &k) && !depTestDX.Complete, "one declaration over the limit: no key, so no cached result")
+}
+
+func TestDepKeyCoversWholeProgramWhenSourceLeftMemory(t *testing.T, env Env) {
+	src := "package main\nfunc root(x u32) u32 { return x }\nfunc main() { _ = root(1) }\n"
+	var k0 [32]byte
+	var k1 [32]byte
+	t.Assert(depTestKey(env, src, "root", 0, &k0) && !depTestDX.Whole, "a small program has exact dependencies")
+	s := mirTestT.Syms[mirTestFindFn("root")]
+	var none [0][2]u32
+	mirTestP.Files[0].SrcEvicted = true
+	mirTestP.Files[0].SrcHash = 1
+	depTestDX.Build(&mirTestP, &mirTestS, false)
+	t.Assert(depTestDX.Whole && depTestDX.Key(s.FileID, s.Off, none[:], &k0), "whole-program key")
+	mirTestP.Files[0].SrcHash = 2
+	depTestDX.Build(&mirTestP, &mirTestS, false)
+	t.Assert(depTestDX.Key(s.FileID, s.Off, none[:], &k1) && !HashEq(&k0, &k1), "any changed file changes the key")
+	depTestDX.Build(&mirTestP, &mirTestS, true)
+	t.Assert(!depTestDX.Key(s.FileID, s.Off, none[:], &k1), "an embedded file gives no key")
+}
+
+func TestHashTableReportsTruncation(t *testing.T, env Env) {
+	var src [65536]byte
+	pos := depTestAppend(src[:], 0, "package main\n")
+	for i := u32(0); i < 900; i++ {
+		var ln [64]byte
+		k := formatTo(ln[:], "func F%d() { }\n", i)
+		pos = depTestAppend(src[:], pos, string(ln[:k]))
+	}
+	pos = depTestAppend(src[:], pos, "func main() { }\n")
+	cfg := ConfigForArch(types.TargetX86_64)
+	t.Assert(mirTestCheckSrc(env, string(src[:pos])), "parse/check")
+	ComputeProgramHashes(&mirTestP, &mirTestS, &mirTestT, cfg, &mirTestFn, &mirTestHT)
+	t.Assert(mirTestHT.Truncated == (mirTestHT.Count >= MaxHashFuncs), "Truncated says whether every function has a hash")
+}
+
+func depTestAppend(dst []byte, pos usize, s string) usize {
+	b := const []byte(s)
+	for i := usize(0); i < len(b) && pos < len(dst); i++ {
+		dst[pos] = b[i]
+		pos++
+	}
+	return pos
+}
+
+// depTestReplace writes `s` to dst with the first `from` replaced by `to`.
+func depTestReplace(dst []byte, s string, from string, to string) usize {
+	b := const []byte(s)
+	f := const []byte(from)
+	for i := usize(0); i+len(f) <= len(b); i++ {
+		same := true
+		for k := usize(0); k < len(f); k++ {
+			if b[i+k] != f[k] {
+				same = false
+				break
+			}
+		}
+		if same {
+			pos := depTestAppend(dst, 0, string(b[:i]))
+			pos = depTestAppend(dst, pos, to)
+			return depTestAppend(dst, pos, string(b[i+len(f):]))
+		}
+	}
+	return depTestAppend(dst, 0, s)
+}

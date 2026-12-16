@@ -18,8 +18,9 @@ import (
 //   - SelfHash:  normalized MIR (or canonical AST fallback) of the function body
 //   - TransHash: Merkle fixed-point combining SelfHash + all transitive callees
 //
-// Powers both `finc test --cached` (skipping unchanged pure tests) and
-// `finc query` / `finc diff --semantic` (AI-agent semantic code database).
+// Powers `finc query` / `finc diff --semantic` (AI-agent semantic code database).
+// `finc test --cached` uses depkey.fc instead: the tables here have fixed limits
+// (see Truncated) and TransHash covers MaxHashRounds levels of calls.
 
 const (
 	MaxHashFuncs     = 1024
@@ -40,12 +41,14 @@ type HashTable struct {
 	EdgeStart  [MaxHashFuncs]u32
 	EdgeCount  [MaxHashFuncs]u16
 	EdgeTotal  u32
+	Truncated  bool // a function, a call edge or a local did not fit: some hashes miss a change
 	Edges      [MaxHashEdges]u32 // target index in 0..Count-1
 }
 
 func (ht *HashTable) Reset() {
 	ht.Count = 0
 	ht.EdgeTotal = 0
+	ht.Truncated = false
 }
 
 func (ht const *HashTable) FindSym(sym u32) (u32, bool) {
@@ -274,6 +277,7 @@ func hashFuncSig(h *sha256.Hasher, ps *pool.State, ts const *types.State, sym u3
 type astLocalCanon struct {
 	syms  [512]u32
 	count u32
+	full  bool
 }
 
 func (c *astLocalCanon) mapLocal(sym u32) u32 {
@@ -287,12 +291,14 @@ func (c *astLocalCanon) mapLocal(sym u32) u32 {
 		c.count++
 		return c.count
 	}
+	c.full = true
 	return 0
 }
 
 type calleeCollector struct {
 	syms  [256]u32
 	count u32
+	full  bool
 }
 
 func (cc *calleeCollector) add(sym u32) {
@@ -307,6 +313,8 @@ func (cc *calleeCollector) add(sym u32) {
 	if cc.count < 256 {
 		cc.syms[cc.count] = sym
 		cc.count++
+	} else {
+		cc.full = true
 	}
 }
 
@@ -641,13 +649,15 @@ func hashMirFunc(
 			hashSymQualName(h, ps, ts, ins.Aux)
 			hashU64(h, ins.Imm)
 		} else if ins.Op == Opcode.Call {
-			if ins.SubOp == CallDirect {
+			if ins.SubOp == CallDirect || ins.SubOp == CallMono {
 				cc.add(ins.Aux)
 				hashSymQualName(h, ps, ts, ins.Aux)
 			} else if ins.SubOp == CallBuiltin {
 				hashU32(h, ins.Aux)
-			} else {
+			} else if ins.Aux < u32(f.NumLocals) {
 				hashU16(h, lmap[ins.Aux])
+			} else {
+				hashU32(h, ins.Aux)
 			}
 			hashU16(h, ins.B)
 			for ai := u16(0); ai < ins.B && usize(ins.A)+usize(ai) < usize(f.NumArgs); ai++ {
@@ -723,6 +733,7 @@ func ComputeProgramHashes(
 				continue
 			}
 			if ht.Count >= MaxHashFuncs {
+				ht.Truncated = true
 				break
 			}
 			ht.Syms[ht.Count] = sym
@@ -772,6 +783,9 @@ func ComputeProgramHashes(
 				}
 			}
 			hashAstNode(&hb, ps, st, ts, dn.D, &lc, &cc, 0)
+			if lc.full {
+				ht.Truncated = true
+			}
 		}
 		ht.UsedMir[i] = usedMir
 		ht.SelfHash[i] = hb.Sum()
@@ -779,6 +793,9 @@ func ComputeProgramHashes(
 
 		// Record unique callee edges (indices into ht)
 		ht.EdgeStart[i] = ht.EdgeTotal
+		if cc.full {
+			ht.Truncated = true
+		}
 		var ec u16 = 0
 		for ci := u32(0); ci < cc.count; ci++ {
 			if tidx, ok := ht.FindSym(cc.syms[ci]); ok {
@@ -786,6 +803,8 @@ func ComputeProgramHashes(
 					ht.Edges[ht.EdgeTotal] = tidx
 					ht.EdgeTotal++
 					ec++
+				} else {
+					ht.Truncated = true
 				}
 			}
 		}

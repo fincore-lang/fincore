@@ -12,6 +12,7 @@ import (
 	"finc/mir"
 	"finc/codegen"
 	"finc/cli"
+	"finc/version"
 	"finc/cmd/build"
 )
 
@@ -242,8 +243,7 @@ type UnitTestOpts struct {
 }
 
 type testCacheState struct {
-	mirFn     mir.Func
-	hashTable mir.HashTable
+	deps      mir.DepIndex
 	buf       [262144]byte
 	hex       [256][64]byte
 	hasKey    [256]bool
@@ -275,14 +275,43 @@ func cacheKeyExists(buf []byte, key []byte) bool {
 	return false
 }
 
-func makeTestCacheKey(transHash const *[32]byte, kind TestKind, propSeed u64, propRuns u64, outHex []byte) {
+// toolIdentity identifies the compiler binary: its version and the SHA-256 of the running
+// executable. Two development builds can share one version, so the content is needed.
+// Where the executable is not readable (no /proc), only the version remains.
+func toolIdentity(fs FS) [32]byte {
 	h := sha256.New()
-	h.Write(const []byte("FC-PURE-TEST-CACHE-v1:"))
-	var raw [32]byte
-	for i := usize(0); i < 32; i++ {
-		raw[i] = transHash[i]
+	h.Write(const []byte("finc:"))
+	h.Write(const []byte(version.Current))
+	h.Write(const []byte(":"))
+	h.Write(const []byte(version.HostTarget))
+	var buf [65536]byte
+	off := u64(0)
+	for step := u32(0); step < 16384; step++ {
+		n, err := fs.ReadFileAt("/proc/self/exe", off, buf[:])
+		if err != nil || n == 0 {
+			break
+		}
+		h.Write(buf[:n])
+		off += u64(n)
 	}
-	h.Write(raw[:])
+	return h.Sum()
+}
+
+// makeTestCacheKey combines everything that can change the result of a pure test: the
+// tool, the dependencies, the --define values, the kind of test and, for a property
+// test, the generator parameters (first seed and number of runs).
+func makeTestCacheKey(tool const *[32]byte, deps const *[32]byte, sem const *sema.State, kind TestKind, propSeed u64, propRuns u64, outHex []byte) {
+	h := sha256.New()
+	h.Write(const []byte("FC-PURE-TEST-CACHE-v2:"))
+	h.Write(tool[:])
+	h.Write(deps[:])
+	for i := u32(0); i < sem.CliDefineCount && usize(i) < len(sem.CliDefineKeyLen); i++ {
+		h.Write(const []byte("D"))
+		h.Write(sem.CliDefineKeyBuf[i][:sem.CliDefineKeyLen[i]])
+		h.Write(const []byte("="))
+		h.Write(sem.CliDefineValBuf[i][:sem.CliDefineValLen[i]])
+		h.Write(const []byte("\n"))
+	}
 	var meta [17]byte
 	meta[0] = u8(kind)
 	if kind == TestKind.Prop {
@@ -294,6 +323,25 @@ func makeTestCacheKey(transHash const *[32]byte, kind TestKind, propSeed u64, pr
 	h.Write(meta[:])
 	d := h.Sum()
 	_ = mir.HashToHex(&d, outHex)
+}
+
+// compilerRoots lists the functions that the compiler calls without a name in the source:
+// the formatting and parsing helpers of the runtime.
+func compilerRoots(ts const *types.State, out [][2]u32) usize {
+	syms := [15]u32{
+		ts.RtFmtLitSym, ts.RtFmtStrSym, ts.RtFmtQuoteSym, ts.RtFmtByteSym, ts.RtFmtBoolSym,
+		ts.RtFmtUintSym, ts.RtFmtIntSym, ts.RtFmtUintFastSym, ts.RtFmtIntFastSym, ts.RtFmtHexSym,
+		ts.RtFmtHexISym, ts.RtFmtFloatSym, ts.RtFmtDstSym, ts.RtFmtAdvSym, ts.RtFmtParseUintSym,
+	}
+	n := usize(0)
+	for i := usize(0); i < len(syms); i++ {
+		if syms[i] != 0 && syms[i] < ts.SymCount && n < len(out) {
+			out[n][0] = ts.Syms[syms[i]].FileID
+			out[n][1] = ts.Syms[syms[i]].Off
+			n++
+		}
+	}
+	return n
 }
 
 const MaxRecPkgDirs = 128
@@ -643,7 +691,10 @@ func runUnitTests(st *store.State, io Stdio, env Env, fs FS, ex Exec, rootDir []
 	if useCache {
 		sCtx.CheckProgram()
 		if st.P.DiagCount == 0 {
-			mir.ComputeProgramHashes(&st.P, &st.S, &st.T, mir.ConfigForArch(types.TargetX86_64), &tc.mirFn, &tc.hashTable)
+			tc.deps.Build(&st.P, &st.S, st.Sem.EmbedCount > 0)
+			tool := toolIdentity(fs)
+			var rootBuf [15][2]u32
+			nRoots := compilerRoots(&st.T, rootBuf[:])
 			if cn, cerr := fs.ReadFileInto(string(cachePathBuf[:cachePathLen]), tc.buf[:]); cerr == nil {
 				cacheDataLen = cn
 			}
@@ -655,18 +706,15 @@ func runUnitTests(st *store.State, io Stdio, env Env, fs FS, ex Exec, rootDir []
 				if !testIsPure[ti] || (testKind[ti] != TestKind.Unit && testKind[ti] != TestKind.Prop) {
 					continue
 				}
-				// Find SymID for testDeclNode[ti]
-				var tsym u32 = 0
-				for hi := u32(0); hi < tc.hashTable.Count; hi++ {
-					s := st.T.Syms[tc.hashTable.Syms[hi]]
-					if s.DeclNode == testDeclNode[ti] {
-						tsym = tc.hashTable.Syms[hi]
-						makeTestCacheKey(&tc.hashTable.TransHash[hi], testKind[ti], uopts.propSeed, pRuns, tc.hex[ti][:])
-						tc.hasKey[ti] = true
-						break
-					}
+				// No key without complete dependencies: the test runs and its pass is not stored.
+				dn := st.S.Nodes[testDeclNode[ti]]
+				var depHash [32]byte
+				if !tc.deps.Key(dn.FileID, dn.Off, rootBuf[:nRoots], &depHash) {
+					continue
 				}
-				if tsym != 0 && tc.hasKey[ti] && cacheKeyExists(tc.buf[:cacheDataLen], tc.hex[ti][:]) {
+				makeTestCacheKey(&tool, &depHash, &st.Sem, testKind[ti], uopts.propSeed, pRuns, tc.hex[ti][:])
+				tc.hasKey[ti] = true
+				if cacheKeyExists(tc.buf[:cacheDataLen], tc.hex[ti][:]) {
 					tc.cachedHit[ti] = true
 					nCached++
 					tname := testNameBuf[testNameOff[ti] : testNameOff[ti]+testNameLen[ti]]
@@ -680,6 +728,9 @@ func runUnitTests(st *store.State, io Stdio, env Env, fs FS, ex Exec, rootDir []
 						_ = io.WriteStdout(cb[:cn2])
 					}
 				}
+			}
+			if !tc.deps.Complete {
+				_ = io.WriteStderr(const []byte("finc test: --cached is off for this package: the dependency index is not complete\n"))
 			}
 			if nCached == nTests {
 				st.Sem.TestMode = false
